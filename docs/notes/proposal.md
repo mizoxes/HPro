@@ -41,7 +41,7 @@ What these say:
 | bus and board | HSoC's i486 bus, chipset and MC (D5, D6) | |
 
 **The result.**
-- **3.71 M clocks a frame** (HSoC: 8.86 M), about **37,000 ALMs** estimated with board and framework (88% of the device).
+- **3.71 M clocks a frame** on HSoC's C-only binary, 2.59 M on the assembly build (D12, D19; HSoC: 8.79 M on paged Quake), about **37,000 ALMs** estimated with board and framework (88% of the device).
 - The blocks measured so far allow about 110 MHz. A whole design usually loses 10–20% to routing, so the realistic range is **90–110 MHz, about 24–30 fps** on this Quake binary.
 
 ## Open points

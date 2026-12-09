@@ -13,7 +13,10 @@ built to run Quake as fast as possible on the DE10-Nano (D2).
    stands alone. HSoC's C model (`~/HSoC/model/`) is the reference.
 2. **Performance** (D2): Quake 1 `timedemo demo1` as fast as possible on
    the DE10-Nano: clocks per frame (frames 5–80) times the Fmax Quartus
-   reaches. Baseline: HSoC in order, 8.86 M clocks per frame (CPI 2.29).
+   reaches, on Quake built with id's x86 assembly (D12); HSoC's C-only
+   build is a second check. Baseline: HSoC in order, 8.79 M clocks a frame
+   (frames 2–80), 11.4 fps at 100 MHz, on paged Quake with zero-wait memory
+   (HSoC commit 1672635, D12).
 3. **Latency floor** (D3): no instruction slower than on the Pentium Pro
    (Intel Architecture Optimization Manual, 242816).
 4. **Area** (D2): the CPU and the board fit the Cyclone V 5CSEBA6 (about
@@ -122,8 +125,9 @@ From the brief and what HSoC, hcpu and h86 cost. For an out-of-order core:
 
 From the step 3 studies (docs/notes/perf_model.md) and the Quartus
 measurements (docs/notes/proposal.md); approved by the user, D16-D17.
-The model times this machine at **3.71 M clocks a frame** (frames 5-80;
-HSoC: 8.86 M).
+The model times this machine at **2.59 M clocks a frame** on the assembly
+build and 3.71 M on the C-only one (frames 5-80, paging off; HSoC: 8.79 M,
+D12).
 
 | part | the design |
 |---|---|
