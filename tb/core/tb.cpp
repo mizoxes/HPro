@@ -1,10 +1,10 @@
 // tb/core: the core alone (rtl/core/core.sv) against HSoC's model (D1),
 // compared at every retirement: the retiring instruction's address, then
-// the eight registers and the status flags after it. The program is a flat
-// binary at address 0 that ends at `jmp $` (tools/random_program.py); the
-// core fetches from the same memory, answering each block the clock after
-// it is asked for. Milestone M1: one micro-op an instruction, so a
-// retirement is one model step.
+// the eight registers and the status flags after the clock's last. The
+// program is a flat binary at address 0 that ends at `jmp $`
+// (tools/random_program.py); the core fetches from the same memory,
+// answering each block the clock after it is asked for. Milestone M1: one
+// micro-op an instruction, so a retirement is one model step.
 //
 // usage: Vcore PROGRAM.bin   (exit 0 when the core reaches `jmp $` in step with the model)
 #include "Vcore.h"
@@ -58,8 +58,8 @@ int main(int argc, char **argv) {
         // what this clock does, seen before its edge
         bool fetching = core.fetch_request;
         uint32_t block = core.fetch_block;
-        bool retired = core.retired;
-        uint32_t eip = core.retired_eip;
+        unsigned retired = core.retired;           // (in order: 0, 1, 3 or 7)
+        uint32_t eips[3] = {core.retired_eip[0], core.retired_eip[1], core.retired_eip[2]};
         bool unknown = core.decode_unknown;
         core.clk = 1;
         core.eval();
@@ -76,16 +76,20 @@ int main(int argc, char **argv) {
             continue;
         }
         since_retirement = 0;
-        if (eip != m.eip) {
-            fprintf(stderr, "%s: instruction %lu retired at %08X, the model is at %08X\n", argv[1], instructions,
-                    eip, m.eip);
-            return 1;
+        uint32_t eip = 0;
+        for (int k = 0; k < 3 && (retired >> k & 1); k++) {
+            eip = eips[k];
+            if (eip != m.eip) {
+                fprintf(stderr, "%s: instruction %lu retired at %08X, the model is at %08X\n", argv[1],
+                        instructions, eip, m.eip);
+                return 1;
+            }
+            if (model_step(&m) != STEP_OK) {
+                fprintf(stderr, "%s: the model faulted at %08X\n", argv[1], eip);
+                return 1;
+            }
+            instructions++;
         }
-        if (model_step(&m) != STEP_OK) {
-            fprintf(stderr, "%s: the model faulted at %08X\n", argv[1], eip);
-            return 1;
-        }
-        instructions++;
         bool same = model_flags(m.eflags) == core.flags;
         for (int r = 0; r < 8; r++) same = same && core.registers[r] == m.reg[r];
         if (!same) {

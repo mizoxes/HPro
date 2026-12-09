@@ -2,7 +2,8 @@
 // rtl/explore/explore_scheduler.sv). Holds renamed micro-ops until their
 // sources are on their way, then issues each port's oldest ready one. A
 // micro-op is given its port when it is written: shifts and LEA to port 0
-// (the unit with the shifter), the others alternately. Every result here
+// (the unit with the shifter), the others alternately. Up to WIDTH are
+// written a clock, in program order, into the lowest free slots. Every result here
 // takes one clock, so an issue wakes its consumers at once: a consumer is
 // granted the clock after its producer and executes the clock after it.
 // Sources: a, b and the flags. Age is a matrix: older[i][j] when entry i
@@ -10,30 +11,30 @@
 module integer_queue
   import hpro_pkg::*;
 #(
-  parameter int ENTRIES = 8
+  parameter int ENTRIES = 8,
+  parameter int WIDTH   = 3                    // micro-ops written a clock
 ) (
-  input  logic                    clk,
-  input  logic                    reset,
-  input  logic                    flush,
-  // a micro-op written this clock, with its sources' producers (where they are in the ROB)
-  input  logic                    write,
-  input  uop_t                    write_uop,
-  input  tag_t                    write_tag,
-  input  logic [2:0]              write_in_rob,     // {flags, b, a}: the value will be read from the ROB
-  input  logic [2:0]              write_waiting,    // the producer hasn't issued (as of this clock's start)
-  input  tag_t [2:0]              write_source,
-  output logic                    full,
+  input  logic                            clk,
+  input  logic                            reset,
+  input  logic                            flush,
+  // the micro-ops written this clock (write[k] only with write[k - 1]), with their sources' producers
+  input  logic [WIDTH-1:0]                write,
+  input  uop_t [WIDTH-1:0]                write_uop,
+  input  tag_t [WIDTH-1:0]                write_tag,
+  input  logic [WIDTH-1:0][2:0]           write_in_rob,     // {flags, b, a}: the value will be read from the ROB
+  input  logic [WIDTH-1:0][2:0]           write_waiting,    // the producer hasn't issued (as of this clock's start)
+  input  tag_t [WIDTH-1:0][2:0]           write_source,
+  output logic                            room,             // WIDTH slots are free
   // this clock's grants, for the ROB's record of what has issued
-  output logic [PORTS-1:0]        granted,
-  output tag_t [PORTS-1:0]        granted_tag,
-  // the micro-ops issued last clock, executing now
-  output logic [PORTS-1:0]        issue_valid,
-  output uop_t [PORTS-1:0]        issue_uop,
-  output tag_t [PORTS-1:0]        issue_tag,
-  output logic [PORTS-1:0][2:0]   issue_in_rob,
-  output tag_t [PORTS-1:0][2:0]   issue_source
+  output logic [INTEGER_PORTS-1:0]        granted,
+  output tag_t [INTEGER_PORTS-1:0]        granted_tag,
+  // the micro-ops granted last clock, reading their operands now
+  output logic [INTEGER_PORTS-1:0]        issue_valid,
+  output uop_t [INTEGER_PORTS-1:0]        issue_uop,
+  output tag_t [INTEGER_PORTS-1:0]        issue_tag,
+  output logic [INTEGER_PORTS-1:0][2:0]   issue_in_rob,
+  output tag_t [INTEGER_PORTS-1:0][2:0]   issue_source
 );
-  localparam int PORTS = 2;
   localparam int SLOT = $clog2(ENTRIES);
 
   logic [ENTRIES-1:0]             valid;
@@ -45,14 +46,19 @@ module integer_queue
   logic [ENTRIES-1:0][ENTRIES-1:0] older;
   logic                           alternate;      // the port the next micro-op that may use either takes
 
-  assign full = &valid;
+  always_comb begin
+    int free;
+    free = 0;
+    for (int i = 0; i < ENTRIES; i++) free = free + int'(!valid[i]);
+    room = free >= WIDTH;
+  end
 
   // select: each port grants its oldest requesting entry
   logic [ENTRIES-1:0]             request;
-  logic [PORTS-1:0][ENTRIES-1:0]  grant;
+  logic [INTEGER_PORTS-1:0][ENTRIES-1:0]  grant;
   always_comb begin
     for (int i = 0; i < ENTRIES; i++) request[i] = valid[i] && &ready[i];
-    for (int p = 0; p < PORTS; p++)
+    for (int p = 0; p < INTEGER_PORTS; p++)
       for (int i = 0; i < ENTRIES; i++) begin
         grant[p][i] = request[i] && port[i] == 1'(p);
         for (int j = 0; j < ENTRIES; j++)
@@ -60,27 +66,37 @@ module integer_queue
       end
   end
   always_comb
-    for (int p = 0; p < PORTS; p++) begin
+    for (int p = 0; p < INTEGER_PORTS; p++) begin
       granted[p] = |grant[p];
       granted_tag[p] = '0;
       for (int i = 0; i < ENTRIES; i++) if (grant[p][i]) granted_tag[p] = tag[i];
     end
 
   // wakeup: a source is ready once the micro-op it waits for has been granted
-  function automatic logic woken(input tag_t t, input logic [PORTS-1:0] g, input tag_t [PORTS-1:0] gt);
+  function automatic logic woken(input tag_t t, input logic [INTEGER_PORTS-1:0] g, input tag_t [INTEGER_PORTS-1:0] gt);
     woken = 1'b0;
-    for (int p = 0; p < PORTS; p++) if (g[p] && gt[p] == t) woken = 1'b1;
+    for (int p = 0; p < INTEGER_PORTS; p++) if (g[p] && gt[p] == t) woken = 1'b1;
   endfunction
 
-  // the slot written next: the lowest free one
-  logic [SLOT-1:0] free_slot;
+  // the slots written: the lowest free ones, in order; the ports: alternating among those that may use either
+  logic [WIDTH-1:0][SLOT-1:0] slot;
+  logic [WIDTH-1:0]           either_port, write_port;
+  logic                       next_alternate;
   always_comb begin
-    free_slot = '0;
-    for (int i = ENTRIES - 1; i >= 0; i--) if (!valid[i]) free_slot = SLOT'(i);
+    logic [ENTRIES-1:0] taken;
+    logic               turn;
+    taken = valid;
+    turn = alternate;
+    for (int k = 0; k < WIDTH; k++) begin
+      slot[k] = '0;
+      for (int i = ENTRIES - 1; i >= 0; i--) if (!taken[i]) slot[k] = SLOT'(i);
+      taken[slot[k]] = 1'b1;
+      either_port[k] = write_uop[k].kind != KIND_SHIFT && write_uop[k].kind != KIND_LEA;
+      write_port[k] = either_port[k] && turn;
+      if (write[k] && either_port[k]) turn = !turn;
+    end
+    next_alternate = turn;
   end
-  logic either_port, write_port;
-  assign either_port = write_uop.kind != KIND_SHIFT && write_uop.kind != KIND_LEA;
-  assign write_port = either_port && alternate;
 
   always_ff @(posedge clk) begin
     if (reset || flush) begin
@@ -90,7 +106,7 @@ module integer_queue
     end else begin
       for (int i = 0; i < ENTRIES; i++)
         for (int k = 0; k < 3; k++) if (woken(source[i][k], granted, granted_tag)) ready[i][k] <= 1'b1;
-      for (int p = 0; p < PORTS; p++) begin
+      for (int p = 0; p < INTEGER_PORTS; p++) begin
         issue_valid[p] <= granted[p];
         issue_tag[p] <= granted_tag[p];
         for (int i = 0; i < ENTRIES; i++)
@@ -101,22 +117,28 @@ module integer_queue
             for (int k = 0; k < 3; k++) issue_source[p][k] <= source[i][k];
           end
       end
-      if (write) begin
-        valid[free_slot] <= 1'b1;
-        port[free_slot] <= write_port;
-        uop[free_slot] <= write_uop;
-        tag[free_slot] <= write_tag;
-        in_rob[free_slot] <= write_in_rob;
-        for (int k = 0; k < 3; k++) begin
-          source[free_slot][k] <= write_source[k];
-          ready[free_slot][k] <= !write_waiting[k] || woken(write_source[k], granted, granted_tag);
+      for (int k = 0; k < WIDTH; k++)
+        if (write[k]) begin
+          valid[slot[k]] <= 1'b1;
+          port[slot[k]] <= write_port[k];
+          uop[slot[k]] <= write_uop[k];
+          tag[slot[k]] <= write_tag[k];
+          in_rob[slot[k]] <= write_in_rob[k];
+          for (int j = 0; j < 3; j++) begin
+            source[slot[k]][j] <= write_source[k][j];
+            ready[slot[k]][j] <= !write_waiting[k][j] || woken(write_source[k][j], granted, granted_tag);
+          end
+          // younger than every entry there; a slot's row and column are rewritten when it is
+          for (int i = 0; i < ENTRIES; i++) begin
+            older[i][slot[k]] <= valid[i];
+            older[slot[k]][i] <= 1'b0;
+          end
         end
-        for (int i = 0; i < ENTRIES; i++) begin
-          older[i][free_slot] <= valid[i];       // (a slot's row and column are rewritten when it is)
-          older[free_slot][i] <= 1'b0;
-        end
-        if (either_port) alternate <= !alternate;
-      end
+      // among this clock's, the earlier is older
+      for (int k = 0; k < WIDTH; k++)
+        for (int m = k + 1; m < WIDTH; m++)
+          if (write[k] && write[m]) older[slot[k]][slot[m]] <= 1'b1;
+      alternate <= next_alternate;
     end
   end
 endmodule

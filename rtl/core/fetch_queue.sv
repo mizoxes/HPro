@@ -1,12 +1,16 @@
 `include "predecode.svh"
 // fetch_queue: fetch for milestone M1 (step4_plan.md). Asks memory for one
 // aligned 16-byte block at a time (the answer comes the next clock) and
-// keeps the bytes in a 32-byte queue whose head is the next instruction's
-// first byte, each with its predecode bits (HSoC's predecode, D20: what the
-// byte would mean as an opcode, a ModRM or a SIB), made as the block
-// arrives. The aligner sees the whole queue and says how many bytes it
-// took. A redirect empties the queue and starts again at the target,
-// skipping the target's block's bytes before it. (M4 adds prediction.)
+// keeps the bytes in a ring of two blocks; `head` points at the next
+// instruction's first byte, and nothing moves as it advances. With each
+// byte the ring keeps the length of an instruction starting there, worked
+// out once as its block arrives (HSoC's predecode and instruction_length,
+// D20): a length needs the bytes up to four after it, so the last five of
+// the newest block get theirs when the next block comes (until then they
+// are 0, unknown). A 66h prefix is counted with its instruction; another
+// prefix is an instruction of its own, length 1 (M1's decoder doesn't know
+// it). A redirect empties the ring and starts again at the target, from its
+// offset in its block. (M4 adds prediction.)
 module fetch_queue (
   input  logic          clk,
   input  logic          reset,
@@ -15,51 +19,72 @@ module fetch_queue (
   output logic [31:4]   fetch_block,
   input  logic [127:0]  fetch_bytes,          // the block asked for in the previous clock, byte 0 lowest
   // the aligner
-  output logic [31:0][7:0]          bytes,    // the queue, its head at 0 (zero past `available`)
-  output logic [31:0][`PD_BITS-1:0] predecoded,
-  output logic [5:0]    available,            // valid bytes, 0 to 32
+  output logic [31:0][7:0] bytes,             // the ring
+  output logic [31:0][3:0] lengths,           // an instruction's length from each byte (0: not known yet)
+  output logic [4:0]    head,
+  output logic [5:0]    available,            // valid bytes from the head, 0 to 32
   input  logic [4:0]    taken,                // bytes taken this clock
-  // a redirect: everything in the queue and in flight is dropped
+  // a redirect: everything in the ring and in flight is dropped
   input  logic          redirect,
   input  logic [31:0]   redirect_target
 );
   localparam int PD = `PD_BITS;
+  localparam int LOOKAHEAD = 5;               // bytes after a start a length may read (the prefix, then four)
   logic [31:4]      next_block;               // the block to ask for next
-  logic [3:0]       skip;                     // bytes to drop from the next block (a redirect's offset)
+  logic             slot;                     // the ring half the next block goes into
   logic             in_flight;                // a block was asked for last clock: it arrives now
-  logic [3:0]       in_flight_skip;
+  logic [3:0]       skip, in_flight_skip;     // bytes before the stream in the next block (a redirect's offset)
+  logic [LOOKAHEAD-1:0][PD-1:0] tail_predecoded;   // the newest block's last bytes, predecoded
 
-  // a block is asked for when it will fit with the one in flight
-  logic [5:0] after_taken;
-  assign after_taken = available - 6'(taken);
-  assign fetch_request = !reset && !redirect && (after_taken + (in_flight ? 6'd16 : 6'd0) <= 6'd16);
+  // a block is asked for when it will fit with the one in flight, counting the bytes there at the clock's
+  // start (what is taken this clock is left out, to keep the aligner out of this path)
+  assign fetch_request = !reset && !redirect && (available + (in_flight ? 6'd16 : 6'd0) <= 6'd16);
   assign fetch_block = next_block;
 
-  // the arriving block, predecoded, from its skip onward, appended behind what stays
-  logic [15:0][PD-1:0] block_predecoded;
-  genvar b;
+  // the arriving block, predecoded; the lengths from the previous block's last five bytes and its first eleven
+  logic [15:0][PD-1:0]               arriving;
+  logic [LOOKAHEAD+15:0][PD-1:0]     span;
+  logic [15:0][3:0]                  span_length;
+  genvar i;
   generate
-  for (b = 0; b < 16; b++) begin : g_predecode
-    predecode u_predecode (.b(fetch_bytes[8 * b +: 8]), .bits(block_predecoded[b]));
+  for (i = 0; i < 16; i++) begin : g_byte
+    predecode u_predecode (.b(fetch_bytes[8 * i +: 8]), .bits(arriving[i]));
   end
   endgenerate
-  logic [31:0][7:0]    arriving_bytes;
-  logic [31:0][PD-1:0] arriving_predecoded;
-  logic [4:0]          arriving_count;
-  always_comb begin
-    arriving_bytes = 256'(fetch_bytes >> (8 * in_flight_skip)) << (8 * after_taken);
-    arriving_predecoded = (32 * PD)'(block_predecoded >> (PD * in_flight_skip)) << (PD * after_taken);
-    arriving_count = 5'd16 - 5'(in_flight_skip);
+  assign span = {arriving, tail_predecoded};
+  generate
+  for (i = 0; i < 16; i++) begin : g_length
+    logic [12:1] plain, prefixed;              // from byte i; from byte i + 1 with 16-bit operands
+    logic        plain_prefix, prefixed_prefix;
+    logic        operand16;                    // byte i is 66h
+    instruction_length u_plain (.byte0(span[i]), .byte1(span[i + 1]), .byte2(span[i + 2]), .byte3(span[i + 3]),
+                                .opsize16(1'b0), .prefix(plain_prefix), .length(plain));
+    instruction_length u_prefixed (.byte0(span[i + 1]), .byte1(span[i + 2]), .byte2(span[i + 3]),
+                                   .byte3(span[i + 4]), .opsize16(1'b1), .prefix(prefixed_prefix),
+                                   .length(prefixed));
+    if (i < LOOKAHEAD) begin : g_old
+      assign operand16 = bytes[{!slot, 4'(16 - LOOKAHEAD + i)}] == 8'h66;
+    end else begin : g_new
+      assign operand16 = fetch_bytes[8 * (i - LOOKAHEAD) +: 8] == 8'h66;
+    end
+    always_comb begin
+      span_length[i] = 4'd0;
+      for (int n = 1; n <= 12; n++) begin
+        if (operand16 && prefixed[n]) span_length[i] = 4'(n + 1);
+        if (!operand16 && plain[n]) span_length[i] = 4'(n);
+      end
+    end
   end
+  endgenerate
 
   always_ff @(posedge clk) begin
     if (reset || redirect) begin
-      bytes <= '0;                            // (the bytes past `available` are always zero: arrivals are ORed in)
-      predecoded <= '0;
       available <= '0;
       in_flight <= 1'b0;
       next_block <= reset ? '0 : redirect_target[31:4];
       skip <= reset ? 4'd0 : redirect_target[3:0];
+      slot <= reset ? 1'b0 : slot;
+      head <= reset ? 5'd0 : {slot, redirect_target[3:0]};
     end else begin
       in_flight <= fetch_request;
       in_flight_skip <= skip;
@@ -67,9 +92,19 @@ module fetch_queue (
         next_block <= next_block + 28'd1;
         skip <= 4'd0;
       end
-      bytes <= (bytes >> (8 * taken)) | (in_flight ? arriving_bytes : '0);
-      predecoded <= (predecoded >> (PD * taken)) | (in_flight ? arriving_predecoded : '0);
-      available <= after_taken + (in_flight ? 6'(arriving_count) : 6'd0);
+      head <= head + taken;
+      available <= available - 6'(taken) + (in_flight ? 6'd16 - 6'(in_flight_skip) : 6'd0);
+      if (in_flight) begin
+        slot <= !slot;
+        tail_predecoded <= arriving[15:16-LOOKAHEAD];
+        for (int b = 0; b < 16; b++) bytes[{slot, 4'(b)}] <= fetch_bytes[8 * b +: 8];
+        for (int b = 0; b < 16; b++) begin
+          if (b >= 16 - LOOKAHEAD) begin
+            lengths[{!slot, 4'(b)}] <= span_length[b - (16 - LOOKAHEAD)];
+            lengths[{slot, 4'(b)}] <= 4'd0;
+          end else lengths[{slot, 4'(b)}] <= span_length[b + LOOKAHEAD];
+        end
+      end
     end
   end
 endmodule

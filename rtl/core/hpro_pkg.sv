@@ -6,6 +6,7 @@ package hpro_pkg;
 
   localparam int ROB_ENTRIES = 32;
   localparam int ROB_INDEX   = $clog2(ROB_ENTRIES);
+  localparam int INTEGER_PORTS = 2;      // the integer units: port 0 with the shifter
 
   // a result's name: its ROB entry and the ROB's wrap bit at allocation, so a tag still names its
   // entry's occupant only while that occupant is the one it was given to

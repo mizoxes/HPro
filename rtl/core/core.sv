@@ -1,19 +1,19 @@
 // core: milestone M1's out-of-order core (step4_plan.md, spec §4). Its
 // pipeline, a clock each:
 //   fetch  the fetch queue asks memory for 16-byte blocks in order;
-//   align  up to two instructions found at the queue's head, each lined up;
+//   align  up to two instructions found at the ring's head, each lined up;
 //   decode each into a micro-op, into the micro-op queue;
-//   rename its sources looked up in the map; a ROB entry and a queue slot;
+//   rename up to three micro-ops: their sources looked up in the map (or
+//          an older one of the same clock), a ROB entry and a queue slot each;
 //   select the integer queue grants each port's oldest ready micro-op;
 //   read   its operands: the ROB by tag, else the architectural file;
 //   execute the result, written to its ROB entry; a micro-op granted the
 //          clock after its producer takes the producer's result from the
 //          bypass (the ROB has it only from the next clock);
-//   retire the ROB's head, once done, into the architectural file.
+//   retire up to three of the oldest, once done, into the architectural file.
 // No prediction yet: fetch runs on in order, and a taken branch redirects
 // the clock after it retires, dropping everything younger (M4 adds the
 // predictor).
-`include "predecode.svh"
 module core
   import hpro_pkg::*;
 (
@@ -24,39 +24,43 @@ module core
   output logic [31:4]      fetch_block,
   input  logic [127:0]     fetch_bytes,
   // retirement and the architectural state, for the testbench
-  output logic             retired,
-  output logic [31:0]      retired_eip,
+  output logic [2:0]       retired,          // in order: retired[k] only with retired[k - 1]
+  output logic [2:0][31:0] retired_eip,
   output logic [7:0][31:0] registers,
   output flags_t           flags,
   output logic             decode_unknown    // rename is held at an instruction outside M1's subset
 );
-  localparam int PORTS = 2;
+  localparam int PORTS = INTEGER_PORTS;
+  localparam int WIDTH = 3;                  // micro-ops renamed a clock, and retired
 
   // ---- retirement's redirect: the clock after a taken branch retires, everything is dropped ----
-  logic        retire, retire_redirect, flush;
-  logic [31:0] retire_target, flush_target;
+  logic [WIDTH-1:0]       retire, retire_redirect;
+  logic [WIDTH-1:0][31:0] retire_target;
+  logic                   flush;
+  logic [31:0]            flush_target;
   always_ff @(posedge clk) begin
-    flush <= !reset && retire && retire_redirect;
-    flush_target <= retire_target;
+    flush <= !reset && |(retire & retire_redirect);
+    for (int k = 0; k < WIDTH; k++) if (retire[k] && retire_redirect[k]) flush_target <= retire_target[k];
   end
 
   // ---- fetch and align: up to two instructions a clock ----
-  logic [31:0][7:0]          queue_bytes;
-  logic [31:0][`PD_BITS-1:0] queue_predecoded;
-  logic [5:0]                available;
-  logic [4:0]                taken;
-  fetch_queue u_fetch (.clk, .reset, .fetch_request, .fetch_block, .fetch_bytes, .bytes(queue_bytes),
-                       .predecoded(queue_predecoded), .available, .taken, .redirect(flush),
+  logic [31:0][7:0] ring_bytes;
+  logic [31:0][3:0] ring_lengths;
+  logic [4:0]       ring_head;
+  logic [5:0]       available;
+  logic [4:0]       taken;
+  fetch_queue u_fetch (.clk, .reset, .fetch_request, .fetch_block, .fetch_bytes, .bytes(ring_bytes),
+                       .lengths(ring_lengths), .head(ring_head), .available, .taken, .redirect(flush),
                        .redirect_target(flush_target));
 
   logic [1:0]            found;
   logic [1:0][3:0]       found_length;
   logic [1:0][15:0][7:0] found_window;
-  align u_align (.bytes(queue_bytes), .predecoded(queue_predecoded), .available, .valid(found),
+  align u_align (.bytes(ring_bytes), .lengths(ring_lengths), .head(ring_head), .available, .valid(found),
                  .length(found_length), .window(found_window));
 
   // the aligned instructions move on when the micro-op queue has room for both
-  logic [31:0]           head_eip;             // the fetch queue's first byte's address
+  logic [31:0]           head_eip;             // the address of the fetch ring's head
   logic                  room, advance;
   logic [1:0]            aligned;
   logic [1:0][15:0][7:0] aligned_window;
@@ -84,27 +88,37 @@ module core
     decoder u_decoder (.window(aligned_window[d]), .eip(aligned_eip[d]), .uop(decoded[d]));
   end
   endgenerate
-  logic       uop_valid;                       // the micro-op queue's head, renamed this clock when it can be
-  uop_t       renamed;
-  logic       dispatch;
-  uop_queue #(.READS(1)) u_uops (.clk, .reset, .flush, .write(advance ? aligned : 2'b00), .write_uop(decoded),
-                                 .room, .head_valid(uop_valid), .head_uop(renamed), .read_count(dispatch));
-  assign decode_unknown = uop_valid && renamed.unknown;
+  logic [WIDTH-1:0] uop_valid;                 // the micro-op queue's head, renamed this clock when it can be
+  uop_t [WIDTH-1:0] renamed;
+  logic [WIDTH-1:0] dispatch;
+  logic [1:0]       dispatched;
+  uop_queue #(.READS(WIDTH)) u_uops (.clk, .reset, .flush, .write(advance ? aligned : 2'b00), .write_uop(decoded),
+                                     .room, .head_valid(uop_valid), .head_uop(renamed), .read_count(dispatched));
+  assign decode_unknown = uop_valid[0] && renamed[0].unknown;
 
-  // ---- rename and dispatch ----
-  logic       rob_full, queue_full;
-  tag_t       new_tag;
-  logic [2:0] in_rob, issued;
-  tag_t [2:0] source_tag;
-  assign dispatch = uop_valid && !renamed.unknown && !rob_full && !queue_full && !flush;
+  // ---- rename and dispatch: in order, while there is room for three in the ROB and the queue ----
+  logic                     rob_room, queue_room;
+  tag_t [WIDTH-1:0]         new_tag;
+  logic [WIDTH-1:0][2:0]    in_rob;
+  tag_t [WIDTH-1:0][2:0]    source_tag;
+  logic [WIDTH*3-1:0]       issued;
+  always_comb begin
+    logic going;
+    going = rob_room && queue_room && !flush;
+    dispatched = '0;
+    for (int k = 0; k < WIDTH; k++) begin
+      going = going && uop_valid[k] && !renamed[k].unknown;
+      dispatch[k] = going;
+      dispatched = dispatched + 2'(going);
+    end
+  end
 
-  tag_t      retire_tag;
-  register_t retire_destination;
-  logic      retire_writes_flags;
-  rename u_rename (.clk, .reset, .flush, .allocate(dispatch), .uop(renamed), .new_tag,
-                   .a_in_rob(in_rob[0]), .b_in_rob(in_rob[1]), .flags_in_rob(in_rob[2]),
-                   .a_tag(source_tag[0]), .b_tag(source_tag[1]), .flags_tag(source_tag[2]),
-                   .retire, .retire_tag, .retire_destination, .retire_writes_flags);
+  tag_t [WIDTH-1:0]      retire_tag;
+  register_t [WIDTH-1:0] retire_destination;
+  logic [WIDTH-1:0]      retire_writes_flags;
+  rename #(.WIDTH(WIDTH), .RETIRES(WIDTH)) u_rename (
+    .clk, .reset, .flush, .allocate(dispatch), .uop(renamed), .new_tag, .in_rob, .source_tag,
+    .retire, .retire_tag, .retire_destination, .retire_writes_flags);
 
   // ---- the integer queue: select ----
   logic [PORTS-1:0]      granted, issue_valid;
@@ -112,10 +126,12 @@ module core
   uop_t [PORTS-1:0]      issue_uop;
   logic [PORTS-1:0][2:0] issue_in_rob;
   tag_t [PORTS-1:0][2:0] issue_source;
-  integer_queue u_queue (.clk, .reset, .flush, .write(dispatch), .write_uop(renamed), .write_tag(new_tag),
-                         .write_in_rob(in_rob), .write_waiting(in_rob & ~issued), .write_source(source_tag),
-                         .full(queue_full), .granted, .granted_tag, .issue_valid, .issue_uop, .issue_tag,
-                         .issue_in_rob, .issue_source);
+  logic [WIDTH-1:0][2:0] waiting;                // the producer is in the ROB and hasn't issued
+  assign waiting = in_rob & ~issued;
+  integer_queue #(.WIDTH(WIDTH)) u_queue (
+    .clk, .reset, .flush, .write(dispatch), .write_uop(renamed), .write_tag(new_tag), .write_in_rob(in_rob),
+    .write_waiting(waiting), .write_source(source_tag), .room(queue_room), .granted, .granted_tag,
+    .issue_valid, .issue_uop, .issue_tag, .issue_in_rob, .issue_source);
 
   // ---- read and execute ----
   logic [31:0]              architectural [8];
@@ -135,12 +151,12 @@ module core
   logic [PORTS-1:0][31:0]     result, target, last_result;
   flags_t [PORTS-1:0]         result_flags, last_flags;
   logic [PORTS-1:0]           redirect;
-  genvar p, k;
+  genvar p, s;
   generate
   for (p = 0; p < PORTS; p++) begin : g_port
     // read: the ROB when the producer is still there, else the architectural file
-    for (k = 0; k < 3; k++) begin : g_read
-      assign read_tag[p * 3 + k] = issue_source[p][k];
+    for (s = 0; s < 3; s++) begin : g_read
+      assign read_tag[p * 3 + s] = issue_source[p][s];
     end
     logic [31:0] a_register, b_register;
     flags_t      flags_in;
@@ -186,13 +202,19 @@ module core
   endgenerate
 
   // ---- the ROB and retirement ----
-  logic [31:0] retire_value, retire_eip;
-  flags_t      retire_flags;
-  rob #(.PORTS(PORTS), .READS(PORTS * 3)) u_rob (
+  register_t [WIDTH-1:0]  allocate_destination;
+  logic [WIDTH-1:0]       allocate_writes_flags;
+  logic [WIDTH-1:0][31:0] allocate_eip, retire_value, retire_eip;
+  flags_t [WIDTH-1:0]     retire_flags;
+  always_comb
+    for (int k = 0; k < WIDTH; k++) begin
+      allocate_destination[k] = renamed[k].destination;
+      allocate_writes_flags[k] = renamed[k].writes_flags;
+      allocate_eip[k] = renamed[k].eip;
+    end
+  rob #(.WIDTH(WIDTH), .RETIRES(WIDTH), .PORTS(PORTS), .READS(PORTS * 3)) u_rob (
     .clk, .reset, .flush, .hold(flush),
-    .allocate(dispatch), .allocate_destination(renamed.destination),
-    .allocate_writes_flags(renamed.writes_flags), .allocate_eip(renamed.eip),
-    .tail_tag(new_tag), .full(rob_full),
+    .allocate(dispatch), .allocate_destination, .allocate_writes_flags, .allocate_eip, .new_tag, .room(rob_room),
     .issued(granted), .issued_tag(granted_tag),
     .complete(x_valid), .complete_tag(x_tag), .complete_value(result), .complete_flags(result_flags),
     .complete_redirect(redirect), .complete_target(target),
@@ -201,14 +223,16 @@ module core
     .retire, .retire_tag, .retire_destination, .retire_writes_flags, .retire_value, .retire_flags,
     .retire_eip, .retire_redirect, .retire_target);
 
+  // (in order: a younger retirement's write to the same register lands last)
   always_ff @(posedge clk) begin
     if (reset) begin
       for (int r = 0; r < 8; r++) architectural[r] <= '0;
       architectural_flags <= '0;
-    end else if (retire) begin
-      if (retire_destination.valid) architectural[retire_destination.number] <= retire_value;
-      if (retire_writes_flags) architectural_flags <= retire_flags;
-    end
+    end else
+      for (int k = 0; k < WIDTH; k++) begin
+        if (retire[k] && retire_destination[k].valid) architectural[retire_destination[k].number] <= retire_value[k];
+        if (retire[k] && retire_writes_flags[k]) architectural_flags <= retire_flags[k];
+      end
   end
 
   assign retired = retire;
