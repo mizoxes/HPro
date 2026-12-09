@@ -115,8 +115,10 @@ static double time_step;   /* (each call a little later: callers may want it to 
 double Sys_FloatTime(void) { time_step += 1e-6; return quake_time + time_step; }
 char *Sys_ConsoleInput(void) { return NULL; }
 void Sys_SendKeyEvents(void) { }
+#if !id386   /* (the assembly build, measured apart from D12's binary, takes these from id's sys_dosa.s) */
 void Sys_HighFPPrecision(void) { }
 void Sys_LowFPPrecision(void) { }
+#endif
 void Sys_MakeCodeWriteable(unsigned long start, unsigned long length) { (void)start; (void)length; }
 
 void Sys_Printf(char *format, ...) {
@@ -181,6 +183,9 @@ int main(void) {
     /* (the two console lines keep the word "hcpu" so the binary stays byte for byte the one HSoC
      * measured, 8.86 M clocks a frame: decisions.md D12) */
     Sys_Printf("Quake on hcpu: %d arguments\n", argc);
+#if id386
+    Sys_SetFPCW();      /* (the assembly's rounding and precision control words, as Linux's Sys_Init) */
+#endif
     Host_Init(&parms);
     for (;;) {
         Host_Frame((float)QUAKE_FRAME_TIME);

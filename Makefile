@@ -135,6 +135,25 @@ $(BUILD)/quake/args.txt: FORCE
 FORCE:
 quake_files: $(BUILD)/quake/quake.bin $(BUILD)/quake/id1/pak0.pak $(BUILD)/quake/args.txt
 
+# Quake with id's x86 assembly (id386): measured apart, not D12's binary. The same C files and port with
+# __i386__ kept, plus id's renderer and math assembly as the Linux build has it (sys_dosa.s for the FPU
+# control words; no snd_mixa.s: the port's sound is snd_null)
+QUAKE_ASM_FILES := d_draw d_draw16 d_parta d_polysa d_scana d_spr8 d_varsa math r_aclipa r_aliasa r_drawa \
+                   r_edgea r_varsa surf8 surf16 worlda sys_dosa
+QUAKE_ASM_CC    := $(filter-out -U__i386__,$(QUAKE_CC))
+QUAKE_ASM_OBJS  := $(QUAKE_FILES:%=$(BUILD)/quake_asm/obj/%.o) $(QUAKE_ASM_FILES:%=$(BUILD)/quake_asm/obj/%.o)
+$(QUAKE_FILES:%=$(BUILD)/quake_asm/obj/%.o): $(BUILD)/quake_asm/obj/%.o: $(QUAKE_DIR)/quakedef.h
+	@mkdir -p $(dir $@)
+	$(QUAKE_ASM_CC) -c $(QUAKE_DIR)/$*.c -o $@
+$(QUAKE_ASM_FILES:%=$(BUILD)/quake_asm/obj/%.o): $(BUILD)/quake_asm/obj/%.o: $(QUAKE_DIR)/quakedef.h
+	@mkdir -p $(dir $@)
+	$(QUAKE_ASM_CC) -DELF -x assembler-with-cpp -c $(QUAKE_DIR)/$*.s -o $@
+$(BUILD)/quake_asm/quake.bin: $(QUAKE_ASM_OBJS) $(QUAKE_PORT) tests/quake/quake.ld $(wildcard tests/quake/include/*.h)
+	$(QUAKE_ASM_CC) -nostdlib -static -Wl,-m,elf_i386 -Wl,-T,tests/quake/quake.ld -Wl,--build-id=none \
+	  -Wl,--no-warn-rwx-segments -o $(BUILD)/quake_asm/quake.elf $(QUAKE_PORT) $(QUAKE_ASM_OBJS)
+	objcopy -O binary $(BUILD)/quake_asm/quake.elf $@
+	objdump -d $(BUILD)/quake_asm/quake.elf > $(BUILD)/quake_asm/quake.lst
+
 # ---- Quake's instruction trace (tools/trace: the model alone, for the performance model) ----
 # build/quake/trace.bin (about 15 bytes an instruction) and build/quake/trace.log (the console, then each
 # frame's instruction count)
@@ -145,6 +164,11 @@ quake_trace: $(BUILD)/qtrace quake_files
 	$(BUILD)/qtrace $(BUILD)/quake/quake.bin $(BUILD)/quake/id1/pak0.pak $(BUILD)/quake/args.txt \
 	  $(BUILD)/quake/trace.bin > $(BUILD)/quake/trace.log 2>&1
 	@tail -3 $(BUILD)/quake/trace.log
+.PHONY: quake_asm_trace
+quake_asm_trace: $(BUILD)/qtrace $(BUILD)/quake_asm/quake.bin $(BUILD)/quake/id1/pak0.pak $(BUILD)/quake/args.txt
+	$(BUILD)/qtrace $(BUILD)/quake_asm/quake.bin $(BUILD)/quake/id1/pak0.pak $(BUILD)/quake/args.txt \
+	  $(BUILD)/quake_asm/trace.bin > $(BUILD)/quake_asm/trace.log 2>&1
+	@tail -3 $(BUILD)/quake_asm/trace.log
 
 # ---- the performance model (perf/, step 3: docs/notes/perf_model.md) ----
 # perf: Quake's clocks a frame on a configured machine (PERF_ARGS: name=value settings);
