@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""random_program.py: a random integer program for the CPU-against-model
+testbench (tb/cpu), in MASM syntax (HASM).
+
+usage: random_program.py SEED COUNT [wide|mem|widemem][x87] > program.asm
+
+Code at 0 (up to 2 KB), data and the stack at 0x1000-0x1FFF, all inside the
+8 KB the testbench preloads into both caches. The prologue sets every
+register (EBX, ESI, EDI, EBP point into the data; ESP to its top); the body
+is COUNT random instructions; the end is `jmp .` (the testbench stops on it).
+`mem` (bring-up step 2, the memory-shape mode): the data pointers move among
+regions 16 KB apart up to 1 MB (the same cache sets, other tags), so lines
+are evicted and filled again, and accesses cross lines.
+`x87` added to the mode (widex87 ...): about a third of the body is x87
+instructions (~/HSoC/docs/notes/x87.md): loads, arithmetic, compares and stores of
+every operand shape at the data pointers, the register forms, the control
+word with every exception masked, the status word into AX and memory, now
+and then an image, and the eight transcendentals (the testbench accepts
+their last bit, HSoC D78).
+The prologue initializes the FPU and puts some real values under the data
+pointers; the end stores the whole state (FNSAVE) into the data, so what the
+FPU holds reaches the testbench's memory compare.
+The assembler encodes everything, so the encodings come from neither the
+CPU nor the model.
+Brought over from HSoC unchanged (D1): tb/cpu and HSOC_IRQ name HSoC's CPU testbench, whose
+HPro counterpart comes with the RTL (step 4, D9); until then these programs run on the model.
+"""
+import random, sys
+
+seed, count = int(sys.argv[1]), int(sys.argv[2])
+MODE = sys.argv[3] if len(sys.argv) > 3 else ""
+WIDE = "wide" in MODE                                   # the whole integer set
+MEM = "mem" in MODE                                     # the memory-shape mode
+X87 = "x87" in MODE                                     # x87 instructions among the integer ones
+r = random.Random(seed)
+REG32 = ["eax", "ecx", "edx", "ebx", "esi", "edi", "ebp"]           # (not esp: the stack must stay valid)
+DATA = ["eax", "ecx", "edx"]                                          # (free to take any value)
+REG8 = ["al", "cl", "dl", "ah", "ch", "dh"]
+REG16 = ["ax", "cx", "dx"]
+ALU = ["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"]
+SHIFT = ["rol", "ror", "rcl", "rcr", "shl", "shr", "sar"]
+CC = ["o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g"]
+
+def mem():
+    base = r.choice(["ebx", "esi", "edi", "ebp"])
+    form = r.randrange(3)
+    if form == 0:
+        return "[%s%+d]" % (base, r.randrange(-32, 32) * 4)
+    if form == 1:
+        return "[%s+ecx*%d%+d]" % (base, r.choice([1, 2, 4]), r.randrange(-8, 8) * 4) if False else "[%s%+d]" % (base, r.randrange(-60, 60))
+    return "[%s]" % base
+
+def size_ptr(bits):
+    return {8: "byte ptr ", 16: "word ptr ", 32: "dword ptr "}[bits]
+
+def reg(bits, data_only=False):
+    if bits == 8:
+        return r.choice(REG8)
+    if bits == 16:
+        return r.choice(REG16)
+    return r.choice(DATA if data_only else REG32)
+
+def region():
+    """a data address: the region at 0x1000, or (mem) one of 63 more 16 KB apart"""
+    if MEM and r.randrange(4):
+        return 0x4000 * r.randrange(1, 64) + 0x1100 + r.randrange(0, 0x700)
+    return 0x1100 + r.randrange(0, 0x700)
+
+def pointer_reset():
+    """put ESI, EDI back inside the data (after string instructions)"""
+    if MEM:
+        return "mov esi, 0%Xh\n    mov edi, 0%Xh" % (region(), region())
+    return "mov esi, 0%Xh\n    mov edi, 0%Xh" % (0x1300 + r.randrange(0, 0x100), 0x1500 + r.randrange(0, 0x100))
+
+LABEL = [0]
+def label():
+    LABEL[0] += 1
+    return "L%d" % LABEL[0]
+
+def wide():
+    """the rest of the integer set (k >= 20)"""
+    k = r.randrange(17)
+    if k == 0:                                      # a string instruction, maybe repeated, either direction
+        op = r.choice(["movsb", "movsw", "movsd", "stosb", "stosw", "stosd", "lodsb", "lodsw", "lodsd",
+                       "scasb", "scasd", "cmpsb", "cmpsd"])
+        rep = r.choice(["", "rep ", "repe ", "repne "]) if op[:4] in ("scas", "cmps") else r.choice(["", "rep "])
+        return "%s\n    mov ecx, %d\n    %s\n    %s%s\n    cld\n    %s" % (
+            pointer_reset(), r.randrange(0, 9), r.choice(["cld", "std"]), rep, op, pointer_reset())
+    if k == 1:                                      # CALL and RET (with RET n sometimes)
+        a, b = label(), label()
+        n = r.choice([0, 0, 4, 8])
+        pushes = n // 4
+        m = mem()
+        # the call: relative, through a register, or through memory; the jump
+        # over the routine the same ways (HSoC D25: port T's loaded targets)
+        call = r.choice(["call %s" % a, "mov edx, OFFSET %s\n    call edx" % a,
+                         "mov dword ptr %s, OFFSET %s\n    call dword ptr %s" % (m, a, m)])
+        jump = r.choice(["jmp %s" % b, "mov edx, OFFSET %s\n    jmp edx" % b,
+                         "mov dword ptr %s, OFFSET %s\n    jmp dword ptr %s" % (m, b, m)])
+        return ("%s\n    %s\n    %s\n%s:\n    %s\n    ret%s\n%s:" %
+                ("\n    ".join(["push 0%Xh" % r.getrandbits(16)] * pushes) if pushes else "nop", call, jump, a, one(),
+                 " %d" % n if n else "", b))
+    if k == 2:                                      # LOOP, LOOPE, LOOPNE with a small count
+        a = label()
+        return "mov ecx, %d\n%s:\n    %s\n    %s %s" % (r.randrange(1, 5), a, r.choice(["inc eax", "add edx, 3", "nop"]),
+                                                      r.choice(["loop", "loope", "loopne"]), a)
+    if k == 3:                                      # DIV and IDIV with operands that can't fault
+        if r.randrange(2):
+            return "xor edx, edx\n    mov ecx, %d\n    div %s" % (r.randrange(1, 1 << 16), r.choice(["ecx", "cx", "cl"]) if False else "ecx")
+        return "cdq\n    mov ecx, %d\n    idiv ecx" % (r.choice([-1, 1]) * r.randrange(1, 1 << 16))
+    if k == 4:
+        return "%s %s, %s" % (r.choice(["bt", "bts", "btr", "btc"]), r.choice(DATA), r.choice(DATA))
+    if k == 5:
+        return "%s %s, %d" % (r.choice(["bt", "bts", "btr", "btc"]), r.choice(DATA), r.randrange(32))
+    if k == 6:
+        return "%s %s, %s, %d" % (r.choice(["shld", "shrd"]), r.choice(DATA), r.choice(REG32), r.randrange(32))
+    if k == 7:
+        return "%s %s, %s, cl" % (r.choice(["shld", "shrd"]), r.choice(DATA), r.choice(REG32))
+    if k == 8:
+        # (every size: the byte forms read AH-DH through dest and source)
+        bits = r.choice([8, 16, 32, 32])
+        return "%s %s, %s" % (r.choice(["xadd", "cmpxchg"]), reg(bits, True), reg(bits, True))
+    if k == 9:
+        return "pushad\n    %s\n    popad" % one()
+    if k == 10:
+        return "push %d\n    pop %s%s" % (r.randrange(-1000, 1000), size_ptr(32), mem())
+    if k == 11:
+        # (inside, EBP is the new frame near the stack's top: no EBP-relative operand)
+        return "enter %d, %d\n    %s\n    leave" % (r.randrange(0, 64) * 4, r.choice([0, 0, 1, 2, 3]),
+                                                   r.choice(["inc eax", "add edx, ecx", "xor ecx, eax", "nop"]))
+    if k == 12:
+        return "%s %s, cl" % (r.choice(SHIFT), reg(r.choice([8, 16, 32]), True))
+    if k == 13:
+        return "bswap %s" % r.choice(DATA)
+    if k == 14:
+        return "%s %s, %s" % (r.choice(["bsf", "bsr"]), r.choice(DATA), r.choice(REG32))
+    if k == 15:                                     # I/O (HSoC D68): IN, OUT by imm8 and DX, INS, OUTS; any port
+        acc = r.choice(["al", "ax", "eax"])
+        form = r.randrange(5)
+        if form == 0:
+            return "in %s, 0%Xh" % (acc, r.randrange(256))
+        if form == 1:
+            return "out 0%Xh, %s" % (r.randrange(256), acc)
+        # (below the testbench's own ports at FF00h-FFFFh: the memory window,
+        # the DMA doorbell, the expected lock count, whatever the access's
+        # width; a dword at FFEFh had spilled into FFF0h)
+        port = r.randrange(0, 0xFF00 - 4)
+        if form == 2:
+            return "mov dx, 0%Xh\n    in %s, dx" % (port, acc)
+        if form == 3:
+            return "mov dx, 0%Xh\n    out dx, %s" % (port, acc)
+        return "%s\n    mov dx, 0%Xh\n    mov ecx, %d\n    %s%s\n    %s" % (
+            pointer_reset(), port, r.randrange(0, 5), r.choice(["", "rep "]),
+            r.choice(["insb", "insw", "insd", "outsb", "outsw", "outsd"]), pointer_reset())
+    return "%s %s%s, %d" % (r.choice(ALU), size_ptr(32), mem(), r.randrange(-128, 128))
+
+# adjacency (Fable's advice): instruction n + 1 or n + 2 reads exactly what n
+# wrote, in every combination of sizes and lanes (AL, AH, AX, EAX of one
+# register), so the bypasses' merges are exercised
+LANES = {"eax": ["al", "ah", "ax", "eax"], "ecx": ["cl", "ch", "cx", "ecx"], "edx": ["dl", "dh", "dx", "edx"]}
+def adjacent():
+    base = r.choice(list(LANES))
+    w, rd, rd2 = r.choice(LANES[base]), r.choice(LANES[base]), r.choice(LANES[base])
+    writer = r.choice(["mov %s, %d" % (w, r.randrange(256)), "add %s, %d" % (w, r.randrange(-50, 50)),
+                       "set%s %s" % (r.choice(CC), w) if w in ("al", "ah", "cl", "ch", "dl", "dh") else "inc %s" % w,
+                       "mov %s, %s%s" % (w, size_ptr({"al": 8, "ah": 8, "cl": 8, "ch": 8, "dl": 8, "dh": 8, "ax": 16, "cx": 16, "dx": 16}.get(w, 32)), mem()),
+                       "not %s" % w, "shl %s, %d" % (w, r.randrange(8))])
+    def reader(x):
+        bits = 8 if x in ("al", "ah", "cl", "ch", "dl", "dh") else 16 if x in ("ax", "cx", "dx") else 32
+        other = r.choice({8: ["bl", "bh"], 16: ["bx"], 32: ["ebx", "esi"]}[bits])
+        return r.choice(["add %s, %s" % (other if False else x, x), "xor %s, %d" % (x, r.randrange(256) if bits > 8 else r.randrange(128)),
+                         "cmp %s, %s" % (x, x), "mov %s%s, %s" % (size_ptr(bits), mem(), x),
+                         "test %s, %s" % (x, x), "push %s\n    pop %s" % ({8: "eax", 16: "eax", 32: x}[bits], {8: "eax", 16: "eax", 32: x}[bits])])
+    # (the readers write no pointer register; ESI is reset after, as before)
+    middle = r.choice(["", "nop\n    ", "inc ebx\n    dec ebx\n    "])
+    return "%s\n    %s%s\n    %s\n    mov esi, 0%Xh" % (writer, middle, reader(rd), reader(rd2), 0x1300 + r.randrange(0, 0x100))
+
+# address adjacency: a register written in one of its lanes right before an
+# address reads it, as the base or a scaled index (D2's address bypass, the
+# index forms, the four-input address's two clocks); loads and LEA only, the
+# addresses kept inside the data
+def address_adjacent():
+    x = r.choice(["eax", "edx"])
+    dst = r.choice([d for d in DATA if d != x])
+    w = r.choice(LANES[x])
+    if r.randrange(2):                                   # x as the base: a copy of EBX, one lane changed
+        setup = "mov %s, ebx" % x
+        writer = {0: "mov %s, %d" % (w, r.randrange(256)), 1: "mov %s, 0%Xh" % (w, r.randrange(0x10, 0x20)),
+                  2: "mov %s, 0%Xh" % (w, r.randrange(0x1000, 0x1F00)),
+                  3: "lea %s, [ebx%+d]" % (w, r.randrange(-64, 64))}[LANES[x].index(w)]
+        use = r.choice(["[%s%+d]" % (x, r.randrange(-16, 16) * 4), "[%s]" % x, "[%s-1]" % x])
+    else:                                                # x as a scaled index
+        setup = "mov %s, %d" % (x, r.randrange(64))
+        high = w in ("ah", "dh")
+        writer = "mov %s, %d" % (w, r.randrange(2) if high else r.randrange(64))
+        s = r.choice([1, 2] if high else [1, 2, 4, 8])
+        use = r.choice(["[ebx+%s*%d%+d]" % (x, s, r.randrange(-16, 16) * 4), "[ebx+%s*%d]" % (x, s),
+                        "[%s*%d+0%Xh]" % (x, s, 0x1100 + r.randrange(0x400)), "[ebp+%s*%d+%d]" % (x, s, r.randrange(1, 100))])
+    reader = r.choice(["mov %s, dword ptr %s" % (dst, use), "add %s, dword ptr %s" % (dst, use), "lea %s, %s" % (dst, use),
+                       "movzx %s, byte ptr %s" % (dst, use), "cmp word ptr %s, %d" % (use, r.randrange(-100, 100))])
+    middle = r.choice(["", "nop\n    ", "inc ebx\n    dec ebx\n    "])
+    return "%s\n    %s\n    %s%s" % (setup, writer, middle, reader)
+
+def bit_memory():
+    # BT m, r: the bit offset's signed byte part (INDEX_BITOFFSET), both sizes
+    bits = r.choice([16, 32])
+    v = r.randrange(-512, 512)
+    reg = {16: "ax", 32: "eax"}[bits]
+    return "mov eax, %d\n    %s %s[ebx], %s" % (v, r.choice(["bt", "bts", "btr", "btc"]), size_ptr(bits), reg)
+
+# ---- the x87 (X87): every instruction here is bit-exact against the host's x87, but the transcendentals ----
+X87_MEM_ARITH = ["fadd", "fmul", "fcom", "fcomp", "fsub", "fsubr", "fdiv", "fdivr"]
+X87_INT_ARITH = ["fiadd", "fimul", "ficom", "ficomp", "fisub", "fisubr", "fidiv", "fidivr"]
+X87_TRANSCENDENTAL = ["fsin", "fcos", "fsincos", "fptan", "fpatan", "f2xm1", "fyl2x", "fyl2xp1"]
+X87_NO_OPERAND = ["fchs", "fabs", "ftst", "fxam", "fld1", "fldl2t", "fldl2e", "fldpi", "fldlg2", "fldln2", "fldz",
+                  "fsqrt", "frndint", "fscale", "fprem", "fprem1", "fxtract", "fdecstp", "fincstp", "fnop",
+                  "fcompp", "fucompp"]
+# (control words: every exception masked; the four roundings, the three precisions)
+X87_CONTROL = [0x037F, 0x077F, 0x0B7F, 0x0F7F, 0x027F, 0x007F, 0x067F, 0x0A7F, 0x0C7F]
+# (values put under the data pointers: 1.5, -2.25, a denormal, infinity and a NaN as m32; pi and 1e300 as m64;
+# pi and a large value as m80: lists of dwords)
+X87_VALUES = [[0x3FC00000], [0xC0100000], [0x00000001], [0x7F800000], [0x7FC00001],
+              [0x54442D18, 0x400921FB], [0x7F4A7C15, 0x7E37E43C],
+              [0x2168C235, 0xC90FDAA2, 0x00004000], [0x00000000, 0x80000000, 0x00007FFE]]
+
+def x87():
+    k = r.randrange(26)
+    st = "st(%d)" % r.randrange(8)
+    if k < 3:
+        return "%s %s%s" % (r.choice(["fld", "fld", "fild"]), r.choice(["dword ptr ", "qword ptr "]), mem())
+    if k == 3:
+        return r.choice(["fild word ptr %s", "fld tbyte ptr %s", "fbld tbyte ptr %s"]) % mem()
+    if k < 7:
+        return "%s %s%s" % (r.choice(X87_MEM_ARITH), r.choice(["dword ptr ", "qword ptr "]), mem())
+    if k == 7:
+        return "%s %s%s" % (r.choice(X87_INT_ARITH), r.choice(["word ptr ", "dword ptr "]), mem())
+    if k < 10:
+        op = r.choice(["fadd", "fmul", "fsub", "fsubr", "fdiv", "fdivr"])
+        return r.choice(["%s st, %s" % (op, st), "%s %s, st" % (op, st), "%sp %s, st" % (op, st)])
+    if k < 12:
+        return "%s %s" % (r.choice(["fld", "fxch", "fst", "fstp", "fcom", "fcomp", "fucom", "fucomp", "ffree"]), st)
+    if k < 14:
+        return r.choice(X87_NO_OPERAND)
+    if k == 14:
+        return r.choice(X87_TRANSCENDENTAL)
+    if k < 18:
+        return "%s %s%s" % (r.choice(["fst", "fstp", "fstp"]), r.choice(["dword ptr ", "qword ptr "]), mem())
+    if k == 18:
+        return r.choice(["fstp tbyte ptr %s", "fbstp tbyte ptr %s", "fistp qword ptr %s"]) % mem()
+    if k == 19:
+        return "%s %s%s" % (r.choice(["fist", "fistp"]), r.choice(["word ptr ", "dword ptr "]), mem())
+    if k < 22:
+        return "fnstsw ax"
+    if k == 22:
+        return r.choice(["fnstsw word ptr %s", "fnstcw word ptr %s"]) % mem()
+    if k == 23:                                             # the control word: by way of the stack's top
+        return "push 0%Xh\n    fldcw word ptr [esp]\n    pop %s" % (r.choice(X87_CONTROL), r.choice(DATA))
+    if k == 24:
+        return r.choice(["fnclex", "fwait", "fwait", "fninit"])
+    # (an image: the environment stored and loaded back, or the whole state; both leave every exception masked)
+    # (now and then in the 16-bit format: the W forms, the operand-size prefix)
+    image = r.choice(["fnstenv %s", "fnstenv %s", "fnsave %s"]) % ("[%s%+d]" % (r.choice(["ebx", "esi", "edi", "ebp"]), r.randrange(-8, 8) * 4))
+    return image.replace(" ", "w ", 1) if r.randrange(4) == 0 else image     # (FNSTENVW, FNSAVEW)
+
+def one():
+    if X87 and r.randrange(3) == 0:
+        return x87()
+    if MEM and r.randrange(12) == 0:                # a data pointer moves to another region
+        return "mov %s, 0%Xh" % (r.choice(["ebx", "ebp"]), region())
+    k = r.randrange(34 if WIDE else 20)
+    if k >= 32:
+        return address_adjacent()
+    if k == 31:
+        return bit_memory()
+    if k == 30:
+        return "xlat"
+    if k >= 26:
+        return adjacent()
+    if k >= 20:
+        return wide()
+    bits = r.choice([8, 16, 32, 32, 32])
+    if k == 0:
+        return "%s %s, %s" % (r.choice(ALU), reg(bits, True), reg(bits))
+    if k == 1:
+        return "%s %s, %d" % (r.choice(ALU), reg(bits, True), r.randrange(-128, 128))
+    if k == 2:
+        return "%s %s, %s%s" % (r.choice(ALU), reg(bits, True), size_ptr(bits), mem())
+    if k == 3:
+        return "%s %s%s, %s" % (r.choice(ALU), size_ptr(bits), mem(), reg(bits))
+    if k == 4:
+        return "mov %s, %s" % (reg(bits, True), reg(bits))
+    if k == 5:
+        return "mov %s, %s%s" % (reg(bits, True), size_ptr(bits), mem())
+    if k == 6:
+        return "mov %s%s, %s" % (size_ptr(bits), mem(), reg(bits))
+    if k == 7:
+        return "%s %s" % (r.choice(["inc", "dec", "not", "neg"]), reg(bits, True))
+    if k == 8:
+        return "%s %s, %d" % (r.choice(SHIFT), reg(bits, True), r.randrange(0, 32))
+    if k == 9:
+        return "%s %s, 1" % (r.choice(SHIFT), reg(bits, True))
+    if k == 10:
+        return "%s %s" % (r.choice(["mul", "imul"]), reg(bits))
+    if k == 11:
+        return "push %s\n    pop %s" % (r.choice(REG32), r.choice(DATA))
+    if k == 12:
+        return "lea %s, %s" % (r.choice(DATA), mem())
+    if k == 13:
+        return "%s %s, %s" % (r.choice(["movzx", "movsx"]), r.choice(DATA), r.choice(REG8 + REG16))
+    if k == 14:
+        return "test %s, %s" % (reg(bits, True), reg(bits))
+    if k == 15:
+        return "set%s %s" % (r.choice(CC), r.choice(REG8 + ["byte ptr %s" % mem()]))
+    if k == 16:
+        return r.choice(["clc", "stc", "cmc", "nop", "cbw", "cwde", "cdq", "lahf", "sahf",
+                         "pushfd\n    pop edx", "pushfd\n    pop ecx", "pushfw\n    pop dx"])
+    if k == 17:
+        return "j%s @F\n    inc %s\n@@:" % (r.choice(CC), r.choice(DATA))
+    if k == 18:
+        return "imul %s, %s" % (r.choice(DATA), r.choice(REG32))
+    return "xchg %s, %s" % (reg(bits, True), reg(bits, True))
+
+print("_start:")
+for name, value in (("eax", r.getrandbits(32)), ("ecx", r.getrandbits(32)), ("edx", r.getrandbits(32)),
+                    ("ebx", region() if MEM else 0x1100 + r.randrange(0, 0x100)),
+                    ("esi", region() if MEM else 0x1300 + r.randrange(0, 0x100)),
+                    ("edi", region() if MEM else 0x1500 + r.randrange(0, 0x100)),
+                    ("ebp", region() if MEM else 0x1700 + r.randrange(0, 0x100)),
+                    ("esp", 0x1FF0)):
+    print("    mov %s, 0%Xh" % (name, value))
+if X87:
+    print("    fninit")
+    for base in ("ebx", "esi", "edi", "ebp"):               # some real values under each data pointer
+        offset = r.randrange(-8, 0) * 4
+        for value in r.sample(X87_VALUES, 4):
+            for dword in value:
+                print("    mov dword ptr [%s%+d], 0%Xh" % (base, offset, dword))
+                offset += 4
+for _ in range(count):
+    print("    " + one())
+if X87:
+    print("    fnsave [1900h]")                             # the whole state into the data (compared at the end)
+print("    jmp $")

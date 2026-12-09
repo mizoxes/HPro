@@ -1,0 +1,448 @@
+add eax, ebx
+add al, bl
+add ax, bx
+add eax, [ebx]
+add [ebx], eax
+add byte ptr [ebx], al
+add word ptr [ebx+4], ax
+add eax, 1
+add eax, -1
+add eax, 1000
+add ebx, 1000
+add al, 5
+add bl, 5
+add ax, 1000
+add ax, 0xfff0
+add dword ptr [esi], 5
+add dword ptr [esi], 500
+add byte ptr [esi], 200
+or ecx, edx
+adc esi, edi
+sbb ebp, esp
+and eax, 0xfffffff0
+sub edi, 0x7f
+sub edi, 0x80
+xor eax, eax
+cmp eax, 55
+cmp byte ptr [ebx+ecx*4+8], 1
+test eax, ebx
+test eax, 0x100
+test al, 1
+test bl, 1
+test ecx, 0x12345678
+test dword ptr [ebx], 7
+test [ebx], esi
+mov eax, ebx
+mov al, bl
+mov ah, ch
+mov ax, si
+mov eax, 5
+mov al, 5
+mov bh, 0x7f
+mov ax, 0x1234
+mov eax, [ebx]
+mov eax, [ebp]
+mov eax, [esp]
+mov eax, [esp+4]
+mov eax, [ebp+8]
+mov eax, [ebx+0x100]
+mov eax, [ebx-4]
+mov eax, [ebx+esi]
+mov eax, [ebx+esi*2]
+mov eax, [ebx+esi*4+0x10]
+mov eax, [ebp+edi*8-0x80]
+mov eax, [esi*4]
+mov eax, [esi*4+0x1000]
+mov eax, [ebx+esp]
+mov eax, [0x1000]
+mov al, [0x1000]
+mov [0x1000], eax
+mov [0x1000], ax
+mov ebx, [0x1000]
+mov [ebx], ecx
+mov [esi+edi], dl
+mov dword ptr [ebx], 0x12345678
+mov word ptr [ebx], 0x1234
+mov byte ptr [ebx], 0x12
+mov dword ptr [0x2000], 1
+mov cr0, eax
+mov eax, cr0
+mov cr3, ebx
+mov edx, cr2
+lea eax, [ebx+ecx*4+8]
+lea esi, [esi]
+lea edi, [ebp-16]
+inc eax
+inc ax
+inc al
+inc byte ptr [ebx]
+inc dword ptr [ebx]
+dec edi
+dec word ptr [ebx]
+not eax
+not byte ptr [ebx]
+neg ecx
+neg word ptr [esi]
+mul ebx
+mul byte ptr [ebx]
+div ecx
+idiv dword ptr [ebx]
+imul ebx
+imul byte ptr [esi]
+imul eax, ebx
+imul eax, [ebx]
+imul ax, cx
+imul eax, ebx, 10
+imul eax, ebx, 1000
+imul eax, 10
+imul ecx, dword ptr [esi], -5
+rol eax, 1
+ror eax, cl
+rcl ebx, 4
+rcr bl, 1
+shl eax, 1
+shl eax, cl
+shl eax, 4
+sal ecx, 2
+shr byte ptr [ebx], 1
+shr dword ptr [ebx], cl
+sar edx, 31
+shl ax, 3
+shld eax, ebx, 4
+shld eax, ebx, cl
+shrd [esi], edx, 8
+shrd ax, bx, cl
+bt eax, ebx
+bt eax, 5
+bts dword ptr [ebx], ecx
+btr ecx, 31
+btc ax, 3
+bsf eax, ebx
+bsr ecx, [esi]
+movzx eax, bl
+movzx eax, bx
+movzx ax, bl
+movzx eax, byte ptr [esi]
+movzx eax, word ptr [esi]
+movsx ecx, al
+movsx ecx, word ptr [ebx+2]
+bswap eax
+bswap edi
+xchg eax, ebx
+xchg ebx, eax
+xchg ax, cx
+xchg ebx, ecx
+xchg al, bl
+xchg [ebx], eax
+xchg eax, [ebx]
+cmpxchg [ebx], ecx
+cmpxchg bl, cl
+xadd [esi], eax
+xadd ax, bx
+lock add dword ptr [ebx], 1
+lock inc dword ptr [esi]
+lock xchg [ebx], eax
+lock cmpxchg [edi], edx
+seto al
+setno bl
+setb cl
+setae dl
+sete ah
+setne bh
+setbe byte ptr [ebx]
+seta al
+sets al
+setns al
+setp al
+setnp al
+setl al
+setge al
+setle al
+setg al
+setz al
+setnz al
+setc al
+setnc al
+jmp eax
+jmp dword ptr [ebx]
+jmp dword ptr [ebx+eax*4+0x100]
+call eax
+call dword ptr [esi]
+ret
+ret 8
+push eax
+push ebp
+push ax
+push 1
+push -1
+push 1000
+push dword ptr [ebx]
+push word ptr [ebx]
+pop eax
+pop di
+pop dword ptr [ebx]
+pushad
+popad
+pushfd
+popfd
+enter 16, 0
+leave
+nop
+hlt
+clc
+stc
+cmc
+cld
+std
+cli
+sti
+cbw
+cwde
+cwd
+cdq
+lahf
+sahf
+xlatb
+cpuid
+rdtsc
+invd
+wbinvd
+lidt [ebx]
+invlpg [esi]
+int 0x30
+int3
+into
+iretd
+movsb
+movsw
+movsd
+cmpsb
+cmpsd
+stosb
+stosw
+stosd
+lodsb
+lodsd
+scasb
+scasd
+insb
+insd
+outsb
+outsd
+rep movsd
+rep stosb
+repe cmpsb
+repne scasb
+in al, 0x60
+in eax, 0x60
+in al, dx
+in ax, dx
+in eax, dx
+out 0x60, al
+out 0x61, eax
+out dx, al
+out dx, ax
+out dx, eax
+enter 16, 3
+enter 0, 1
+fadd dword ptr [ebx]
+fadd qword ptr [ebx+8]
+fadd st, st(3)
+fadd st(3), st
+faddp st(2), st
+faddp
+fmul st, st(1)
+fmulp st(1), st
+fsub st, st(1)
+fsub st(1), st
+fsubr st, st(2)
+fsubr st(2), st
+fsubp st(1), st
+fsubrp st(1), st
+fdiv st, st(1)
+fdiv st(4), st
+fdivr st(4), st
+fdivp st(1), st
+fdivrp st(1), st
+fsub dword ptr [esi]
+fsubr qword ptr [esi]
+fdivr dword ptr [esi]
+fcom st(2)
+fcom
+fcomp st(3)
+fcom dword ptr [eax]
+fcomp qword ptr [eax]
+fcompp
+fucom st(1)
+fucomp st(2)
+fucompp
+fiadd dword ptr [ebx]
+fiadd word ptr [ebx]
+fimul dword ptr [ebx]
+ficom word ptr [ebx]
+ficomp dword ptr [ebx]
+fisub dword ptr [ebx]
+fisubr word ptr [ebx]
+fidiv dword ptr [ebx]
+fidivr word ptr [ebx]
+fld dword ptr [ebx]
+fld qword ptr [ebx]
+fld tbyte ptr [ebx]
+fld st(3)
+fst dword ptr [ebx]
+fst qword ptr [ebx]
+fst st(2)
+fstp dword ptr [ebx]
+fstp qword ptr [ebx]
+fstp tbyte ptr [ebx]
+fstp st(1)
+fild word ptr [ebx]
+fild dword ptr [ebx]
+fild qword ptr [ebx]
+fist word ptr [ebx]
+fist dword ptr [ebx]
+fistp word ptr [ebx]
+fistp dword ptr [ebx]
+fistp qword ptr [ebx]
+fxch st(2)
+fxch
+ffree st(5)
+fldcw word ptr [ebx]
+fnstcw word ptr [ebx]
+fstcw word ptr [ebx]
+fldenv [ebx]
+fnstenv [ebx]
+fstenv [ebx]
+frstor [ebx]
+fnsave [ebx]
+fsave [ebx]
+fnstsw ax
+fstsw ax
+fnstsw word ptr [ebx]
+fstsw word ptr [ebx]
+fnop
+fchs
+fabs
+ftst
+fxam
+fld1
+fldl2t
+fldl2e
+fldpi
+fldlg2
+fldln2
+fldz
+fxtract
+fdecstp
+fincstp
+fprem
+fsqrt
+frndint
+fscale
+fnclex
+fclex
+fninit
+finit
+fwait
+wait
+f2xm1
+fyl2x
+fptan
+fpatan
+fprem1
+fyl2xp1
+fsincos
+fsin
+fcos
+fbld tbyte ptr [esi]
+fbstp tbyte ptr [edi+12]
+fbld tbyte ptr [eax+ecx*4+256]
+fbstp tbyte ptr [ebx]
+mov ds, ax
+mov ds, eax
+mov ss, word ptr [eax]
+mov fs, bx
+mov gs, word ptr [ebp+8]
+mov ax, ds
+mov eax, ds
+mov word ptr [eax], gs
+mov ebx, cs
+push ds
+push es
+push ss
+push cs
+push fs
+push gs
+pop ds
+pop es
+pop ss
+pop fs
+pop gs
+mov eax, fs:[0]
+mov eax, dword ptr fs:[0x18]
+mov eax, fs:[ebx+0x124]
+mov word ptr gs:[ebx], ax
+mov byte ptr es:[edi], 1
+add eax, cs:[ebx+4]
+mov eax, ss:[ebp]
+mov eax, ds:[ebp]
+mov eax, ds:[eax]
+mov eax, ss:[eax]
+mov eax, es:[esp+4]
+mov eax, ss:[esp+4]
+inc dword ptr fs:[ecx*4+0x100]
+lock xchg fs:[eax], eax
+lock xchg fs:[eax], ax
+lock xchg [eax], ax
+lock add dword ptr ss:[ebp], 1
+lock add dword ptr gs:[ebx], 1
+rep stosw
+fs lodsb
+gs movsd
+es rep movsb
+lds eax, fword ptr [ebx]
+les ecx, fword ptr [esi+8]
+lss esp, fword ptr [ebx]
+lfs eax, fword ptr [ebx]
+lgs edx, fword ptr [eax+ecx*2]
+jmp 0x08:0x1234
+call 0x10:0x5678
+jmp fword ptr [eax]
+call fword ptr [ebx+4]
+jmp fword ptr fs:[eax]
+retf
+retf 8
+lgdt [eax]
+sgdt [eax]
+sidt [ebx+2]
+lidt [eax]
+ltr ax
+ltr word ptr [eax]
+str eax
+str ax
+str word ptr [ebx]
+verr ax
+verw word ptr [eax]
+lar eax, ax
+lar eax, eax
+lar ax, word ptr [ebx]
+lsl ax, bx
+lsl eax, word ptr [eax]
+arpl ax, bx
+arpl word ptr [eax], bx
+clts
+fld dword ptr fs:[eax]
+fstsw word ptr gs:[ebx]
+mov eax, dr7
+mov dr0, ebx
+mov ecx, dr6
+mov dr3, edi
+mov eax, tr6
+mov tr7, edx
+mov esi, tr3
+pushfw
+popfw
+pushaw
+popaw
+iretw
+ud2
