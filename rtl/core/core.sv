@@ -1,7 +1,8 @@
 // core: milestone M1's out-of-order core (step4_plan.md, spec §4). Its
 // pipeline, a clock each:
 //   fetch  the fetch queue asks memory for 16-byte blocks in order;
-//   decode one instruction from the queue's head into one micro-op;
+//   align  up to two instructions found at the queue's head, each lined up;
+//   decode each into a micro-op, into the micro-op queue;
 //   rename its sources looked up in the map; a ROB entry and a queue slot;
 //   select the integer queue grants each port's oldest ready micro-op;
 //   read   its operands: the ROB by tag, else the architectural file;
@@ -12,6 +13,7 @@
 // No prediction yet: fetch runs on in order, and a taken branch redirects
 // the clock after it retires, dropping everything younger (M4 adds the
 // predictor).
+`include "predecode.svh"
 module core
   import hpro_pkg::*;
 (
@@ -26,7 +28,7 @@ module core
   output logic [31:0]      retired_eip,
   output logic [7:0][31:0] registers,
   output flags_t           flags,
-  output logic             decode_unknown    // the decoder is held at an instruction outside M1's subset
+  output logic             decode_unknown    // rename is held at an instruction outside M1's subset
 );
   localparam int PORTS = 2;
 
@@ -38,51 +40,68 @@ module core
     flush_target <= retire_target;
   end
 
-  // ---- fetch and decode ----
-  logic [15:0][7:0] window;
-  logic [4:0]       available;
-  logic [3:0]       taken;
-  fetch_queue u_fetch (.clk, .reset, .fetch_request, .fetch_block, .fetch_bytes, .window, .available, .taken,
-                       .redirect(flush), .redirect_target(flush_target));
+  // ---- fetch and align: up to two instructions a clock ----
+  logic [31:0][7:0]          queue_bytes;
+  logic [31:0][`PD_BITS-1:0] queue_predecoded;
+  logic [5:0]                available;
+  logic [4:0]                taken;
+  fetch_queue u_fetch (.clk, .reset, .fetch_request, .fetch_block, .fetch_bytes, .bytes(queue_bytes),
+                       .predecoded(queue_predecoded), .available, .taken, .redirect(flush),
+                       .redirect_target(flush_target));
 
-  logic [31:0] decode_eip;                   // the window's first byte's address
-  logic        decode_valid, unknown;
-  logic [3:0]  length;
-  uop_t        decode_uop;
-  decoder u_decoder (.window, .available, .eip(decode_eip), .valid(decode_valid), .length, .unknown,
-                     .uop(decode_uop));
-  assign decode_unknown = decode_valid && unknown;
+  logic [1:0]            found;
+  logic [1:0][3:0]       found_length;
+  logic [1:0][15:0][7:0] found_window;
+  align u_align (.bytes(queue_bytes), .predecoded(queue_predecoded), .available, .valid(found),
+                 .length(found_length), .window(found_window));
 
-  // the decoded micro-op, waiting for rename
-  logic        decoded_valid, dispatch, take;
-  uop_t        decoded_uop;
-  logic [31:0] decoded_eip;
-  assign take = decode_valid && !unknown && (!decoded_valid || dispatch) && !flush;
-  assign taken = take ? length : 4'd0;
-
+  // the aligned instructions move on when the micro-op queue has room for both
+  logic [31:0]           head_eip;             // the fetch queue's first byte's address
+  logic                  room, advance;
+  logic [1:0]            aligned;
+  logic [1:0][15:0][7:0] aligned_window;
+  logic [1:0][31:0]      aligned_eip;
+  assign advance = room && !flush;
+  assign taken = !advance ? 5'd0 : (found[0] ? 5'(found_length[0]) : 5'd0) + (found[1] ? 5'(found_length[1]) : 5'd0);
   always_ff @(posedge clk) begin
-    if (reset) decode_eip <= '0;
-    else if (flush) decode_eip <= flush_target;
-    else if (take) decode_eip <= decode_eip + 32'(length);
-    if (reset || flush) decoded_valid <= 1'b0;
-    else if (take) begin
-      decoded_valid <= 1'b1;
-      decoded_uop <= decode_uop;
-      decoded_eip <= decode_eip;
-    end else if (dispatch) decoded_valid <= 1'b0;
+    if (reset) head_eip <= '0;
+    else if (flush) head_eip <= flush_target;
+    else head_eip <= head_eip + 32'(taken);
+    if (reset || flush) aligned <= '0;
+    else if (advance) begin
+      aligned <= found;
+      aligned_window <= found_window;
+      aligned_eip[0] <= head_eip;
+      aligned_eip[1] <= head_eip + 32'(found_length[0]);
+    end
   end
+
+  // ---- decode, into the micro-op queue ----
+  uop_t [1:0] decoded;
+  genvar d;
+  generate
+  for (d = 0; d < 2; d++) begin : g_decoder
+    decoder u_decoder (.window(aligned_window[d]), .eip(aligned_eip[d]), .uop(decoded[d]));
+  end
+  endgenerate
+  logic       uop_valid;                       // the micro-op queue's head, renamed this clock when it can be
+  uop_t       renamed;
+  logic       dispatch;
+  uop_queue #(.READS(1)) u_uops (.clk, .reset, .flush, .write(advance ? aligned : 2'b00), .write_uop(decoded),
+                                 .room, .head_valid(uop_valid), .head_uop(renamed), .read_count(dispatch));
+  assign decode_unknown = uop_valid && renamed.unknown;
 
   // ---- rename and dispatch ----
   logic       rob_full, queue_full;
   tag_t       new_tag;
   logic [2:0] in_rob, issued;
   tag_t [2:0] source_tag;
-  assign dispatch = decoded_valid && !rob_full && !queue_full && !flush;
+  assign dispatch = uop_valid && !renamed.unknown && !rob_full && !queue_full && !flush;
 
   tag_t      retire_tag;
   register_t retire_destination;
   logic      retire_writes_flags;
-  rename u_rename (.clk, .reset, .flush, .allocate(dispatch), .uop(decoded_uop), .new_tag,
+  rename u_rename (.clk, .reset, .flush, .allocate(dispatch), .uop(renamed), .new_tag,
                    .a_in_rob(in_rob[0]), .b_in_rob(in_rob[1]), .flags_in_rob(in_rob[2]),
                    .a_tag(source_tag[0]), .b_tag(source_tag[1]), .flags_tag(source_tag[2]),
                    .retire, .retire_tag, .retire_destination, .retire_writes_flags);
@@ -93,7 +112,7 @@ module core
   uop_t [PORTS-1:0]      issue_uop;
   logic [PORTS-1:0][2:0] issue_in_rob;
   tag_t [PORTS-1:0][2:0] issue_source;
-  integer_queue u_queue (.clk, .reset, .flush, .write(dispatch), .write_uop(decoded_uop), .write_tag(new_tag),
+  integer_queue u_queue (.clk, .reset, .flush, .write(dispatch), .write_uop(renamed), .write_tag(new_tag),
                          .write_in_rob(in_rob), .write_waiting(in_rob & ~issued), .write_source(source_tag),
                          .full(queue_full), .granted, .granted_tag, .issue_valid, .issue_uop, .issue_tag,
                          .issue_in_rob, .issue_source);
@@ -171,8 +190,8 @@ module core
   flags_t      retire_flags;
   rob #(.PORTS(PORTS), .READS(PORTS * 3)) u_rob (
     .clk, .reset, .flush, .hold(flush),
-    .allocate(dispatch), .allocate_destination(decoded_uop.destination),
-    .allocate_writes_flags(decoded_uop.writes_flags), .allocate_eip(decoded_eip),
+    .allocate(dispatch), .allocate_destination(renamed.destination),
+    .allocate_writes_flags(renamed.writes_flags), .allocate_eip(renamed.eip),
     .tail_tag(new_tag), .full(rob_full),
     .issued(granted), .issued_tag(granted_tag),
     .complete(x_valid), .complete_tag(x_tag), .complete_value(result), .complete_flags(result_flags),

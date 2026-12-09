@@ -1,21 +1,20 @@
-// decoder: milestone M1's decoder (step4_plan.md): one instruction a clock
-// from the fetch queue's window, into one micro-op (hpro_pkg). Its subset is
+// decoder: milestone M1's decoder (step4_plan.md): one instruction, lined up
+// at byte 0 by the aligner, into one micro-op (hpro_pkg). Its subset is
 // the register and immediate integer instructions and the relative jumps
 // (random_program.py's `reg` mode): the ALU group, TEST, MOV, INC/DEC,
 // NOT/NEG, the shifts and rotates, LEA, CBW/CWDE/CWD/CDQ, CLC/STC/CMC, NOP,
-// Jcc and JMP. One prefix, 66h. Anything else is `unknown` (the testbench
-// stops on it). Combinational. (M3 replaces it with the full decoders.)
+// Jcc and JMP. One prefix, 66h. Anything else is `unknown` (rename stops
+// at it; the testbench reports it). Combinational. (M3 replaces it with the
+// full decoders.)
 module decoder
   import hpro_pkg::*;
 (
-  input  logic [15:0][7:0] window,       // the fetch queue's first bytes
-  input  logic [4:0]       available,    // how many are valid
-  input  logic [31:0]      eip,          // the first byte's address
-  output logic             valid,        // a whole instruction is in the window
-  output logic [3:0]       length,
-  output logic             unknown,      // its opcode is outside the subset
+  input  logic [15:0][7:0] window,       // the instruction, from byte 0
+  input  logic [31:0]      eip,          // its first byte's address
   output uop_t             uop
 );
+  logic       unknown;                   // the opcode is outside the subset
+  logic [3:0] length;
   // the prefix, the opcode, the ModRM byte and its fields
   logic       operand16;                 // a 66h prefix
   logic [3:0] at;                        // the opcode's position: 0, or 1 after the prefix
@@ -254,8 +253,8 @@ module decoder
       uop.immediate = immediate_bytes == 4'd1 ? byte_at(window, length - 4'd1, opcode == 8'h83)
                     : immediate_bytes == 4'd2 ? word_at(window, length - 4'd2) : dword_at(window, length - 4'd4);
     end
-    uop.next_eip = eip + 32'(length);
+    uop.eip = eip;
+    uop.unknown = unknown;
   end
 
-  assign valid = available != 5'd0 && 5'(length) <= available;
 endmodule

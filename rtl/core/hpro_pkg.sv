@@ -50,7 +50,8 @@ package hpro_pkg;
     logic [31:0]  immediate;             // an immediate, LEA's displacement, or a branch's target
     logic [1:0]   scale;                 // LEA's index scale
     logic         conditional;           // a branch: conditional (Jcc) or always (JMP)
-    logic [31:0]  next_eip;              // the instruction's end: where execution goes on
+    logic [31:0]  eip;                   // the instruction's first byte (the ROB keeps it)
+    logic         unknown;               // outside the decoder's subset: rename stops at it
   } uop_t;
 
 endpackage

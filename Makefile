@@ -174,9 +174,9 @@ quake_asm_trace: $(BUILD)/qtrace $(BUILD)/quake_asm/quake.bin $(BUILD)/quake/id1
 # core_random: CORE_SEEDS random programs of the current milestone's subset, each run to its `jmp $`
 CORE_SOURCES := rtl/core/hpro_pkg.sv $(filter-out rtl/core/hpro_pkg.sv,$(wildcard rtl/core/*.sv))
 CORE_SEEDS   ?= 200
-$(BUILD)/core_tb/Vcore: $(CORE_SOURCES) tb/core/tb.cpp $(BUILD)/model/libmodel.a
+$(BUILD)/core_tb/Vcore: $(CORE_SOURCES) rtl/core/predecode.svh tb/core/tb.cpp $(BUILD)/model/libmodel.a
 	verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
-	  --top-module core -Mdir $(BUILD)/core_tb $(CORE_SOURCES) tb/core/tb.cpp $(abspath $(BUILD)/model/libmodel.a)
+	  -Irtl/core --top-module core -Mdir $(BUILD)/core_tb $(CORE_SOURCES) tb/core/tb.cpp $(abspath $(BUILD)/model/libmodel.a)
 .PHONY: core_random
 core_random: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@mkdir -p $(BUILD)/core_random
