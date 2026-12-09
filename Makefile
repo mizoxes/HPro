@@ -80,3 +80,68 @@ model_random_system: $(BUILD)/run $(BUILD)/hasm
 yardstick:
 	@tools/timing.sh $(BUILD)/timing ref_adder rtl/yardstick/ref_adder.sv
 	@tools/area.sh $(BUILD)/area ref_adder rtl/yardstick/ref_adder.sv | tail -1
+
+# ---- Quake 1 (tests/quake: the port written for hcpu, the C-only software renderer; D12) ----
+# id Software's GPL source at a pinned commit and the shareware quake106.zip (MD5 checked), both fetched
+# into build/ (QUAKE_URL may name a local clone). The binary is byte for byte the one HSoC measured
+# (QUAKE_MD5). Memory map: the program at 0, the argument line at 013FF000h, the pak at 01400000h.
+QUAKE_URL      ?= https://github.com/id-Software/Quake.git
+QUAKE_COMMIT   := bf4ac424ce754894ac8f1dae6a3981954bc9852d
+QUAKE_DATA_URL := https://archive.org/download/Quake_802/quake106.zip
+QUAKE_DATA_MD5 := 8cee4d03ee092909fdb6a4f84f0c1357
+QUAKE_MD5      := bfc89c2a4eae13a7dbc31d3d44474132
+QUAKE_DIR      := $(BUILD)/quake/src/WinQuake
+QUAKE_FILES    := cl_demo cl_input cl_main cl_parse cl_tent chase cmd common console crc cvar draw d_edge d_fill \
+                  d_init d_modech d_part d_polyse d_scan d_sky d_sprite d_surf d_vars d_zpoint host host_cmd keys \
+                  menu mathlib model net_loop net_main net_vcr nonintel pr_cmds pr_edict pr_exec r_aclip r_alias \
+                  r_bsp r_light r_draw r_efrag r_edge r_misc r_main r_sky r_sprite r_surf r_part r_vars screen \
+                  sbar sv_main sv_phys sv_move sv_user zone view wad world cd_null in_null snd_null net_none
+QUAKE_PORT     := tests/quake/qstart.S tests/quake/qlibc.c tests/quake/sys_board.c tests/quake/vid_board.c
+# (the C-only renderer: quakedef.h sets id386 for any __i386__ build, so it is undefined; -fcommon for old
+# C's common symbols; SOURCE_DATE_EPOCH fixes __DATE__ and __TIME__, which Quake prints, at the original
+# build's, so the binary is reproducible)
+QUAKE_CC       := SOURCE_DATE_EPOCH=1796422228 gcc -m32 -march=i486 -O2 -std=gnu89 -ffreestanding -fno-pic -fno-pie -fno-stack-protector \
+                  -fcf-protection=none -fno-asynchronous-unwind-tables -w -fno-strict-aliasing -fcommon -nostdinc \
+                  -isystem $(shell gcc -print-file-name=include) -Itests/quake/include -I$(QUAKE_DIR) -U__i386__
+$(QUAKE_DIR)/quakedef.h:
+	git clone -q $(QUAKE_URL) $(BUILD)/quake/src
+	git -C $(BUILD)/quake/src checkout -q $(QUAKE_COMMIT)
+$(BUILD)/unlha: tools/unlha/unlha.c
+	@mkdir -p $(BUILD)
+	gcc -std=c89 -pedantic -Wall -Wextra -Werror -O2 $< -o $@
+$(BUILD)/quake/id1/pak0.pak: $(BUILD)/unlha
+	@mkdir -p $(BUILD)/quake/dl $(BUILD)/quake/id1
+	test -f $(BUILD)/quake/dl/quake106.zip || curl -sSfL -o $(BUILD)/quake/dl/quake106.zip $(QUAKE_DATA_URL)
+	echo "$(QUAKE_DATA_MD5)  $(BUILD)/quake/dl/quake106.zip" | md5sum -c --quiet
+	unzip -o -q $(BUILD)/quake/dl/quake106.zip resource.1 -d $(BUILD)/quake/dl
+	$(BUILD)/unlha $(BUILD)/quake/dl/resource.1 $(BUILD)/quake id1/pak0.pak
+$(BUILD)/quake/obj/%.o: $(QUAKE_DIR)/quakedef.h
+	@mkdir -p $(BUILD)/quake/obj
+	$(QUAKE_CC) -c $(QUAKE_DIR)/$*.c -o $@
+$(BUILD)/quake/quake.bin: $(QUAKE_FILES:%=$(BUILD)/quake/obj/%.o) $(QUAKE_PORT) tests/quake/quake.ld \
+                          $(wildcard tests/quake/include/*.h)
+	$(QUAKE_CC) -nostdlib -static -Wl,-m,elf_i386 -Wl,-T,tests/quake/quake.ld -Wl,--build-id=none \
+	  -Wl,--no-warn-rwx-segments -o $(BUILD)/quake/quake.elf $(QUAKE_PORT) $(QUAKE_FILES:%=$(BUILD)/quake/obj/%.o)
+	objcopy -O binary $(BUILD)/quake/quake.elf $@
+	objdump -d $(BUILD)/quake/quake.elf > $(BUILD)/quake/quake.lst
+	@echo "$(QUAKE_MD5)  $@" | md5sum -c --quiet || echo "quake.bin: not the binary HSoC measured (compiler or source changed)"
+# the argument line: QUAKE_FRAMES timedemo frames of demo1 (80: HSoC's measurement, frames 5-80 counted)
+QUAKE_FRAMES ?= 80
+$(BUILD)/quake/args.txt: FORCE
+	@mkdir -p $(BUILD)/quake
+	@printf '%s\0' "quake -frames $(QUAKE_FRAMES) +timedemo demo1" > $@.new
+	@cmp -s $@.new $@ 2>/dev/null && rm $@.new || mv $@.new $@
+.PHONY: FORCE quake_files
+FORCE:
+quake_files: $(BUILD)/quake/quake.bin $(BUILD)/quake/id1/pak0.pak $(BUILD)/quake/args.txt
+
+# ---- Quake's instruction trace (tools/trace: the model alone, for the performance model) ----
+# build/quake/trace.bin (about 15 bytes an instruction) and build/quake/trace.log (the console, then each
+# frame's instruction count)
+$(BUILD)/qtrace: tools/trace/qtrace.c tools/trace/trace.h $(BUILD)/model/libmodel.a
+	gcc $(MODEL_CFLAGS) -o $@ tools/trace/qtrace.c $(BUILD)/model/libmodel.a
+.PHONY: quake_trace
+quake_trace: $(BUILD)/qtrace quake_files
+	$(BUILD)/qtrace $(BUILD)/quake/quake.bin $(BUILD)/quake/id1/pak0.pak $(BUILD)/quake/args.txt \
+	  $(BUILD)/quake/trace.bin > $(BUILD)/quake/trace.log 2>&1
+	@tail -3 $(BUILD)/quake/trace.log
