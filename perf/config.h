@@ -1,0 +1,69 @@
+/* config.h: the machine the performance model times, as named numbers. Every
+ * field can be set on the command line as name=value (config_set), so a
+ * study is a set of runs.
+ *
+ * The defaults are the starting shape of the design overview. Latencies
+ * are the Pentium Pro's from Agner Fog's table (to be checked against
+ * 242816, D3); the memory is HSoC's MC: a line fill in 8-1-1-1 bus clocks
+ * on a page miss, 6-1-1-1 on a page hit, with the bus at the core's clock. */
+#ifndef CONFIG_H
+#define CONFIG_H
+#include "decode.h"
+#include <stdio.h>
+
+typedef struct {
+    /* front end */
+    int fetch_bytes;                /* bytes fetched a clock (one aligned block) */
+    int decode_width;               /* instructions decoded a clock */
+    int complex_decoders;           /* of them, how many take an instruction of 2 to 4 micro-ops */
+    int microcode_uops;             /* micro-ops a clock from the microcode sequencer (longer instructions) */
+    int uop_queue;                  /* micro-ops between the decoders and rename */
+    int front_end_depth;            /* clocks from decode to rename */
+    int mispredict_penalty;         /* clocks from a mispredicted branch's execution to its target's fetch */
+    int fxch_free;                  /* FXCH costs no micro-op (renamed away) */
+    int rep_end_mispredicts;        /* a REP string's last element costs a mispredict (the P6's) */
+
+    /* branch prediction */
+    int btb_entries, btb_ways;
+    int history_bits;               /* gshare: the global history's length; the table has 2^bits counters */
+    int return_stack;               /* the return stack's depth */
+
+    /* the out-of-order core */
+    int rename_width;               /* micro-ops renamed (allocated) a clock */
+    int rob_entries;
+    int scheduler_entries;          /* one unified reservation station, an entry freed at issue */
+    int retire_width;
+    int load_queue, store_queue;    /* a load's entry is freed at retirement, a store's when it is written */
+    int alu_ports;                  /* integer ALUs; the first also shifts, multiplies, divides and does LEA,
+                                       the last also branches */
+    int fp_ports;                   /* x87 issue ports: 1 (adder and multiplier share it) or 2 (one each) */
+    int memory_disambiguation;      /* 1: a load passes older stores whose addresses aren't known yet
+                                       (perfect prediction); 0: it waits for them */
+    int latency[UOP_CLASS_COUNT];   /* clocks from issue to a dependent micro-op's issue */
+    int unpipelined[UOP_CLASS_COUNT];   /* 1: the unit is busy for the whole latency */
+
+    /* caches (sizes in bytes) */
+    int line_bytes;
+    int icache_bytes, icache_ways;
+    int dcache_bytes, dcache_ways;
+    int dcache_write_back;          /* 0: write-through, no allocation on a write miss (HSoC's) */
+    int write_buffer;               /* write-through: stores waiting for the bus */
+    int l2_bytes, l2_ways, l2_latency;   /* l2_bytes = 0: no L2 */
+    int forward_latency;            /* a load taken from an older store in the store queue */
+
+    /* the bus and memory, in core clocks */
+    int memory_first;               /* a line's first dword, from the request, on a page miss */
+    int memory_first_page_hit;      /* the same on an open row */
+    int memory_next;                /* each further dword of the line */
+    int memory_page_bytes;          /* one row of one bank */
+    int memory_banks;
+    int uncached_access;            /* a single uncached read or write (video memory, I/O) */
+    int write_bus;                  /* clocks a dword write holds the bus */
+} config_t;
+
+void config_defaults(config_t *config);
+/* sets one field from "name=value" (latency.<class>=, unpipelined.<class>=); 0 if unknown or malformed */
+int config_set(config_t *config, const char *assignment);
+void config_print(const config_t *config, FILE *out);
+
+#endif

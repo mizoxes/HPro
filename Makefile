@@ -7,7 +7,7 @@ BUILD := build
 
 .PHONY: all test clean
 all: test
-test: host_check model_programs model_random_system hasm_check
+test: host_check model_programs model_random_system hasm_check perf_test
 clean:
 	rm -rf $(BUILD)
 
@@ -145,3 +145,29 @@ quake_trace: $(BUILD)/qtrace quake_files
 	$(BUILD)/qtrace $(BUILD)/quake/quake.bin $(BUILD)/quake/id1/pak0.pak $(BUILD)/quake/args.txt \
 	  $(BUILD)/quake/trace.bin > $(BUILD)/quake/trace.log 2>&1
 	@tail -3 $(BUILD)/quake/trace.log
+
+# ---- the performance model (perf/, step 3: docs/notes/perf_model.md) ----
+# perf: Quake's clocks a frame on a configured machine (PERF_ARGS: name=value settings);
+# perf_check: the decoder against the trace's accesses and branch targets;
+# perf_test: the timing engine on small loops worked out by hand (no trace needed)
+PERF_COMMON := perf/decode.c perf/decode_x87.c
+PERF_ENGINE := $(PERF_COMMON) perf/config.c perf/calendar.c perf/cache.c perf/predict.c perf/memory.c perf/core.c
+PERF_SOURCES := $(PERF_ENGINE) perf/area.c perf/perf.c
+PERF_HEADERS := $(wildcard perf/*.h) tools/trace/trace.h
+PERF_CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror
+$(BUILD)/perf/perf: $(PERF_SOURCES) $(PERF_HEADERS)
+	@mkdir -p $(dir $@)
+	gcc $(PERF_CFLAGS) -o $@ $(PERF_SOURCES)
+$(BUILD)/perf/check_decode: $(PERF_COMMON) perf/check_decode.c $(PERF_HEADERS)
+	@mkdir -p $(dir $@)
+	gcc $(PERF_CFLAGS) -o $@ $(PERF_COMMON) perf/check_decode.c
+$(BUILD)/perf/test_core: $(PERF_ENGINE) perf/test_core.c $(PERF_HEADERS)
+	@mkdir -p $(dir $@)
+	gcc $(PERF_CFLAGS) -o $@ $(PERF_ENGINE) perf/test_core.c
+.PHONY: perf perf_check perf_test
+perf_test: $(BUILD)/perf/test_core
+	@$<
+perf: $(BUILD)/perf/perf
+	$< $(BUILD)/quake/trace.bin $(PERF_ARGS)
+perf_check: $(BUILD)/perf/check_decode
+	$< $(BUILD)/quake/trace.bin
