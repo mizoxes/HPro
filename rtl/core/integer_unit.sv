@@ -42,6 +42,7 @@ module integer_unit
 
   logic [31:0] shift_result;
   flags_t      shift_flags;
+  generate
   if (SHIFTER) begin : g_shifter
     shifter u_shifter (.a, .b(32'd0), .count(b[4:0]), .op(uop.function_code), .size(uop.size),
                        .flags_in, .result(shift_result), .flags(shift_flags));
@@ -49,6 +50,7 @@ module integer_unit
     assign shift_result = 'x;
     assign shift_flags = 'x;
   end
+  endgenerate
 
   // a Jcc's condition (its opcode's low nibble): the pair's first, inverted by bit 0
   logic condition;

@@ -38,8 +38,10 @@ module alu (
   logic [5:0][31:0] gg /* verilator split_var */, pp /* verilator split_var */;   // level l: the group generate and propagate ending at each bit
   assign gg[0] = g;
   assign pp[0] = p;
-  for (genvar l = 0; l < 5; l++) begin : g_level
-    for (genvar i = 0; i < 32; i++) begin : g_bit
+  genvar l, i;                                  // (Quartus Standard: genvars declared apart, inside generate)
+  generate
+  for (l = 0; l < 5; l++) begin : g_level
+    for (i = 0; i < 32; i++) begin : g_bit
       // (bit i joins the group below it when its bit l is set: Sklansky)
       localparam int J = ((i >> l) << l) - 1;
       if (((i >> l) & 1) == 1 && J >= 0) begin : g_join
@@ -51,11 +53,14 @@ module alu (
       end
     end
   end
+  endgenerate
   logic [32:0] carry;                           // carry[i]: into bit i
   assign carry[0] = c0;
-  for (genvar i = 0; i < 32; i++) begin : g_carry
+  generate
+  for (i = 0; i < 32; i++) begin : g_carry
     assign carry[i + 1] = gg[5][i] | (pp[5][i] & c0);
   end
+  endgenerate
   logic [31:0] sum, logic_result;
   assign sum = p ^ carry[31:0];
   assign logic_result = op == 3'd1 ? a | b : op == 3'd4 ? a & b : a ^ b;

@@ -13,6 +13,7 @@ module rob
   input  logic                  clk,
   input  logic                  reset,
   input  logic                  flush,
+  input  logic                  hold,          // no retirement this clock (a redirect is under way)
   // allocation
   input  logic                  allocate,
   input  register_t             allocate_destination,
@@ -76,7 +77,7 @@ module rob
 
   logic [ROB_INDEX-1:0] h;
   assign h = head[ROB_INDEX-1:0];
-  assign retire = valid[h] && done[h];
+  assign retire = valid[h] && done[h] && !hold;
   assign retire_tag = head;
   assign retire_destination = destination[h];
   assign retire_writes_flags = writes_flags[h];
