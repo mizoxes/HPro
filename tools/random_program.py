@@ -8,7 +8,7 @@ Code at 0 (up to 2 KB), data and the stack at 0x1000-0x1FFF, all inside the
 8 KB the testbench preloads into both caches. The prologue sets every
 register (EBX, ESI, EDI, EBP point into the data; ESP to its top); the body
 is COUNT random instructions; the end is `jmp .` (the testbench stops on it).
-`reg` (HPro step 4, milestone M1): register and immediate instructions only, the
+`reg` (HPro step 4, milestone M1; tb/core, `make core_random`): register and immediate instructions only, the
 out-of-order skeleton's subset (no memory, no stack, no microcode).
 `mem` (bring-up step 2, the memory-shape mode): the data pointers move among
 regions 16 KB apart up to 1 MB (the same cache sets, other tags), so lines
