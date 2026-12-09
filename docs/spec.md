@@ -118,21 +118,37 @@ From the brief and what HSoC, hcpu and h86 cost. For an out-of-order core:
     M10K blocks, MLABs and DSP blocks where that saves ALMs, behind small
     wrapper modules so the FO4 flow still synthesizes the same design.
 
-## 4. The microarchitecture *(from the performance model)*
+## 4. The microarchitecture
 
-Out of order on micro-ops: a front end with branch prediction and
-decoding into micro-ops, a microcode sequencer, register renaming, a
-reorder buffer, reservation stations, execution ports, load and store
-queues, and a pipelined x87 (Quake's FPU code expects one: HSoC's EX waits
-on its FPU 28.8 % of all clocks). Widths and sizes are set by the step 3
-studies within the ALM budget and proposed to the user before any RTL.
+From the step 3 studies (docs/notes/perf_model.md) and the Quartus
+measurements (docs/notes/proposal.md); approved by the user, D16-D17.
+The model times this machine at **3.71 M clocks a frame** (frames 5-80;
+HSoC: 8.86 M).
 
-## 5. Caches, memory, bus *(from the performance model)*
+| part | the design |
+|---|---|
+| fetch | 16 bytes a clock from an 8 KB 4-way code cache (16-byte lines) |
+| decode | 2 decoders a clock, one of them complex (up to 4 micro-ops); a microcode sequencer, 4 micro-ops a clock, for longer instructions and REP string elements; a 12-entry micro-op queue |
+| prediction | a 512-entry 4-way BTB, gshare with 14 bits of history, an 8-entry return stack; a direct branch the BTB misses is redirected at decode |
+| micro-ops | the P6's split: a load; the operation; a store address and store data |
+| rename | 3 micro-ops a clock; one map entry for each GPR, the flags, the 8 x87 value names, and the x87 status and control words; a partial register write merges (reads the whole register); the x87 stack is renamed, FXCH costs no micro-op |
+| ROB | 32 entries, retiring 3 a clock in order; events (faults, interrupts, #DB, page misses) act at retirement |
+| schedulers | split by port class, each with a one-clock wakeup/select loop (dependent one-clock micro-ops back to back): integer, 8 entries; memory, 8 entries; x87, 6 entries |
+| ports | ALU 0 (with the shifter, LEA, the multiplier: DSP, 4 clocks, and the divider); ALU 1 (with branches); load; store address; store data; x87 |
+| x87 | a pipelined adder (4 clocks), a pipelined multiplier on DSP blocks (6 clocks), an iterative divider and square root; long operations in microcode |
+| loads and stores | load-to-use 3 clocks; a 12-entry load queue; an 8-entry store queue, a load taking the youngest older store that covers it; a load waits for every older store's address; stores are written after they retire |
+
+## 5. Caches, memory, bus
 
 HSoC's i486 bus and chipset (D6), the MiSTer SDRAM board through HSoC's MC
-(D5). KEN# marks what may be cached. Cache sizes, write policy (the i486's
-is write-through with no write allocation; the bus and model allow more)
-and any L2 come from step 3.
+(D5). KEN# marks what may be cached; an uncached access or I/O goes out
+only from the oldest instruction.
+
+- **Data cache:** 32 KB, 4-way, 16-byte lines, write-through with no
+  allocation on a write miss, HSoC's 8-entry write buffer (D17).
+- **No L2** for now: reconsidered if the core's clock outruns the SDRAM's
+  (the model: an L2 of 256 KB gains 2.8 %).
+- **TLBs:** HSoC's (a 32-entry 4-way TLB and a 4-entry code TLB, D13).
 
 ## 6. Verification
 
