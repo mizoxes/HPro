@@ -2,12 +2,14 @@
 """random_program.py: a random integer program for the CPU-against-model
 testbench (tb/cpu), in MASM syntax (HASM).
 
-usage: random_program.py SEED COUNT [wide|mem|widemem][x87] > program.asm
+usage: random_program.py SEED COUNT [reg|wide|mem|widemem][x87] > program.asm
 
 Code at 0 (up to 2 KB), data and the stack at 0x1000-0x1FFF, all inside the
 8 KB the testbench preloads into both caches. The prologue sets every
 register (EBX, ESI, EDI, EBP point into the data; ESP to its top); the body
 is COUNT random instructions; the end is `jmp .` (the testbench stops on it).
+`reg` (HPro step 4, milestone M1): register and immediate instructions only, the
+out-of-order skeleton's subset (no memory, no stack, no microcode).
 `mem` (bring-up step 2, the memory-shape mode): the data pointers move among
 regions 16 KB apart up to 1 MB (the same cache sets, other tags), so lines
 are evicted and filled again, and accesses cross lines.
@@ -22,8 +24,8 @@ pointers; the end stores the whole state (FNSAVE) into the data, so what the
 FPU holds reaches the testbench's memory compare.
 The assembler encodes everything, so the encodings come from neither the
 CPU nor the model.
-Brought over from HSoC unchanged (D1): tb/cpu and HSOC_IRQ name HSoC's CPU testbench, whose
-HPro counterpart comes with the RTL (step 4, D9); until then these programs run on the model.
+Brought over from HSoC (D1), with the `reg` mode added: tb/cpu and HSOC_IRQ name HSoC's CPU testbench,
+whose HPro counterpart comes with the RTL (step 4, D9).
 """
 import random, sys
 
@@ -31,6 +33,7 @@ seed, count = int(sys.argv[1]), int(sys.argv[2])
 MODE = sys.argv[3] if len(sys.argv) > 3 else ""
 WIDE = "wide" in MODE                                   # the whole integer set
 MEM = "mem" in MODE                                     # the memory-shape mode
+REG = MODE == "reg"                                     # register and immediate instructions only (M1)
 X87 = "x87" in MODE                                     # x87 instructions among the integer ones
 r = random.Random(seed)
 REG32 = ["eax", "ecx", "edx", "ebx", "esi", "edi", "ebp"]           # (not esp: the stack must stay valid)
@@ -262,7 +265,35 @@ def x87():
     image = r.choice(["fnstenv %s", "fnstenv %s", "fnsave %s"]) % ("[%s%+d]" % (r.choice(["ebx", "esi", "edi", "ebp"]), r.randrange(-8, 8) * 4))
     return image.replace(" ", "w ", 1) if r.randrange(4) == 0 else image     # (FNSTENVW, FNSAVEW)
 
+def register_only():
+    """one instruction of M1's subset: registers and immediates, a forward Jcc"""
+    bits = r.choice([8, 16, 32, 32, 32])
+    k = r.randrange(11)
+    if k == 0:
+        return "%s %s, %s" % (r.choice(ALU), reg(bits, True), reg(bits))
+    if k == 1:
+        return "%s %s, %d" % (r.choice(ALU), reg(bits, True), r.randrange(-128, 128))
+    if k == 2:
+        return "mov %s, %s" % (reg(bits, True), reg(bits))
+    if k == 3:
+        return "mov %s, %d" % (reg(bits, True), r.randrange(-128, 128) if bits == 8 else r.getrandbits(bits) - (1 << (bits - 1)))
+    if k == 4:
+        return "%s %s" % (r.choice(["inc", "dec", "not", "neg"]), reg(bits, True))
+    if k == 5:
+        return "%s %s, %d" % (r.choice(SHIFT), reg(bits, True), r.randrange(0, 32))
+    if k == 6:
+        return "%s %s, 1" % (r.choice(SHIFT), reg(bits, True))
+    if k == 7:
+        return "lea %s, [%s%+d]" % (r.choice(DATA), r.choice(REG32), r.randrange(-1000, 1000))
+    if k == 8:
+        return "test %s, %s" % (reg(bits, True), reg(bits))
+    if k == 9:
+        return r.choice(["clc", "stc", "cmc", "nop", "cbw", "cwde", "cdq"])
+    return "j%s @F\n    inc %s\n@@:" % (r.choice(CC), r.choice(DATA))
+
 def one():
+    if REG:
+        return register_only()
     if X87 and r.randrange(3) == 0:
         return x87()
     if MEM and r.randrange(12) == 0:                # a data pointer moves to another region

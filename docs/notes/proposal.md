@@ -42,10 +42,10 @@ What these say:
 
 **The result.**
 - **3.71 M clocks a frame** on HSoC's C-only binary, 2.59 M on the assembly build (D12, D19; HSoC: 8.79 M on paged Quake), about **37,000 ALMs** estimated with board and framework (88% of the device).
-- The blocks measured so far allow about 110 MHz. A whole design usually loses 10–20% to routing, so the realistic range is **90–110 MHz, about 24–30 fps** on this Quake binary.
+- The blocks measured so far allow about 110 MHz. A whole design usually loses 10–20% to routing, so the realistic range is **90–110 MHz: about 35–42 fps on the assembly build** (the measure, D12), 24–30 on the C-only one.
 
 ## Open points
 
 - **Frequency is still the larger lever.** The x86 length decoder and the bypass network are not measured yet. Step 4 measures each block as it is built, and the stage split is adjusted to the slowest.
-- **The binary (D12).** HSoC's Quake build leaves id's hand-written x86 assembly out. A build with it would run fewer instructions a frame, but it would be a different binary, so the choice is the user's.
+- **The binary (D12, decided):** the measure is Quake with id's assembly, which runs 36% fewer instructions a frame than HSoC's C-only build (D19).
 - **The ALM total is mostly guesses.** Only the scheduler, the result registers and the x87 adder are measured. The fit is confirmed only when the core is built.
