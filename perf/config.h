@@ -32,6 +32,10 @@ typedef struct {
     int rename_width;               /* micro-ops renamed (allocated) a clock */
     int rob_entries;
     int scheduler_entries;          /* one unified reservation station, an entry freed at issue */
+    int integer_queue, memory_queue, fp_queue;   /* > 0: split schedulers instead, by class (integer,
+                                       loads and stores, x87), each with this many entries */
+    int wakeup_extra;               /* clocks a result wakes its consumers after its latency: 0 is a one-clock
+                                       wakeup/select loop (dependent one-clock micro-ops back to back) */
     int retire_width;
     int load_queue, store_queue;    /* a load's entry is freed at retirement, a store's when it is written */
     int alu_ports;                  /* integer ALUs; the first also shifts, multiplies, divides and does LEA,

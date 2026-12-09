@@ -1,6 +1,7 @@
 /* area.c: the cost estimate (area.h). Each structure's ALMs are a formula in
- * the configuration's sizes; the constants below are guesses (D4: Quartus
- * replaces them block by block). Conventions: a flop costs half an ALM
+ * the configuration's sizes; the constants below are guesses unless marked
+ * "measured" (Quartus on the rtl/explore blocks, build/quartus/blocks*.txt;
+ * D4: Quartus replaces the guesses block by block). Conventions: a flop costs half an ALM
  * (two used of an ALM's four, with routing); an N-to-1 multiplexer costs
  * N/4 ALMs a bit (6-input LUTs); a comparison of k bits costs k/3 ALMs.
  * The device: 41,910 ALMs, 553 M10K, 112 DSP blocks (5CSEBA6). */
@@ -36,7 +37,12 @@ enum {
     LOAD_ENTRY_ALMS = 25,           /* address and the ordering check */
     WRITE_BUFFER_ENTRY_ALMS = 40,
     /* the x87 */
-    FP_ADDER_ALMS = 2500,           /* pipelined: align, add, normalise, round */
+    FP_ADDER_ALMS = 950,            /* measured: explore_fp_adder, 946 in three clocks (77 MHz: four or five
+                                       clocks for the target, a few more registers) */
+    RESULT_ALMS_PER_ENTRY = 110,    /* measured: explore_regfile, 32 bits, 9 reads, 4 writes: 1,833 / 3,526 /
+                                       5,168 ALMs at 16 / 32 / 48 entries */
+    QUEUE_ALMS_PER_ENTRY = 105,     /* measured: explore_scheduler split, 2-3 ports and 6 wakeups: 817-835 at
+                                       8 entries, 1,133-1,333 at 12 */
     FP_MULTIPLIER_ALMS = 800, FP_MULTIPLIER_DSPS = 9,   /* 64 x 64 in 27 x 27 blocks, round, exponent */
     FP_DIVIDER_ALMS = 1200,         /* radix-4 division and square root */
     FP_MISC_ALMS = 1200,            /* compares, conversions, the control and status words */
@@ -53,6 +59,17 @@ enum {
     FRAMEWORK_M10KS = 60,
 };
 
+/* measured: explore_scheduler unified, 6 ports: 1,173 / 1,811 / 2,436 / 4,466 / 8,101 ALMs at 8 / 12 / 16 /
+ * 24 / 32 entries; between them, a straight line */
+static int unified_scheduler_alms(int entries) {
+    static const int SIZES[] = { 8, 12, 16, 24, 32 }, ALMS[] = { 1173, 1811, 2436, 4466, 8101 };
+    if (entries <= SIZES[0]) return ALMS[0] * entries / SIZES[0];
+    for (int k = 1; k < 5; k++)
+        if (entries <= SIZES[k])
+            return ALMS[k - 1] + (ALMS[k] - ALMS[k - 1]) * (entries - SIZES[k - 1]) / (SIZES[k] - SIZES[k - 1]);
+    return ALMS[4] * entries / SIZES[4];
+}
+
 static int log2_up(int n) { int bits = 0; while ((1 << bits) < n) bits++; return bits; }
 static int m10ks(long bits) { return (int)((bits + M10K_BITS - 1) / M10K_BITS); }
 
@@ -68,9 +85,8 @@ area_t area_report(const config_t *config, FILE *out) {
     int integer_reads = 2 * config->alu_ports + 5;      /* two an ALU; load base and index; store address
                                                            base and index; store data */
     int fp_registers = rob / 2 + 8, fp_reads = 2 * config->fp_ports + 1;
-    int issue_ports = config->alu_ports + 3 + config->fp_ports;
     int decoders = config->decode_width, complex = config->complex_decoders < decoders ? config->complex_decoders : decoders;
-    if (out) fprintf(out, "estimated cost (guesses until Quartus, D4):\n");
+    if (out) fprintf(out, "estimated cost (guesses, except the structures area.c marks measured; D4):\n");
 
     item(&total, out, "fetch and length", FETCH_ALMS + LENGTH_ALMS_PER_BYTE * config->fetch_bytes, 0, 0);
     item(&total, out, "decoders", complex * COMPLEX_DECODER_ALMS + (decoders - complex) * SIMPLE_DECODER_ALMS, 0, 0);
@@ -79,13 +95,12 @@ area_t area_report(const config_t *config, FILE *out) {
     item(&total, out, "branch prediction", PREDICTOR_ALMS + config->return_stack * 16,
          m10ks((long)config->btb_entries * BTB_ENTRY_BITS) + m10ks(2L << config->history_bits), 0);
     item(&total, out, "rename", RENAME_ALMS_PER_WIDTH * config->rename_width + 20 * tag / 2, 0, 0);
-    item(&total, out, "rob and integer results",
-         rob * ROB_STATUS_BITS / 64 + rob * INTEGER_BITS / 2 + integer_reads * INTEGER_BITS * rob / 4
-         + rob * result_buses * 2, 0, 0);
+    item(&total, out, "rob and integer results", rob * ROB_STATUS_BITS / 64 + rob * RESULT_ALMS_PER_ENTRY, 0, 0);
     item(&total, out, "x87 registers",
          fp_registers * FP_BITS / 2 + fp_reads * FP_BITS * fp_registers / 4, 0, 0);
-    item(&total, out, "scheduler",
-         scheduler * (UOP_BITS / 2 + 3 * result_buses * tag / 3 + scheduler / 2 + 2 * issue_ports), 0, 0);
+    item(&total, out, "scheduler", config->integer_queue
+         ? QUEUE_ALMS_PER_ENTRY * (config->integer_queue + config->memory_queue + config->fp_queue)
+         : unified_scheduler_alms(scheduler), 0, 0);
     item(&total, out, "bypass", integer_reads * INTEGER_BITS * (result_buses + 1) / 4, 0, 0);
     item(&total, out, "integer units",
          config->alu_ports * ALU_ALMS + SHIFTER_ALMS + IMUL_ALMS + DIVIDER_ALMS, 0, IMUL_DSPS);

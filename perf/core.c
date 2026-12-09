@@ -32,17 +32,17 @@ static uint64_t ring_freed(const ring_t *ring, int ahead) {
 }
 static void ring_push(ring_t *ring, uint64_t freed) { ring->times[ring->count++ % (uint64_t)ring->size] = freed; }
 
-/* ---- the scheduler: entries freed at issue, not in order ---- */
+/* ---- the schedulers: entries freed at issue, not in order ---- */
 
-static void heap_push(core_t *core, uint64_t clock) {
-    uint64_t *heap = core->scheduler;
-    int k = core->scheduler_count++;
+static void heap_push(scheduler_t *scheduler, uint64_t clock) {
+    uint64_t *heap = scheduler->heap;
+    int k = scheduler->count++;
     for (; k > 0 && heap[(k - 1) / 2] > clock; k = (k - 1) / 2) heap[k] = heap[(k - 1) / 2];
     heap[k] = clock;
 }
-static uint64_t heap_pop(core_t *core) {
-    uint64_t *heap = core->scheduler, top = heap[0], last = heap[--core->scheduler_count];
-    int k = 0, n = core->scheduler_count;
+static uint64_t heap_pop(scheduler_t *scheduler) {
+    uint64_t *heap = scheduler->heap, top = heap[0], last = heap[--scheduler->count];
+    int k = 0, n = scheduler->count;
     for (;;) {
         int child = 2 * k + 1;
         if (child >= n) break;
@@ -54,10 +54,22 @@ static uint64_t heap_pop(core_t *core) {
     heap[k] = last;
     return top;
 }
-/* the first clock >= earliest with a scheduler entry free */
-static uint64_t scheduler_entry(core_t *core, uint64_t earliest) {
-    while (core->scheduler_count && core->scheduler[0] < earliest) heap_pop(core);
-    while (core->scheduler_count >= core->config.scheduler_entries) earliest = max64(earliest, heap_pop(core) + 1);
+
+/* the scheduler a micro-op class waits in */
+static scheduler_t *scheduler_of(core_t *core, uop_class_t cls) {
+    if (!core->config.integer_queue) return &core->scheduler[0];
+    switch (cls) {
+    case UOP_LOAD: case UOP_STORE_ADDRESS: case UOP_STORE_DATA: return &core->scheduler[1];
+    case UOP_FP_ADD: case UOP_FP_MUL: case UOP_FP_DIV: case UOP_FP_MOVE: case UOP_FP_CONVERT: case UOP_FP_LONG:
+        return &core->scheduler[2];
+    default: return &core->scheduler[0];
+    }
+}
+
+/* the first clock >= earliest with an entry free in the scheduler */
+static uint64_t scheduler_entry(scheduler_t *scheduler, uint64_t earliest) {
+    while (scheduler->count && scheduler->heap[0] < earliest) heap_pop(scheduler);
+    while (scheduler->count >= scheduler->capacity) earliest = max64(earliest, heap_pop(scheduler) + 1);
     return earliest;
 }
 
@@ -243,7 +255,7 @@ static uint64_t rename_clock(core_t *core, uop_class_t cls, uint64_t decoded) {
     int cause = WAIT_FRONT_END;
     for (int k = 0; k < WAIT_COUNT; k++)
         if (candidate[k] > earliest) { earliest = candidate[k]; cause = k; }
-    uint64_t with_entry = scheduler_entry(core, earliest);
+    uint64_t with_entry = scheduler_entry(scheduler_of(core, cls), earliest);
     if (with_entry > earliest) { earliest = with_entry; cause = WAIT_SCHEDULER; }
     uint64_t previous = core->rename.clock, clock = stage_take(&core->rename, earliest, config->rename_width);
     if (clock > earliest) cause = WAIT_RENAME_WIDTH;
@@ -303,7 +315,7 @@ void core_step(core_t *core, const trace_record_t *record, uint32_t next_eip) {
         if (uop->cls == UOP_LOAD && !config->memory_disambiguation) earliest = max64(earliest, core->store_addresses_known);
         if (uop->cls == UOP_SERIAL) earliest = max64(earliest, core->last_retire + 1);
         uint64_t issued = issue(core, uop->cls, earliest);
-        heap_push(core, issued);
+        heap_push(scheduler_of(core, uop->cls), issued);
         uint64_t done = issued + (uint64_t)config->latency[uop->cls];
         int first, count;
         if (uop->cls == UOP_LOAD) {
@@ -321,7 +333,7 @@ void core_step(core_t *core, const trace_record_t *record, uint32_t next_eip) {
             core->store_addresses_known = max64(core->store_addresses_known, done);
         }
         for (int d = 0; d < UOP_DESTINATIONS; d++)
-            if (uop->destination[d] != REG_NONE) core->ready[uop->destination[d]] = done;
+            if (uop->destination[d] != REG_NONE) core->ready[uop->destination[d]] = done + (uint64_t)config->wakeup_extra;
         uint64_t retired = stage_take(&core->retire, max64(done + 1, core->last_retire), config->retire_width);
         core->last_retire = retired;
         ring_push(&core->rob, retired);
@@ -380,7 +392,12 @@ void core_init(core_t *core, const config_t *config) {
     ring_init(&core->store_queue, config->store_queue);
     ring_init(&core->write_buffer, config->write_buffer);
     core->stores = calloc((size_t)config->store_queue, sizeof *core->stores);
-    core->scheduler = calloc((size_t)config->scheduler_entries + 1, sizeof *core->scheduler);
+    int split = config->integer_queue > 0;
+    int capacities[3] = { split ? config->integer_queue : config->scheduler_entries, config->memory_queue, config->fp_queue };
+    for (int k = 0; k < (split ? 3 : 1); k++) {
+        core->scheduler[k].capacity = capacities[k] > 0 ? capacities[k] : 1;
+        core->scheduler[k].heap = calloc((size_t)core->scheduler[k].capacity + 1, sizeof *core->scheduler[k].heap);
+    }
     core->alu = malloc((size_t)config->alu_ports * sizeof *core->alu);
     core->fp = malloc((size_t)config->fp_ports * sizeof *core->fp);
     for (int k = 0; k < config->alu_ports; k++) calendar_init(&core->alu[k], 1);

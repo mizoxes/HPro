@@ -75,6 +75,8 @@ int main(void) {
     static const loop_test_t TESTS[] = {
         /* four dependent ADDs: one clock each */
         { "add chain", { "01 D8", "01 D8", "01 D8", "01 D8" }, 4, 0 },
+        /* the same with wakeup and select in separate clocks: two each */
+        { "add chain, slow wakeup", { "01 D8", "01 D8", "01 D8", "01 D8" }, 8, "wakeup_extra=1" },
         /* the loop's 5 instructions decode 2 a clock: fetch runs ahead through the JMP, so it pairs with the
            next iteration's first ADD */
         { "independent adds", { "83 C0 01", "83 C3 01", "83 C1 01", "83 C2 01" }, 2.5, 0 },
@@ -98,7 +100,7 @@ int main(void) {
         double clocks = clocks_an_iteration(&TESTS[k]);
         int ok = clocks == TESTS[k].clocks;
         failures += !ok;
-        printf("%-18s %6.2f clocks an iteration%s", TESTS[k].name, clocks, ok ? "" : "  FAILS: expected");
+        printf("%-24s %6.2f clocks an iteration%s", TESTS[k].name, clocks, ok ? "" : "  FAILS: expected");
         if (!ok) printf(" %.2f", TESTS[k].clocks);
         printf("\n");
     }

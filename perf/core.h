@@ -39,6 +39,12 @@ typedef struct {
     uint64_t  count;
 } ring_t;
 
+/* a scheduler: its entries are freed at issue, not in order, so it is a min-heap of their issue clocks */
+typedef struct {
+    uint64_t *heap;
+    int       count, capacity;
+} scheduler_t;
+
 /* a store in the store queue, for forwarding to younger loads */
 typedef struct {
     uint32_t address;
@@ -66,8 +72,7 @@ typedef struct {
     stage_t      rename, retire, write;
     ring_t       uop_queue, rob, load_queue, store_queue, write_buffer;
     queued_store_t *stores;         /* the store queue's entries, by store number mod store_queue */
-    uint64_t    *scheduler;         /* a min-heap: the issue clocks of micro-ops in the scheduler */
-    int          scheduler_count;
+    scheduler_t  scheduler[3];      /* one unified, or split: integer, memory, x87 (scheduler_of) */
     uint64_t     ready[REG_COUNT];  /* when each register's newest value is ready */
     uint64_t     store_addresses_known;   /* the latest clock an older store's address was known */
     uint64_t     last_retire;
