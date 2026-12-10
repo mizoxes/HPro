@@ -101,6 +101,8 @@ module decoder
         uop.size = full_size;
         uop.source_a = gpr(opcode[2:0], full_size);
         uop.destination = uop.source_a;
+        uop.use_immediate = 1'b1;
+        uop.immediate = 32'd1;
       end
       8'b0111????, 8'hEB, 8'hE9: begin    // Jcc rel8, JMP rel8, JMP rel32
         uop.kind = KIND_BRANCH;
@@ -202,7 +204,11 @@ module decoder
             immediate_bytes = group_size == 2'd0 ? 4'd1 : group_size == 2'd1 ? 4'd2 : 4'd4;
           end
           3'd2: begin uop.kind = KIND_NOT; uop.destination = uop.source_a; end
-          3'd3: begin uop.kind = KIND_NEG; uop.destination = uop.source_a; end
+          3'd3: begin                     // (the operand in b: the ALU computes 0 - b)
+            uop.kind = KIND_NEG;
+            uop.destination = uop.source_a;
+            uop.source_b = uop.source_a;
+          end
           default: unknown = 1'b1;
         endcase
         unknown = unknown || mod != 2'd3;
@@ -213,6 +219,8 @@ module decoder
         uop.size = group_size;
         uop.source_a = gpr(rm, group_size);
         uop.destination = uop.source_a;
+        uop.use_immediate = 1'b1;
+        uop.immediate = 32'd1;
         unknown = mod != 2'd3 || reg_field[2:1] != 2'd0;
       end
       default: unknown = 1'b1;

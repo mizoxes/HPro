@@ -19,9 +19,9 @@ package hpro_pkg;
   // what a micro-op does (its operation within the kind is `function_code`)
   typedef enum logic [3:0] {
     KIND_ALU,       // the ALU group (function: ADD OR ADC SBB AND SUB XOR CMP); TEST is AND without a result
-    KIND_INC_DEC,   // INC (function 0) or DEC (1): the ALU's add or subtract of 1, CF kept
+    KIND_INC_DEC,   // INC (function 0) or DEC (1): the ALU's add or subtract of the immediate 1, CF kept
     KIND_NOT,       // NOT: no flags
-    KIND_NEG,       // NEG: 0 - operand
+    KIND_NEG,       // NEG: 0 - the operand, which is source b (and a, the merge base)
     KIND_MOVE,      // the second operand, sized, into the destination
     KIND_SHIFT,     // the shifter (function: ROL ROR RCL RCR SHL SHR SAL SAR)
     KIND_LEA,       // base + index << scale + displacement

@@ -1,50 +1,39 @@
-// integer_unit: one integer port's execution (spec §4): from a micro-op and
-// its sources' whole registers and flags, the destination's whole register
-// (a narrow result merged into the old value), the new flags, and a branch's
-// outcome. HSoC's ALU and shifter do the arithmetic. Port 0 has the shifter
-// (SHIFTER); the queue never sends a shift to port 1. Combinational.
+// integer_unit: one integer port's execution (spec §4): from a micro-op, its
+// operands as operand read and the bypass prepared them, and the flags, the
+// destination's whole register (a narrow result merged into the old value),
+// the new flags, and a branch's outcome. HSoC's ALU and shifter do the
+// arithmetic. Port 0 has the shifter (SHIFTER); the queue never sends a
+// shift to port 1. Combinational.
 module integer_unit
   import hpro_pkg::*;
 #(
   parameter bit SHIFTER = 1'b1
 ) (
   input  uop_t         uop,
-  input  logic [31:0]  a_register,       // source a's whole register: the merge base (0 without one)
-  input  logic [31:0]  b_register,       // source b's whole register (0 without one)
+  input  logic [31:0]  a,                // operand a: a high byte moved down; the bits above the size don't-care
+  input  logic [31:0]  b,                // operand b the same, or the immediate
+  input  logic [31:0]  base,             // source a's whole register: what a narrow result merges into
+  input  logic [4:0]   count,            // a shift's count (read, never bypassed: the queue sees to it)
   input  flags_t       flags_in,
   output logic [31:0]  value,            // the destination's whole register
   output flags_t       flags,            // all six, written or kept
   output logic         redirect,         // a branch taken
   output logic [31:0]  target
 );
-  // the operands: a byte source may be a high byte; the bits above the size are don't-care
-  logic [31:0] a, b;
-  assign a = uop.source_a.high_byte ? {24'd0, a_register[15:8]} : a_register;
-  assign b = uop.use_immediate ? uop.immediate
-           : uop.source_b.high_byte ? {24'd0, b_register[15:8]} : b_register;
-
-  // the ALU: the ALU group, INC/DEC (add or subtract 1), NEG (0 - a)
+  // the ALU: the ALU group, INC/DEC (add or subtract the immediate 1), NEG (0 - b)
   logic [2:0]  alu_op;
-  logic [31:0] alu_a, alu_b, alu_result;
+  logic [31:0] alu_result;
   flags_t      alu_flags;
-  always_comb begin
-    alu_op = uop.function_code[2:0];
-    alu_a = a;
-    alu_b = b;
-    case (uop.kind)
-      KIND_INC_DEC: begin alu_op = uop.function_code[0] ? 3'd5 : 3'd0; alu_b = 32'd1; end
-      KIND_NEG:     begin alu_op = 3'd5; alu_a = 32'd0; alu_b = a; end
-      default: ;
-    endcase
-  end
-  alu u_alu (.a(alu_a), .b(alu_b), .op(alu_op), .size(uop.size), .carry_in(flags_in[CF]),
+  assign alu_op = uop.kind == KIND_INC_DEC ? (uop.function_code[0] ? 3'd5 : 3'd0)
+                : uop.kind == KIND_NEG ? 3'd5 : uop.function_code[2:0];
+  alu u_alu (.a(uop.kind == KIND_NEG ? 32'd0 : a), .b, .op(alu_op), .size(uop.size), .carry_in(flags_in[CF]),
              .result(alu_result), .flags(alu_flags));
 
   logic [31:0] shift_result;
   flags_t      shift_flags;
   generate
   if (SHIFTER) begin : g_shifter
-    shifter u_shifter (.a, .b(32'd0), .count(b[4:0]), .op(uop.function_code), .size(uop.size),
+    shifter u_shifter (.a, .b(32'd0), .count, .op(uop.function_code), .size(uop.size),
                        .flags_in, .result(shift_result), .flags(shift_flags));
   end else begin : g_no_shifter
     assign shift_result = 'x;
@@ -99,9 +88,8 @@ module integer_unit
       default: ;
     endcase
     case (uop.size)
-      2'd0: value = uop.destination.high_byte ? {a_register[31:16], result[7:0], a_register[7:0]}
-                                              : {a_register[31:8], result[7:0]};
-      2'd1: value = {a_register[31:16], result[15:0]};
+      2'd0: value = uop.destination.high_byte ? {base[31:16], result[7:0], base[7:0]} : {base[31:8], result[7:0]};
+      2'd1: value = {base[31:16], result[15:0]};
       default: value = result;
     endcase
   end

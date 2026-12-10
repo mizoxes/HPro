@@ -268,7 +268,13 @@ def x87():
 def register_only():
     """one instruction of M1's subset: registers and immediates, a forward Jcc"""
     bits = r.choice([8, 16, 32, 32, 32])
-    k = r.randrange(11)
+    k = r.randrange(13)
+    if k == 11:                                 # by CL, now and then just after CL is written
+        shift = "%s %s, cl" % (r.choice(SHIFT), reg(bits, True))
+        return shift if r.randrange(2) else "%s cl, %d\n    %s" % (r.choice(ALU), r.randrange(0, 64), shift)
+    if k == 12:
+        return "lea %s, [%s+%s*%d%+d]" % (r.choice(DATA), r.choice(REG32), r.choice(REG32), r.choice([1, 2, 4, 8]),
+                                           r.randrange(-1000, 1000))
     if k == 0:
         return "%s %s, %s" % (r.choice(ALU), reg(bits, True), reg(bits))
     if k == 1:

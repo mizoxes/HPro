@@ -6,6 +6,8 @@
 // written a clock, in program order, into the lowest free slots. Every result here
 // takes one clock, so an issue wakes its consumers at once: a consumer is
 // granted the clock after its producer and executes the clock after it.
+// The exception is a shift's count register: execute takes the count as
+// read, not from the bypass, so that source wakes a clock later.
 // Sources: a, b and the flags. Age is a matrix: older[i][j] when entry i
 // was written before entry j.
 module integer_queue
@@ -42,6 +44,8 @@ module integer_queue
   uop_t                           uop [ENTRIES];
   tag_t                           tag [ENTRIES];
   logic [ENTRIES-1:0][2:0]        in_rob, ready;
+  logic [ENTRIES-1:0]             late;           // source b is a shift's count: it wakes a clock later
+  logic [ENTRIES-1:0]             soon;           // ... and its producer was granted last clock
   tag_t                           source [ENTRIES][3];
   logic [ENTRIES-1:0][ENTRIES-1:0] older;
   logic                           alternate;      // the port the next micro-op that may use either takes
@@ -104,8 +108,14 @@ module integer_queue
       issue_valid <= '0;
       alternate <= 1'b0;
     end else begin
-      for (int i = 0; i < ENTRIES; i++)
-        for (int k = 0; k < 3; k++) if (woken(source[i][k], granted, granted_tag)) ready[i][k] <= 1'b1;
+      for (int i = 0; i < ENTRIES; i++) begin
+        for (int k = 0; k < 3; k++)
+          if (woken(source[i][k], granted, granted_tag)) begin
+            if (k == 1 && late[i]) soon[i] <= 1'b1;
+            else ready[i][k] <= 1'b1;
+          end
+        if (soon[i]) ready[i][1] <= 1'b1;
+      end
       for (int p = 0; p < INTEGER_PORTS; p++) begin
         issue_valid[p] <= granted[p];
         issue_tag[p] <= granted_tag[p];
@@ -124,9 +134,15 @@ module integer_queue
           uop[slot[k]] <= write_uop[k];
           tag[slot[k]] <= write_tag[k];
           in_rob[slot[k]] <= write_in_rob[k];
+          late[slot[k]] <= write_uop[k].kind == KIND_SHIFT && !write_uop[k].use_immediate;
+          soon[slot[k]] <= 1'b0;
           for (int j = 0; j < 3; j++) begin
             source[slot[k]][j] <= write_source[k][j];
             ready[slot[k]][j] <= !write_waiting[k][j] || woken(write_source[k][j], granted, granted_tag);
+          end
+          if (write_uop[k].kind == KIND_SHIFT && !write_uop[k].use_immediate && write_waiting[k][1]) begin
+            ready[slot[k]][1] <= 1'b0;
+            soon[slot[k]] <= woken(write_source[k][1], granted, granted_tag);
           end
           // younger than every entry there; a slot's row and column are rewritten when it is
           for (int i = 0; i < ENTRIES; i++) begin

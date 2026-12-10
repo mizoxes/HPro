@@ -162,7 +162,8 @@ module core
   logic [PORTS-1:0]           x_valid;
   uop_t [PORTS-1:0]           x_uop;
   tag_t [PORTS-1:0]           x_tag;
-  logic [PORTS-1:0][31:0]     x_a, x_b;
+  logic [PORTS-1:0][31:0]     x_a, x_b, x_base;     // operands at the size (b may be the immediate); a's register
+  logic [PORTS-1:0][4:0]      x_count;              // a shift's count
   flags_t [PORTS-1:0]         x_flags;
   logic [PORTS-1:0][2:0][PORTS-1:0] x_bypass;    // [port][source][from port]
   // its results; the write stage: last clock's, written to the ROB now and bypassed meanwhile
@@ -202,8 +203,12 @@ module core
       x_valid[p] <= !reset && !flush && issue_valid[p];
       x_uop[p] <= issue_uop[p];
       x_tag[p] <= issue_tag[p];
-      x_a[p] <= a_register;
-      x_b[p] <= b_register;
+      // the operands as execute takes them: a high byte moved down, the immediate in b
+      x_a[p] <= issue_uop[p].source_a.high_byte ? {24'd0, a_register[15:8]} : a_register;
+      x_base[p] <= a_register;
+      x_b[p] <= issue_uop[p].use_immediate ? issue_uop[p].immediate
+              : issue_uop[p].source_b.high_byte ? {24'd0, b_register[15:8]} : b_register;
+      x_count[p] <= issue_uop[p].use_immediate ? issue_uop[p].immediate[4:0] : b_register[4:0];
       x_flags[p] <= flags_in;
       // (a producer executing now: its result is in the write stage when this micro-op executes)
       for (int j = 0; j < 3; j++)
@@ -217,20 +222,24 @@ module core
       w_target[p] <= target[p];
     end
 
-    // execute
-    logic [31:0] a, b;
+    // execute: a result from the write stage replaces what was read (a high byte moved down)
+    logic [31:0] a, b, base;
     flags_t      flags_operand;
     always_comb begin
       a = x_a[p];
       b = x_b[p];
+      base = x_base[p];
       flags_operand = x_flags[p];
       for (int f = 0; f < PORTS; f++) begin
-        if (x_bypass[p][0][f]) a = w_result[f];
-        if (x_bypass[p][1][f]) b = w_result[f];
+        if (x_bypass[p][0][f]) begin
+          a = x_uop[p].source_a.high_byte ? {24'd0, w_result[f][15:8]} : w_result[f];
+          base = w_result[f];
+        end
+        if (x_bypass[p][1][f]) b = x_uop[p].source_b.high_byte ? {24'd0, w_result[f][15:8]} : w_result[f];
         if (x_bypass[p][2][f]) flags_operand = w_flags[f];
       end
     end
-    integer_unit #(.SHIFTER(p == 0)) u_unit (.uop(x_uop[p]), .a_register(a), .b_register(b),
+    integer_unit #(.SHIFTER(p == 0)) u_unit (.uop(x_uop[p]), .a, .b, .base, .count(x_count[p]),
                                             .flags_in(flags_operand), .value(result[p]),
                                             .flags(result_flags[p]), .redirect(redirect[p]), .target(target[p]));
   end
