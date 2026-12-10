@@ -10,11 +10,11 @@ module decoder
   import hpro_pkg::*;
 (
   input  logic [15:0][7:0] window,       // the instruction, from byte 0
+  input  logic [3:0]       length,       // its length (the aligner's): an immediate or displacement ends it
   input  logic [31:0]      eip,          // its first byte's address
   output uop_t             uop
 );
   logic       unknown;                   // the opcode is outside the subset
-  logic [3:0] length;
   // the prefix, the opcode, the ModRM byte and its fields
   logic       operand16;                 // a 66h prefix
   logic [3:0] at;                        // the opcode's position: 0, or 1 after the prefix
@@ -54,7 +54,7 @@ module decoder
   assign full_size = operand16 ? 2'd1 : 2'd2;
   assign group_size = opcode[0] ? full_size : 2'd0;
 
-  // LEA's address: a SIB byte after the ModRM when rm = 4; the displacement after them
+  // LEA's address: a SIB byte after the ModRM when rm = 4; the displacement after them, ending the instruction
   logic       has_sib;
   logic [7:0] sib;
   logic [3:0] displacement_bytes;
@@ -70,20 +70,14 @@ module decoder
   end
 
   always_comb begin
-    logic [3:0]  modrm_end;               // the position after the ModRM (and SIB and displacement)
     logic [3:0]  immediate_bytes;
-    logic        has_modrm, two_byte;
     uop = '0;
     uop.kind = KIND_NOP;
     unknown = 1'b0;
-    has_modrm = 1'b0;
-    two_byte = 1'b0;
     immediate_bytes = 4'd0;
-    modrm_end = at + 4'd2 + (has_sib ? 4'd1 : 4'd0) + displacement_bytes;
 
     casez (opcode)
       8'b00???0??: begin                  // the ALU group: r/m, r (d = 0) or r, r/m (d = 1); 0F, segment pushes excluded
-        has_modrm = 1'b1;
         uop.kind = KIND_ALU;
         uop.function_code = {1'b0, opcode[5:3]};
         uop.size = group_size;
@@ -116,7 +110,6 @@ module decoder
         unknown = operand16;              // (a 16-bit target: outside the subset)
       end
       8'h0F: begin                        // Jcc rel32
-        two_byte = 1'b1;
         uop.kind = KIND_BRANCH;
         uop.conditional = 1'b1;
         uop.function_code = second[3:0];
@@ -124,7 +117,6 @@ module decoder
         unknown = second[7:4] != 4'h8 || operand16;
       end
       8'h80, 8'h81, 8'h83: begin          // the ALU group, r/m, immediate
-        has_modrm = 1'b1;
         uop.kind = KIND_ALU;
         uop.function_code = {1'b0, reg_field};
         uop.size = opcode == 8'h80 ? 2'd0 : full_size;
@@ -135,7 +127,6 @@ module decoder
         unknown = mod != 2'd3;
       end
       8'h84, 8'h85: begin                 // TEST r/m, r
-        has_modrm = 1'b1;
         uop.kind = KIND_ALU;
         uop.function_code = 4'd4;         // AND, without a result
         uop.size = group_size;
@@ -144,7 +135,6 @@ module decoder
         unknown = mod != 2'd3;
       end
       8'h88, 8'h89, 8'h8A, 8'h8B: begin   // MOV r/m, r and MOV r, r/m
-        has_modrm = 1'b1;
         uop.kind = KIND_MOVE;
         uop.size = group_size;
         uop.destination = opcode[1] ? gpr(reg_field, group_size) : gpr(rm, group_size);
@@ -153,7 +143,6 @@ module decoder
         unknown = mod != 2'd3;
       end
       8'h8D: begin                        // LEA r32, m (32-bit addresses and operands only)
-        has_modrm = 1'b1;
         uop.kind = KIND_LEA;
         uop.size = 2'd2;
         uop.destination = gpr(reg_field, 2'd2);
@@ -162,8 +151,8 @@ module decoder
           if (sib[5:3] != 3'd4) uop.source_b = gpr(sib[5:3], 2'd2);
           uop.scale = sib[7:6];
         end else if (!(mod == 2'd0 && rm == 3'd5)) uop.source_a = gpr(rm, 2'd2);
-        uop.immediate = displacement_bytes == 4'd1 ? byte_at(window, modrm_end - 4'd1, 1'b1)
-                      : displacement_bytes == 4'd4 ? dword_at(window, modrm_end - 4'd4) : 32'd0;
+        uop.immediate = displacement_bytes == 4'd1 ? byte_at(window, length - 4'd1, 1'b1)
+                      : displacement_bytes == 4'd4 ? dword_at(window, length - 4'd4) : 32'd0;
         unknown = mod == 2'd3 || operand16;
       end
       8'h90: uop.kind = KIND_NOP;
@@ -184,7 +173,6 @@ module decoder
         immediate_bytes = !opcode[3] ? 4'd1 : operand16 ? 4'd2 : 4'd4;
       end
       8'hC0, 8'hC1, 8'hD0, 8'hD1, 8'hD2, 8'hD3: begin             // shifts by imm8, by 1, by CL
-        has_modrm = 1'b1;
         uop.kind = KIND_SHIFT;
         uop.function_code = {1'b0, reg_field};
         uop.size = group_size;
@@ -204,7 +192,6 @@ module decoder
         uop.function_code = opcode == 8'hF8 ? 4'd0 : opcode == 8'hF9 ? 4'd1 : 4'd2;
       end
       8'hF6, 8'hF7: begin                 // TEST r/m, imm; NOT; NEG
-        has_modrm = 1'b1;
         uop.size = group_size;
         uop.source_a = gpr(rm, group_size);
         case (reg_field)
@@ -221,7 +208,6 @@ module decoder
         unknown = unknown || mod != 2'd3;
       end
       8'hFE, 8'hFF: begin                 // INC / DEC r/m
-        has_modrm = 1'b1;
         uop.kind = KIND_INC_DEC;
         uop.function_code = {3'd0, reg_field[0]};
         uop.size = group_size;
@@ -243,8 +229,7 @@ module decoder
       default: ;
     endcase
 
-    // the length, the immediate, a branch's target
-    length = (has_modrm ? modrm_end : at + (two_byte ? 4'd2 : 4'd1)) + immediate_bytes;
+    // the immediate (it ends the instruction), a branch's target
     if (uop.kind == KIND_BRANCH)
       uop.immediate = eip + 32'(length) + (immediate_bytes == 4'd1 ? byte_at(window, length - 4'd1, 1'b1)
                                                                    : dword_at(window, length - 4'd4));

@@ -1,34 +1,52 @@
 // align: finds the next two instructions in the fetch ring and lines each
-// up at byte 0 for its decoder (spec §4). The ring knows the length of an
-// instruction starting at each byte, so the second instruction is found by
-// reading the length at the head, then the length where the first ends: two
-// small choices, not a decode. An instruction is whole when its length is
-// known and its bytes are all in the ring. Combinational.
+// up at byte 0 for its decoder (spec §4). The ring knows, for each byte,
+// the length of an instruction starting there and where it ends, so the
+// second instruction is where the first ends and the new head is where the
+// second (or the first) ends: two small choices, no adder in the head's
+// loop. An instruction is whole when its length is known and its bytes are
+// all in the ring. Its address is its ring half's block and its offset.
+// Combinational.
 module align (
   input  logic [31:0][7:0]      bytes,         // the fetch ring
   input  logic [31:0][3:0]      lengths,       // an instruction's length from each byte (0: not known yet)
-  input  logic [4:0]            head,
-  input  logic [5:0]            available,     // valid bytes from the head
+  input  logic [31:0][4:0]      ends,          // where it ends
+  input  logic [31:0]           wraps,         // the end is past the ring's last byte
+  input  logic [1:0][31:4]      half_block,    // the block in each half of the ring
+  input  logic [5:0]            head,          // with its wrap bit
+  input  logic [5:0]            available,     // bytes from the head
+  input  logic                  take,          // the instructions found move on this clock
   output logic [1:0]            valid,         // whole instructions: the first, and the second after it
+  output logic [1:0][15:0][7:0] window,        // each instruction at byte 0
   output logic [1:0][3:0]       length,
-  output logic [1:0][15:0][7:0] window         // each instruction at byte 0
+  output logic [1:0][31:0]      address,
+  output logic [5:0]            next_head
 );
   // the ring's sixteen bytes from a position
   function automatic logic [15:0][7:0] from(input logic [31:0][7:0] ring, input logic [4:0] start);
     for (int b = 0; b < 16; b++) from[b] = ring[start + 5'(b)];
   endfunction
 
+  logic [4:0] first, second;                   // where each starts
   logic [3:0] first_length, second_length;
-  logic [4:0] second;                          // where the second starts
-  assign first_length = lengths[head];
-  assign second = head + 5'(first_length);
+  logic [5:0] after_first;                     // the bytes left after the first
+  assign first = head[4:0];
+  assign first_length = lengths[first];
+  assign second = ends[first];
   assign second_length = lengths[second];
+  assign after_first = available - 6'(first_length);
   assign length = {second_length, first_length};
-  assign window[0] = from(bytes, head);
+  assign window[0] = from(bytes, first);
   assign window[1] = from(bytes, second);
+  assign address[0] = {half_block[first[4]], first[3:0]};
+  assign address[1] = {half_block[second[4]], second[3:0]};
 
-  logic first_whole;
+  logic first_whole, second_whole;
   assign first_whole = first_length != 4'd0 && 6'(first_length) <= available;
-  assign valid = {first_whole && second_length != 4'd0 && 6'(first_length) + 6'(second_length) <= available,
-                  first_whole};
+  assign second_whole = first_whole && second_length != 4'd0 && 6'(second_length) <= after_first;
+  assign valid = {second_whole, first_whole};
+  always_comb begin
+    next_head = head;
+    if (take && second_whole) next_head = {head[5] ^ wraps[first] ^ wraps[second], ends[second]};
+    else if (take && first_whole) next_head = {head[5] ^ wraps[first], second};
+  end
 endmodule

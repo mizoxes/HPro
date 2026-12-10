@@ -5,13 +5,15 @@
 // so it names its entry only while the entry is valid with that wrap bit.
 // Up to WIDTH allocations and RETIRES retirements a clock; retirement stops
 // after a branch found taken, which is retired as a redirect (no prediction
-// yet).
+// yet). The architectural file takes a retirement's result the clock after
+// it, so the entry stays valid (readable) that clock too, though the head
+// has moved past it.
 module rob
   import hpro_pkg::*;
 #(
   parameter int WIDTH   = 3,                  // allocations a clock
   parameter int RETIRES = 3,                  // retirements a clock
-  parameter int PORTS   = 2,                  // execution ports: issue and completion reports
+  parameter int PORTS   = 2,                  // execution ports reporting completions
   parameter int READS   = 6                   // operand reads by tag (three a port)
 ) (
   input  logic                         clk,
@@ -25,9 +27,6 @@ module rob
   input  logic [WIDTH-1:0][31:0]       allocate_eip,
   output tag_t [WIDTH-1:0]             new_tag,       // the tags the allocations take
   output logic                         room,          // WIDTH entries are free
-  // issue: a granted micro-op wakes its consumers now, so a later rename sees its value as on its way
-  input  logic [PORTS-1:0]             issued,
-  input  tag_t [PORTS-1:0]             issued_tag,
   // completion
   input  logic [PORTS-1:0]             complete,
   input  tag_t [PORTS-1:0]             complete_tag,
@@ -35,9 +34,6 @@ module rob
   input  flags_t [PORTS-1:0]           complete_flags,
   input  logic [PORTS-1:0]             complete_redirect,       // a taken branch
   input  logic [PORTS-1:0][31:0]       complete_target,
-  // rename asks whether producers have issued
-  input  tag_t [WIDTH*3-1:0]           query_tag,
-  output logic [WIDTH*3-1:0]           query_issued,
   // operand reads: a hit is the value in the ROB, else it is in the architectural file
   input  tag_t [READS-1:0]             read_tag,
   output logic [READS-1:0]             read_hit,
@@ -54,11 +50,13 @@ module rob
   output logic [RETIRES-1:0]           retire_redirect,
   output logic [RETIRES-1:0][31:0]     retire_target
 );
-  logic [ROB_ENTRIES-1:0]       valid, wrap, done, woken, redirect, writes_flags;
+  logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, writes_flags;
   register_t                    destination [ROB_ENTRIES];
   logic [31:0]                  value [ROB_ENTRIES], eip [ROB_ENTRIES], target [ROB_ENTRIES];
   flags_t                       flags [ROB_ENTRIES];
   tag_t                         head, tail;   // positions with the wrap bit
+  logic [RETIRES-1:0]           released;     // last clock's retirements, cleared now
+  logic [RETIRES-1:0][ROB_INDEX-1:0] released_entry;
 
   // an entry's number, and whether it holds a tag's micro-op
   function automatic logic [ROB_INDEX-1:0] entry(input tag_t t);
@@ -73,8 +71,6 @@ module rob
   assign room = used <= tag_t'(ROB_ENTRIES - WIDTH);
   always_comb for (int k = 0; k < WIDTH; k++) new_tag[k] = tail + tag_t'(k);
 
-  always_comb
-    for (int q = 0; q < WIDTH * 3; q++) query_issued[q] = holds(query_tag[q], valid, wrap) && woken[entry(query_tag[q])];
   always_comb
     for (int r = 0; r < READS; r++) begin
       read_hit[r] = holds(read_tag[r], valid, wrap);
@@ -109,11 +105,10 @@ module rob
   endfunction
 
   // the entries written this clock
-  logic [PORTS-1:0][ROB_INDEX-1:0] issuing, completing;
+  logic [PORTS-1:0][ROB_INDEX-1:0] completing;
   logic [WIDTH-1:0][ROB_INDEX-1:0] allocating;
   always_comb begin
     for (int p = 0; p < PORTS; p++) begin
-      issuing[p] = entry(issued_tag[p]);
       completing[p] = entry(complete_tag[p]);
     end
     for (int k = 0; k < WIDTH; k++) allocating[k] = entry(new_tag[k]);
@@ -124,9 +119,9 @@ module rob
       valid <= '0;
       head <= '0;
       tail <= '0;
+      released <= '0;
     end else begin
       for (int p = 0; p < PORTS; p++) begin
-        if (issued[p]) woken[issuing[p]] <= 1'b1;
         if (complete[p]) begin
           done[completing[p]] <= 1'b1;
           value[completing[p]] <= complete_value[p];
@@ -136,14 +131,15 @@ module rob
         end
       end
       for (int k = 0; k < RETIRES; k++)
-        if (retire[k]) valid[oldest[k]] <= 1'b0;
+        if (released[k]) valid[released_entry[k]] <= 1'b0;
+      released <= retire;
+      released_entry <= oldest;
       head <= head + count(8'(retire));
       for (int k = 0; k < WIDTH; k++)
         if (allocate[k]) begin
           valid[allocating[k]] <= 1'b1;
           wrap[allocating[k]] <= new_tag[k][ROB_INDEX];
           done[allocating[k]] <= 1'b0;
-          woken[allocating[k]] <= 1'b0;
           destination[allocating[k]] <= allocate_destination[k];
           writes_flags[allocating[k]] <= allocate_writes_flags[k];
           eip[allocating[k]] <= allocate_eip[k];
