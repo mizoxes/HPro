@@ -1,8 +1,10 @@
 // store_queue: the stores between rename and memory (spec §4), in program
 // order. Each is allocated at rename, takes its address and size from its
 // store-address micro-op and its data from its store-data micro-op, in
-// either order; it is committed when its store data retires, and written to
-// memory from the head, one a clock, once committed.
+// either order; it is committed when its store data retires, then sent to
+// the data cache's write pipeline in order, one a clock, and freed (from the
+// head) when the cache releases it, its bytes in the cache's arrays (or on
+// their way to memory).
 // An access is kept as its dword and the byte lanes it covers in that dword
 // and the next (at most four bytes, so at most two dwords).
 // A load searches the stores older than it (those before its store
@@ -62,12 +64,13 @@ module store_queue
   output logic                         blocked,           // the load must wait for a store
   output store_position_t              blocked_on,
   output logic                         blocked_until_written,   // ... to be written (else for its data)
-  // the head's write to memory: a dword's and the next's byte lanes
+  // the oldest store not sent, to the data cache: a dword's and the next's byte lanes
   output logic                         write,
   output logic [31:2]                  write_dword,
   output logic [7:0]                   write_lanes,
   output logic [63:0]                  write_data,
-  input  logic                         write_accepted     // it is written at this clock's edge
+  input  logic                         write_accepted,    // it is sent this clock
+  input  logic                         release_head       // the oldest store is written: it is freed
 );
   localparam int INDEX = $clog2(STORE_ENTRIES);
   logic [STORE_ENTRIES-1:0]   valid, wrap, address_known, data_known;
@@ -76,6 +79,7 @@ module store_queue
   logic [7:0]                 lanes [STORE_ENTRIES];
   logic [31:0]                store_data [STORE_ENTRIES];
   store_position_t            committed;                    // past the newest committed store
+  store_position_t            sending;                      // the oldest store not sent (head <= sending <= committed)
 
   // the lanes an access of a size covers from a byte of its dword
   function automatic logic [7:0] lanes_of(input logic [1:0] low, input logic [1:0] size);
@@ -88,7 +92,7 @@ module store_queue
   // the entries in use after this clock, for next clock's room
   store_position_t tail_next, head_next;
   assign tail_next = flush ? committed + store_position_t'(commit_count) : tail + store_position_t'(allocate_count);
-  assign head_next = head + store_position_t'(write && write_accepted);
+  assign head_next = head + store_position_t'(release_head);
   // the entries in order from the head, and from the tail (the next allocations)
   logic [STORE_ENTRIES-1:0][INDEX-1:0] from_head;
   store_position_t [WIDTH-1:0]         allocating;
@@ -154,13 +158,14 @@ module store_queue
       if (forwarding_store[s]) forward_data = forward_data | store_data[s] >> {forwarding_offset - offset[s], 3'd0};
   end
 
-  // the head's write
-  logic [INDEX-1:0] oldest;
+  // the oldest store not sent
+  logic [INDEX-1:0] next_sent, oldest;
+  assign next_sent = index(sending);
   assign oldest = index(head);
-  assign write = valid[oldest] && head != committed;
-  assign write_dword = dword[oldest];
-  assign write_lanes = lanes[oldest];
-  assign write_data = {32'd0, store_data[oldest]} << {offset[oldest], 3'd0};
+  assign write = sending != committed;
+  assign write_dword = dword[next_sent];
+  assign write_lanes = lanes[next_sent];
+  assign write_data = {32'd0, store_data[next_sent]} << {offset[next_sent], 3'd0};
 
   always_ff @(posedge clk) begin
     room <= reset || store_position_t'(tail_next - head_next) <= store_position_t'(STORE_ENTRIES - WIDTH);
@@ -169,6 +174,7 @@ module store_queue
       head <= '0;
       tail <= '0;
       committed <= '0;
+      sending <= '0;
     end else begin
       if (address_write) begin
         address_known[address_entry] <= 1'b1;
@@ -180,10 +186,9 @@ module store_queue
         data_known[data_entry] <= 1'b1;
         store_data[data_entry] <= data;
       end
-      if (write && write_accepted) begin
-        valid[oldest] <= 1'b0;
-        head <= head_next;
-      end
+      if (write && write_accepted) sending <= sending + store_position_t'(1);
+      if (release_head) valid[oldest] <= 1'b0;
+      head <= head_next;
       committed <= committed + store_position_t'(commit_count);
       if (flush) begin
         // (every store not committed is younger than the flush)

@@ -3,16 +3,20 @@
 // registers and the status flags after each clock that ends with a whole
 // instruction retired (an instruction's micro-ops may retire over two
 // clocks). The program is a flat binary at address 0 that ends at `jmp $`
-// (tools/random_program.py). The core fetches and reads data from its own
-// copy of the memory, each answered the clock after it is asked for, and
-// writes data into it; the model has a copy of its own. When the core
-// reaches `jmp $`, the bench runs on a few clocks for the last stores and
-// compares the two memories.
+// (tools/random_program.py). The core fetches from its own copy of the
+// memory, a block answered the clock after it is asked for, and reads and
+// writes data through the i486 bus, behind which the same copy is
+// (bus_slave.h); the model has a copy of its own. When the core reaches
+// `jmp $`, the bench runs on until every store is written and compares the
+// two memories.
 //
-// usage: Vcore PROGRAM.bin   (exit 0 when the core reaches `jmp $` in step with the model)
+// usage: Vcore PROGRAM.bin [BUS_SEED]   (exit 0 when the core reaches `jmp $` in step with the model; the
+// seed chooses the bus's waits, bursts and BOFF#: 0, the default, is the fastest bus)
 #include "Vcore.h"
+#include "bus_slave.h"
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 extern "C" {
 #include "../../model/model.h"
@@ -43,7 +47,9 @@ static unsigned model_flags(uint32_t eflags) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2) { fprintf(stderr, "usage: %s PROGRAM.bin\n", argv[0]); return 2; }
+    if (argc != 2 && argc != 3) { fprintf(stderr, "usage: %s PROGRAM.bin [BUS_SEED]\n", argv[0]); return 2; }
+    BusSlave bus;
+    bus.choose(argc == 3 ? (unsigned)strtoul(argv[2], nullptr, 0) : 0);
     FILE *f = fopen(argv[1], "rb");
     if (!f) { perror(argv[1]); return 2; }
     size_t size = fread(core_memory.data(), 1, core_memory.size(), f);
@@ -56,24 +62,25 @@ int main(int argc, char **argv) {
     model_reset(&m, 0);
 
     Vcore core;
+    core.bus_rdy_n = core.bus_brdy_n = core.bus_ken_n = core.bus_boff_n = 1;
     core.reset = 1;
     for (int k = 0; k < 2; k++) { core.clk = 0; core.eval(); core.clk = 1; core.eval(); }
     core.reset = 0;
 
     unsigned long clocks = 0, instructions = 0, since_retirement = 0;
-    int draining = -1;                             // clocks left for the last stores, once at `jmp $`
+    bool draining = false;                         // at `jmp $`: until the last stores are written
+    unsigned long drained = 0;
     for (;;) {
         core.clk = 0;
         core.eval();
-        // what this clock does, seen before its edge
-        bool fetching = core.fetch_request, reading = core.data_read;
-        uint32_t block = core.fetch_block, dword = core.data_read_dword;
-        if (core.data_write)
-            for (int k = 0; k < 8; k++)
-                if (core.data_write_lanes >> k & 1) {
-                    uint32_t address = core.data_write_dword * 4 + k;
-                    if (address < core_memory.size()) core_memory[address] = (uint8_t)(core.data_write_bytes >> (8 * k));
-                }
+        // what this clock does, seen before its edge: the bus slave's pins for it
+        if (bus.clock(core, core_memory)) {
+            fprintf(stderr, "%s: the bus at clock %lu (model EIP %08X)\n", argv[1], clocks, m.eip);
+            return 1;
+        }
+        core.eval();
+        bool fetching = core.fetch_request;
+        uint32_t block = core.fetch_block;
         unsigned retired = core.retired, last = core.retired_last;   // (in order: 0, 1, 3 or 7)
         uint32_t eips[3] = {core.retired_eip[0], core.retired_eip[1], core.retired_eip[2]};
         bool unknown = core.decode_unknown;
@@ -82,19 +89,23 @@ int main(int argc, char **argv) {
         clocks++;
         if (fetching)
             for (int w = 0; w < 4; w++) core.fetch_bytes[w] = read_bytes(core_memory, block * 16 + w * 4, 4);
-        if (reading)
-            core.data_read_bytes = (uint64_t)read_bytes(core_memory, dword * 4, 4) |
-                                   (uint64_t)read_bytes(core_memory, dword * 4 + 4, 4) << 32;
 
-        if (draining >= 0) {
-            if (draining-- > 0) continue;
+        if (draining) {
+            if (!core.stores_written) {
+                if (++drained > 10000) {
+                    fprintf(stderr, "%s: the stores not written 10000 clocks after `jmp $`\n", argv[1]);
+                    return 1;
+                }
+                continue;
+            }
             for (size_t a = 0; a < MEMORY_BYTES; a++)
                 if (core_memory[a] != model_memory[a]) {
                     fprintf(stderr, "%s: memory at %05zX: core %02X, model %02X\n", argv[1], a, core_memory[a],
                             model_memory[a]);
                     return 1;
                 }
-            printf("%s: passed (%lu instructions, %lu clocks)\n", argv[1], instructions, clocks);
+            printf("%s: passed (%lu instructions, %lu clocks; bus: %lu cycles, %lu line reads, %lu BOFF#)\n", argv[1],
+                   instructions, clocks, bus.cycles, bus.lines, bus.boffs);
             return 0;
         }
         if (!retired) {
@@ -134,6 +145,6 @@ int main(int argc, char **argv) {
             fprintf(stderr, " flags %02X\n", model_flags(m.eflags));
             return 1;
         }
-        if (m.eip == eip) draining = 20;
+        if (m.eip == eip) draining = true;
     }
 }

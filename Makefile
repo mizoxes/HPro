@@ -172,9 +172,11 @@ quake_asm_trace: $(BUILD)/qtrace $(BUILD)/quake_asm/quake.bin $(BUILD)/quake/id1
 
 # ---- the core alone against the model (tb/core; step 4's milestones, docs/notes/step4_plan.md) ----
 # core_random: CORE_SEEDS random programs in each of the milestones' modes so far, each run to its `jmp $`
-CORE_SOURCES := rtl/core/hpro_pkg.sv $(filter-out rtl/core/hpro_pkg.sv,$(wildcard rtl/core/*.sv))
+# on a bus whose waits, bursts and BOFF# its seed chooses
+CORE_PACKAGES := rtl/core/hpro_pkg.sv rtl/core/line_pkg.sv
+CORE_SOURCES := $(CORE_PACKAGES) $(filter-out $(CORE_PACKAGES),$(wildcard rtl/core/*.sv)) rtl/lib/block_ram.sv
 CORE_SEEDS   ?= 200
-CORE_MODES   ?= reg memory
+CORE_MODES   ?= reg memory cache
 $(BUILD)/core_tb/Vcore: $(CORE_SOURCES) rtl/core/predecode.svh tb/core/tb.cpp $(BUILD)/model/libmodel.a
 	verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
 	  -Irtl/core --top-module core -Mdir $(BUILD)/core_tb $(CORE_SOURCES) tb/core/tb.cpp $(abspath $(BUILD)/model/libmodel.a)
@@ -184,7 +186,7 @@ core_random: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@for m in $(CORE_MODES); do for s in $$(seq 1 $(CORE_SEEDS)); do \
 	  python3 tools/random_program.py $$s 300 $$m > $(BUILD)/core_random/p.asm && \
 	  $(BUILD)/hasm $(BUILD)/core_random/p.asm -o $(BUILD)/core_random/p.bin && \
-	  $(BUILD)/core_tb/Vcore $(BUILD)/core_random/p.bin > /dev/null || { echo "core_random: $$m seed $$s failed"; exit 1; }; \
+	  $(BUILD)/core_tb/Vcore $(BUILD)/core_random/p.bin $$s > /dev/null || { echo "core_random: $$m seed $$s failed"; exit 1; }; \
 	done; done; echo "core_random: $(CORE_SEEDS) programs passed in each mode ($(CORE_MODES))"
 
 # ---- the performance model (perf/, step 3: docs/notes/perf_model.md) ----

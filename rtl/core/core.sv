@@ -1,4 +1,4 @@
-// core: milestone M2a's out-of-order core (step4_plan.md, spec §4). Its
+// core: milestone M2b's out-of-order core (step4_plan.md, spec §4). Its
 // pipeline, a clock each:
 //   front end (front_end.sv) fetch, align, decode into micro-ops, the
 //          micro-op queue;
@@ -15,16 +15,18 @@
 //                   the write stage's register: at execute (or address)
 //                   when granted the clock after its producer, at read when
 //                   the clock after that;
-//     load          address; memory (the data memory answers the address
+//     load          address; memory (the data cache answers the address
 //                   the clock after it, and the store queue is searched):
-//                   the memory's bytes or a store's, or the load is blocked;
+//                   the cache's bytes or a store's, or the load is blocked
+//                   (by a store, or a miss);
 //                   write the value into the ROB, waking its consumers, or,
 //                   blocked, the load into the load queue to wait and retry;
 //     store address address, into the store queue;
 //     store data    the data, into the store queue;
 //   retire up to three of the oldest, once done;
 //   commit their results into the architectural file; committed stores go
-//          to memory from the store queue, one a clock.
+//          from the store queue into the data cache and the write buffer,
+//          one a clock, and from there out on the bus (data_memory.sv).
 // No prediction yet: fetch runs on in order, and a taken branch redirects
 // the clock after it retires, dropping everything younger (M4 adds the
 // predictor).
@@ -37,23 +39,26 @@ module core
   output logic             fetch_request,
   output logic [31:4]      fetch_block,
   input  logic [127:0]     fetch_bytes,
-  // data memory: a dword asked for in one clock is answered in the next, with the dword after it (and with
-  // a write at the edge between them)
-  output logic             data_read,
-  output logic [31:2]      data_read_dword,
-  input  logic [63:0]      data_read_bytes,
-  // ... and written at this clock's edge: byte lanes of a dword and the next
-  output logic             data_write,
-  output logic [31:2]      data_write_dword,
-  output logic [7:0]       data_write_lanes,
-  output logic [63:0]      data_write_bytes,
+  // the i486 bus, for data (active-low pins as levels: 0 asserted)
+  output logic [29:0]      bus_a,            // A31-A2
+  output logic [3:0]       bus_be_n,
+  output logic             bus_ads_n,
+  output logic             bus_m_io, bus_d_c, bus_w_r,
+  output logic             bus_blast_n,
+  output logic             bus_lock_n,
+  output logic [31:0]      bus_d_out,
+  output logic             bus_d_drive,
+  input  logic             bus_rdy_n, bus_brdy_n, bus_ken_n,
+  input  logic [31:0]      bus_d_in,
+  input  logic             bus_boff_n,
+  output logic             stores_written,   // every committed store is in memory (none waits to be written)
   // retirement and the architectural state, for the testbench
   output logic [2:0]       retired,          // in order: retired[k] only with retired[k - 1]
   output logic [2:0]       retired_last,     // ... the last micro-op of its instruction
   output logic [2:0][31:0] retired_eip,
   output logic [7:0][31:0] registers,
   output flags_t           flags,
-  output logic             decode_unknown    // rename is held at an instruction outside M2a's subset
+  output logic             decode_unknown    // rename is held at an instruction outside M2's subset
 );
   localparam int PORTS = INTEGER_PORTS;
   localparam int WIDTH = 3;                  // micro-ops renamed a clock, and retired
@@ -216,6 +221,10 @@ module core
   logic [1:0]       retry_size, m_size;
   store_position_t  retry_store, m_store, blocked_on, load_w_store, load_w_blocked_on;
   logic             m_valid, forward, blocked, blocked_until_written, load_w_valid, load_w_blocked, load_w_until_written;
+  logic             load_w_missed;
+  logic [31:2]      load_w_missed_dword, data_read_dword, data_read_next_dword;
+  logic [63:0]      data_read_bytes;
+  logic [1:0]       data_read_hit;
   logic [31:0]      load_w_address;
   logic [1:0]       load_w_size;
   load_index_t      load_w_load;
@@ -230,12 +239,13 @@ module core
     .retry(retry_next), .retry_load, .retry_tag, .retry_address, .retry_size, .retry_store,
     .read_hit(read_hit[LOAD_READ +: 2]), .read_value(read_value[LOAD_READ +: 2]), .architectural,
     .all_x_valid(x_valid), .all_x_tag(x_tag), .all_w_valid(w_valid), .all_w_tag(w_tag), .all_w_result(w_result),
-    .segment_base, .data_read, .data_read_dword, .data_read_bytes,
+    .segment_base, .data_read_dword, .data_read_next_dword, .data_read_bytes, .data_read_hit,
     .m_valid, .m_tag, .m_address, .m_next_dword, .m_previous_dword, .m_size, .m_store, .m_load, .forward, .forward_store, .w_forward_store(forwarding_store),
     .forward_data, .blocked, .blocked_on, .blocked_until_written,
     .w_valid(load_w_valid), .w_tag(load_w_tag), .w_value(load_w_value), .w_blocked(load_w_blocked),
     .w_address(load_w_address), .w_size(load_w_size), .w_store(load_w_store), .w_load(load_w_load),
-    .w_blocked_on(load_w_blocked_on), .w_until_written(load_w_until_written));
+    .w_blocked_on(load_w_blocked_on), .w_until_written(load_w_until_written), .w_missed(load_w_missed),
+    .w_missed_dword(load_w_missed_dword));
   assign wakeup = '{granted: integer_granted, entry_tag: integer_entry_tag, load: load_w_valid, load_tag: load_w_tag};
 
   // the store-address port
@@ -277,17 +287,32 @@ module core
     .load_address(m_address), .load_next_dword(m_next_dword), .load_previous_dword(m_previous_dword), .load_size(m_size), .load_store(m_store),
     .forward, .forward_store, .forwarding_store, .forwarding_offset(load_w_address[1:0]), .forward_data,
     .blocked, .blocked_on, .blocked_until_written,
-    .write(data_write), .write_dword(data_write_dword), .write_lanes(data_write_lanes),
-    .write_data(data_write_bytes), .write_accepted(1'b1));
+    .write(store_write), .write_dword(store_write_dword), .write_lanes(store_write_lanes),
+    .write_data(store_write_bytes), .write_accepted(store_accepted), .release_head(store_released));
 
   load_queue #(.WIDTH(WIDTH), .RETIRES(WIDTH)) u_load_queue (
     .clk, .reset, .flush, .allocate_count(loads_allocated), .allocated(allocated_load), .room(load_room),
     .commit_count(loads_committing),
     .block(load_w_blocked), .block_load(load_w_load), .block_tag(load_w_tag), .block_address(load_w_address),
     .block_size(load_w_size), .block_store(load_w_store), .block_on(load_w_blocked_on),
-    .block_until_written(load_w_until_written),
-    .data_arrived(data_valid), .data_store, .store_written(data_write), .written_store(store_head),
+    .block_until_written(load_w_until_written), .block_missed(load_w_missed),
+    .data_arrived(data_valid), .data_store, .store_written(store_released), .written_store(store_head),
+    .fill_ended,
     .retry_next, .retry_load, .retry_tag, .retry_address, .retry_size, .retry_store);
+
+  // ---- the data cache, the write buffer and the bus ----
+  logic        store_write, store_accepted, store_released, fill_ended, data_quiet;
+  logic [31:2] store_write_dword;
+  logic [7:0]  store_write_lanes;
+  logic [63:0] store_write_bytes;
+  data_memory u_data_memory (
+    .clk, .reset, .read_dword(data_read_dword), .read_next_dword(data_read_next_dword), .read_bytes(data_read_bytes),
+    .read_hit(data_read_hit), .miss(load_w_blocked && load_w_missed), .miss_dword(load_w_missed_dword), .fill_ended,
+    .store(store_write), .store_dword(store_write_dword), .store_lanes(store_write_lanes),
+    .store_data(store_write_bytes), .store_accepted, .store_released, .quiet(data_quiet),
+    .bus_a, .bus_be_n, .bus_ads_n, .bus_m_io, .bus_d_c, .bus_w_r, .bus_blast_n, .bus_lock_n, .bus_d_out, .bus_d_drive,
+    .bus_rdy_n, .bus_brdy_n, .bus_ken_n, .bus_d_in, .bus_boff_n);
+  assign stores_written = store_head == store_tail && data_quiet;
 
   // ---- the ROB and retirement ----
   logic [WIDTH-1:0]       retire, retire_writes_flags, retire_redirect, retire_last, retire_load, retire_store;

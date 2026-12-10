@@ -2,7 +2,7 @@
 """random_program.py: a random integer program for the CPU-against-model
 testbench (tb/cpu), in MASM syntax (HASM).
 
-usage: random_program.py SEED COUNT [reg|memory|wide|mem|widemem][x87] > program.asm
+usage: random_program.py SEED COUNT [reg|memory|cache|wide|mem|widemem][x87] > program.asm
 
 Code at 0 (up to 2 KB), data and the stack at 0x1000-0x1FFF, all inside the
 8 KB the testbench preloads into both caches. The prologue sets every
@@ -12,6 +12,9 @@ is COUNT random instructions; the end is `jmp .` (the testbench stops on it).
 out-of-order skeleton's subset (no memory, no stack, no microcode).
 `memory` (HPro milestone M2a): half `reg`, half memory operands (loads, stores, read-modify-writes of every
 size), PUSH and POP, and stores followed closely by loads of the same bytes or of bytes they overlap.
+`cache` (HPro milestone M2b): `memory`, with the data pointers among 8 regions 8 KB apart in the low 64 KB
+(the data cache's sets, other tags), near the same few sets, and moving now and then: lines are evicted
+and filled again, stores meet lines being filled, and accesses cross lines.
 `mem` (bring-up step 2, the memory-shape mode): the data pointers move among
 regions 16 KB apart up to 1 MB (the same cache sets, other tags), so lines
 are evicted and filled again, and accesses cross lines.
@@ -36,7 +39,8 @@ MODE = sys.argv[3] if len(sys.argv) > 3 else ""
 WIDE = "wide" in MODE                                   # the whole integer set
 MEM = "mem" in MODE and MODE != "memory"                # the memory-shape mode
 REG = MODE == "reg"                                     # register and immediate instructions only (M1)
-MEMORY = MODE == "memory"                               # M1's and memory operands, PUSH and POP (M2a)
+MEMORY = MODE in ("memory", "cache")                    # M1's and memory operands, PUSH and POP (M2a)
+CACHE = MODE == "cache"                                 # ... the data among regions in the same sets (M2b)
 X87 = "x87" in MODE                                     # x87 instructions among the integer ones
 r = random.Random(seed)
 REG32 = ["eax", "ecx", "edx", "ebx", "esi", "edi", "ebp"]           # (not esp: the stack must stay valid)
@@ -67,7 +71,10 @@ def reg(bits, data_only=False):
     return r.choice(DATA if data_only else REG32)
 
 def region():
-    """a data address: the region at 0x1000, or (mem) one of 63 more 16 KB apart"""
+    """a data address: the region at 0x1000, or (mem) one of 63 more 16 KB apart, or (cache) one of 8, 8 KB
+    apart, near their starts"""
+    if CACHE:
+        return 0x2000 * r.randrange(0, 8) + 0x1100 + r.randrange(0, 0x80)
     if MEM and r.randrange(4):
         return 0x4000 * r.randrange(1, 64) + 0x1100 + r.randrange(0, 0x700)
     return 0x1100 + r.randrange(0, 0x700)
@@ -352,6 +359,13 @@ def memory_operand():
 def one():
     if REG:
         return register_only()
+    if CACHE and r.randrange(8) == 0:               # a data pointer moves to another region
+        return "mov %s, 0%Xh" % (r.choice(["ebx", "esi", "edi", "ebp"]), region())
+    if CACHE and r.randrange(8) == 0:               # ... then a store, and a load of other bytes in its line
+        base = r.choice(["ebx", "esi", "edi", "ebp"])
+        offset = r.randrange(0, 4) * 4
+        return "mov %s, 0%Xh\n    mov dword ptr [%s%+d], %s\n    mov %s, dword ptr [%s%+d]" % (
+            base, region() & ~15, base, offset, r.choice(REG32), r.choice(DATA), base, (offset + 4 * r.randrange(1, 4)) % 16)
     if MEMORY:
         return register_only() if r.randrange(2) else memory_operand()
     if X87 and r.randrange(3) == 0:
@@ -413,10 +427,10 @@ def one():
 
 print("_start:")
 for name, value in (("eax", r.getrandbits(32)), ("ecx", r.getrandbits(32)), ("edx", r.getrandbits(32)),
-                    ("ebx", region() if MEM else 0x1100 + r.randrange(0, 0x100)),
-                    ("esi", region() if MEM else 0x1300 + r.randrange(0, 0x100)),
-                    ("edi", region() if MEM else 0x1500 + r.randrange(0, 0x100)),
-                    ("ebp", region() if MEM else 0x1700 + r.randrange(0, 0x100)),
+                    ("ebx", region() if MEM or CACHE else 0x1100 + r.randrange(0, 0x100)),
+                    ("esi", region() if MEM or CACHE else 0x1300 + r.randrange(0, 0x100)),
+                    ("edi", region() if MEM or CACHE else 0x1500 + r.randrange(0, 0x100)),
+                    ("ebp", region() if MEM or CACHE else 0x1700 + r.randrange(0, 0x100)),
                     ("esp", 0x1FF0)):
     print("    mov %s, 0%Xh" % (name, value))
 if X87:

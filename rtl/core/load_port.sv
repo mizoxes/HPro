@@ -4,13 +4,14 @@
 //           execute stage at read takes its result from the write stage),
 //           and beside it, by adders of their own, the dwords before and
 //           after it (the store queue's search compares all three); the data
-//           memory is asked for its dword and the next;
-//   memory  the store queue is searched: the load takes the memory's bytes,
-//           or a store's when one older than the load covers it; or it is
-//           blocked;
+//           cache is asked for its dword and the next;
+//   memory  the store queue is searched: the load takes a store's bytes when
+//           one older than it covers it, else the cache's; or it is blocked:
+//           by a store, or by a miss (the line of the first dword it needs
+//           that isn't there);
 //   write   the value, at the size (a store's bytes read now), into its ROB
 //           entry, its consumers woken; or, blocked, the load is written into
-//           its load queue entry to wait.
+//           its load queue entry to wait (and a miss asks for its line).
 // A retry from the load queue (chosen a clock ahead, so the memory queue
 // granted no load) takes the port in place of a grant, with its address
 // already made: it reads nothing and passes the address stage by.
@@ -45,10 +46,11 @@ module load_port
   input  tag_t [INTEGER_PORTS-1:0]       all_w_tag,
   input  logic [INTEGER_PORTS-1:0][31:0] all_w_result,
   input  logic [5:0][31:0]               segment_base,
-  // data memory: a dword asked for in one clock is answered in the next, with the dword after it
-  output logic                           data_read,
+  // the data cache: asked for a dword and the next in the address stage, answered in the memory stage
   output logic [31:2]                    data_read_dword,
+  output logic [31:2]                    data_read_next_dword,
   input  logic [63:0]                    data_read_bytes,
+  input  logic [1:0]                     data_read_hit,    // [0] the dword's line is there, [1] the next's
   // the memory stage's search of the store queue
   output logic                           m_valid,
   output tag_t                           m_tag,
@@ -76,7 +78,9 @@ module load_port
   output store_position_t                w_store,
   output load_index_t                    w_load,
   output store_position_t                w_blocked_on,
-  output logic                           w_until_written
+  output logic                           w_until_written,
+  output logic                           w_missed,         // (blocked) by a miss: it waits for a line
+  output logic [31:2]                    w_missed_dword    // ... the first dword it needs that isn't there
 );
   // the retry, as the read stage holds it
   logic             r_retry;
@@ -138,25 +142,32 @@ module load_port
   address_unit u_previous (.segment_base(segment_base[a_uop.segment]), .base, .index, .scale(a_uop.scale),
                            .displacement(a_displacement_previous), .linear(linear_previous));
   assign address = a_retry ? a_address : linear;
-  assign data_read = a_valid;
   assign data_read_dword = address[31:2];
+  assign data_read_next_dword = a_retry ? a_next[31:2] : linear_next[31:2];
   always_ff @(posedge clk) begin
     m_valid <= !reset && !flush && a_valid;
     m_tag <= a_tag;
     m_address <= address;
-    m_next_dword <= a_retry ? a_next[31:2] : linear_next[31:2];
+    m_next_dword <= data_read_next_dword;
     m_previous_dword <= a_retry ? a_previous[31:2] : linear_previous[31:2];
     m_size <= a_size;
     m_store <= a_store;
     m_load <= a_load;
   end
 
-  // memory, into the write stage
+  // memory: a miss when a dword the load needs isn't in the cache and no store covers the load
+  logic needs_next, missed, stopped;
+  assign needs_next = m_size == 2'd2 ? m_address[1:0] != 2'd0 : m_size == 2'd1 && m_address[1:0] == 2'd3;
+  assign missed = !forward && !(data_read_hit[0] && (data_read_hit[1] || !needs_next));
+  assign stopped = blocked || missed;
+  // ... into the write stage
   logic        w_forward;
-  logic [63:0] w_memory;                         // the memory's two dwords
+  logic [63:0] w_memory;                         // the cache's two dwords
   always_ff @(posedge clk) begin
-    w_valid <= !reset && !flush && m_valid && !blocked;
-    w_blocked <= !reset && !flush && m_valid && blocked;
+    w_valid <= !reset && !flush && m_valid && !stopped;
+    w_blocked <= !reset && !flush && m_valid && stopped;
+    w_missed <= !blocked;
+    w_missed_dword <= data_read_hit[0] ? m_next_dword : m_address[31:2];
     w_forward <= forward;
     w_forward_store <= forward_store;
     w_memory <= data_read_bytes;
