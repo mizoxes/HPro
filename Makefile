@@ -188,6 +188,17 @@ core_random: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	  $(BUILD)/hasm $(BUILD)/core_random/p.asm -o $(BUILD)/core_random/p.bin && \
 	  $(BUILD)/core_tb/Vcore $(BUILD)/core_random/p.bin $$s > /dev/null || { echo "core_random: $$m seed $$s failed"; exit 1; }; \
 	done; done; echo "core_random: $(CORE_SEEDS) programs passed in each mode ($(CORE_MODES))"
+# core_fo4: the whole core in FO4 (spec §3 rule 1, D4): sv2v first (Yosys reads too little SystemVerilog), the
+# block RAMs as black boxes timed as flops (rtl/lib/fo4/block_ram.sv). ABC's figure is the authority;
+# tools/paths.py lists the slow paths. (ABC's "constant-0 drivers added" are the read multiplexers' entries
+# past the 12 of the micro-op and load queues: never read.)
+SV2V ?= $(HOME)/tools/sv2v/sv2v-Linux/sv2v
+.PHONY: core_fo4
+core_fo4:
+	@mkdir -p $(BUILD)/fo4
+	@$(SV2V) -I rtl $(filter-out rtl/lib/block_ram.sv,$(CORE_SOURCES)) rtl/lib/fo4/block_ram.sv > $(BUILD)/fo4/core.v
+	@tools/timing.sh $(BUILD)/fo4 core $(BUILD)/fo4/core.v
+	@python3 tools/paths.py $(BUILD)/fo4/core.json 4500 12 | head -13
 # core_latency: each instruction's latency against the Pentium Pro's (D3, D21: tools/latency.py)
 .PHONY: core_latency
 core_latency: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
