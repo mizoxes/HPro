@@ -2,7 +2,7 @@
 """random_program.py: a random integer program for the CPU-against-model
 testbench (tb/cpu), in MASM syntax (HASM).
 
-usage: random_program.py SEED COUNT [reg|wide|mem|widemem][x87] > program.asm
+usage: random_program.py SEED COUNT [reg|memory|wide|mem|widemem][x87] > program.asm
 
 Code at 0 (up to 2 KB), data and the stack at 0x1000-0x1FFF, all inside the
 8 KB the testbench preloads into both caches. The prologue sets every
@@ -10,6 +10,8 @@ register (EBX, ESI, EDI, EBP point into the data; ESP to its top); the body
 is COUNT random instructions; the end is `jmp .` (the testbench stops on it).
 `reg` (HPro step 4, milestone M1; tb/core, `make core_random`): register and immediate instructions only, the
 out-of-order skeleton's subset (no memory, no stack, no microcode).
+`memory` (HPro milestone M2a): half `reg`, half memory operands (loads, stores, read-modify-writes of every
+size), PUSH and POP, and stores followed closely by loads of the same bytes or of bytes they overlap.
 `mem` (bring-up step 2, the memory-shape mode): the data pointers move among
 regions 16 KB apart up to 1 MB (the same cache sets, other tags), so lines
 are evicted and filled again, and accesses cross lines.
@@ -32,8 +34,9 @@ import random, sys
 seed, count = int(sys.argv[1]), int(sys.argv[2])
 MODE = sys.argv[3] if len(sys.argv) > 3 else ""
 WIDE = "wide" in MODE                                   # the whole integer set
-MEM = "mem" in MODE                                     # the memory-shape mode
+MEM = "mem" in MODE and MODE != "memory"                # the memory-shape mode
 REG = MODE == "reg"                                     # register and immediate instructions only (M1)
+MEMORY = MODE == "memory"                               # M1's and memory operands, PUSH and POP (M2a)
 X87 = "x87" in MODE                                     # x87 instructions among the integer ones
 r = random.Random(seed)
 REG32 = ["eax", "ecx", "edx", "ebx", "esi", "edi", "ebp"]           # (not esp: the stack must stay valid)
@@ -297,9 +300,60 @@ def register_only():
         return r.choice(["clc", "stc", "cmc", "nop", "cbw", "cwde", "cdq"])
     return "j%s @F\n    inc %s\n@@:" % (r.choice(CC), r.choice(DATA))
 
+def memory_operand():
+    """one instruction of M2a's memory forms"""
+    bits = r.choice([8, 16, 32, 32, 32])
+    k = r.randrange(14)
+    if k == 13:
+        # a store whose address comes late (through a pointer loaded from memory), then a load of its bytes
+        # whose address is ready at once: the load must wait for the store's address
+        holder, pointer = r.choice(["ebx", "esi", "edi", "ebp"]), r.choice(["ebx", "esi", "edi", "ebp"])
+        slot, offset = r.randrange(-8, 8) * 4 + 64, r.randrange(-16, 16) * 4
+        return "mov dword ptr [%s%+d], %s\n    mov edx, dword ptr [%s%+d]\n    mov %s[edx%+d], %s\n    mov %s, %s[%s%+d]" % (
+            holder, slot, pointer, holder, slot, size_ptr(bits), offset,
+            reg(bits) if bits != 32 else r.choice(["eax", "ecx"]), reg(bits, True), size_ptr(bits), pointer,
+            offset + r.randrange(-2, 3))
+    if k == 0:
+        return "%s %s, %s%s" % (r.choice(ALU), reg(bits, True), size_ptr(bits), mem())
+    if k == 1:
+        return "%s %s%s, %s" % (r.choice(ALU), size_ptr(bits), mem(), reg(bits))
+    if k == 2:
+        return "%s %s%s, %d" % (r.choice(ALU), size_ptr(bits), mem(), r.randrange(-128, 128))
+    if k == 3:
+        return "mov %s, %s%s" % (reg(bits, True), size_ptr(bits), mem())
+    if k == 4:
+        return "mov %s%s, %s" % (size_ptr(bits), mem(), reg(bits))
+    if k == 5:
+        return "mov %s%s, %d" % (size_ptr(bits), mem(), r.getrandbits(bits) - (1 << (bits - 1)))
+    if k == 6:
+        return "%s %s%s" % (r.choice(["inc", "dec", "not", "neg"]), size_ptr(bits), mem())
+    if k == 7:
+        count = r.choice(["%d" % r.randrange(0, 32), "1", "cl"])
+        return "%s %s%s, %s" % (r.choice(SHIFT), size_ptr(bits), mem(), count)
+    if k == 8:
+        return r.choice(["test %s%s, %s" % (size_ptr(bits), mem(), reg(bits)),
+                         "test %s%s, %d" % (size_ptr(bits), mem(), r.randrange(-128, 128) if bits == 8 else r.getrandbits(bits) - (1 << (bits - 1)))])
+    if k == 9:
+        return r.choice(["push %s" % r.choice(REG32 + ["esp"]), "push %d" % r.randrange(-1000, 1000),
+                         "push 0%Xh" % r.getrandbits(32)])
+    if k == 10:
+        return "pop %s" % r.choice(DATA)
+    if k == 11:
+        return "push %s\n    pop %s" % (r.choice(REG32), r.choice(DATA))
+    # a store, then soon a load of the same bytes, of some of them, or of bytes around them
+    base = r.choice(["ebx", "esi", "edi", "ebp"])
+    offset = r.randrange(-16, 16) * 4
+    store_bits, load_bits = r.choice([8, 16, 32]), r.choice([8, 16, 32])
+    middle = r.choice(["", "nop\n    ", "add eax, ecx\n    "])
+    return "mov %s[%s%+d], %s\n    %s mov %s, %s[%s%+d]" % (
+        size_ptr(store_bits), base, offset + r.randrange(0, 4), reg(store_bits), middle, reg(load_bits, True),
+        size_ptr(load_bits), base, offset + r.randrange(-2, 4))
+
 def one():
     if REG:
         return register_only()
+    if MEMORY:
+        return register_only() if r.randrange(2) else memory_operand()
     if X87 and r.randrange(3) == 0:
         return x87()
     if MEM and r.randrange(12) == 0:                # a data pointer moves to another region

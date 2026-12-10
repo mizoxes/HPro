@@ -3,9 +3,10 @@
 // sources are on their way, then issues each port's oldest ready one. A
 // micro-op is given its port when it is written: shifts and LEA to port 0
 // (the unit with the shifter), the others alternately. Up to WIDTH are
-// written a clock, in program order, into the lowest free slots. Every result here
-// takes one clock, so an issue wakes its consumers at once: a consumer is
-// granted the clock after its producer and executes the clock after it.
+// written a clock, in program order, into the lowest free slots. A source
+// is ready once its producer wakes it: an integer micro-op as it is granted
+// (every result here takes one clock, so its consumer is granted the clock
+// after it and executes the clock after it), a load as it has its value.
 // The exception is a shift's count register: execute takes the count as
 // read, not from the bypass, so that source wakes a clock later.
 // Sources: a, b and the flags. Age is a matrix: older[i][j] when entry i
@@ -13,23 +14,27 @@
 module integer_queue
   import hpro_pkg::*;
 #(
-  parameter int ENTRIES = 8,
+  parameter int ENTRIES = INTEGER_ENTRIES,
   parameter int WIDTH   = 3                    // micro-ops written a clock
 ) (
   input  logic                            clk,
   input  logic                            reset,
   input  logic                            flush,
-  // the micro-ops written this clock (write[k] only with write[k - 1]), with their sources' producers
+  // the micro-ops written this clock (of the clock's renamed ones, in order: the others go to the other
+  // queue), with their sources' producers
   input  logic [WIDTH-1:0]                write,
   input  uop_t [WIDTH-1:0]                write_uop,
   input  tag_t [WIDTH-1:0]                write_tag,
   input  logic [WIDTH-1:0][2:0]           write_in_rob,     // {flags, b, a}: the value will be read from the ROB
-  input  logic [WIDTH-1:0][2:0]           write_waiting,    // the producer hasn't issued (as of this clock's start)
+  input  logic [WIDTH-1:0][2:0]           write_waiting,    // the producer hasn't woken it before this clock
+  input  logic [WIDTH-1:0][2:0]           write_woken_now,  // ... and does this clock
   input  tag_t [WIDTH-1:0][2:0]           write_source,
-  output logic                            room,             // WIDTH slots are free
-  // this clock's grants, for the ROB's record of what has issued
-  output logic [INTEGER_PORTS-1:0]        granted,
-  output tag_t [INTEGER_PORTS-1:0]        granted_tag,
+  output logic                            room,             // WIDTH slots are free (a flop)
+  // this clock's grants as the entries granted, with every entry's tag (they wake consumers); every
+  // wakeup of this clock
+  output logic [ENTRIES-1:0]              granted_entries,
+  output tag_t [ENTRIES-1:0]              entry_tag,
+  input  wakeup_t                         wakeup,
   // the micro-ops granted last clock, reading their operands now
   output logic [INTEGER_PORTS-1:0]        issue_valid,
   output uop_t [INTEGER_PORTS-1:0]        issue_uop,
@@ -50,16 +55,12 @@ module integer_queue
   logic [ENTRIES-1:0][ENTRIES-1:0] older;
   logic                           alternate;      // the port the next micro-op that may use either takes
 
-  always_comb begin
-    int free;
-    free = 0;
-    for (int i = 0; i < ENTRIES; i++) free = free + int'(!valid[i]);
-    room = free >= WIDTH;
-  end
 
   // select: each port grants its oldest requesting entry
   logic [ENTRIES-1:0]             request;
   logic [INTEGER_PORTS-1:0][ENTRIES-1:0]  grant;
+  logic [INTEGER_PORTS-1:0]       granted;
+  tag_t [INTEGER_PORTS-1:0]       granted_tag;
   always_comb begin
     for (int i = 0; i < ENTRIES; i++) request[i] = valid[i] && &ready[i];
     for (int p = 0; p < INTEGER_PORTS; p++)
@@ -75,12 +76,12 @@ module integer_queue
       granted_tag[p] = '0;
       for (int i = 0; i < ENTRIES; i++) if (grant[p][i]) granted_tag[p] = tag[i];
     end
-
-  // wakeup: a source is ready once the micro-op it waits for has been granted
-  function automatic logic woken(input tag_t t, input logic [INTEGER_PORTS-1:0] g, input tag_t [INTEGER_PORTS-1:0] gt);
-    woken = 1'b0;
-    for (int p = 0; p < INTEGER_PORTS; p++) if (g[p] && gt[p] == t) woken = 1'b1;
-  endfunction
+  always_comb
+    for (int i = 0; i < ENTRIES; i++) begin
+      granted_entries[i] = 1'b0;
+      for (int p = 0; p < INTEGER_PORTS; p++) granted_entries[i] = granted_entries[i] || grant[p][i];
+      entry_tag[i] = tag[i];
+    end
 
   // the slots written: the lowest free ones, in order; the ports: alternating among those that may use either
   logic [WIDTH-1:0][SLOT-1:0] slot;
@@ -102,7 +103,21 @@ module integer_queue
     next_alternate = turn;
   end
 
+  // next clock's room: WIDTH free after this clock's grants and writes, from compares of the free slots
+  // made ahead (flops) and chosen by those counts (late)
+  logic [ENTRIES:0] free_at_least;
+  int               free, room_needs;
+  always_comb begin
+    free = 0;
+    for (int i = 0; i < ENTRIES; i++) free = free + int'(!valid[i]);
+    for (int n = 0; n <= ENTRIES; n++) free_at_least[n] = free >= n;
+    room_needs = WIDTH;
+    for (int p = 0; p < INTEGER_PORTS; p++) room_needs = room_needs - int'(granted[p]);
+    for (int k = 0; k < WIDTH; k++) room_needs = room_needs + int'(write[k]);
+  end
+
   always_ff @(posedge clk) begin
+    room <= reset || flush || free_at_least[room_needs];
     if (reset || flush) begin
       valid <= '0;
       issue_valid <= '0;
@@ -110,7 +125,7 @@ module integer_queue
     end else begin
       for (int i = 0; i < ENTRIES; i++) begin
         for (int k = 0; k < 3; k++)
-          if (woken(source[i][k], granted, granted_tag)) begin
+          if (wakes(source[i][k], wakeup)) begin
             if (k == 1 && late[i]) soon[i] <= 1'b1;
             else ready[i][k] <= 1'b1;
           end
@@ -138,11 +153,11 @@ module integer_queue
           soon[slot[k]] <= 1'b0;
           for (int j = 0; j < 3; j++) begin
             source[slot[k]][j] <= write_source[k][j];
-            ready[slot[k]][j] <= !write_waiting[k][j] || woken(write_source[k][j], granted, granted_tag);
+            ready[slot[k]][j] <= !write_waiting[k][j] || write_woken_now[k][j];
           end
           if (write_uop[k].kind == KIND_SHIFT && !write_uop[k].use_immediate && write_waiting[k][1]) begin
             ready[slot[k]][1] <= 1'b0;
-            soon[slot[k]] <= woken(write_source[k][1], granted, granted_tag);
+            soon[slot[k]] <= write_woken_now[k][1];
           end
           // younger than every entry there; a slot's row and column are rewritten when it is
           for (int i = 0; i < ENTRIES; i++) begin

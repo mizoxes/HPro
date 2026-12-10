@@ -1,0 +1,109 @@
+// front_end: the in-order front of the core (spec §4), a clock each:
+//   fetch  the fetch queue asks memory for 16-byte blocks in order;
+//   align  up to two instructions found at the ring's head, each lined up
+//          (two only when they make four micro-ops at most);
+//   decode each into its micro-ops, registered as each decoder's;
+//   queue  placed in order (the first instruction's micro-ops, then the
+//          second's) into the micro-op queue, whose head rename reads.
+// The stages move together, when the queue has room for four. A flush (a
+// redirect at retirement) empties them all and fetch starts again at its
+// target.
+module front_end
+  import hpro_pkg::*;
+#(
+  parameter int READS = 3                     // micro-ops rename may take a clock
+) (
+  input  logic                           clk,
+  input  logic                           reset,
+  input  logic                           flush,
+  input  logic [31:0]                    flush_target,
+  // instruction memory: a block asked for in one clock is answered in the next
+  output logic                           fetch_request,
+  output logic [31:4]                    fetch_block,
+  input  logic [127:0]                   fetch_bytes,
+  // the micro-op queue's head
+  output logic [READS-1:0]               head_valid,
+  output uop_t [READS-1:0]               head_uop,
+  input  logic [$clog2(READS + 1)-1:0]   read_count      // the first read_count leave this clock
+);
+  // fetch and align: up to two instructions a clock
+  logic [31:0][7:0] ring_bytes;
+  logic [31:0][3:0] ring_lengths;
+  logic [31:0][4:0] ring_ends;
+  logic [31:0]      ring_wraps;
+  logic [31:0][2:0] ring_counts;
+  logic [1:0][31:4] half_block;
+  logic [5:0]       ring_head, next_head, available;
+  fetch_queue u_fetch (.clk, .reset, .fetch_request, .fetch_block, .fetch_bytes, .bytes(ring_bytes),
+                       .lengths(ring_lengths), .ends(ring_ends), .wraps(ring_wraps), .counts(ring_counts),
+                       .half_block, .head(ring_head), .available, .next_head, .redirect(flush),
+                       .redirect_target(flush_target));
+
+  // the aligned instructions move on when the micro-op queue has room for four micro-ops
+  logic                  room, advance;
+  logic [1:0]            found;
+  logic [1:0][15:0][7:0] found_window;
+  logic [1:0][3:0]       found_length;
+  logic [1:0][2:0]       found_count;
+  logic [1:0][31:0]      found_address;
+  assign advance = room && !flush;
+  align u_align (.bytes(ring_bytes), .lengths(ring_lengths), .ends(ring_ends), .wraps(ring_wraps),
+                 .counts(ring_counts), .half_block, .head(ring_head), .available, .take(advance), .valid(found),
+                 .window(found_window), .length(found_length), .count(found_count), .address(found_address),
+                 .next_head);
+
+  logic [1:0]            aligned;
+  logic [1:0][15:0][7:0] aligned_window;
+  logic [1:0][3:0]       aligned_length;
+  logic [1:0][2:0]       aligned_count;          // (the decoders' counts, known a clock sooner)
+  logic [1:0][31:0]      aligned_eip;
+  always_ff @(posedge clk) begin
+    if (reset || flush) aligned <= '0;
+    else if (advance) begin
+      aligned <= found;
+      aligned_window <= found_window;
+      aligned_length <= found_length;
+      aligned_count <= found_count;
+      aligned_eip <= found_address;
+    end
+  end
+
+  // decode, registered; then placed in order into the queue
+  localparam int SLOTS = UOPS_PER_INSTRUCTION;
+  uop_t [1:0][SLOTS-1:0] decoding;
+  logic [1:0][2:0]       decoding_count;    // (the same as aligned_count)
+  genvar d;
+  generate
+  for (d = 0; d < 2; d++) begin : g_decoder
+    decoder u_decoder (.window(aligned_window[d]), .length(aligned_length[d]), .eip(aligned_eip[d]),
+                       .uops(decoding[d]), .count(decoding_count[d]));
+  end
+  endgenerate
+  uop_t [1:0][SLOTS-1:0] decoded;
+  logic [1:0]            decoded_valid;
+  logic [1:0][2:0]       decoded_count;
+  always_ff @(posedge clk) begin
+    if (reset || flush) decoded_valid <= '0;
+    else if (advance) begin
+      decoded_valid <= aligned;
+      decoded <= decoding;
+      decoded_count <= aligned_count;
+    end
+  end
+  uop_t [SLOTS-1:0]      placed;
+  logic [SLOTS-1:0]      placed_valid;
+  always_comb
+    for (int i = 0; i < SLOTS; i++)
+      // (the aligner pairs instructions of four micro-ops at most)
+      if (i < int'(decoded_count[0])) begin
+        placed_valid[i] = decoded_valid[0];
+        placed[i] = decoded[0][i];
+      end else begin
+        placed_valid[i] = decoded_valid[1] && i - int'(decoded_count[0]) < int'(decoded_count[1]);
+        placed[i] = decoded[1][2'(i - int'(decoded_count[0]))];
+      end
+  uop_queue #(.WRITES(SLOTS), .READS(READS)) u_uops (
+    .clk, .reset, .flush, .write(advance ? placed_valid : '0), .write_uop(placed),
+    .room, .head_valid, .head_uop, .read_count);
+
+endmodule

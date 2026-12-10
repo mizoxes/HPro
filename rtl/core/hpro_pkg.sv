@@ -1,16 +1,28 @@
 // hpro_pkg: the types the out-of-order core's blocks share (spec §4): the
 // ROB tag that names every in-flight result, and the micro-op as the
-// decoder makes it and the integer queue holds it. Milestone M1's subset:
-// register and immediate integer instructions and relative branches.
+// decoder makes it and the queues hold it. Milestone M2a's subset:
+// register, immediate and memory integer instructions, PUSH and POP, and
+// relative branches.
 package hpro_pkg;
 
   localparam int ROB_ENTRIES = 32;
   localparam int ROB_INDEX   = $clog2(ROB_ENTRIES);
   localparam int INTEGER_PORTS = 2;      // the integer units: port 0 with the shifter
+  localparam int INTEGER_ENTRIES = 8;    // the integer queue
+  localparam int REGISTERS = 9;          // renamed registers: the eight GPRs and the temporary
+  localparam int TEMPORARY = 8;          // the register a value passes through between an instruction's micro-ops
+  localparam int UOPS_PER_INSTRUCTION = 4;   // the most an instruction is split into (the decoders' limit)
+  localparam int STORE_ENTRIES = 8;      // the store queue
+  localparam int LOAD_ENTRIES = 12;      // the load queue
 
   // a result's name: its ROB entry and the ROB's wrap bit at allocation, so a tag still names its
   // entry's occupant only while that occupant is the one it was given to
   typedef logic [ROB_INDEX:0] tag_t;
+
+  // a store queue position, with the wrap bit. A store keeps its own; a load keeps the position of the
+  // first store younger than itself, so the stores older than it are those before that position.
+  typedef logic [$clog2(STORE_ENTRIES):0] store_position_t;
+  typedef logic [$clog2(LOAD_ENTRIES)-1:0] load_index_t;
 
   // the status flags, in the ALU's and shifter's order
   typedef logic [5:0] flags_t;           // {OF, SF, ZF, AF, PF, CF}
@@ -24,17 +36,28 @@ package hpro_pkg;
     KIND_NEG,       // NEG: 0 - the operand, which is source b (and a, the merge base)
     KIND_MOVE,      // the second operand, sized, into the destination
     KIND_SHIFT,     // the shifter (function: ROL ROR RCL RCR SHL SHR SAL SAR)
-    KIND_LEA,       // base + index << scale + displacement
+    KIND_LEA,       // an address's offset: base + index << scale + displacement
     KIND_EXTEND,    // function: 0 CBW, 1 CWDE, 2 CWD, 3 CDQ
     KIND_FLAGS,     // function: 0 CLC, 1 STC, 2 CMC
     KIND_BRANCH,    // a relative jump: conditional (the condition in function) or not
-    KIND_NOP
+    KIND_NOP,
+    KIND_LOAD,            // the destination from memory at the address, at the size, zero-extended
+    KIND_STORE_ADDRESS,   // a store's address and size into its store queue entry
+    KIND_STORE_DATA       // a store's data (source b, else the immediate) into its store queue entry
   } kind_t;
 
-  // a register operand: a GPR number and, for a byte operand, whether it is bits 15:8 (AH CH DH BH)
+  // the micro-ops the memory queue holds
+  function automatic logic is_memory(input kind_t kind);
+    is_memory = kind == KIND_LOAD || kind == KIND_STORE_ADDRESS || kind == KIND_STORE_DATA;
+  endfunction
+
+  // the segment registers, in the encoding's order
+  typedef enum logic [2:0] {SEGMENT_ES, SEGMENT_CS, SEGMENT_SS, SEGMENT_DS, SEGMENT_FS, SEGMENT_GS} segment_t;
+
+  // a register operand: a renamed register and, for a byte operand, whether it is bits 15:8 (AH CH DH BH)
   typedef struct packed {
     logic       valid;
-    logic [2:0] number;                  // EAX ECX EDX EBX ESP EBP ESI EDI
+    logic [3:0] number;                  // EAX ECX EDX EBX ESP EBP ESI EDI, then the temporary
     logic       high_byte;
   } register_t;
 
@@ -44,15 +67,55 @@ package hpro_pkg;
     logic [1:0]   size;                  // 0 byte, 1 word, 2 dword
     register_t    destination;           // written (merged into the whole register when narrower)
     logic         writes_flags;
-    register_t    source_a;              // the first operand, and the base a narrow result merges into
-    register_t    source_b;              // the second operand (else the immediate), or LEA's index
+    register_t    source_a;              // the first operand and the base a narrow result merges into; an address's base
+    register_t    source_b;              // the second operand (else the immediate); an address's index; a store's data
     logic         reads_flags;
     logic         use_immediate;         // the second operand is `immediate`
-    logic [31:0]  immediate;             // an immediate, LEA's displacement, or a branch's target
-    logic [1:0]   scale;                 // LEA's index scale
+    logic [31:0]  immediate;             // an immediate, an address's displacement, or a branch's target
+    logic [1:0]   scale;                 // an address's index scale
+    segment_t     segment;               // an address's segment
     logic         conditional;           // a branch: conditional (Jcc) or always (JMP)
     logic [31:0]  eip;                   // the instruction's first byte (the ROB keeps it)
+    logic         last;                  // the instruction's last micro-op
     logic         unknown;               // outside the decoder's subset: rename stops at it
   } uop_t;
+
+  // ---- wakeup: this clock's producers waking their consumers ----
+  // An integer micro-op wakes its consumers as it is granted, a load as it has its value. The integer
+  // queue's grants come as its entries granted, with every entry's tag: a consumer compares its source with
+  // the entries' tags (flops, ahead of the grant), so a grant only selects among the compares.
+  typedef struct packed {
+    logic [INTEGER_ENTRIES-1:0] granted;         // the integer queue's entries granted this clock
+    tag_t [INTEGER_ENTRIES-1:0] entry_tag;       // its entries' tags
+    logic                       load;            // a load has its value
+    tag_t                       load_tag;
+  } wakeup_t;
+  function automatic logic wakes(input tag_t source, input wakeup_t w);
+    wakes = w.load && w.load_tag == source;
+    for (int j = 0; j < INTEGER_ENTRIES; j++) wakes = wakes || (w.granted[j] && w.entry_tag[j] == source);
+  endfunction
+
+  // ---- operand reads (every port's read stage) and bypasses (its execute or address stage) ----
+  // A register operand at read: the integer write stage when its producer is there, else the ROB when it
+  // is still there, else the architectural file.
+  function automatic logic [31:0] register_value(input register_t r, input logic from_rob, input logic hit,
+                                                 input logic [31:0] rob_value, input logic [31:0] file_value,
+                                                 input logic [INTEGER_PORTS-1:0] writing,
+                                                 input logic [INTEGER_PORTS-1:0][31:0] results);
+    register_value = !r.valid ? 32'd0 : from_rob && hit ? rob_value : file_value;
+    for (int f = 0; f < INTEGER_PORTS; f++) if (writing[f]) register_value = results[f];
+  endfunction
+  // which integer port's stage (write or execute) holds a source's producer
+  function automatic logic [INTEGER_PORTS-1:0] producer_in(input logic from_rob, input tag_t source,
+                                                           input logic [INTEGER_PORTS-1:0] stage_valid,
+                                                           input tag_t [INTEGER_PORTS-1:0] stage_tag);
+    for (int f = 0; f < INTEGER_PORTS; f++) producer_in[f] = from_rob && stage_valid[f] && stage_tag[f] == source;
+  endfunction
+  // an operand after read: the integer write stage's result when the bypass names it (a high byte moved down)
+  function automatic logic [31:0] bypassed(input logic [31:0] value, input logic [INTEGER_PORTS-1:0] bypass,
+                                           input logic high_byte, input logic [INTEGER_PORTS-1:0][31:0] results);
+    bypassed = value;
+    for (int f = 0; f < INTEGER_PORTS; f++) if (bypass[f]) bypassed = high_byte ? {24'd0, results[f][15:8]} : results[f];
+  endfunction
 
 endpackage

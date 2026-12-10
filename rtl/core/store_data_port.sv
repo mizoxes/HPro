@@ -1,0 +1,52 @@
+// store_data_port: the store-data port after its grant (spec §4), a clock
+// each:
+//   read    the data: its register (as an integer port reads), a high byte
+//           moved down, or the immediate;
+//   data    a register whose producer was in an integer execute stage at
+//           read takes its result from the write stage; written into the
+//           store's queue entry; the micro-op is done.
+module store_data_port
+  import hpro_pkg::*;
+(
+  input  logic                           clk,
+  input  logic                           reset,
+  input  logic                           flush,
+  // the micro-op granted last clock, and its source (b)
+  input  logic                           issue_valid,
+  input  uop_t                           issue_uop,
+  input  tag_t                           issue_tag,
+  input  logic                           issue_in_rob,
+  input  tag_t                           issue_source,
+  input  store_position_t                issue_store,      // its store queue entry
+  // the ROB's answer for its source, the architectural file, the integer execute and write stages
+  input  logic                           read_hit,
+  input  logic [31:0]                    read_value,
+  input  logic [REGISTERS-1:0][31:0]     architectural,
+  input  logic [INTEGER_PORTS-1:0]       all_x_valid,
+  input  tag_t [INTEGER_PORTS-1:0]       all_x_tag,
+  input  logic [INTEGER_PORTS-1:0]       all_w_valid,
+  input  tag_t [INTEGER_PORTS-1:0]       all_w_tag,
+  input  logic [INTEGER_PORTS-1:0][31:0] all_w_result,
+  // the data stage: the store queue's write, and the ROB's completion
+  output logic                           d_valid,
+  output tag_t                           d_tag,
+  output store_position_t                d_store,
+  output logic [31:0]                    data
+);
+  logic [31:0]              register_read, d_data;    // the data as read
+  logic                     d_high_byte;
+  logic [INTEGER_PORTS-1:0] d_bypass;
+  assign register_read = register_value(issue_uop.source_b, issue_in_rob, read_hit, read_value,
+                                        architectural[issue_uop.source_b.number],
+                                        producer_in(issue_in_rob, issue_source, all_w_valid, all_w_tag), all_w_result);
+  always_ff @(posedge clk) begin
+    d_valid <= !reset && !flush && issue_valid;
+    d_tag <= issue_tag;
+    d_store <= issue_store;
+    d_data <= issue_uop.use_immediate ? issue_uop.immediate
+            : issue_uop.source_b.high_byte ? {24'd0, register_read[15:8]} : register_read;
+    d_high_byte <= issue_uop.source_b.high_byte;
+    d_bypass <= producer_in(issue_in_rob, issue_source, all_x_valid, all_x_tag);
+  end
+  assign data = bypassed(d_data, d_bypass, d_high_byte, all_w_result);
+endmodule

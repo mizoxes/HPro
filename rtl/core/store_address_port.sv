@@ -1,0 +1,58 @@
+// store_address_port: the store-address port after its grant (spec §4), a
+// clock each:
+//   read    the address's base and index (as an integer port reads);
+//   address the linear address (a source whose producer was in an integer
+//           execute stage at read takes its result from the write stage),
+//           written with the size into the store's queue entry; the
+//           micro-op is done.
+module store_address_port
+  import hpro_pkg::*;
+(
+  input  logic                           clk,
+  input  logic                           reset,
+  input  logic                           flush,
+  // the micro-op granted last clock, and its sources {b, a}
+  input  logic                           issue_valid,
+  input  uop_t                           issue_uop,
+  input  tag_t                           issue_tag,
+  input  logic [1:0]                     issue_in_rob,
+  input  tag_t [1:0]                     issue_source,
+  input  store_position_t                issue_store,      // its store queue entry
+  // the ROB's answers for its sources, the architectural file, the integer execute and write stages
+  input  logic [1:0]                     read_hit,
+  input  logic [1:0][31:0]               read_value,
+  input  logic [REGISTERS-1:0][31:0]     architectural,
+  input  logic [INTEGER_PORTS-1:0]       all_x_valid,
+  input  tag_t [INTEGER_PORTS-1:0]       all_x_tag,
+  input  logic [INTEGER_PORTS-1:0]       all_w_valid,
+  input  tag_t [INTEGER_PORTS-1:0]       all_w_tag,
+  input  logic [INTEGER_PORTS-1:0][31:0] all_w_result,
+  input  logic [5:0][31:0]               segment_base,
+  // the address stage: the store queue's write, and the ROB's completion
+  output logic                           a_valid,
+  output tag_t                           a_tag,
+  output store_position_t                a_store,
+  output logic [31:0]                    address,
+  output logic [1:0]                     a_size
+);
+  uop_t             a_uop;
+  logic [31:0]      a_base, a_index;
+  logic [1:0][INTEGER_PORTS-1:0] a_bypass;         // [source][from port]
+  always_ff @(posedge clk) begin
+    a_valid <= !reset && !flush && issue_valid;
+    a_tag <= issue_tag;
+    a_uop <= issue_uop;
+    a_store <= issue_store;
+    a_base <= register_value(issue_uop.source_a, issue_in_rob[0], read_hit[0], read_value[0],
+                             architectural[issue_uop.source_a.number],
+                             producer_in(issue_in_rob[0], issue_source[0], all_w_valid, all_w_tag), all_w_result);
+    a_index <= register_value(issue_uop.source_b, issue_in_rob[1], read_hit[1], read_value[1],
+                              architectural[issue_uop.source_b.number],
+                              producer_in(issue_in_rob[1], issue_source[1], all_w_valid, all_w_tag), all_w_result);
+    for (int j = 0; j < 2; j++) a_bypass[j] <= producer_in(issue_in_rob[j], issue_source[j], all_x_valid, all_x_tag);
+  end
+  assign a_size = a_uop.size;
+  address_unit u_address (.segment_base(segment_base[a_uop.segment]), .base(bypassed(a_base, a_bypass[0], 1'b0, all_w_result)),
+                          .index(bypassed(a_index, a_bypass[1], 1'b0, all_w_result)), .scale(a_uop.scale),
+                          .displacement(a_uop.immediate), .linear(address));
+endmodule

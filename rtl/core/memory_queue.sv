@@ -1,0 +1,158 @@
+// memory_queue: the memory scheduler (spec §4): holds renamed loads, store
+// addresses and store data until their sources are on their way, then
+// issues each port's oldest ready one: port 0 loads, port 1 store
+// addresses, port 2 store data. Sources: a and b (an address's base and
+// index; the store data's register in b). A source is ready once its
+// producer wakes it, as in the integer queue. A load also waits until every
+// older store's address is known (spec §4: no load passes a store whose
+// address is unknown): the stores older than it are those before its store
+// position, and the store queue says, by position, whether every store
+// before it has its address. Up to WIDTH are written a clock, in program order, into the
+// lowest free slots. Age is a matrix: older[i][j] when entry i was written
+// before entry j.
+module memory_queue
+  import hpro_pkg::*;
+#(
+  parameter int ENTRIES = 8,
+  parameter int WIDTH   = 3                    // micro-ops written a clock
+) (
+  input  logic                         clk,
+  input  logic                         reset,
+  input  logic                         flush,
+  // the micro-ops written this clock (of the clock's renamed ones, in order: the others go to the other
+  // queue), with their sources' producers
+  input  logic [WIDTH-1:0]             write,
+  input  uop_t [WIDTH-1:0]             write_uop,
+  input  tag_t [WIDTH-1:0]             write_tag,
+  input  logic [WIDTH-1:0][1:0]        write_in_rob,      // {b, a}: the value will be read from the ROB
+  input  logic [WIDTH-1:0][1:0]        write_waiting,     // the producer hasn't woken it before this clock
+  input  logic [WIDTH-1:0][1:0]        write_woken_now,   // ... and does this clock
+  input  tag_t [WIDTH-1:0][1:0]        write_source,
+  input  store_position_t [WIDTH-1:0]  write_store,       // a store's entry; a load's first younger store
+  input  load_index_t [WIDTH-1:0]      write_load,        // a load's load queue entry
+  output logic                         room,              // WIDTH slots are free (a flop)
+  // every wakeup of this clock
+  input  wakeup_t                      wakeup,
+  // the store queue, by position: every store before it has its address
+  input  logic [2*STORE_ENTRIES-1:0]   stores_addressed_before,
+  input  logic                         load_port_held,    // no load is granted this clock (a retry takes the port)
+  // the micro-ops granted last clock, reading their operands now: [0] load, [1] store address, [2] store data
+  output logic [2:0]                   issue_valid,
+  output uop_t [2:0]                   issue_uop,
+  output tag_t [2:0]                   issue_tag,
+  output logic [2:0][1:0]              issue_in_rob,
+  output tag_t [2:0][1:0]              issue_source,
+  output store_position_t [2:0]        issue_store,
+  output load_index_t [2:0]            issue_load
+);
+  localparam int SLOT = $clog2(ENTRIES);
+  localparam int PORTS = 3;
+
+  logic [ENTRIES-1:0]              valid;
+  logic [ENTRIES-1:0][1:0]         port;           // the kind's port
+  uop_t                            uop [ENTRIES];
+  tag_t                            tag [ENTRIES];
+  logic [ENTRIES-1:0][1:0]         in_rob, ready;
+  tag_t                            source [ENTRIES][2];
+  store_position_t                 store [ENTRIES];
+  load_index_t                     load [ENTRIES];
+  logic [ENTRIES-1:0][ENTRIES-1:0] older;
+
+  function automatic logic [1:0] port_of(input kind_t kind);
+    port_of = kind == KIND_LOAD ? 2'd0 : kind == KIND_STORE_ADDRESS ? 2'd1 : 2'd2;
+  endfunction
+
+
+  // select: each port grants its oldest requesting entry
+  logic [ENTRIES-1:0]              request;
+  logic [ENTRIES-1:0]              older_stores_addressed;   // (a load's)
+  logic [PORTS-1:0][ENTRIES-1:0]   grant;
+  logic [PORTS-1:0]                granted;
+  always_comb begin
+    for (int i = 0; i < ENTRIES; i++) begin
+      older_stores_addressed[i] = stores_addressed_before[store[i]];
+      request[i] = valid[i] && &ready[i] && (port[i] != 2'd0 || (older_stores_addressed[i] && !load_port_held));
+    end
+    for (int p = 0; p < PORTS; p++) begin
+      for (int i = 0; i < ENTRIES; i++) begin
+        grant[p][i] = request[i] && port[i] == 2'(p);
+        for (int j = 0; j < ENTRIES; j++)
+          if (j != i && request[j] && port[j] == 2'(p) && older[j][i]) grant[p][i] = 1'b0;
+      end
+      granted[p] = |grant[p];
+    end
+  end
+
+  // the slots written: the lowest free ones, in order
+  logic [WIDTH-1:0][SLOT-1:0] slot;
+  always_comb begin
+    logic [ENTRIES-1:0] taken;
+    taken = valid;
+    for (int k = 0; k < WIDTH; k++) begin
+      slot[k] = '0;
+      for (int i = ENTRIES - 1; i >= 0; i--) if (!taken[i]) slot[k] = SLOT'(i);
+      taken[slot[k]] = 1'b1;
+    end
+  end
+
+  // next clock's room: WIDTH free after this clock's grants and writes, from compares of the free slots
+  // made ahead (flops) and chosen by those counts (late)
+  logic [ENTRIES:0] free_at_least;
+  int               free, room_needs;
+  always_comb begin
+    free = 0;
+    for (int i = 0; i < ENTRIES; i++) free = free + int'(!valid[i]);
+    for (int n = 0; n <= ENTRIES; n++) free_at_least[n] = free >= n;
+    room_needs = WIDTH;
+    for (int p = 0; p < PORTS; p++) room_needs = room_needs - int'(granted[p]);
+    for (int k = 0; k < WIDTH; k++) room_needs = room_needs + int'(write[k]);
+  end
+
+  always_ff @(posedge clk) begin
+    room <= reset || flush || free_at_least[room_needs];
+    if (reset || flush) begin
+      valid <= '0;
+      issue_valid <= '0;
+    end else begin
+      for (int i = 0; i < ENTRIES; i++)
+        for (int k = 0; k < 2; k++)
+          if (wakes(source[i][k], wakeup)) ready[i][k] <= 1'b1;
+      for (int p = 0; p < PORTS; p++) begin
+        issue_valid[p] <= granted[p];
+        for (int i = 0; i < ENTRIES; i++)
+          if (grant[p][i]) begin
+            valid[i] <= 1'b0;
+            issue_uop[p] <= uop[i];
+            issue_tag[p] <= tag[i];
+            issue_in_rob[p] <= in_rob[i];
+            for (int k = 0; k < 2; k++) issue_source[p][k] <= source[i][k];
+            issue_store[p] <= store[i];
+            issue_load[p] <= load[i];
+          end
+      end
+      for (int k = 0; k < WIDTH; k++)
+        if (write[k]) begin
+          valid[slot[k]] <= 1'b1;
+          port[slot[k]] <= port_of(write_uop[k].kind);
+          uop[slot[k]] <= write_uop[k];
+          tag[slot[k]] <= write_tag[k];
+          in_rob[slot[k]] <= write_in_rob[k];
+          store[slot[k]] <= write_store[k];
+          load[slot[k]] <= write_load[k];
+          for (int j = 0; j < 2; j++) begin
+            source[slot[k]][j] <= write_source[k][j];
+            ready[slot[k]][j] <= !write_waiting[k][j] || write_woken_now[k][j];
+          end
+          // younger than every entry there; a slot's row and column are rewritten when it is
+          for (int i = 0; i < ENTRIES; i++) begin
+            older[i][slot[k]] <= valid[i];
+            older[slot[k]][i] <= 1'b0;
+          end
+        end
+      // among this clock's, the earlier is older
+      for (int k = 0; k < WIDTH; k++)
+        for (int m = k + 1; m < WIDTH; m++)
+          if (write[k] && write[m]) older[slot[k]][slot[m]] <= 1'b1;
+    end
+  end
+endmodule

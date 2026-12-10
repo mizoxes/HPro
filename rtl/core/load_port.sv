@@ -1,0 +1,176 @@
+// load_port: the load port after its grant (spec §4), a clock each:
+//   read    the address's base and index (as an integer port reads);
+//   address the linear address (a source whose producer was in an integer
+//           execute stage at read takes its result from the write stage),
+//           and beside it, by adders of their own, the dwords before and
+//           after it (the store queue's search compares all three); the data
+//           memory is asked for its dword and the next;
+//   memory  the store queue is searched: the load takes the memory's bytes,
+//           or a store's when one older than the load covers it; or it is
+//           blocked;
+//   write   the value, at the size (a store's bytes read now), into its ROB
+//           entry, its consumers woken; or, blocked, the load is written into
+//           its load queue entry to wait.
+// A retry from the load queue (chosen a clock ahead, so the memory queue
+// granted no load) takes the port in place of a grant, with its address
+// already made: it reads nothing and passes the address stage by.
+module load_port
+  import hpro_pkg::*;
+(
+  input  logic                           clk,
+  input  logic                           reset,
+  input  logic                           flush,
+  // the load granted last clock, and its sources {b, a}
+  input  logic                           issue_valid,
+  input  uop_t                           issue_uop,
+  input  tag_t                           issue_tag,
+  input  logic [1:0]                     issue_in_rob,
+  input  tag_t [1:0]                     issue_source,
+  input  store_position_t                issue_store,      // the first store younger than it
+  input  load_index_t                    issue_load,       // its load queue entry
+  // a retry taking the port this clock (in place of a grant)
+  input  logic                           retry,
+  input  load_index_t                    retry_load,
+  input  tag_t                           retry_tag,
+  input  logic [31:0]                    retry_address,
+  input  logic [1:0]                     retry_size,
+  input  store_position_t                retry_store,
+  // the ROB's answers for its sources, the architectural file, the integer execute and write stages
+  input  logic [1:0]                     read_hit,
+  input  logic [1:0][31:0]               read_value,
+  input  logic [REGISTERS-1:0][31:0]     architectural,
+  input  logic [INTEGER_PORTS-1:0]       all_x_valid,
+  input  tag_t [INTEGER_PORTS-1:0]       all_x_tag,
+  input  logic [INTEGER_PORTS-1:0]       all_w_valid,
+  input  tag_t [INTEGER_PORTS-1:0]       all_w_tag,
+  input  logic [INTEGER_PORTS-1:0][31:0] all_w_result,
+  input  logic [5:0][31:0]               segment_base,
+  // data memory: a dword asked for in one clock is answered in the next, with the dword after it
+  output logic                           data_read,
+  output logic [31:2]                    data_read_dword,
+  input  logic [63:0]                    data_read_bytes,
+  // the memory stage's search of the store queue
+  output logic                           m_valid,
+  output tag_t                           m_tag,
+  output logic [31:0]                    m_address,
+  output logic [31:2]                    m_next_dword,
+  output logic [31:2]                    m_previous_dword,
+  output logic [1:0]                     m_size,
+  output store_position_t                m_store,
+  output load_index_t                    m_load,
+  input  logic                           forward,          // a store's bytes
+  input  logic [STORE_ENTRIES-1:0]       forward_store,    // ... whose
+  // the store's bytes in the write stage, at the load's first byte
+  output logic [STORE_ENTRIES-1:0]       w_forward_store,
+  input  logic [31:0]                    forward_data,
+  input  logic                           blocked,
+  input  store_position_t                blocked_on,       // the store it waits for
+  input  logic                           blocked_until_written,   // ... to be written (else for its data)
+  // the write stage: a load with its value (into the ROB, its consumers woken), or one blocked
+  output logic                           w_valid,
+  output tag_t                           w_tag,
+  output logic [31:0]                    w_value,
+  output logic                           w_blocked,
+  output logic [31:0]                    w_address,
+  output logic [1:0]                     w_size,
+  output store_position_t                w_store,
+  output load_index_t                    w_load,
+  output store_position_t                w_blocked_on,
+  output logic                           w_until_written
+);
+  // the retry, as the read stage holds it
+  logic             r_retry;
+  load_index_t      r_retry_load;
+  tag_t             r_retry_tag;
+  logic [31:0]      r_retry_address;
+  logic [1:0]       r_retry_size;
+  store_position_t  r_retry_store;
+  always_ff @(posedge clk) begin
+    r_retry <= !reset && !flush && retry;
+    r_retry_load <= retry_load;
+    r_retry_tag <= retry_tag;
+    r_retry_address <= retry_address;
+    r_retry_size <= retry_size;
+    r_retry_store <= retry_store;
+  end
+
+  // read, into the address stage
+  logic             a_valid, a_retry;
+  tag_t             a_tag;
+  uop_t             a_uop;
+  logic [31:0]      a_base, a_index;
+  logic [31:0]      a_address, a_next, a_previous;   // a retry's address as it was, and 4 after and before it
+  logic [31:0]      a_displacement_next, a_displacement_previous;
+  logic [1:0]       a_size;
+  logic [1:0][INTEGER_PORTS-1:0] a_bypass;         // [source][from port]
+  store_position_t  a_store;
+  load_index_t      a_load;
+  always_ff @(posedge clk) begin
+    a_valid <= !reset && !flush && (issue_valid || r_retry);
+    a_retry <= r_retry;
+    a_tag <= r_retry ? r_retry_tag : issue_tag;
+    a_uop <= issue_uop;
+    a_size <= r_retry ? r_retry_size : issue_uop.size;
+    a_address <= r_retry_address;
+    a_next <= r_retry_address + 32'd4;
+    a_previous <= r_retry_address - 32'd4;
+    a_displacement_next <= issue_uop.immediate + 32'd4;
+    a_displacement_previous <= issue_uop.immediate - 32'd4;
+    a_store <= r_retry ? r_retry_store : issue_store;
+    a_load <= r_retry ? r_retry_load : issue_load;
+    a_base <= register_value(issue_uop.source_a, issue_in_rob[0], read_hit[0], read_value[0],
+                             architectural[issue_uop.source_a.number],
+                             producer_in(issue_in_rob[0], issue_source[0], all_w_valid, all_w_tag), all_w_result);
+    a_index <= register_value(issue_uop.source_b, issue_in_rob[1], read_hit[1], read_value[1],
+                              architectural[issue_uop.source_b.number],
+                              producer_in(issue_in_rob[1], issue_source[1], all_w_valid, all_w_tag), all_w_result);
+    for (int j = 0; j < 2; j++) a_bypass[j] <= producer_in(issue_in_rob[j], issue_source[j], all_x_valid, all_x_tag);
+  end
+
+  // address
+  logic [31:0] base, index, linear, linear_next, linear_previous, address;
+  assign base = bypassed(a_base, a_bypass[0], 1'b0, all_w_result);
+  assign index = bypassed(a_index, a_bypass[1], 1'b0, all_w_result);
+  address_unit u_address (.segment_base(segment_base[a_uop.segment]), .base, .index, .scale(a_uop.scale),
+                          .displacement(a_uop.immediate), .linear);
+  address_unit u_next (.segment_base(segment_base[a_uop.segment]), .base, .index, .scale(a_uop.scale),
+                       .displacement(a_displacement_next), .linear(linear_next));
+  address_unit u_previous (.segment_base(segment_base[a_uop.segment]), .base, .index, .scale(a_uop.scale),
+                           .displacement(a_displacement_previous), .linear(linear_previous));
+  assign address = a_retry ? a_address : linear;
+  assign data_read = a_valid;
+  assign data_read_dword = address[31:2];
+  always_ff @(posedge clk) begin
+    m_valid <= !reset && !flush && a_valid;
+    m_tag <= a_tag;
+    m_address <= address;
+    m_next_dword <= a_retry ? a_next[31:2] : linear_next[31:2];
+    m_previous_dword <= a_retry ? a_previous[31:2] : linear_previous[31:2];
+    m_size <= a_size;
+    m_store <= a_store;
+    m_load <= a_load;
+  end
+
+  // memory, into the write stage
+  logic        w_forward;
+  logic [63:0] w_memory;                         // the memory's two dwords
+  always_ff @(posedge clk) begin
+    w_valid <= !reset && !flush && m_valid && !blocked;
+    w_blocked <= !reset && !flush && m_valid && blocked;
+    w_forward <= forward;
+    w_forward_store <= forward_store;
+    w_memory <= data_read_bytes;
+    w_tag <= m_tag;
+    w_address <= m_address;
+    w_size <= m_size;
+    w_store <= m_store;
+    w_load <= m_load;
+    w_blocked_on <= blocked_on;
+    w_until_written <= blocked_until_written;
+  end
+
+  // write: the value
+  logic [31:0] loaded;
+  assign loaded = w_forward ? forward_data : 32'(w_memory >> {w_address[1:0], 3'd0});
+  assign w_value = w_size == 2'd0 ? {24'd0, loaded[7:0]} : w_size == 2'd1 ? {16'd0, loaded[15:0]} : loaded;
+endmodule

@@ -7,14 +7,19 @@
 // after a branch found taken, which is retired as a redirect (no prediction
 // yet). The architectural file takes a retirement's result the clock after
 // it, so the entry stays valid (readable) that clock too, though the head
-// has moved past it.
+// has moved past it. Completions come from the integer ports (a value,
+// flags, and a branch's redirect), the load port (a value), and the store
+// address and store data ports (done alone). Retirement says which retiring
+// micro-ops are loads (their load queue entries are freed) and store data
+// (their stores are committed), and which end their instructions.
 module rob
   import hpro_pkg::*;
 #(
   parameter int WIDTH   = 3,                  // allocations a clock
   parameter int RETIRES = 3,                  // retirements a clock
-  parameter int PORTS   = 2,                  // execution ports reporting completions
-  parameter int READS   = 6                   // operand reads by tag (three a port)
+  parameter int PORTS   = 2,                  // integer ports reporting completions
+  parameter int DONES   = 2,                  // ports reporting completions without a result
+  parameter int READS   = 6                   // operand reads by tag
 ) (
   input  logic                         clk,
   input  logic                         reset,
@@ -25,8 +30,11 @@ module rob
   input  register_t [WIDTH-1:0]        allocate_destination,
   input  logic [WIDTH-1:0]             allocate_writes_flags,
   input  logic [WIDTH-1:0][31:0]       allocate_eip,
+  input  logic [WIDTH-1:0]             allocate_last,          // the instruction's last micro-op
+  input  logic [WIDTH-1:0]             allocate_load,
+  input  logic [WIDTH-1:0]             allocate_store,         // a store's data
   output tag_t [WIDTH-1:0]             new_tag,       // the tags the allocations take
-  output logic                         room,          // WIDTH entries are free
+  output logic                         room,          // WIDTH entries are free (a flop)
   // completion
   input  logic [PORTS-1:0]             complete,
   input  tag_t [PORTS-1:0]             complete_tag,
@@ -34,6 +42,11 @@ module rob
   input  flags_t [PORTS-1:0]           complete_flags,
   input  logic [PORTS-1:0]             complete_redirect,       // a taken branch
   input  logic [PORTS-1:0][31:0]       complete_target,
+  input  logic                         load_complete,
+  input  tag_t                         load_complete_tag,
+  input  logic [31:0]                  load_complete_value,
+  input  logic [DONES-1:0]             done_complete,
+  input  tag_t [DONES-1:0]             done_complete_tag,
   // operand reads: a hit is the value in the ROB, else it is in the architectural file
   input  tag_t [READS-1:0]             read_tag,
   output logic [READS-1:0]             read_hit,
@@ -48,9 +61,12 @@ module rob
   output flags_t [RETIRES-1:0]         retire_flags,
   output logic [RETIRES-1:0][31:0]     retire_eip,
   output logic [RETIRES-1:0]           retire_redirect,
-  output logic [RETIRES-1:0][31:0]     retire_target
+  output logic [RETIRES-1:0][31:0]     retire_target,
+  output logic [RETIRES-1:0]           retire_last,
+  output logic [RETIRES-1:0]           retire_load,
+  output logic [RETIRES-1:0]           retire_store
 );
-  logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, writes_flags;
+  logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, writes_flags, last, load, store;
   register_t                    destination [ROB_ENTRIES];
   logic [31:0]                  value [ROB_ENTRIES], eip [ROB_ENTRIES], target [ROB_ENTRIES];
   flags_t                       flags [ROB_ENTRIES];
@@ -66,9 +82,6 @@ module rob
     holds = v[entry(t)] && w[entry(t)] == t[ROB_INDEX];
   endfunction
 
-  tag_t used;
-  assign used = tail - head;
-  assign room = used <= tag_t'(ROB_ENTRIES - WIDTH);
   always_comb for (int k = 0; k < WIDTH; k++) new_tag[k] = tail + tag_t'(k);
 
   always_comb
@@ -96,6 +109,9 @@ module rob
       retire_eip[k] = eip[oldest[k]];
       retire_redirect[k] = redirect[oldest[k]];
       retire_target[k] = target[oldest[k]];
+      retire_last[k] = last[oldest[k]];
+      retire_load[k] = load[oldest[k]];
+      retire_store[k] = store[oldest[k]];
     end
   end
   // how many bits are set (of up to eight)
@@ -106,15 +122,29 @@ module rob
 
   // the entries written this clock
   logic [PORTS-1:0][ROB_INDEX-1:0] completing;
+  logic [DONES-1:0][ROB_INDEX-1:0] finishing;
+  logic [ROB_INDEX-1:0]            loading;
   logic [WIDTH-1:0][ROB_INDEX-1:0] allocating;
   always_comb begin
-    for (int p = 0; p < PORTS; p++) begin
-      completing[p] = entry(complete_tag[p]);
-    end
+    for (int p = 0; p < PORTS; p++) completing[p] = entry(complete_tag[p]);
+    for (int p = 0; p < DONES; p++) finishing[p] = entry(done_complete_tag[p]);
+    loading = entry(load_complete_tag);
     for (int k = 0; k < WIDTH; k++) allocating[k] = entry(new_tag[k]);
   end
 
+  // next clock's room: WIDTH free after this clock's allocations and retirements, from compares of the
+  // entries in use made ahead (flops) and chosen by those counts (late)
+  logic [ROB_ENTRIES:0] used_at_most;
+  int                   room_limit;
+  always_comb begin
+    for (int n = 0; n <= ROB_ENTRIES; n++) used_at_most[n] = tag_t'(tail - head) <= tag_t'(n);
+    room_limit = ROB_ENTRIES - WIDTH;
+    for (int k = 0; k < WIDTH; k++) room_limit = room_limit - int'(allocate[k]);
+    for (int k = 0; k < RETIRES; k++) room_limit = room_limit + int'(retire[k]);
+  end
+
   always_ff @(posedge clk) begin
+    room <= reset || flush || used_at_most[room_limit];
     if (reset || flush) begin
       valid <= '0;
       head <= '0;
@@ -130,6 +160,11 @@ module rob
           target[completing[p]] <= complete_target[p];
         end
       end
+      if (load_complete) begin
+        done[loading] <= 1'b1;
+        value[loading] <= load_complete_value;
+      end
+      for (int p = 0; p < DONES; p++) if (done_complete[p]) done[finishing[p]] <= 1'b1;
       for (int k = 0; k < RETIRES; k++)
         if (released[k]) valid[released_entry[k]] <= 1'b0;
       released <= retire;
@@ -143,6 +178,10 @@ module rob
           destination[allocating[k]] <= allocate_destination[k];
           writes_flags[allocating[k]] <= allocate_writes_flags[k];
           eip[allocating[k]] <= allocate_eip[k];
+          last[allocating[k]] <= allocate_last[k];
+          load[allocating[k]] <= allocate_load[k];
+          store[allocating[k]] <= allocate_store[k];
+          redirect[allocating[k]] <= 1'b0;
         end
       tail <= tail + count(8'(allocate));
     end

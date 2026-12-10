@@ -1,13 +1,14 @@
 `include "predecode.svh"
-// fetch_queue: fetch for milestone M1 (step4_plan.md). Asks memory for one
+// fetch_queue: fetch for milestones M1-M2 (step4_plan.md). Asks memory for one
 // aligned 16-byte block at a time (the answer comes the next clock) and
 // keeps the bytes in a ring of two blocks, between `head` (the next
 // instruction's first byte) and `tail` (past the newest byte); both carry a
 // wrap bit, so the bytes there are tail - head, and nothing moves as the
 // head advances. With each byte the ring keeps what an instruction starting
 // there would be: its length and where it ends (the next one's start, and
-// whether that wraps the ring), worked out once as its block arrives
-// (HSoC's predecode and instruction_length, D20). A length needs the bytes up
+// whether that wraps the ring), and how many micro-ops it makes
+// (instruction_shape), worked out once as its block arrives (HSoC's
+// predecode and instruction_length, D20). A length needs the bytes up
 // to four after its start, so the last five of the newest block get theirs
 // when the next block comes (until then their length is 0, unknown). A 66h
 // prefix is counted with its instruction; another prefix is an instruction
@@ -26,6 +27,7 @@ module fetch_queue (
   output logic [31:0][3:0]  lengths,          // an instruction's length from each byte (0: not known yet)
   output logic [31:0][4:0]  ends,             // where it ends: the next instruction's start
   output logic [31:0]       wraps,            // the end is past the ring's last byte
+  output logic [31:0][2:0]  counts,           // its micro-ops
   output logic [1:0][31:4]  half_block,       // the block in each half of the ring
   output logic [5:0]        head,             // with its wrap bit
   output logic [5:0]        available,        // bytes from the head, 0 to 32
@@ -54,6 +56,8 @@ module fetch_queue (
   // arriving block's first eleven (span position i is ring byte `at`)
   logic [15:0][PD-1:0]               arriving;
   logic [LOOKAHEAD+15:0][PD-1:0]     span;
+  logic [LOOKAHEAD+15:0][7:0]        span_bytes;
+  logic [15:0][2:0]                  span_count;
   logic [15:0][3:0]                  span_length;
   logic [15:0][5:0]                  span_end;
   logic [15:0][4:0]                  span_at;
@@ -65,6 +69,15 @@ module fetch_queue (
   endgenerate
   assign span = {arriving, tail_predecoded};
   generate
+  for (i = 0; i < LOOKAHEAD + 16; i++) begin : g_span_byte
+    if (i < LOOKAHEAD) begin : g_old
+      assign span_bytes[i] = bytes[{!half, 4'(16 - LOOKAHEAD + i)}];
+    end else begin : g_new
+      assign span_bytes[i] = fetch_bytes[8 * (i - LOOKAHEAD) +: 8];
+    end
+  end
+  endgenerate
+  generate
   for (i = 0; i < 16; i++) begin : g_length
     logic [12:1] plain, prefixed;              // from byte i; from byte i + 1 with 16-bit operands
     logic        plain_prefix, prefixed_prefix;
@@ -75,13 +88,11 @@ module fetch_queue (
     instruction_length u_prefixed (.byte0(span[i + 1]), .byte1(span[i + 2]), .byte2(span[i + 3]),
                                    .byte3(span[i + 4]), .opsize16(1'b1), .prefix(prefixed_prefix),
                                    .length(prefixed));
-    if (i < LOOKAHEAD) begin : g_old
-      assign at = {!half, 4'(16 - LOOKAHEAD + i)};
-      assign operand16 = bytes[at] == 8'h66;
-    end else begin : g_new
-      assign at = {half, 4'(i - LOOKAHEAD)};
-      assign operand16 = fetch_bytes[8 * (i - LOOKAHEAD) +: 8] == 8'h66;
-    end
+    assign at = i < LOOKAHEAD ? {!half, 4'(16 - LOOKAHEAD + i)} : {half, 4'(i - LOOKAHEAD)};
+    assign operand16 = span_bytes[i] == 8'h66;
+    logic shape_loads, shape_operates, shape_stores, shape_adjusts;   // (only the count is kept)
+    instruction_shape u_shape (.bytes(span_bytes[i +: 3]), .loads(shape_loads), .operates(shape_operates),
+                               .stores(shape_stores), .adjusts_stack(shape_adjusts), .count(span_count[i]));
     always_comb begin
       span_length[i] = 4'd0;
       for (int n = 1; n <= 12; n++) begin
@@ -119,6 +130,7 @@ module fetch_queue (
           lengths[span_at[k]] <= span_length[k];
           ends[span_at[k]] <= span_end[k][4:0];
           wraps[span_at[k]] <= span_end[k][5];
+          counts[span_at[k]] <= span_count[k];
         end
         for (int b = 16 - LOOKAHEAD; b < 16; b++) lengths[{half, 4'(b)}] <= 4'd0;
       end
