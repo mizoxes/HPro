@@ -12,6 +12,11 @@
 #   QUARTUS_CLOCK_NS  the clock constraint (default 5: tighter than reachable,
 #                     so the fitter works for speed)
 #   QUARTUS_SEED      the fitter's seed (default 1)
+#   QUARTUS_PROCESSORS the threads Quartus may use (default 4: the user's limit).
+#                     The fitter places differently on another count, like
+#                     another seed (the M2b core with the speculative wakeup:
+#                     80.6 MHz on 1, 82.6 on 4; the fit 8.5 min, 4.3 min):
+#                     compare builds on the same count
 #   QUARTUS_PARAMETERS the top's parameters, "NAME=VALUE ..." (default none)
 work=$1; top=$2; shift 2
 bin=${QUARTUS_BIN:-$HOME/intelFPGA_lite/25.1std/quartus/bin}
@@ -31,7 +36,7 @@ set_global_assignment -name TOP_LEVEL_ENTITY $top
 set_global_assignment -name SEARCH_PATH $(realpath rtl)
 set_global_assignment -name SDC_FILE $top.sdc
 set_global_assignment -name SEED ${QUARTUS_SEED:-1}
-set_global_assignment -name NUM_PARALLEL_PROCESSORS 1
+set_global_assignment -name NUM_PARALLEL_PROCESSORS ${QUARTUS_PROCESSORS:-4}
 set_instance_assignment -name VIRTUAL_PIN ON -to *
 set_instance_assignment -name VIRTUAL_PIN OFF -to clk$files
 project_close

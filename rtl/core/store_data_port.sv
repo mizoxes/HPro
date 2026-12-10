@@ -1,7 +1,8 @@
 // store_data_port: the store-data port after its grant (spec §4), a clock
 // each:
-//   read    the data: its register (as an integer port reads), a high byte
-//           moved down, or the immediate;
+//   read    the data: its register (as an integer port reads; and, as
+//           there, cancelled when granted speculatively by a failure), a high
+//           byte moved down, or the immediate;
 //   data    a register whose producer was in an integer execute stage at
 //           read takes its result from the write stage; written into the
 //           store's queue entry; the micro-op is done.
@@ -18,6 +19,7 @@ module store_data_port
   input  logic                           issue_in_rob,
   input  tag_t                           issue_source,
   input  store_position_t                issue_store,      // its store queue entry
+  input  logic                           issue_speculative, // granted on a ready bit of age 1
   // the ROB's answer for its source, the architectural file, the integer execute and write stages
   input  logic                           read_hit,
   input  logic [31:0]                    read_value,
@@ -27,6 +29,11 @@ module store_data_port
   input  logic [INTEGER_PORTS-1:0]       all_w_valid,
   input  tag_t [INTEGER_PORTS-1:0]       all_w_tag,
   input  logic [INTEGER_PORTS-1:0][31:0] all_w_result,
+  // the load's write stage: its value (read by a consumer granted on its early wakeup), or its failure
+  input  logic                           load_valid,
+  input  tag_t                           load_tag,
+  input  logic [31:0]                         load_value,
+  input  logic                           load_failed,
   // the data stage: the store queue's write, and the ROB's completion
   output logic                           d_valid,
   output tag_t                           d_tag,
@@ -38,9 +45,10 @@ module store_data_port
   logic [INTEGER_PORTS-1:0] d_bypass;
   assign register_read = register_value(issue_uop.source_b, issue_in_rob, read_hit, read_value,
                                         architectural[issue_uop.source_b.number],
-                                        producer_in(issue_in_rob, issue_source, all_w_valid, all_w_tag), all_w_result);
+                                        producer_in(issue_in_rob, issue_source, all_w_valid, all_w_tag), all_w_result,
+                                        load_producer(issue_in_rob, issue_source, load_valid, load_tag), load_value);
   always_ff @(posedge clk) begin
-    d_valid <= !reset && !flush && issue_valid;
+    d_valid <= !reset && !flush && issue_valid && !(issue_speculative && load_failed);
     d_tag <= issue_tag;
     d_store <= issue_store;
     d_data <= issue_uop.use_immediate ? issue_uop.immediate

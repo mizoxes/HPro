@@ -1,17 +1,22 @@
 // load_port: the load port after its grant (spec §4), a clock each:
-//   read    the address's base and index (as an integer port reads);
+//   read    the address's base and index (as an integer port reads, its own
+//           write stage among the bypasses; and, as there, cancelled when
+//           granted speculatively by a failure: its own write stage's);
 //   address the linear address (a source whose producer was in an integer
 //           execute stage at read takes its result from the write stage),
 //           and beside it, by adders of their own, the dwords before and
 //           after it (the store queue's search compares all three); the data
-//           cache is asked for its dword and the next;
+//           cache is asked for its dword and the next. The load wakes its
+//           consumers here, early (hpro_pkg's wakeup): they are granted to
+//           read its value from the write stage, or to be cancelled there;
 //   memory  the store queue is searched: the load takes a store's bytes when
 //           one older than it covers it, else the cache's; or it is blocked:
 //           by a store, or by a miss (the line of the first dword it needs
 //           that isn't there);
 //   write   the value, at the size (a store's bytes read now), into its ROB
-//           entry, its consumers woken; or, blocked, the load is written into
-//           its load queue entry to wait (and a miss asks for its line).
+//           entry, and to its consumers' read stages; or, blocked (a failure
+//           for its consumers), the load is written into its load queue entry
+//           to wait (and a miss asks for its line).
 // A retry from the load queue (chosen a clock ahead, so the memory queue
 // granted no load) takes the port in place of a grant, with its address
 // already made: it reads nothing and passes the address stage by.
@@ -29,6 +34,7 @@ module load_port
   input  tag_t [1:0]                     issue_source,
   input  store_position_t                issue_store,      // the first store younger than it
   input  load_index_t                    issue_load,       // its load queue entry
+  input  logic                           issue_speculative, // granted on a ready bit of age 1
   // a retry taking the port this clock (in place of a grant)
   input  logic                           retry,
   input  load_index_t                    retry_load,
@@ -46,6 +52,9 @@ module load_port
   input  tag_t [INTEGER_PORTS-1:0]       all_w_tag,
   input  logic [INTEGER_PORTS-1:0][31:0] all_w_result,
   input  logic [5:0][31:0]               segment_base,
+  // the address stage: the early wakeup
+  output logic                           a_valid,
+  output tag_t                           a_tag,
   // the data cache: asked for a dword and the next in the address stage, answered in the memory stage
   output logic [31:2]                    data_read_dword,
   output logic [31:2]                    data_read_next_dword,
@@ -73,6 +82,7 @@ module load_port
   output tag_t                           w_tag,
   output logic [31:0]                    w_value,
   output logic                           w_blocked,
+  output logic                           w_failed,         // w_blocked again, for its consumers (hpro_pkg's wakeup)
   output logic [31:0]                    w_address,
   output logic [1:0]                     w_size,
   output store_position_t                w_store,
@@ -99,8 +109,7 @@ module load_port
   end
 
   // read, into the address stage
-  logic             a_valid, a_retry;
-  tag_t             a_tag;
+  logic             a_retry;
   uop_t             a_uop;
   logic [31:0]      a_base, a_index;
   logic [31:0]      a_address, a_next, a_previous;   // a retry's address as it was, and 4 after and before it
@@ -110,7 +119,7 @@ module load_port
   store_position_t  a_store;
   load_index_t      a_load;
   always_ff @(posedge clk) begin
-    a_valid <= !reset && !flush && (issue_valid || r_retry);
+    a_valid <= !reset && !flush && ((issue_valid && !(issue_speculative && w_blocked)) || r_retry);
     a_retry <= r_retry;
     a_tag <= r_retry ? r_retry_tag : issue_tag;
     a_uop <= issue_uop;
@@ -124,10 +133,12 @@ module load_port
     a_load <= r_retry ? r_retry_load : issue_load;
     a_base <= register_value(issue_uop.source_a, issue_in_rob[0], read_hit[0], read_value[0],
                              architectural[issue_uop.source_a.number],
-                             producer_in(issue_in_rob[0], issue_source[0], all_w_valid, all_w_tag), all_w_result);
+                             producer_in(issue_in_rob[0], issue_source[0], all_w_valid, all_w_tag), all_w_result,
+                             load_producer(issue_in_rob[0], issue_source[0], w_valid, w_tag), w_value);
     a_index <= register_value(issue_uop.source_b, issue_in_rob[1], read_hit[1], read_value[1],
                               architectural[issue_uop.source_b.number],
-                              producer_in(issue_in_rob[1], issue_source[1], all_w_valid, all_w_tag), all_w_result);
+                              producer_in(issue_in_rob[1], issue_source[1], all_w_valid, all_w_tag), all_w_result,
+                              load_producer(issue_in_rob[1], issue_source[1], w_valid, w_tag), w_value);
     for (int j = 0; j < 2; j++) a_bypass[j] <= producer_in(issue_in_rob[j], issue_source[j], all_x_valid, all_x_tag);
   end
 
@@ -163,9 +174,13 @@ module load_port
   // ... into the write stage
   logic        w_forward;
   logic [63:0] w_memory;                         // the cache's two dwords
+  // (the failure fans out to every queue and port: a flop of its own, so w_blocked stays by the search)
+  (* dont_merge *) logic failed;
+  assign w_failed = failed;
   always_ff @(posedge clk) begin
     w_valid <= !reset && !flush && m_valid && !stopped;
     w_blocked <= !reset && !flush && m_valid && stopped;
+    failed <= !reset && !flush && m_valid && stopped;
     w_missed <= !blocked;
     w_missed_dword <= data_read_hit[0] ? m_next_dword : m_address[31:2];
     w_forward <= forward;

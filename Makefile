@@ -188,6 +188,11 @@ core_random: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	  $(BUILD)/hasm $(BUILD)/core_random/p.asm -o $(BUILD)/core_random/p.bin && \
 	  $(BUILD)/core_tb/Vcore $(BUILD)/core_random/p.bin $$s > /dev/null || { echo "core_random: $$m seed $$s failed"; exit 1; }; \
 	done; done; echo "core_random: $(CORE_SEEDS) programs passed in each mode ($(CORE_MODES))"
+# core_latency: each instruction's latency against the Pentium Pro's (D3, D21: tools/latency.py)
+.PHONY: core_latency
+core_latency: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
+	@mkdir -p $(BUILD)/core_latency
+	@python3 tools/latency.py $(BUILD)/hasm $(BUILD)/core_tb/Vcore $(BUILD)/core_latency
 
 # ---- the performance model (perf/, step 3: docs/notes/perf_model.md) ----
 # perf: Quake's clocks a frame on a configured machine (PERF_ARGS: name=value settings);

@@ -164,7 +164,8 @@ only from the oldest instruction.
   programs (integer, x87, system stages A–E, self-modifying), random bus
   delays, BOFF# and interrupt injection; h86's programs (judged by Intel's
   documents); compiled C; Quake on the board.
-- **Latencies** checked per instruction against 242816 (D3).
+- **Latencies** checked per instruction against 242816 (D3; Agner Fog's
+  figures until it is found: `make core_latency`, tools/latency.py).
 - **Green** means the full regression: lint, directed, random in several
   modes, random system, latency checks, assembler and programs, block
   testbenches and the board, whole-CPU timing with zero undriven wires.

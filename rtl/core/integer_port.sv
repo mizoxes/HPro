@@ -1,7 +1,9 @@
 // integer_port: one integer port after its grant (spec §4), a clock each:
-//   read    the operands: a register from the integer write stage when its
-//           producer is there, else the ROB (by tag), else the architectural
-//           file; a high byte moved down, the immediate in b, a shift's count;
+//   read    the operands: a register from an integer write stage or the
+//           load's when its producer is there, else the ROB (by tag), else
+//           the architectural file; a high byte moved down, the immediate in
+//           b, a shift's count. A micro-op granted on a speculative ready bit
+//           is cancelled here by its load's failure;
 //   execute the integer unit; a source whose producer was in an integer
 //           execute stage at read takes that result from its write stage now;
 //   write   the result into its ROB entry (the core's ROB port), and
@@ -20,6 +22,7 @@ module integer_port
   input  tag_t                                issue_tag,
   input  logic [2:0]                          issue_in_rob,
   input  tag_t [2:0]                          issue_source,
+  input  logic                                issue_speculative,  // granted on a ready bit of age 1
   // the ROB's answers for its sources, the architectural file
   input  logic [2:0]                          read_hit,
   input  logic [2:0][31:0]                    read_value,
@@ -33,6 +36,11 @@ module integer_port
   input  tag_t [INTEGER_PORTS-1:0]            all_w_tag,
   input  logic [INTEGER_PORTS-1:0][31:0]      all_w_result,
   input  flags_t [INTEGER_PORTS-1:0]          all_w_flags,
+  // the load's write stage: its value (read by a consumer granted on its early wakeup), or its failure
+  input  logic                                load_valid,
+  input  tag_t                                load_tag,
+  input  logic [31:0]                         load_value,
+  input  logic                                load_failed,
   // this port's execute stage, and its write stage
   output logic                                x_valid,
   output tag_t                                x_tag,
@@ -45,14 +53,18 @@ module integer_port
 );
   // read
   logic [2:0][INTEGER_PORTS-1:0] writing;      // [source][port]: the producer is in that port's write stage
+  logic [1:0]                    loaded;       // [source]: the producer is the load in its write stage
   logic [31:0]                   a_register, b_register;
   flags_t                        flags_in;
   always_comb begin
     for (int j = 0; j < 3; j++) writing[j] = producer_in(issue_in_rob[j], issue_source[j], all_w_valid, all_w_tag);
+    for (int j = 0; j < 2; j++) loaded[j] = load_producer(issue_in_rob[j], issue_source[j], load_valid, load_tag);
     a_register = register_value(issue_uop.source_a, issue_in_rob[0], read_hit[0], read_value[0],
-                                architectural[issue_uop.source_a.number], writing[0], all_w_result);
+                                architectural[issue_uop.source_a.number], writing[0], all_w_result,
+                                loaded[0], load_value);
     b_register = register_value(issue_uop.source_b, issue_in_rob[1], read_hit[1], read_value[1],
-                                architectural[issue_uop.source_b.number], writing[1], all_w_result);
+                                architectural[issue_uop.source_b.number], writing[1], all_w_result,
+                                loaded[1], load_value);
     flags_in = issue_in_rob[2] && read_hit[2] ? read_flags : architectural_flags;
     for (int f = 0; f < INTEGER_PORTS; f++) if (writing[2][f]) flags_in = all_w_flags[f];
   end
@@ -67,7 +79,7 @@ module integer_port
   flags_t                        result_flags;
   logic                          redirect;
   always_ff @(posedge clk) begin
-    x_valid <= !reset && !flush && issue_valid;
+    x_valid <= !reset && !flush && issue_valid && !(issue_speculative && load_failed);
     x_uop <= issue_uop;
     x_tag <= issue_tag;
     x_a <= issue_uop.source_a.high_byte ? {24'd0, a_register[15:8]} : a_register;

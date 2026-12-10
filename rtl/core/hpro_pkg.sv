@@ -81,29 +81,64 @@ package hpro_pkg;
   } uop_t;
 
   // ---- wakeup: this clock's producers waking their consumers ----
-  // An integer micro-op wakes its consumers as it is granted, a load as it has its value. The integer
-  // queue's grants come as its entries granted, with every entry's tag: a consumer compares its source with
-  // the entries' tags (flops, ahead of the grant), so a grant only selects among the compares.
+  // An integer micro-op wakes its consumers as it is granted. A load wakes them early, from its address
+  // stage, before its outcome: two clocks later it has its value, or it is blocked (a miss, or a store). So
+  // a ready bit woken by a load, or by a micro-op granted on such a bit, is speculative: its age is the
+  // clocks since that load's wakeup, 1 or 2 (one load wakes a clock). At age 2 the load's outcome is known:
+  // a failure clears the bit (the load port's w_failed), else it is confirmed. The integer queue's grants come as
+  // its entries granted, with every entry's tag: a consumer compares its source with the entries' tags
+  // (flops, ahead of the grant), so a grant only selects among the compares.
+  typedef logic [1:0] spec_t;                    // a ready bit's age: [0] 1, [1] 2; none when confirmed
   typedef struct packed {
-    logic [INTEGER_ENTRIES-1:0] granted;         // the integer queue's entries granted this clock
+    logic [INTEGER_ENTRIES-1:0] granted;         // the integer queue's entries granted this clock (not those
+                                                 // the failing load cancels)
+    logic [INTEGER_ENTRIES-1:0] speculative;     // ... on a ready bit of age 1
     tag_t [INTEGER_ENTRIES-1:0] entry_tag;       // its entries' tags
-    logic                       load;            // a load has its value
+    logic                       load;            // a load's early wakeup
     tag_t                       load_tag;
   } wakeup_t;
-  function automatic logic wakes(input tag_t source, input wakeup_t w);
-    wakes = w.load && w.load_tag == source;
-    for (int j = 0; j < INTEGER_ENTRIES; j++) wakes = wakes || (w.granted[j] && w.entry_tag[j] == source);
+  typedef struct packed {
+    logic  woken;                                // a source woken this clock
+    spec_t spec;                                 // ... and its age next clock
+  } wake_t;
+  function automatic wake_t wakes(input tag_t source, input wakeup_t w);
+    wakes.woken = w.load && w.load_tag == source;
+    wakes.spec = {1'b0, wakes.woken};
+    for (int j = 0; j < INTEGER_ENTRIES; j++)
+      if (w.granted[j] && w.entry_tag[j] == source) begin
+        wakes.woken = 1'b1;
+        if (w.speculative[j]) wakes.spec[1] = 1'b1;
+      end
+  endfunction
+  // a ready bit next clock, without this clock's wakeup: cleared at age 2 by a failure; else a clock older
+  function automatic logic kept(input logic ready, input spec_t spec, input logic failed);
+    kept = ready && !(spec[1] && failed);
+  endfunction
+  function automatic spec_t aged(input spec_t spec);
+    aged = {spec[0], 1'b0};
+  endfunction
+  // a ready bit's age next clock: the wakeup's when woken, else a clock older. A clear bit's age is none and
+  // a set bit takes no wakeup, so it is an OR, not a choice (off the select loop's end)
+  function automatic spec_t next_spec(input wake_t now, input spec_t spec);
+    next_spec = {now.spec[1] || spec[0], now.spec[0]};
   endfunction
 
   // ---- operand reads (every port's read stage) and bypasses (its execute or address stage) ----
-  // A register operand at read: the integer write stage when its producer is there, else the ROB when it
-  // is still there, else the architectural file.
+  // A register operand at read: an integer write stage, or the load's, when its producer is there, else the
+  // ROB when it is still there, else the architectural file.
   function automatic logic [31:0] register_value(input register_t r, input logic from_rob, input logic hit,
                                                  input logic [31:0] rob_value, input logic [31:0] file_value,
                                                  input logic [INTEGER_PORTS-1:0] writing,
-                                                 input logic [INTEGER_PORTS-1:0][31:0] results);
+                                                 input logic [INTEGER_PORTS-1:0][31:0] results,
+                                                 input logic load_writing, input logic [31:0] load_value);
     register_value = !r.valid ? 32'd0 : from_rob && hit ? rob_value : file_value;
     for (int f = 0; f < INTEGER_PORTS; f++) if (writing[f]) register_value = results[f];
+    if (load_writing) register_value = load_value;
+  endfunction
+  // whether a source's producer is the load in its write stage
+  function automatic logic load_producer(input logic from_rob, input tag_t source, input logic load_valid,
+                                         input tag_t load_tag);
+    load_producer = from_rob && load_valid && load_tag == source;
   endfunction
   // which integer port's stage (write or execute) holds a source's producer
   function automatic logic [INTEGER_PORTS-1:0] producer_in(input logic from_rob, input tag_t source,

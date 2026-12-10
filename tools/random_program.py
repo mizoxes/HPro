@@ -14,7 +14,9 @@ out-of-order skeleton's subset (no memory, no stack, no microcode).
 size), PUSH and POP, and stores followed closely by loads of the same bytes or of bytes they overlap.
 `cache` (HPro milestone M2b): `memory`, with the data pointers among 8 regions 8 KB apart in the low 64 KB
 (the data cache's sets, other tags), near the same few sets, and moving now and then: lines are evicted
-and filled again, stores meet lines being filled, and accesses cross lines.
+and filled again, stores meet lines being filled, and accesses cross lines. And a pointer loaded from a
+table of them (8 slots in one set: they miss) and used at once, as a load's or a store's address or as a
+store's data: what a load's speculative wakeup must cancel when the load misses (HPro D21).
 `mem` (bring-up step 2, the memory-shape mode): the data pointers move among
 regions 16 KB apart up to 1 MB (the same cache sets, other tags), so lines
 are evicted and filled again, and accesses cross lines.
@@ -78,6 +80,25 @@ def region():
     if MEM and r.randrange(4):
         return 0x4000 * r.randrange(1, 64) + 0x1100 + r.randrange(0, 0x700)
     return 0x1100 + r.randrange(0, 0x700)
+
+# (cache) the pointer table, a slot in each region pointing into a region, and the handle table, a slot in
+# each region pointing at a pointer: beyond every store's reach (the regions' data ends below 0x1200, the
+# stack stays above 0x1C00), each table's slots in one cache set
+POINTER_TABLE = [0x1800 + 0x2000 * k for k in range(8)]
+HANDLE_TABLE = [0x1840 + 0x2000 * k for k in range(8)]
+
+def pointer_chase():
+    """a pointer loaded from the table (or through a handle), used at once"""
+    base = r.choice(["ebx", "esi", "edi", "ebp"])
+    if r.randrange(3):
+        load = "mov %s, dword ptr [0%Xh]" % (base, r.choice(POINTER_TABLE))
+    else:
+        load = "mov %s, dword ptr [0%Xh]\n    mov %s, dword ptr [%s]" % (base, r.choice(HANDLE_TABLE), base, base)
+    use = r.choice(["mov %s, dword ptr [%s%+d]" % (r.choice(DATA), base, r.randrange(-8, 8) * 4),
+                    "add %s, dword ptr [%s%+d]" % (r.choice(DATA), base, r.randrange(-8, 8) * 4),
+                    "mov dword ptr [%s%+d], %s" % (base, r.randrange(-8, 8) * 4, r.choice(DATA)),
+                    "mov dword ptr [%s%+d], %s" % (r.choice(["ebx", "esi", "edi", "ebp"]), r.randrange(-8, 8) * 4, base)])
+    return "%s\n    %s" % (load, use)
 
 def pointer_reset():
     """put ESI, EDI back inside the data (after string instructions)"""
@@ -361,6 +382,8 @@ def one():
         return register_only()
     if CACHE and r.randrange(8) == 0:               # a data pointer moves to another region
         return "mov %s, 0%Xh" % (r.choice(["ebx", "esi", "edi", "ebp"]), region())
+    if CACHE and r.randrange(8) == 0:               # a pointer from the table, used at once
+        return pointer_chase()
     if CACHE and r.randrange(8) == 0:               # ... then a store, and a load of other bytes in its line
         base = r.choice(["ebx", "esi", "edi", "ebp"])
         offset = r.randrange(0, 4) * 4
@@ -433,6 +456,10 @@ for name, value in (("eax", r.getrandbits(32)), ("ecx", r.getrandbits(32)), ("ed
                     ("ebp", region() if MEM or CACHE else 0x1700 + r.randrange(0, 0x100)),
                     ("esp", 0x1FF0)):
     print("    mov %s, 0%Xh" % (name, value))
+if CACHE:
+    for pointer, handle in zip(POINTER_TABLE, HANDLE_TABLE):
+        print("    mov dword ptr [0%Xh], 0%Xh\n    mov dword ptr [0%Xh], 0%Xh" % (
+            pointer, region(), handle, r.choice(POINTER_TABLE)))
 if X87:
     print("    fninit")
     for base in ("ebx", "esi", "edi", "ebp"):               # some real values under each data pointer
