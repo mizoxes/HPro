@@ -139,7 +139,7 @@ D12).
 | ROB | 32 entries, retiring 3 a clock in order; events (faults, interrupts, #DB, page misses) act at retirement |
 | schedulers | split by port class, each with a one-clock wakeup/select loop (dependent one-clock micro-ops back to back): integer, 8 entries; memory, 8 entries; x87, 6 entries |
 | ports | ALU 0 (with the shifter, LEA, the multiplier: DSP, 4 clocks, and the divider); ALU 1 (with branches); load; store address; store data; x87 |
-| x87 | a pipelined adder (4 clocks), a pipelined multiplier on DSP blocks (6 clocks), an iterative divider and square root; long operations in microcode |
+| x87 | a pipelined adder (3 clocks), a pipelined multiplier on DSP blocks (5 clocks), an iterative divider and square root; long operations in microcode (D21: no slower than the Pentium Pro) |
 | loads and stores | load-to-use 3 clocks; a 12-entry load queue; an 8-entry store queue, a load taking the youngest older store that covers it; a load waits for every older store's address; stores are written after they retire |
 
 ## 5. Caches, memory, bus
