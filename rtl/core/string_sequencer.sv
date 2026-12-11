@@ -217,8 +217,11 @@ module string_sequencer
     setup_uop.immediate = 32'(which == SYSTEM_STRING_CHECK ? checked : made);
   endfunction
 
+  // (Quartus takes a function's packed array of structs by a type's name)
+  typedef uop_t [2:0] three_uops_t;
+  typedef uop_t [1:0] two_uops_t;
   // a batched element's micro-ops (MOVS, STOS, LODS, INS, OUTS), at its offset
-  function automatic uop_t [2:0] batched_element(input logic [31:0] offset);
+  function automatic three_uops_t batched_element(input logic [31:0] offset);
     batched_element = '0;
     case (s.operation)
       STRING_MOVS: batched_element = {store_data(s.size, TEMPORARY_REGISTER), store_address(s.size, offset),
@@ -232,7 +235,7 @@ module string_sequencer
   endfunction
   // a pair's (MOVS, STOS: eight bytes at the offset): the store address, then the copy load (its store the one
   // before its first younger) or the store data
-  function automatic uop_t [1:0] pair(input logic [31:0] offset);
+  function automatic two_uops_t pair(input logic [31:0] offset);
     uop_t copy;
     copy = load(NO_REGISTER, ESI, offset, s.segment);
     copy.size = 2'd3;

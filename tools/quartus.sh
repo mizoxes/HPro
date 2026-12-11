@@ -18,6 +18,8 @@
 #                     80.6 MHz on 1, 82.6 on 4; the fit 8.5 min, 4.3 min):
 #                     compare builds on the same count
 #   QUARTUS_PARAMETERS the top's parameters, "NAME=VALUE ..." (default none)
+#   QUARTUS_SYNTHESIS_ONLY  set: stop after synthesis (quartus_map: its report,
+#                     $top.map.rpt, gives each block's ALUTs and registers)
 work=$1; top=$2; shift 2
 bin=${QUARTUS_BIN:-$HOME/intelFPGA_lite/25.1std/quartus/bin}
 clock_ns=${QUARTUS_CLOCK_NS:-5}
@@ -43,10 +45,15 @@ project_close
 EOF
 printf 'create_clock -name clk -period %s [get_ports clk]\nderive_clock_uncertainty\n' "$clock_ns" > "$work/$top.sdc"
 cd "$work" || exit 1
-for step in "quartus_sh -t $top.tcl" "quartus_map $top" "quartus_fit $top" "quartus_sta $top"; do
-  $bin/$step >> "$top.quartus.log" 2>&1 ||
-    { echo "quartus.sh: $top failed at ${step%% *} (see $work/$top.quartus.log)"; exit 1; }
+steps='quartus_map quartus_fit quartus_sta'
+[ -n "${QUARTUS_SYNTHESIS_ONLY:-}" ] && steps=quartus_map
+$bin/quartus_sh -t $top.tcl >> "$top.quartus.log" 2>&1 ||
+  { echo "quartus.sh: $top failed at quartus_sh (see $work/$top.quartus.log)"; exit 1; }
+for step in $steps; do
+  $bin/$step $top >> "$top.quartus.log" 2>&1 ||
+    { echo "quartus.sh: $top failed at $step (see $work/$top.quartus.log)"; exit 1; }
 done
+[ -n "${QUARTUS_SYNTHESIS_ONLY:-}" ] && { echo "quartus.sh: $top synthesized ($work/$top.map.rpt)"; exit 0; }
 alms=$(grep -m1 'Logic utilization (in ALMs)' output_files/$top.fit.summary 2>/dev/null | sed 's/.*: *//; s/ .*//')
 [ -n "$alms" ] || alms=$(grep -m1 'Logic utilization (in ALMs)' $top.fit.summary | sed 's/.*: *//; s/ .*//')
 regs=$(grep -m1 'Total registers' $top.fit.summary output_files/$top.fit.summary 2>/dev/null | sed 's/.*: *//')

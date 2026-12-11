@@ -97,9 +97,11 @@ package hpro_pkg;
   localparam int DIVIDE_SIGNED = 0;      // function bit 0: IDIV (else DIV)
   localparam int DIVIDE_REMAINDER = 1;   // function bit 1: the remainder of the divide before (DIV r16/r32's eDX)
   // a branch micro-op's kind, for the predictor (the model's: perf/predict.c); none for the micro-ops that are
-  // no instruction's branch (a REPE's exit)
-  typedef enum logic [2:0] {BRANCH_NONE, BRANCH_CONDITIONAL, BRANCH_JUMP, BRANCH_CALL, BRANCH_RETURN, BRANCH_INDIRECT,
-                            BRANCH_INDIRECT_CALL} branch_t;
+  // no instruction's branch (a REPE's exit). (Not an enum: Quartus takes no packed array of one, and the predictor
+  // keeps arrays of these.)
+  typedef logic [2:0] branch_t;
+  localparam branch_t BRANCH_NONE = 3'd0, BRANCH_CONDITIONAL = 3'd1, BRANCH_JUMP = 3'd2, BRANCH_CALL = 3'd3,
+                      BRANCH_RETURN = 3'd4, BRANCH_INDIRECT = 3'd5, BRANCH_INDIRECT_CALL = 3'd6;
   function automatic logic calls_kind(input branch_t b);
     calls_kind = b == BRANCH_CALL || b == BRANCH_INDIRECT_CALL;
   endfunction

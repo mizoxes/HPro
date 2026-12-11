@@ -321,7 +321,7 @@ module front_end
   front_state_t               order_after;
   front_state_t [1:0]         front_before;
   always_comb begin
-    order_after = '{history: order_history, return_top: order_top, direction: direction};
+    order_after = {order_history, order_top, direction};   // (front_state_t's fields in order)
     for (int i = 0; i < 2; i++) begin
       front_before[i] = order_after;
       front_before[i].direction = i == 0 ? direction : direction_after[0];
