@@ -40,6 +40,7 @@ module store_queue
   input  store_position_t              address_store,
   input  logic [31:0]                  address,
   input  logic [1:0]                   address_size,
+  input  logic                         address_unlocks,   // a locked instruction's store (the unlocking write)
   // the store-data micro-op: the data in the low bytes
   input  logic                         data_write,
   input  store_position_t              data_store,
@@ -69,11 +70,12 @@ module store_queue
   output logic [31:2]                  write_dword,
   output logic [7:0]                   write_lanes,
   output logic [63:0]                  write_data,
+  output logic                         write_unlocks,
   input  logic                         write_accepted,    // it is sent this clock
   input  logic                         release_head       // the oldest store is written: it is freed
 );
   localparam int INDEX = $clog2(STORE_ENTRIES);
-  logic [STORE_ENTRIES-1:0]   valid, wrap, address_known, data_known;
+  logic [STORE_ENTRIES-1:0]   valid, wrap, address_known, data_known, unlocks;
   logic [31:2]                dword [STORE_ENTRIES];
   logic [1:0]                 offset [STORE_ENTRIES];       // the address's byte in its dword
   logic [7:0]                 lanes [STORE_ENTRIES];
@@ -170,6 +172,7 @@ module store_queue
   assign write_dword = dword[next_sent];
   assign write_lanes = lanes[next_sent];
   assign write_data = {32'd0, store_data[next_sent]} << {offset[next_sent], 3'd0};
+  assign write_unlocks = unlocks[next_sent];
 
   always_ff @(posedge clk) begin
     room <= reset || store_position_t'(tail_next - head_next) <= store_position_t'(STORE_ENTRIES - WIDTH);
@@ -185,6 +188,7 @@ module store_queue
         dword[address_entry] <= address[31:2];
         offset[address_entry] <= address[1:0];
         lanes[address_entry] <= lanes_of(address[1:0], address_size);
+        unlocks[address_entry] <= address_unlocks;
       end
       if (data_write) begin
         data_known[data_entry] <= 1'b1;

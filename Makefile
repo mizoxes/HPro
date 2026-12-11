@@ -7,7 +7,7 @@ BUILD := build
 
 .PHONY: all test clean
 all: test
-test: host_check model_programs model_random_system hasm_check perf_test core_random core_system
+test: host_check model_programs model_random_system hasm_check perf_test core_random core_system core_lock
 clean:
 	rm -rf $(BUILD)
 
@@ -201,6 +201,14 @@ core_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	  $(BUILD)/core_tb/Vcore $(BUILD)/core_system/rdtsc_wrap.bin 0 $$((0x100000000 - d)) > /dev/null || \
 	    { echo "core_system: RDTSC with the counter at 2^32 - $$d failed"; exit 1; }; \
 	done; echo "core_system: CPUID passed; RDTSC passed at the 40 counters below a wrap"
+# core_lock: tb/core/lock.asm (the locked forms on lines held and not, crossing, uncached) on 16 buses
+.PHONY: core_lock
+core_lock: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
+	@mkdir -p $(BUILD)/core_lock
+	@$(BUILD)/hasm tb/core/lock.asm -o $(BUILD)/core_lock/lock.bin
+	@for s in $$(seq 0 15); do \
+	  $(BUILD)/core_tb/Vcore $(BUILD)/core_lock/lock.bin $$s > /dev/null || { echo "core_lock: bus seed $$s failed"; exit 1; }; \
+	done; echo "core_lock: the locked forms passed on 16 buses"
 # core_fo4: the whole core in FO4 (spec §3 rule 1, D4): sv2v first (Yosys reads too little SystemVerilog), the
 # block RAMs and the DSP multipliers as black boxes timed as flops (rtl/lib/fo4). ABC's figure is the authority;
 # tools/paths.py lists the slow paths. (ABC's "constant-0 drivers added" are the read multiplexers' entries

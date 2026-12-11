@@ -26,10 +26,11 @@
 // producer is done by then) and passes the address stage by. The
 // oldest load's retry (at_head) hits only on a held head access, whose bytes
 // the data side gives in place of the cache's, and its miss asks for one
-// (data_memory.sv: an uncached line, or IN or OUT). IN and OUT (their
-// address the port: no segment base, 16 bits) never hit and never take a
-// store's bytes: they are blocked at once, to wait for the head. (At the
-// head every older store is written: the search finds none.)
+// (data_memory.sv: an uncached line, IN or OUT, or a locked read). IN and
+// OUT (their address the port: no segment base, 16 bits), and a locked
+// instruction's load (LOAD_LOCKED: its read with LOCK#, D69), never hit and
+// never take a store's bytes: they are blocked at once, to wait for the
+// head. (At the head every older store is written: the search finds none.)
 module load_port
   import hpro_pkg::*;
 (
@@ -112,7 +113,7 @@ module load_port
   output logic [31:2]                    w_missed_dword,   // ... the first dword it needs that isn't there (the
                                                            // oldest load's: its first, for its head access)
   output logic                           w_at_head,        // the oldest load's retry
-  output load_function_t                 w_function,       // a memory read, IN or OUT
+  output load_function_t                 w_function,       // a memory read, IN, OUT or a locked read
   output register_t                      w_merged,         // the register it merges into, its producer (for a
   output logic                           w_merged_in_rob,  // retry)
   output tag_t                           w_merged_source
@@ -175,7 +176,7 @@ module load_port
     a_tag <= r_retry ? r_retry_tag : issue_tag;
     a_uop <= issue_uop;
     a_function <= r_retry ? r_retry_function : load_function_t'(issue_uop.function_code[1:0]);
-    a_segment_base <= issue_uop.function_code[1:0] == 2'(LOAD_MEMORY) ? segment_base[issue_uop.segment] : 32'd0;
+    a_segment_base <= !is_port(load_function_t'(issue_uop.function_code[1:0])) ? segment_base[issue_uop.segment] : 32'd0;
     a_size <= r_retry ? r_retry_size : issue_uop.size;
     a_address <= r_retry_address;
     a_next <= r_retry_address + 32'd4;
@@ -240,7 +241,7 @@ module load_port
   end
 
   // memory: a miss when a dword the load needs isn't in the cache and no store covers the load; the oldest
-  // load's retry, when its head access isn't held; IN and OUT, else
+  // load's retry, when its head access isn't held; IN, OUT and a locked load, else
   logic needs_next, missed, stopped;
   assign needs_next = m_size == 2'd2 ? m_address[1:0] != 2'd0 : m_size == 2'd1 && m_address[1:0] == 2'd3;
   assign missed = m_at_head ? !data_read_held
@@ -257,7 +258,7 @@ module load_port
     w_valid <= !reset && !flush && m_valid && !stopped;
     w_blocked <= !reset && !flush && m_valid && stopped;
     failed <= !reset && !flush && m_valid && stopped;
-    w_missed <= !blocked && (m_function == LOAD_MEMORY || m_at_head);   // (IN and OUT first wait for the head)
+    w_missed <= !blocked && (m_function == LOAD_MEMORY || m_at_head);   // (IN, OUT, locked: first the head)
     w_missed_dword <= data_read_hit[0] && !m_at_head ? m_next_dword : m_address[31:2];
     w_at_head <= m_at_head;
     w_function <= m_function;
@@ -265,7 +266,7 @@ module load_port
     w_forward_store <= forward_store;
     w_memory <= data_read_bytes;
     w_tag <= m_tag;
-    w_address <= m_function == LOAD_MEMORY ? m_address : {16'd0, m_address[15:0]};
+    w_address <= !is_port(m_function) ? m_address : {16'd0, m_address[15:0]};
     w_size <= m_size;
     w_store <= m_store;
     w_load <= m_load;

@@ -28,8 +28,8 @@
 //                   blocked, the load into the load queue to wait and
 //                   retry, its consumers' wakeups undone, those already
 //                   granted cancelled at read (hpro_pkg's wakeup). An
-//                   uncached read, IN and OUT wait to be the oldest: their
-//                   access is the bus's, held for their retry
+//                   uncached read, IN, OUT and a locked read wait to be the
+//                   oldest: their access is the bus's, held for their retry
 //                   (data_memory.sv);
 //     store address address, into the store queue;
 //     store data    the data, into the store queue;
@@ -308,6 +308,7 @@ module core
   store_position_t  address_store;
   logic [31:0]      store_address;
   logic [1:0]       store_size;
+  logic             store_unlocks;
   assign read_tag[ADDRESS_READ +: 2] = memory_issue_source[1][1:0];
   store_address_port u_store_address_port (
     .clk, .reset, .flush, .issue_valid(memory_issue_valid[1]), .issue_uop(memory_issue_uop[1]),
@@ -319,7 +320,7 @@ module core
     .all_w_result(w_result),
     .load_valid(load_w_valid), .load_tag(load_w_tag), .load_value(load_w_value), .load_failed(load_w_failed),
     .segment_base, .a_valid(address_valid), .a_tag(address_tag), .a_store(address_store), .address(store_address),
-    .a_size(store_size));
+    .a_size(store_size), .a_unlocks(store_unlocks));
 
   // the store-data port
   logic             data_valid;
@@ -342,13 +343,15 @@ module core
   store_queue #(.WIDTH(WIDTH), .RETIRES(WIDTH)) u_store_queue (
     .clk, .reset, .flush, .allocate_count(stores_allocated), .tail(store_tail), .room(store_room),
     .address_write(address_valid), .address_store, .address(store_address), .address_size(store_size),
+    .address_unlocks(store_unlocks),
     .data_write(data_valid), .data_store, .data(store_data),
     .commit_count(stores_committing), .head(store_head), .addressed_before(stores_addressed_before),
     .load_address(m_address), .load_next_dword(m_next_dword), .load_previous_dword(m_previous_dword), .load_size(m_size), .load_store(m_store),
     .forward, .forward_store, .forwarding_store, .forwarding_offset(load_w_address[1:0]), .forward_data,
     .blocked, .blocked_on, .blocked_until_written,
     .write(store_write), .write_dword(store_write_dword), .write_lanes(store_write_lanes),
-    .write_data(store_write_bytes), .write_accepted(store_accepted), .release_head(store_released));
+    .write_data(store_write_bytes), .write_unlocks(store_write_unlocks), .write_accepted(store_accepted),
+    .release_head(store_released));
 
   load_queue #(.WIDTH(WIDTH), .RETIRES(WIDTH)) u_load_queue (
     .clk, .reset, .flush, .allocate_count(loads_allocated), .allocated(allocated_load), .room(load_room),
@@ -366,7 +369,7 @@ module core
     .retry_merged, .retry_merged_in_rob, .retry_merged_source);
 
   // ---- the data cache, the write buffer and the bus ----
-  logic        store_write, store_accepted, store_released, fill_ended, fill_uncached, data_quiet;
+  logic        store_write, store_write_unlocks, store_accepted, store_released, fill_ended, fill_uncached, data_quiet;
   logic [31:2] store_write_dword;
   logic [7:0]  store_write_lanes;
   logic [63:0] store_write_bytes;
@@ -377,7 +380,7 @@ module core
     .miss_function(load_w_function), .miss_offset(load_w_address[1:0]), .miss_size(load_w_size),
     .miss_data(architectural[0]), .fill_ended, .fill_uncached,   // (OUT's data: the oldest's older writers committed)
     .store(store_write), .store_dword(store_write_dword), .store_lanes(store_write_lanes),
-    .store_data(store_write_bytes), .store_accepted, .store_released, .quiet(data_quiet),
+    .store_data(store_write_bytes), .store_unlocks(store_write_unlocks), .store_accepted, .store_released, .quiet(data_quiet),
     .bus_a, .bus_be_n, .bus_ads_n, .bus_m_io, .bus_d_c, .bus_w_r, .bus_blast_n, .bus_lock_n, .bus_pcd, .bus_d_out, .bus_d_drive,
     .bus_rdy_n, .bus_brdy_n, .bus_ken_n, .bus_d_in, .bus_boff_n);
   assign stores_written = store_head == store_tail && data_quiet;

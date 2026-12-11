@@ -64,6 +64,19 @@ static bool is_rdtsc(uint32_t address) {
     return read_bytes(model_memory, address, 2) == 0x310F;
 }
 
+// a locked instruction (LOCK, or XCHG with memory): the bus must show a locked sequence for each
+static bool is_locked(uint32_t address) {
+    bool lock = false;
+    uint8_t byte;
+    for (;; address++) {
+        byte = (uint8_t)read_bytes(model_memory, address, 1);
+        if (byte == 0xF0) lock = true;
+        else if (byte != 0x66 && byte != 0x67 && byte != 0xF2 && byte != 0xF3 && byte != 0x26 && byte != 0x2E &&
+                 byte != 0x36 && byte != 0x3E && byte != 0x64 && byte != 0x65) break;
+    }
+    return lock || ((byte == 0x86 || byte == 0x87) && read_bytes(model_memory, address + 1, 1) >> 6 != 3);
+}
+
 // the model's status flags in the core's order, {OF, SF, ZF, AF, PF, CF}
 static unsigned model_flags(uint32_t eflags) {
     return ((eflags >> 11 & 1) << 5) | ((eflags >> 7 & 1) << 4) | ((eflags >> 6 & 1) << 3) |
@@ -109,7 +122,7 @@ int main(int argc, char **argv) {
     core.reset = 0;
     if (argc == 4) core.rootp->core__DOT__tsc = strtoull(argv[3], nullptr, 0);
 
-    unsigned long clocks = 0, instructions = 0, since_retirement = 0;
+    unsigned long clocks = 0, instructions = 0, since_retirement = 0, locked = 0;   // (locked: locked instructions run)
     std::vector<size_t> stored;                    // the bytes stored since the model's last step
     uint64_t rdtsc_value = 0, last_tsc = 0;        // the retiring RDTSC's EDX:EAX; the last one's
     bool draining = false;                         // at `jmp $`: until the last stores are written
@@ -122,10 +135,11 @@ int main(int argc, char **argv) {
             fprintf(stderr, "%s: the bus at clock %lu (model EIP %08X)\n", argv[1], clocks, m.eip);
             return 1;
         }
-        // the bytes stored this clock: on the bus (no longer the cache's alone), or into the cache; and a line
-        // leaving the cache (its dirty bytes on their way to the bus, or lost)
+        // the bytes stored this clock: on the bus (no longer the cache's alone, unless the cache has had a newer
+        // store since: a locked store's write reaches the bus after the stores behind it hit the line), or into
+        // the cache; and a line leaving the cache (its dirty bytes on their way to the bus, or lost)
         for (size_t a : bus.written) {
-            cached[a] = -1;
+            if (cached[a] == core_memory[a]) cached[a] = -1;
             stored.push_back(a);
         }
         bus.written.clear();
@@ -184,9 +198,14 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "%s: port %04zX: core %02X, model %02X\n", argv[1], p, core_ports[p], model_ports[p]);
                     return 1;
                 }
+            if (bus.locks != locked) {
+                fprintf(stderr, "%s: %lu locked instructions, %lu locked sequences on the bus\n", argv[1], locked,
+                        bus.locks);
+                return 1;
+            }
             printf("%s: passed (%lu instructions, %lu clocks; bus: %lu cycles, %lu line reads, %lu uncached reads, "
-                   "%lu I/O cycles, %lu BOFF#)\n", argv[1], instructions, clocks, bus.cycles, bus.lines, bus.uncached,
-                   bus.ios, bus.boffs);
+                   "%lu I/O cycles, %lu locked sequences, %lu BOFF#)\n", argv[1], instructions, clocks, bus.cycles,
+                   bus.lines, bus.uncached, bus.ios, bus.locks, bus.boffs);
             return 0;
         }
         if (!retired) {
@@ -225,6 +244,7 @@ int main(int argc, char **argv) {
                 }
                 last_tsc = m.tsc = rdtsc_value;
             }
+            if (is_locked(eip)) locked++;
             if (model_step(&m) != STEP_OK) {
                 fprintf(stderr, "%s: the model faulted at %08X\n", argv[1], eip);
                 return 1;

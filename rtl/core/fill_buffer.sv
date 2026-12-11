@@ -17,7 +17,8 @@
 // then wait to be the oldest); `uncacheable` says so of any line. The
 // oldest load's miss (at_head) is a head access: a memory read of its
 // dword, and of the next when its bytes cross into it,
-// each uncached (KEN# whatever); or IN's I/O reads, or OUT's I/O writes of
+// each uncached (KEN# whatever; a locked instruction's with LOCK#, which
+// the bus interface holds until the unlocking write); or IN's I/O reads, or OUT's I/O writes of
 // EAX, the same way, at the port (its lanes the bus enables). Then it is
 // held, with `ended`, until that load's retry takes it (`held_taken`: it
 // reads the bytes in place of the cache's; OUT none), with `ended` again: the
@@ -44,6 +45,8 @@ module fill_buffer
   output logic         read_request,
   output logic [29:0]  read_dword,           // (an I/O cycle's too)
   output logic         read_uncached,        // ... a head access's: no line, KEN# whatever
+  output logic         read_lock,            // ... a locked instruction's: LOCK# (D69), its bytes alone enabled
+  output logic [3:0]   read_be,
   input  logic         read_accepted,
   input  logic         read_done,            // the read ended at the last edge
   input  logic         read_abandoned,       // BOFF# dropped the read or the I/O cycle: ask again
@@ -90,7 +93,8 @@ module fill_buffer
   logic             for_store;               // a store's line
   logic             at_head;                 // a head access
   logic             port, port_write;        // ... an I/O one (IN, OUT)
-  logic [7:0]       lanes;                   // ... its bytes in its two dwords
+  logic             locked;                  // ... a locked instruction's read
+  logic [7:0]       lanes;                   // ... its bytes in its two dwords (IN's, OUT's, a locked read's)
   logic [63:0]      out_bytes;               // ... OUT's EAX at those lanes
   logic             second;                  // ... at its second dword
   logic [1:0][31:0] head_words;              // ... what it read
@@ -102,6 +106,8 @@ module fill_buffer
   assign read_request = state == ASKING && !port;
   assign read_dword = second ? dword + 30'd1 : dword;
   assign read_uncached = at_head;
+  assign read_lock = locked;
+  assign read_be = !locked ? 4'hF : second ? lanes[7:4] : lanes[3:0];
   assign io_request = state == ASKING && port;
   assign io_write = port_write;
   assign io_lanes = second ? lanes[7:4] : lanes[3:0];
@@ -139,7 +145,8 @@ module fill_buffer
             spoiled <= 1'b0;
             for_store <= miss_store;
             at_head <= miss_at_head;
-            port <= miss_at_head && miss_function != LOAD_MEMORY;
+            port <= miss_at_head && is_port(miss_function);
+            locked <= miss_at_head && miss_function == LOAD_LOCKED;
             port_write <= miss_function == LOAD_OUT;
             lanes <= {4'd0, miss_size == 2'd0 ? 4'b0001 : miss_size == 2'd1 ? 4'b0011 : 4'b1111} << miss_offset;
             out_bytes <= {32'd0, miss_data} << {miss_offset, 3'd0};

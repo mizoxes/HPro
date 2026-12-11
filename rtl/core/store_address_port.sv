@@ -5,8 +5,9 @@
 //   address the linear address (a source whose producer was in an integer
 //           port's finishing stage at read takes its result from the write
 //           stage),
-//           written with the size into the store's queue entry; the
-//           micro-op is done.
+//           written with the size (and whether it is a locked
+//           instruction's, the unlocking write) into the store's queue
+//           entry; the micro-op is done.
 module store_address_port
   import hpro_pkg::*;
 (
@@ -41,7 +42,8 @@ module store_address_port
   output tag_t                           a_tag,
   output store_position_t                a_store,
   output logic [31:0]                    address,
-  output logic [1:0]                     a_size
+  output logic [1:0]                     a_size,
+  output logic                           a_unlocks         // a locked instruction's store
 );
   uop_t             a_uop;
   logic [31:0]      a_base, a_index;
@@ -62,6 +64,7 @@ module store_address_port
     for (int j = 0; j < 2; j++) a_bypass[j] <= producer_in(issue_in_rob[j], issue_source[j], all_finishing_valid, all_finishing_tag);
   end
   assign a_size = a_uop.size;
+  assign a_unlocks = a_uop.function_code[STORE_UNLOCKS];
   address_unit u_address (.segment_base(segment_base[a_uop.segment]), .base(bypassed(a_base, a_bypass[0], 1'b0, all_w_result)),
                           .index(bypassed(a_index, a_bypass[1], 1'b0, all_w_result)), .scale(a_uop.scale),
                           .displacement(a_uop.immediate), .linear(address));

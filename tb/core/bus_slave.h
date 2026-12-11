@@ -1,7 +1,7 @@
 // tb/core/bus_slave.h: memory and ports behind the i486 bus, for tb/core
 // (from HSoC's tb/cpu/bus_slave.h, cut to what the core drives so far:
-// memory reads and writes, I/O reads and writes; no LOCK#, HOLD, AHOLD or
-// EADS#). An I/O read of a port's byte adds one to it (as the testbench's
+// memory reads and writes, I/O reads and writes, locked sequences; no
+// HOLD, AHOLD or EADS#). An I/O read of a port's byte adds one to it (as the testbench's
 // model's IN does), so a port read twice, or read early, shows in the
 // ports' compare. Each transfer waits 0 to
 // max_wait clocks; a read transfer ends with BRDY# (burst_percent) or RDY#;
@@ -11,7 +11,9 @@
 // 1000 clocks), abandoning the cycle under way. The protocol is checked as it
 // goes (the data book's chapter 7, HSoC's board/bus/bus.h): one cycle at a
 // time, the burst order, BLAST# on a cycle's last transfer and only there,
-// an I/O cycle a single transfer below port 10000h. `head_access` marks the
+// an I/O cycle a single transfer below port 10000h; LOCK# (D69) from a
+// memory read's first clock, holding only memory reads and writes, released
+// after a write's ready, its writes covering every byte it read. `head_access` marks the
 // ADS# of a cycle only the oldest instruction makes (I/O, or a read with
 // PCD): the testbench checks that every older store, and no younger, is in
 // memory by then. `written` lists the memory bytes the bus wrote (the
@@ -36,8 +38,12 @@ struct BusSlave {
     bool pcd = false;                // the cycle's PCD (no line, whatever KEN#)
     bool head_access = false;        // an I/O cycle or a read with PCD started this clock
     std::vector<size_t> written;     // the memory bytes written since the testbench took them
+    // a locked sequence: under way; its last cycle a write that ended; the bytes it read and wrote ({dword, lanes})
+    bool in_lock = false, lock_last_write = false;
+    std::vector<uint32_t> lock_read, lock_written;
     int boff_left = 0, boff_length = 0;
     unsigned long cycles = 0, boffs = 0, lines = 0, uncached = 0, ios = 0;   // (uncached: memory reads with PCD)
+    unsigned long locks = 0;
 
     // the bus's behaviour from a seed: 0 the fastest (no waits, every transfer a burst, no BOFF#)
     void choose(unsigned seed) {
@@ -61,6 +67,22 @@ struct BusSlave {
         core.bus_brdy_n = 1;
         ken_before = ken;
         head_access = false;
+        // LOCK#, checked every clock (kept through a BOFF# of a locked sequence)
+        if (!core.bus_lock_n && !in_lock) {
+            if (core.bus_ads_n || core.bus_w_r || !core.bus_m_io || !core.bus_d_c)
+                return error("LOCK# not starting with a memory data read");
+            in_lock = true; lock_last_write = false; lock_read.clear(); lock_written.clear();
+            locks++;
+        } else if (core.bus_lock_n && in_lock) {
+            if (!lock_last_write || active) return error("LOCK# released but not after a write's ready");
+            for (uint32_t read : lock_read) {
+                uint32_t got = 0;
+                for (uint32_t wrote : lock_written)
+                    if (wrote >> 4 == read >> 4) got |= wrote & 15;
+                if ((read & got & 15) != (read & 15)) return error("LOCK# released before the read bytes were written back");
+            }
+            in_lock = false;
+        }
         // BOFF#: the cycle under way is abandoned (the core starts it again)
         if (boff_left > 0) {
             if (!core.bus_ads_n && boff_left < boff_length) return error("ADS# during BOFF#");
@@ -83,6 +105,11 @@ struct BusSlave {
             if (pcd && !write && !io) uncached++;
             if (io) ios++;
             if (io && dword >> 14) return error("an I/O cycle above port FFFF");
+            if (in_lock) {
+                if (io) return error("an I/O cycle inside a locked sequence");
+                (write ? lock_written : lock_read).push_back(dword << 4 | (~core.bus_be_n & 15));
+                lock_last_write = false;
+            }
             head_access = io || (pcd && !write);
             bool goes_on = continuing && (dword >> 2) == continue_line && !write;
             if (goes_on) first = continue_first; else line_reading = false;
@@ -109,6 +136,7 @@ struct BusSlave {
                 }
             core.bus_rdy_n = 0;
             active = false;
+            lock_last_write = in_lock;
             return 0;
         }
         uint32_t value = 0;

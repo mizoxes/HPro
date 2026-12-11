@@ -17,8 +17,8 @@
 // fill ends without a line (KEN# didn't make it cacheable), the loads
 // waiting on a miss wait instead to be the oldest (the ROB's head), with
 // every older store written (an access at the head goes on the bus after
-// them, and no store forwards to it); IN and OUT wait so from their first
-// block. Then their retry is a head access (at_head: data_memory.sv), and
+// them, and no store forwards to it); IN, OUT and a locked read wait so
+// from their first block. Then their retry is a head access (at_head: data_memory.sv), and
 // they wait for its end like any miss. A retry is chosen a clock ahead (`retry_next`, from flops), so the memory
 // queue grants no load in the clock the retry takes the port.
 // A flush drops every load (all are younger than the flush).
@@ -47,7 +47,7 @@ module load_queue
   input  logic                           block_until_written,
   input  logic                           block_missed,    // ... or a line (it missed)
   input  logic                           block_at_head,   // it was the oldest load's retry (a head access)
-  input  load_function_t                 block_function,  // a memory read, IN or OUT
+  input  load_function_t                 block_function,  // a memory read, IN, OUT or a locked read
   input  register_t                      block_merged,    // the register it merges into (else none)
   input  logic                           block_merged_in_rob,
   input  tag_t                           block_merged_source,

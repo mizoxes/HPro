@@ -121,7 +121,8 @@ package hpro_pkg;
     FORM_LOAD_PRE_OPERATION_POST_STORE, // CMPXCHG m, r
     FORM_LOAD_CALL,          // CALL m: the target loaded, the return address pushed, the jump
     FORM_PRE_CALL,           // CALL ESP: ESP into the temporary first
-    FORM_ROUTINE             // PUSHA, POPA, ENTER, BT* m, r: routine.sv's (its count: four, so it is alone)
+    FORM_ROUTINE,            // PUSHA, POPA, ENTER, BT* m, r: routine.sv's (its count: four, so it is alone)
+    FORM_EXCHANGE            // XCHG m, r: the load into the temporary, the register stored, the temporary moved
   } form_t;
   typedef struct packed {
     logic [2:0]                              count;
@@ -181,6 +182,7 @@ package hpro_pkg;
         form_sequence = '{3'd5, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_BRANCH},
                                 '{ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_PRE}};
       FORM_ROUTINE:           form_sequence = '{3'd4, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_LOAD}};
+      FORM_EXCHANGE:          form_sequence = '{3'd4, '0, '{ROLE_OPERATION, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_LOAD}};
       default:                form_sequence = '{3'd2, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_BRANCH, ROLE_LOAD}};   // FORM_LOAD_BRANCH
     endcase
   endfunction
@@ -191,9 +193,14 @@ package hpro_pkg;
     byte_halves = !opcode[0] && modrm[1:0] == modrm[4:3] && modrm[2] != modrm[5];
   endfunction
 
-  // a load's function: a memory read, or an I/O cycle at the port its address names (IN, OUT: M2c)
-  typedef enum logic [1:0] {LOAD_MEMORY, LOAD_IN, LOAD_OUT} load_function_t;   // (function bits 1:0)
+  // a load's function: a memory read, or an I/O cycle at the port its address names (IN, OUT: M2c), or a
+  // locked instruction's memory read (M3d2: at the head, LOCK# held until its store, the unlocking write)
+  typedef enum logic [1:0] {LOAD_MEMORY, LOAD_IN, LOAD_OUT, LOAD_LOCKED} load_function_t;   // (function bits 1:0)
   localparam int LOAD_MERGES = 2;        // function bit 2: the load merges into its register (reads_destination)
+  localparam int STORE_UNLOCKS = 0;      // a store address's function bit 0: the locked instruction's store
+  function automatic logic is_port(input load_function_t load_function);   // IN, OUT: an I/O cycle at a port
+    is_port = load_function == LOAD_IN || load_function == LOAD_OUT;
+  endfunction
 
   // the micro-ops the memory queue holds
   function automatic logic is_memory(input kind_t kind);

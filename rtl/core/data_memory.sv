@@ -11,8 +11,9 @@
 // (fill_buffer.sv): its dwords read without a line, or IN's or OUT's I/O
 // cycles, held until its retry reads them here in place of the cache's
 // (M2c), but for a line the cache has (D22: it may be dirty there).
-// Not yet: code reads (fetch has its own memory until M4), locked cycles,
-// special cycles, INTA, HOLD, AHOLD and EADS# (M6).
+// A locked instruction's read is its head access with LOCK#, released by
+// its store's write (D69). Not yet: code reads (fetch has its own memory
+// until M4), special cycles, INTA, HOLD, AHOLD and EADS# (M6).
 module data_memory (
   input  logic         clk,
   input  logic         reset,
@@ -42,6 +43,7 @@ module data_memory (
   input  logic [31:2]  store_dword,
   input  logic [7:0]   store_lanes,
   input  logic [63:0]  store_data,
+  input  logic         store_unlocks,      // ... a locked instruction's (the unlocking write)
   output logic         store_accepted,
   output logic         store_released,
   output logic         quiet,                // no store in the write pipeline or the write buffer
@@ -64,6 +66,7 @@ module data_memory (
   logic [29:0] push_dword;
   logic [7:0]  push_lanes;
   logic [63:0] push_data;
+  logic        push_unlock;
   logic        asking, uncacheable;      // a parked store's line asked for; a fill's line uncacheable
   logic [31:4] asked_line;
   // the fill buffer's install
@@ -83,8 +86,8 @@ module data_memory (
   assign read_bytes = read_held ? head_bytes : cache_bytes;
   data_cache u_cache (
     .clk, .reset, .read_dword, .read_next_dword, .read_bytes(cache_bytes), .read_hit,
-    .store, .store_dword, .store_lanes, .store_data, .write_buffer_tight(tight), .store_accepted, .store_released,
-    .push, .push_dword, .push_lanes, .push_data, .asking, .asked_line, .asked_taken(store_miss), .uncacheable,
+    .store, .store_dword, .store_lanes, .store_data, .store_unlocks, .write_buffer_tight(tight), .store_accepted, .store_released,
+    .push, .push_dword, .push_lanes, .push_data, .push_unlock, .asking, .asked_line, .asked_taken(store_miss), .uncacheable,
     .install, .install_line, .install_bytes, .install_cancelled, .install_accepted, .install_ended,
     .busy(cache_busy));
 
@@ -99,14 +102,15 @@ module data_memory (
   logic [3:0]  head_be, second_be, wbuf_count;
   logic [31:0] head_data, second_data;
   write_buffer u_write_buffer (
-    .clk, .rst(reset), .push, .push_dword, .push_lanes, .push_data, .push_unlock(1'b0), .push_pcd(1'b0),
+    .clk, .rst(reset), .push, .push_dword, .push_lanes, .push_data, .push_unlock, .push_pcd(1'b0),
     .push_pwt(1'b0), .push_release(1'b0),
     .valid(head_valid), .head_dword, .head_be, .head_data, .head_unlock, .head_pcd, .head_pwt,
     .second_valid, .second_dword, .second_be, .second_data, .second_unlock, .second_pcd, .second_pwt,
     .pop, .count(wbuf_count), .tight, .empty);
 
   // the fill buffer and the bus interface's data read
-  logic        read_request, read_uncached, read_accepted, read_done, read_abandoned, fill_idle;
+  logic        read_request, read_uncached, read_lock, read_accepted, read_done, read_abandoned, fill_idle;
+  logic [3:0]  read_be;
   logic        io_request, io_write, io_accepted, io_done;     // the head access's I/O cycle
   logic [3:0]  io_lanes;
   logic [31:0] io_data;
@@ -118,7 +122,7 @@ module data_memory (
     .clk, .reset, .miss(miss || store_miss), .miss_dword(miss ? miss_dword : {asked_line, 2'd0}),
     .miss_at_head(miss && miss_at_head), .miss_function(miss ? miss_function : hpro_pkg::LOAD_MEMORY), .miss_offset,
     .miss_size, .miss_data, .miss_store(!miss),
-    .read_request, .read_dword(read_request_dword), .read_uncached, .read_accepted, .read_done,
+    .read_request, .read_dword(read_request_dword), .read_uncached, .read_lock, .read_be, .read_accepted, .read_done,
     .io_request, .io_write, .io_lanes, .io_data, .io_accepted, .io_done,
     .read_abandoned, .transfer, .transfer_dword, .transfer_data, .line_last, .line_cacheable,
     .idle(fill_idle), .free(fill_free),
@@ -136,7 +140,7 @@ module data_memory (
     .wbuf_second_valid(second_valid), .wbuf_second_dword(second_dword), .wbuf_second_be(second_be),
     .wbuf_second_data(second_data), .wbuf_second_unlock(second_unlock), .wbuf_second_pcd(second_pcd),
     .wbuf_second_pwt(second_pwt), .wbuf_pop(pop),
-    .dread_req(read_request), .dread_dword(read_request_dword), .dread_be(4'hF), .dread_lock(1'b0),
+    .dread_req(read_request), .dread_dword(read_request_dword), .dread_be(read_be), .dread_lock(read_lock),
     .dread_pair(1'b0), .dread_uncached(read_uncached), .dread_pcd(read_uncached), .dread_pwt(1'b0), .cache_disable(1'b0),
     .dread_accept(read_accepted), .dread_done(read_done),
     .io_req(io_request), .io_write, .io_dword(read_request_dword), .io_be(io_lanes), .io_data, .io_accept(io_accepted),

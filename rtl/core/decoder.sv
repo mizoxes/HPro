@@ -25,8 +25,10 @@
 //   adjust         ESP's move (PUSH, POP, CALL, RET, LEAVE);
 //   branch         the jump that ends CALL, RET, LOOP and JMP m.
 // The second temporary takes a second value where two pass at once (SHLD m,
-// r, CL's count beside the loaded operand). Its set: opcode_form's, without
-// LOCK (M3d2). Anything else is one
+// r, CL's count beside the loaded operand). Its set: opcode_form's, LOCK
+// only on the i486's lockable forms (a locked instruction's load is
+// LOAD_LOCKED, its store address unlocking; XCHG m is locked without it).
+// Anything else is one
 // `unknown` micro-op (rename stops at it; the testbench reports it). DF is
 // the decoders' (as hpro_pkg says): each takes it from the instruction
 // before and passes it on, changed by CLD and STD. So are the prefixes an
@@ -51,7 +53,7 @@ module decoder
   output prefixes_t        prefixes_after
 );
   form_t     form;
-  logic      known;                      // in the set: the shape's, and no LOCK
+  logic      known;                      // in the set: the shape's, and LOCK only where it may be
   sequence_t roles;
   assign form = shape.opcode.form;
   assign roles = form_sequence(form);
@@ -85,7 +87,6 @@ module decoder
         default: own.repeat_prefix = REPEAT_E;          // F3h
       endcase
     prefixes_after = form == FORM_PREFIX ? own : '0;
-    known = shape.opcode.known && !(own.lock && form != FORM_PREFIX);
     overridden = own.overridden;
     override = own.overridden ? own.segment : SEGMENT_DS;
     operand16 = own.operand16;
@@ -98,6 +99,22 @@ module decoder
   assign reg_field = modrm[5:3];
   assign rm = modrm[2:0];
   assign memory = mod != 2'd3;
+  // LOCK's instructions (the i486's): a read-modify-write of memory by ADD..XOR (not CMP), INC, DEC, NOT, NEG,
+  // BTS, BTR, BTC (r, imm8), XADD, CMPXCHG, XCHG (locked without it); with LOCK, any other is outside the set
+  logic lockable, locked;
+  always_comb
+    if (!memory) lockable = 1'b0;
+    else if (two_byte)
+      lockable = opcode == 8'hAB || opcode == 8'hB3 || opcode == 8'hBB || opcode[7:1] == 7'b1100000
+              || opcode[7:1] == 7'b1011000 || opcode == 8'hBA && reg_field > 3'd4;
+    else
+      lockable = opcode[7:6] == 2'd0 && opcode[2:1] == 2'd0 && opcode[5:3] != 3'd7
+              || opcode[7:2] == 6'b100000 && reg_field != 3'd7
+              || opcode[7:1] == 7'b1111011 && reg_field[2:1] == 2'b01
+              || opcode[7:1] == 7'b1111111 && reg_field[2:1] == 2'b00
+              || opcode[7:1] == 7'b1000011;
+  assign known = shape.opcode.known && !(own.lock && form != FORM_PREFIX && !lockable);
+  assign locked = known && (own.lock || form == FORM_EXCHANGE);
   logic one_byte_map;                    // (an opcode compare below is the one-byte map's unless it says)
   assign one_byte_map = !two_byte;
 
@@ -429,13 +446,16 @@ module decoder
             operation.source_b = gpr(reg_field, group_size);
           end
         end
-        // XCHG: the temporary takes x, x takes y, y takes the temporary
+        // XCHG: the temporary takes x, x takes y, y takes the temporary; XCHG m, r: the register takes the
+        // loaded temporary (stored itself before)
         8'h86, 8'h87, 8'h91, 8'h92, 8'h93, 8'h94, 8'h95, 8'h96, 8'h97: begin   // (x: the operation's destination,
           operation.kind = KIND_MOVE;                                          // y: its source)
           operation.size = opcode[4] ? full_size : group_size;
-          operation.destination = opcode[4] ? gpr(3'd0, operation.size) : gpr(rm, operation.size);
+          operation.destination = opcode[4] ? gpr(3'd0, operation.size)
+                                : memory ? gpr(reg_field, operation.size) : gpr(rm, operation.size);
           operation.source_a = merge_base(operation.destination, operation.size);
-          operation.source_b = opcode[4] ? gpr(opcode[2:0], operation.size) : gpr(reg_field, operation.size);
+          operation.source_b = opcode[4] ? gpr(opcode[2:0], operation.size)
+                             : memory ? TEMPORARY_REGISTER : gpr(reg_field, operation.size);
           pre.kind = KIND_MOVE;
           pre.size = operation.size;
           pre.destination = TEMPORARY_REGISTER;
@@ -710,6 +730,7 @@ module decoder
           store_source = NO_REGISTER;
           store_immediate = opcode == 8'h6A ? immediate8_signed : operand16 ? immediate16 : immediate32;
         end else store_source = opcode == 8'hFF ? gpr(rm, 2'd2) : gpr(opcode[2:0], 2'd2);
+      FORM_EXCHANGE: store_source = gpr(reg_field, group_size);
       default: if (calls) begin store_source = NO_REGISTER; store_immediate = next_eip; end
     endcase
     adjustment = form == FORM_PUSH || form == FORM_LOAD_PUSH || form == FORM_OPERATION_PUSH || calls
@@ -790,7 +811,7 @@ module decoder
   assign more = known && (routine ? routine_more : beyond_four && !step[0]);
 
   // placed: each position takes its role's micro-op (an AND-OR, not a chain of overrides), with the
-  // instruction's address (its first prefix's)
+  // instruction's address (its first prefix's); a locked instruction's load and store address marked
   function automatic uop_t when(input logic chosen, input uop_t uop);
     when = chosen ? uop : '0;
   endfunction
@@ -808,5 +829,7 @@ module decoder
               | when(known && !routine && clock_roles[k] == ROLE_BRANCH, branch_uop);
       uops[k].eip = own.eip;
       uops[k].last = !more && 3'(k) == count - 3'd1;
+      if (locked && uops[k].kind == KIND_LOAD) uops[k].function_code[1:0] = 2'(LOAD_LOCKED);
+      if (locked && uops[k].kind == KIND_STORE_ADDRESS) uops[k].function_code[STORE_UNLOCKS] = 1'b1;
     end
 endmodule

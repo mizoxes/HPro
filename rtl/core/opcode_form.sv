@@ -63,7 +63,7 @@ module opcode_form
         8'h80, 8'h81, 8'h83:                                           // the ALU group, r/m, imm
           if (memory) form = reg_field == 3'd7 ? FORM_LOAD_OPERATION : FORM_READ_MODIFY_WRITE;
         8'h84, 8'h85: if (memory) form = FORM_LOAD_OPERATION;          // TEST r/m, r
-        8'h86, 8'h87: begin form = FORM_PRE_OPERATION_POST; known = !memory; end   // XCHG r/m, r (memory: locked, M3d)
+        8'h86, 8'h87: form = memory ? FORM_EXCHANGE : FORM_PRE_OPERATION_POST;      // XCHG r/m, r (memory: locked)
         8'h88, 8'h89: if (memory) form = FORM_STORE;                   // MOV r/m, r
         8'h8A, 8'h8B: if (memory) form = FORM_LOAD;                    // MOV r, r/m (a narrow load merges)
         8'h8D: known = memory;                                         // LEA

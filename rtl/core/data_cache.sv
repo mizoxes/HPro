@@ -23,7 +23,11 @@
 //      queue keeps both stores for loads until then); bytes then still in a
 //      line not here go to the write buffer, as at once when the
 //      line's page is one of the last four that gave a line KEN# didn't make
-//      cacheable (`uncacheable`). A line goes into its set's first invalid
+//      cacheable (`uncacheable`). A locked instruction's store (`unlocks`)
+//      goes to the write buffer whole, the unlocking write (D69), besides
+//      into the lines here, so it never parks (a store parks or pushes,
+//      never both). A
+//      line goes into its set's first invalid
 //      way, else the ways in turn (not when the set has it already, nor when
 //      the fill buffer cancels it); when that way holds dirty dwords, the
 //      install waits: the way's line is read through the load's port (one
@@ -55,6 +59,7 @@ module data_cache (
   input  logic [31:2]       store_dword,
   input  logic [7:0]        store_lanes,
   input  logic [63:0]       store_data,
+  input  logic              store_unlocks,       // ... a locked instruction's
   input  logic              write_buffer_tight,  // (no room for a store and the one in S1)
   output logic              store_accepted,      // it enters S0 this clock
   output logic              store_released,      // the oldest store accepted leaves S2
@@ -63,6 +68,7 @@ module data_cache (
   output logic [29:0]       push_dword,
   output logic [7:0]        push_lanes,
   output logic [63:0]       push_data,
+  output logic              push_unlock,         // ... the locked instruction's store, ending LOCK#
   // the parked store's line, asked for until the fill buffer takes it
   output logic              asking,
   output logic [31:4]       asked_line,
@@ -166,6 +172,7 @@ module data_cache (
   logic [31:2] s1_dword;
   logic [7:0]  s1_lanes;
   logic [63:0] s1_data;
+  logic        s1_unlocks;
   logic [1:0]  turn;                             // the way an install takes when its set has no invalid way
   // a dirty line leaving before an install: none; the arrays read (its port stolen); its line captured from
   // them; its two halves (dwords 0-1, 2-3) to the write buffer; saved (the install runs again)
@@ -209,6 +216,7 @@ module data_cache (
     s1_dword <= s0_dword;
     s1_lanes <= s0_lanes;
     s1_data <= s0_data;
+    s1_unlocks <= store_unlocks && !rerun;    // (a rerun is never a locked store's: it never parks)
   end
 
   // S1: its sets' tags (with the last edge's write, which their read missed: the same set, as S0 found it), and
@@ -287,7 +295,8 @@ module data_cache (
                          s1_lanes[3:0] & {4{!line_hit[0]}}};
   assign missed_line = !line_hit[0] ? s1_line0 : s1_line1;
   assign known_uncacheable = !line_hit[0] ? page_uncacheable[0] : page_uncacheable[1];
-  assign parks = s1_store && !s1_rerun && (missed_lanes != '0 && !known_uncacheable || parked != PARKED_NONE);
+  assign parks = s1_store && !s1_rerun && !s1_unlocks
+              && (missed_lanes != '0 && !known_uncacheable || parked != PARKED_NONE);
   always_ff @(posedge clk) begin
     if (reset) begin
       uncacheable_valid <= '0;
@@ -372,20 +381,23 @@ module data_cache (
   end
 
   // to the write buffer: the store's bytes in lines not here (its dword's lanes in its first line, the next
-  // dword's in its second) when it doesn't park, or a half of the leaving line's dirty dwords
+  // dword's in its second) when it doesn't park, a locked store's every byte, or a half of the leaving line's
+  // dirty dwords
   logic       leaving_push;
   assign leaving_push = (leaving == LEAVING_LOW && leaving_dirty[1:0] != 2'd0
                          || leaving == LEAVING_HIGH && leaving_dirty[3:2] != 2'd0) && !write_buffer_tight;
   always_comb begin
-    push = s1_store && !parks && missed_lanes != '0 || leaving_push;
+    push = s1_store && (s1_unlocks || !parks && missed_lanes != '0) || leaving_push;
     push_dword = s1_dword;
-    push_lanes = missed_lanes;
+    push_lanes = s1_unlocks ? s1_lanes : missed_lanes;
     push_data = s1_data;
+    push_unlock = s1_unlocks;
     if (leaving == LEAVING_LOW || leaving == LEAVING_HIGH) begin
       push_dword = {leaving_line, leaving == LEAVING_HIGH, 1'b0};
       push_lanes = leaving == LEAVING_HIGH ? {{4{leaving_dirty[3]}}, {4{leaving_dirty[2]}}}
                                            : {{4{leaving_dirty[1]}}, {4{leaving_dirty[0]}}};
       push_data = leaving == LEAVING_HIGH ? leaving_bytes[127:64] : leaving_bytes[63:0];
+      push_unlock = 1'b0;
     end
   end
 
