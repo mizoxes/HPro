@@ -7,7 +7,11 @@
 // starts on them at once: next clock's window is chosen late, by this
 // clock's read count, among the entries from the head on: the window's own
 // for the first READS, then the ring's, with this clock's writes after the
-// last.
+// last. The ring is block RAM (multiport_ram), read a clock ahead: the
+// AHEAD entries from the head's READS-th on, of which the window then takes
+// those its read count reaches (a read count known late, so it never
+// addresses the RAM), an entry written at that edge from the writes kept a
+// clock.
 module uop_queue
   import hpro_pkg::*;
 #(
@@ -28,7 +32,6 @@ module uop_queue
   localparam int INDEX = $clog2(ENTRIES);
   localparam int COUNT = $clog2(ENTRIES + 1);
   localparam int AHEAD = 2 * READS;          // the entries next clock's window may come from
-  uop_t             entry [ENTRIES];
   logic [INDEX-1:0] head, tail;
   logic [COUNT-1:0] count, written;
 
@@ -43,17 +46,39 @@ module uop_queue
     for (int k = 0; k < WRITES; k++) written = written + COUNT'(write[k]);
   end
 
+  // the entries written this clock
+  logic [WRITES-1:0][INDEX-1:0] writing;
+  always_comb for (int k = 0; k < WRITES; k++) writing[k] = after(tail, k);
+
+  // the ring, read at the entries next clock's window may take from it (READS on, from each head it may have)
+  logic [AHEAD-1:0][INDEX-1:0]  ring_address;
+  uop_t [AHEAD-1:0]             ring_read;
+  always_comb for (int i = 0; i < AHEAD; i++) ring_address[i] = after(head, READS + i);
+  multiport_ram #(.WORDS(ENTRIES), .WIDTH($bits(uop_t)), .WRITES(WRITES), .READS(AHEAD)) u_ring (
+    .clk, .write(write & {WRITES{!(reset || flush)}}), .write_address(writing), .write_data(write_uop),
+    .read_address(ring_address), .read_data(ring_read));
+  logic [$clog2(READS + 1)-1:0] moved;          // last clock's read count: the head's move past the entries read
+  logic [WRITES-1:0]            passed;         // last clock's writes
+  logic [WRITES-1:0][INDEX-1:0] passed_entry;
+  uop_t [WRITES-1:0]            passed_uop;
+  always_ff @(posedge clk) begin
+    moved <= read_count;
+    passed <= reset || flush ? '0 : write;
+    passed_entry <= writing;
+    passed_uop <= write_uop;
+  end
+
   // the entries from the head on, with this clock's writes after the last
   uop_t [AHEAD-1:0] ahead;
   always_comb
     for (int j = 0; j < AHEAD; j++) begin
-      ahead[j] = j < READS ? head_uop[j % READS] : entry[after(head, j)];
+      if (j < READS) ahead[j] = head_uop[j % READS];
+      else begin
+        ahead[j] = ring_read[int'(moved) + j - READS];
+        for (int k = 0; k < WRITES; k++) if (passed[k] && passed_entry[k] == after(head, j)) ahead[j] = passed_uop[k];
+      end
       for (int k = 0; k < WRITES; k++) if (j == int'(count) + k) ahead[j] = write_uop[k];
     end
-
-  // the entries written this clock
-  logic [WRITES-1:0][INDEX-1:0] writing;
-  always_comb for (int k = 0; k < WRITES; k++) writing[k] = after(tail, k);
 
   always_ff @(posedge clk) begin
     if (reset || flush) begin
@@ -62,7 +87,6 @@ module uop_queue
       count <= '0;
       head_valid <= '0;
     end else begin
-      for (int k = 0; k < WRITES; k++) if (write[k]) entry[writing[k]] <= write_uop[k];
       head <= after(head, int'(read_count));
       tail <= after(tail, int'(written));
       count <= count - COUNT'(read_count) + written;
