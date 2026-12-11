@@ -136,9 +136,11 @@ def label():
 
 def direct():
     """one of M3a's direct instructions, M3b's multiplies and divides, M3c's bit and double-shift instructions,
-    CMPXCHG and XADD (registers and memory)"""
+    CMPXCHG and XADD (registers and memory), M3d1's prefixes and 66h forms"""
     bits = r.choice([8, 16, 32, 32])
-    k = r.randrange(24)
+    k = r.randrange(25)
+    if k == 24:
+        return operand16_form()
     if k == 23:
         return prefix_run()
     if k >= 21:
@@ -512,6 +514,64 @@ def prefix_run():
     else:
         body = [0xA9] + immediate()
     return "db " + ", ".join("0%02Xh" % b for b in run + body)
+
+def operand16_form():
+    """a form 66h changes beyond an immediate's size (the stack's word accesses, a branch's 16-bit target, LEA
+    r16, BSWAP r16) or one of the model's aliases (TEST /1, MOV r/m, imm and POP r/m with any reg field), as
+    bytes where the assembler has no spelling; a skipped INC EAX (40h) shows a branch taken"""
+    def b(*bytes_):
+        return "db " + ", ".join("0%02Xh" % (x & 0xFF) for x in bytes_)
+    t = r.randrange(3)                              # EAX, ECX, EDX
+    d8 = r.randrange(-16, 16) & 0xFC
+    junk = "or %s, 0%X0000h" % (["eax", "ecx", "edx"][t], r.randrange(1, 0x10000))
+    a, c = label(), label()
+    k = r.randrange(16)
+    if k == 0:
+        return "push %s\n    pop %s" % (r.choice(REG16), r.choice(["ax", "cx", "dx"]))
+    if k == 1:                                      # PUSH imm16, imm8 (as a word)
+        return "%s\n    pop %s" % (r.choice([b(0x66, 0x68, r.getrandbits(8), r.getrandbits(8)), b(0x66, 0x6A, r.getrandbits(8))]),
+                                   r.choice(["ax", "cx", "dx", "eax"]))
+    if k == 2:                                      # (TF and IF stay clear)
+        return "pushfw\n    pop ax\n    xor ax, 0%Xh\n    push ax\n    popfw" % (r.getrandbits(12) & 0xCD5)
+    if k == 3:                                      # POP SP (5Ch, 8Fh C4h): SP moved n bytes, then ESP back
+        n = 2 * r.randrange(-2, 3)
+        return "push sp\n    add word ptr [esp], %d\n    %s\n    sub esp, %d" % (n, r.choice(["pop sp", b(0x66, 0x8F, 0xC4)]), n)
+    if k == 4:                                      # POP r/m with a reg field not 0; PUSH, POP m16
+        return r.choice(["push %s\n    %s" % (r.choice(REG32), b(0x8F, 0xC0 | r.randrange(1, 8) << 3 | t)),
+                         "%s\n    %s" % (b(0x66, 0xFF, 0x73, d8), b(0x66, 0x8F, 0x43 | r.randrange(8) << 3, d8))])
+    if k == 5:                                      # LEAVE with 66h: ESP is EBP's plus 2
+        return "push ebp\n    mov ebp, esp\n    push %s\n    %s\n    %s\n    add esp, 2" % (
+            r.choice(REG32), register_only(), b(0x66, 0xC9))
+    if k == 6:                                      # CALL rel16, then RET or RET 2 (a word pushed first)
+        if r.randrange(2):
+            return b(0x66, 0xE8, 2, 0, 0xEB, 2, 0x66, 0xC3)
+        return b(0x66, 0x6A, r.getrandbits(8), 0x66, 0xE8, 2, 0, 0xEB, 4, 0x66, 0xC2, 2, 0)
+    if k == 7:                                      # JMP rel16, rel8; Jcc rel16
+        return r.choice([b(0x66, 0xE9, 1, 0, 0x40), b(0x66, 0xEB, 1, 0x40),
+                         "%s\n    %s" % (register_only(), b(0x66, 0x0F, 0x80 | r.randrange(16), 1, 0, 0x40))])
+    if k == 8:                                      # LOOP, LOOPE, LOOPNE, JECXZ with 66h (still ECX)
+        return "mov ecx, %d\n    %s" % (r.randrange(3), b(0x66, r.choice([0xE0, 0xE1, 0xE2, 0xE3]), 1, 0x40))
+    if k == 9:                                      # JMP r16, m16: the high word dropped
+        reg32 = ["eax", "ecx", "edx"][t]
+        if r.randrange(2):
+            return "mov %s, OFFSET %s\n    %s\n    %s\n    inc eax\n%s:" % (reg32, a, junk, b(0x66, 0xFF, 0xE0 | t), a)
+        return "mov dword ptr [ebx%+d], OFFSET %s\n    %s\n    inc eax\n%s:" % (
+            (d8 ^ 0x80) - 0x80, a, b(0x66, 0xFF, 0x63, d8), a)
+    if k == 10:                                     # CALL r16, then RET with 66h
+        reg32 = ["eax", "ecx", "edx"][t]
+        return "mov %s, OFFSET %s\n    %s\n    %s\n    jmp %s\n%s:\n    %s\n%s:" % (
+            reg32, a, junk, b(0x66, 0xFF, 0xD0 | t), c, a, b(0x66, 0xC3), c)
+    if k == 11:                                     # LEA r16 (into a data register: the others are pointers)
+        return b(0x66, 0x8D, 0x43 | t << 3, r.getrandbits(8))
+    if k == 12:                                     # BSWAP r16 (undefined: the low word cleared, the model's)
+        return b(0x66, 0x0F, 0xC8 | t)
+    if k == 13:                                     # TEST r/m, imm by /1
+        return r.choice([b(0xF7, 0xC8 | t, *r.getrandbits(32).to_bytes(4, "little")), b(0xF6, 0xC8 | t, r.getrandbits(8)),
+                         b(0xF7, 0x4B, d8, *r.getrandbits(32).to_bytes(4, "little"))])
+    if k == 14:                                     # MOV r/m, imm by a reg field not 0
+        return r.choice([b(0xC7, 0xC0 | r.randrange(1, 8) << 3 | t, *r.getrandbits(32).to_bytes(4, "little")),
+                         b(0xC6, 0x43 | r.randrange(1, 8) << 3, d8, r.getrandbits(8))])
+    return "%s\n    pop %s" % (b(0x66, 0xFF, 0xF0 | r.randrange(8)), r.choice(["ax", "cx", "dx"]))   # PUSH r16 by FFh /6
 
 def bit_or_double_shift():
     """BT* r, r or r/m, imm; BSF or BSR r, r/m (now and then of 0); SHLD or SHRD r/m, r, imm or r, r, CL"""

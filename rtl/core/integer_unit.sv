@@ -89,10 +89,10 @@ module integer_unit
                          && (uop.function_code == 4'(FLAGS_POPF_CLEAR) || uop.function_code == 4'(FLAGS_POPF_SET));
   assign redirect = uop.kind == KIND_BRANCH && (!uop.conditional || condition)
                  || uop.kind == KIND_LOOP && looping || uop.kind == KIND_JUMP || popf_redirect;
-  assign target = uop.kind == KIND_JUMP ? a : uop.immediate;
+  assign target = uop.kind != KIND_JUMP ? uop.immediate : uop.size == 2'd1 ? {16'd0, a[15:0]} : a;
 
-  // the result at the micro-op's size, then merged into the destination's old value (a's register; a double
-  // shift's third source)
+  // the result at the micro-op's size, then merged into the destination's old value (a's register; or the
+  // third source: hpro_pkg's merges_into_third)
   logic [31:0] result, merged_into;
   always_comb begin
     result = alu_result;
@@ -139,7 +139,7 @@ module integer_unit
       KIND_BIT:     begin result = bit_writes ? bit_result : a; flags = bit_flags; end
       default: ;
     endcase
-    merged_into = double ? c : base;
+    merged_into = merges_into_third(uop) ? c : base;
     case (uop.size)
       2'd0: value = uop.destination.high_byte ? {merged_into[31:16], result[7:0], merged_into[7:0]}
                                               : {merged_into[31:8], result[7:0]};

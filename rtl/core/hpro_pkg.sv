@@ -220,15 +220,20 @@ package hpro_pkg;
   // without a merge micro-op; the decoder marks it: MOV r8, m merges, MOVZX r32, m8 zero-extends), and a
   // divide's is the dividend's low half and the quotient's merge base; a double shift's is the operand it
   // shifts (a is the one the bits come from, b the count, as an immediate or, by CL, with the flags a count of
-  // 0 keeps: FLAGS_WITH_COUNT's).
+  // 0 keeps: FLAGS_WITH_COUNT's); LEA r16's is its merge base.
   function automatic logic double_shift(input uop_t uop);
     double_shift = uop.kind == KIND_SHIFT && (uop.function_code == 4'(SHIFT_SHLD) || uop.function_code == 4'(SHIFT_SHRD));
+  endfunction
+  // An integer micro-op whose narrow result merges into the third source, not a's register: a double shift;
+  // LEA r16 (a is the address's base).
+  function automatic logic merges_into_third(input uop_t uop);
+    merges_into_third = double_shift(uop) || uop.kind == KIND_LEA && uop.size != 2'd2;
   endfunction
   function automatic logic reads_destination(input uop_t uop);
     reads_destination = uop.kind == KIND_LOAD && uop.function_code[LOAD_MERGES]
                      || uop.kind == KIND_MULTIPLY && uop.size != 2'd2
                      || uop.kind == KIND_DIVIDE && !uop.function_code[DIVIDE_REMAINDER]
-                     || double_shift(uop);
+                     || merges_into_third(uop);
   endfunction
   // the first micro-op of a pair renamed in one clock, the second's sources found beside it (as it read them):
   // MUL's low half, XADD's move

@@ -168,13 +168,16 @@ module decoder
   assign immediate32 = dword_at(window, length - 4'd4);
   assign group_immediate = group_size == 2'd0 ? immediate8 : group_size == 2'd1 ? immediate16 : immediate32;
   assign next_eip = eip + 32'(length);
-  // (eip + length + displacement: one carry-save step, then one adder, not two in a row)
-  logic [31:0] displacement_branch, target_sum, target_carry;
-  assign displacement_branch = two_byte || opcode == 8'hE8 || opcode == 8'hE9 ? immediate32 : immediate8_signed;
+  // (eip + length + displacement: one carry-save step, then one adder, not two in a row; 66h: rel16, and the
+  // target wraps at 64 KB, the model's)
+  logic [31:0] displacement_branch, target_sum, target_carry, target;
+  assign displacement_branch = !(two_byte || opcode == 8'hE8 || opcode == 8'hE9) ? immediate8_signed
+                             : operand16 ? {{16{immediate16[15]}}, immediate16[15:0]} : immediate32;
   assign target_sum = eip ^ 32'(length) ^ displacement_branch;
   assign target_carry = {(eip[30:0] & 31'(length)) | (eip[30:0] & displacement_branch[30:0])
                          | (31'(length) & displacement_branch[30:0]), 1'b0};
-  assign relative_target = target_sum + target_carry;
+  assign target = target_sum + target_carry;
+  assign relative_target = operand16 ? {16'd0, target[15:0]} : target;
 
   // an address: the ModRM's (SS for an ESP or EBP base), the stack's (ESP + an offset), a moffs, XLAT's
   // table (EBX + the temporary), a port (DX or the immediate: no segment); a segment override where it applies
@@ -342,12 +345,13 @@ module decoder
             operation.source_a = operation.destination;
           end
         end
-        default: begin                    // BSWAP r32
-          operation.kind = KIND_CONVERT;
+        default: begin                    // BSWAP r32 (66h, undefined: the low word cleared, the model's:
+          operation.kind = KIND_CONVERT;  // nothing's bytes swapped, merged)
           operation.function_code = 4'(CONVERT_BSWAP);
-          operation.size = 2'd2;
-          operation.destination = gpr(opcode[2:0], 2'd2);
-          operation.source_b = operation.destination;
+          operation.size = full_size;
+          operation.destination = gpr(opcode[2:0], full_size);
+          operation.source_a = merge_base(operation.destination, full_size);
+          operation.source_b = operand16 ? NO_REGISTER : operation.destination;
         end
       endcase
     else
@@ -438,10 +442,10 @@ module decoder
           operation.source_a = merge_base(operation.destination, group_size);
           operation.source_b = opcode[1] ? rm_operand(rm, group_size, memory) : gpr(reg_field, group_size);
         end
-        8'h8D: begin                      // LEA r32, m
+        8'h8D: begin                      // LEA r, m (r16: merged into its old value, the third source)
           operation.kind = KIND_LEA;
-          operation.size = 2'd2;
-          operation.destination = gpr(reg_field, 2'd2);
+          operation.size = full_size;
+          operation.destination = gpr(reg_field, full_size);
           operation.source_a = base;
           operation.source_b = index;
           operation.scale = sib[7:6] & {2{has_sib}};
@@ -556,7 +560,7 @@ module decoder
           operation.size = group_size;
           operation.source_a = rm_operand(rm, group_size, memory);
           case (reg_field)
-            3'd0: begin
+            3'd0, 3'd1: begin             // (/1: TEST's alias, the model's)
               operation.kind = KIND_ALU;
               operation.function_code = 4'd4;
               operation.use_immediate = 1'b1;
@@ -596,7 +600,7 @@ module decoder
         8'hFE, 8'hFF:                     // INC / DEC r/m; JMP r (CALL, JMP m, PUSH m: the roles below)
           if (reg_field == 3'd4) begin
             operation.kind = KIND_JUMP;
-            operation.size = 2'd2;
+            operation.size = full_size;
             operation.source_a = gpr(rm, 2'd2);
           end else begin
             operation.kind = KIND_INC_DEC;
@@ -607,6 +611,13 @@ module decoder
             operation.use_immediate = 1'b1;
             operation.immediate = 32'd1;
           end
+        8'h5C, 8'h8F: begin               // POP SP (66h): the load into the temporary, ESP's step, then SP
+          operation.kind = KIND_MOVE;     // merged into ESP as moved (POP's other forms: the roles below)
+          operation.size = 2'd1;
+          operation.destination = ESP;
+          operation.source_a = ESP;
+          operation.source_b = TEMPORARY_REGISTER;
+        end
         default: ;                        // (PUSH, POP, the stores, OUT, RET, CALL: the roles below)
       endcase
 
@@ -639,10 +650,11 @@ module decoder
   logic        stack_form;               // the stack's access (a dword)
   address_t    load_address, store_address;
   register_t   load_destination, store_source;
-  logic [31:0] store_immediate, adjustment;
+  logic [31:0] store_immediate, adjustment, stack_step;
   logic        moffs, port, pop_esp, load_merges;
   assign moffs = one_byte_map && opcode[7:2] == 6'b101000;
-  assign pop_esp = one_byte_map && opcode == 8'h5C;
+  assign pop_esp = one_byte_map && (opcode == 8'h5C || opcode == 8'h8F && !memory && rm == 3'd4);
+  assign stack_step = operand16 ? 32'd2 : 32'd4;   // (the stack's accesses are the operand's size: SS is 32-bit)
   assign port = one_byte_map && opcode[7:4] == 4'hE && opcode[2];
   always_comb begin
     stack_form = form == FORM_PUSH || form == FORM_LOAD_PUSH || form == FORM_OPERATION_PUSH || form == FORM_POP
@@ -662,12 +674,12 @@ module decoder
                                    : moffs ? gpr(3'd0, group_size) : pop_esp ? ESP
                                    : two_byte ? gpr(reg_field, 2'd2) : gpr(reg_field, group_size);
       FORM_TABLE: load_destination = gpr(3'd0, 2'd0);
-      FORM_POP:   load_destination = gpr(opcode[2:0], 2'd2);
+      FORM_POP:   load_destination = gpr(opcode == 8'h8F ? rm : opcode[2:0], 2'd2);
       FORM_LEAVE: load_destination = EBP;
       default:    load_destination = TEMPORARY_REGISTER;
     endcase
     load_merges = (form == FORM_LOAD && !two_byte && !pop_esp && group_size != 2'd2 && !(port && opcode[1]))
-               || form == FORM_TABLE;
+               || form == FORM_TABLE || (form == FORM_POP || form == FORM_LEAVE) && operand16;
     // the store's data: the temporary, a register, an immediate (MOV m, imm; PUSH imm), the return address
     store_source = TEMPORARY_REGISTER;
     store_immediate = 32'd0;
@@ -678,14 +690,14 @@ module decoder
       FORM_PUSH:
         if (opcode == 8'h68 || opcode == 8'h6A) begin
           store_source = NO_REGISTER;
-          store_immediate = opcode == 8'h68 ? immediate32 : immediate8_signed;
+          store_immediate = opcode == 8'h6A ? immediate8_signed : operand16 ? immediate16 : immediate32;
         end else store_source = opcode == 8'hFF ? gpr(rm, 2'd2) : gpr(opcode[2:0], 2'd2);
       FORM_CALL: begin store_source = NO_REGISTER; store_immediate = next_eip; end
       default: ;
     endcase
     adjustment = form == FORM_PUSH || form == FORM_LOAD_PUSH || form == FORM_OPERATION_PUSH || form == FORM_CALL
-               ? 32'hFFFF_FFFC
-               : opcode == 8'hC2 ? 32'd4 + immediate16 : 32'd4;
+               ? -stack_step
+               : opcode == 8'hC2 ? stack_step + immediate16 : stack_step;
   end
 
   // each role's micro-op whole
@@ -693,12 +705,12 @@ module decoder
   always_comb begin
     load_uop = address(load_address, 32'd0);
     load_uop.kind = KIND_LOAD;
-    load_uop.size = stack_form ? 2'd2 : access_size;
+    load_uop.size = stack_form ? full_size : access_size;
     load_uop.destination = load_destination;
     load_uop.function_code[LOAD_MERGES] = load_merges;
-    store_address_uop = address(store_address, 32'hFFFF_FFFC);   // (a push's store goes below ESP)
+    store_address_uop = address(store_address, -stack_step);   // (a push's store goes below ESP)
     store_address_uop.kind = KIND_STORE_ADDRESS;
-    store_address_uop.size = stack_form ? 2'd2 : access_size;
+    store_address_uop.size = stack_form ? full_size : access_size;
     store_data_uop = store_address_uop;
     store_data_uop.kind = KIND_STORE_DATA;
     store_data_uop.source_a = NO_REGISTER;
@@ -715,7 +727,7 @@ module decoder
     // the closing jump: LOOP's on ECX and ZF, CALL rel32's to its target, CALL r's to the register, RET's and
     // JMP m's to the temporary
     branch_uop = '0;
-    branch_uop.size = 2'd2;
+    branch_uop.size = full_size;               // (a jump to a register or the temporary: 66h takes its low word)
     branch_uop.immediate = relative_target;
     if (form == FORM_LOOP) begin
       branch_uop.kind = KIND_LOOP;

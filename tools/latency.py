@@ -29,12 +29,14 @@ CASES = [
     ("cdq",              "",                                              "cdq\n    mov eax, edx",    2, 1),
     ("add r8,r8",        "",                                              "add al, ah",                 1, 1),
     ("lea r,m",          "mov ecx, 1",                                    "lea eax, [eax+ecx*2+4]",     1, 1),
+    ("lea r16,m",        "",                                              "db 66h, 8Dh, 40h, 04h",      1, 1),   # LEA AX, [EAX+4]
     ("mov r,r",          "",                                              "mov ecx, eax\n    mov eax, ecx", 2, 1),
     ("add r,m (via r)",  "mov ebx, 1100h\n    mov dword ptr [ebx], 1",   "add eax, dword ptr [ebx]",   1, 1),
     ("mov r,m (load)",   "mov eax, 1100h\n    mov dword ptr [eax], eax",  "mov eax, dword ptr [eax]",   1, 3),
     # a store and the load of it (forwarded): the store's data micro-op, then the load (1 + 3 a pair)
     ("mov m,r; mov r,m", "mov ebx, 1100h",                                "mov dword ptr [ebx], eax\n    mov eax, dword ptr [ebx]", 2, 2),
     ("push r; pop r",    "",                                              "push eax\n    pop eax",     2, 2),
+    ("push r16; pop r16", "",                                             "push ax\n    pop ax",       2, 2),
     ("add m,r (memory)", "mov ebx, 1100h\n    mov dword ptr [ebx], 0",   "add dword ptr [ebx], 1",     1, 5),
     # M3a
     ("movzx r,r",        "",                                              "movzx eax, al",              1, 1),
