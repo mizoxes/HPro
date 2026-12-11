@@ -136,6 +136,14 @@ package hpro_pkg;
     branch_t     kind;
     btb_note_t   note;
   } fetched_t;
+  // the front end's state in program order (front_end.sv): gshare's history and the return stack's top as the
+  // instructions before leave them (their branches as predicted), and DF. A branch's micro-op carries it from
+  // before its instruction, so that fetch can start again after the branch when it executes (front_after)
+  typedef struct packed {
+    history_t                   history;
+    logic [$clog2(RETURNS)-1:0] return_top;
+    logic                       direction;
+  } front_state_t;
   typedef enum logic [3:0] {LOOP_NE, LOOP_E, LOOP_ANY, LOOP_JECXZ} loop_t;   // (LOOPNE E0, LOOPE E1, LOOP E2, JECXZ E3)
 
   // an instruction's form: its micro-ops' roles, in order (the decoder builds each role's micro-op; the fetch
@@ -340,6 +348,7 @@ package hpro_pkg;
     logic         conditional;           // a branch: conditional (Jcc) or always (JMP)
     branch_t      branch;                // an instruction's branch: its kind
     btb_note_t    btb;                   // ... the BTB's entry for it, as fetch found it
+    front_state_t front;                 // ... the front end's state before its instruction
     logic         predicted_taken;       // a branch (KIND_BRANCH, KIND_LOOP): fetch went on at its target
     logic [3:0]   length;                // a branch's instruction's length from `eip` (its fall-through's offset)
     logic [31:0]  eip;                   // the instruction's first byte (the ROB keeps it)
@@ -347,6 +356,15 @@ package hpro_pkg;
     logic         exits;                 // ... or, when it redirects, its last (a REPE's or REPNE's exit)
     logic         unknown;               // outside the decoder's subset: rename stops at it
   } uop_t;
+
+  // the front end's state after a micro-op from the state before it: a branch's, taken or not (a conditional fetch
+  // knows moves the history, a call pushes, a return pops)
+  function automatic front_state_t front_after(input front_state_t front, input uop_t uop, input logic taken);
+    front_after = front;
+    if (uop.branch == BRANCH_CONDITIONAL && uop.btb.hit) front_after.history = {front.history[GSHARE_HISTORY-2:0], taken};
+    if (calls_kind(uop.branch)) front_after.return_top = front.return_top + 1'b1;
+    else if (uop.branch == BRANCH_RETURN) front_after.return_top = front.return_top - 1'b1;
+  endfunction
 
   // A micro-op that reads its destination's old value takes it as its third source (rename's third slot, the
   // flags' for every other micro-op: these read no flags): a narrow load and a narrow multiply merge their

@@ -13,7 +13,9 @@
 //           half, merged, and the flags (a multiply's write stage is its
 //           grant's sixth clock: it wakes its consumers from the first);
 //   write   the result into its ROB entry (the core's ROB port), and
-//           meanwhile bypassed to consumers.
+//           meanwhile bypassed to consumers; a branch that went where fetch
+//           didn't gives where it went and the front end's state after it
+//           (fetch starts again from them: core.sv).
 // The finishing stage is whichever is in the write stage next clock: a
 // one-clock micro-op's execute, the multiply's last clock, the divider's
 // final one (the queue lets only one write a clock: its grants are blocked
@@ -65,9 +67,12 @@ module integer_port
   output tag_t                                w_tag,
   output logic [31:0]                         w_result,
   output flags_t                              w_flags,
-  output logic                                w_redirect,       // a redirect: a jump taken, a POPF changing DF or ID
+  output logic                                w_redirect,       // a redirect (integer_unit.sv)
   output logic [31:0]                         w_target,
   output logic                                w_fell_through,
+  output logic                                w_resteer,        // ... a branch's: fetch may start again after it
+  output logic [31:0]                         w_resteer_target, // ... where it went
+  output front_state_t                        w_resteer_state,  // ... the front end's state after it
   output logic                                w_string_setup,   // a REP string's setup: its batch (for the
   output string_batch_t                       w_string_batch,   // string sequencer)
   output logic                                w_string_miss,    // a REP string's predicted batch was wrong
@@ -133,6 +138,9 @@ module integer_port
     w_string_batch <= string_batch;
     w_target <= target;
     w_fell_through <= x_one_clock && fell_through;
+    w_resteer <= !reset && !flush && x_one_clock && redirect && x_uop.branch != BRANCH_NONE;
+    w_resteer_target <= fell_through ? x_uop.eip + 32'(x_uop.length) : target;
+    w_resteer_state <= front_after(x_uop.front, x_uop, !fell_through);
   end
 
   // execute

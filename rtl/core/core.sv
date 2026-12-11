@@ -1,5 +1,5 @@
-// core: milestone M3c's out-of-order core (step4_plan.md, spec §4). Its
-// pipeline, a clock each:
+// core: HPro's out-of-order core (step4_plan.md, spec §4). Its pipeline, a
+// clock each:
 //   front end (front_end.sv) fetch, align, decode into micro-ops, the
 //          micro-op queue;
 //   rename up to three micro-ops: their sources looked up in the map (or
@@ -37,9 +37,12 @@
 //   commit their results into the architectural file (and DF); committed stores go
 //          from the store queue into the data cache and the write buffer,
 //          one a clock, and from there out on the bus (data_memory.sv).
-// No prediction yet: fetch runs on in order, and a taken branch (or a POPF
-// that changes DF or ID) redirects the clock after it retires, dropping
-// everything younger (M4 adds the predictor).
+// Fetch follows the predictor (front_end.sv). A redirect (a branch that went
+// where fetch didn't, a POPF that changes DF or ID, a string batch predicted
+// wrong) drops everything younger the clock after it retires: a flush. A
+// branch's starts fetch again sooner, when it executes (a resteer: the
+// oldest such branch's, from the front end's state it carries), and rename
+// waits for its retirement (M4c1); its flush leaves the front end.
 module core
   import hpro_pkg::*;
 (
@@ -92,9 +95,9 @@ module core
   logic [WIDTH-1:0]       commit_redirect;
   flags_t [WIDTH-1:0]     commit_flags;
   logic [1:0]             loads_committing, stores_committing;   // (the load queue frees, the store queue commits)
-  // a redirect committing (a jump taken, a POPF changing DF or ID): everything after it is dropped, and fetch starts
-  // again at its target
-  logic                   flush;
+  // a redirect committing: everything after it is dropped, and fetch starts again at its target (flush_fetch)
+  // unless the redirect resteered it
+  logic                   flush, flush_fetch;
   logic [31:0]            flush_target;
   // ... and the decoders start again from the DF and ID the committing micro-ops leave, and with the return
   // stack as committed calls and returns leave it
@@ -185,12 +188,17 @@ module core
   string_batch_t [PORTS-1:0] w_string_batch;   // ... the batch
   logic [PORTS-1:0] w_string_miss;      // ... finds a predicted batch wrong
   logic [PORTS-1:0][31:0] w_string_eip; // ... the instruction's
+  // a resteer (below)
+  logic         resteer, steering;
+  tag_t         steered;
+  logic [31:0]  resteer_target;
+  front_state_t resteer_state;
   front_end #(.READS(WIDTH)) u_front_end (
-    .clk, .reset, .flush, .flush_target, .flush_direction(committed_direction),
+    .clk, .reset, .flush(flush_fetch), .flush_target, .flush_direction(committed_direction),
     .flush_identification(committed_identification), .flush_returns(committed_returns),
     .flush_return_top(committed_return_top), .train, .train_set, .train_way, .train_entry, .train_install,
     .victim_way, .flush_history(committed_history), .gshare_write, .gshare_write_row, .gshare_write_column,
-    .gshare_write_counter,
+    .gshare_write_counter, .resteer, .resteer_target, .resteer_state,
     .fetch_request, .fetch_block, .fetch_bytes, .string_setup(|w_string_setup),
     .string_batch(w_string_setup[1] ? w_string_batch[1] : w_string_batch[0]),
     .string_miss(|w_string_miss), .string_miss_eip(w_string_miss[1] ? w_string_eip[1] : w_string_eip[0]),
@@ -206,7 +214,7 @@ module core
   tag_t [WIDTH-1:0][2:0]    source_tag;
   always_comb begin
     logic going;
-    going = rob_room && integer_room && memory_room && load_room && store_room && !flush;
+    going = rob_room && integer_room && memory_room && load_room && store_room && !flush && !steering;
     dispatched = '0;
     for (int k = 0; k < WIDTH; k++) begin
       going = going && uop_valid[k] && !renamed[k].unknown
@@ -307,7 +315,9 @@ module core
 
   // the integer ports: their finishing and write stages (each bypasses to all), their long wakeups; port 1's
   // divider
-  logic [PORTS-1:0]         w_fell_through;
+  logic [PORTS-1:0]         w_fell_through, w_resteer;
+  logic [PORTS-1:0][31:0]   w_resteer_target;
+  front_state_t [PORTS-1:0] w_resteer_state;
   logic [PORTS-1:0]         finishing_valid, w_valid, w_redirect, port_long_wake, divider_busy_of, writes_in_6_of;
   tag_t [PORTS-1:0]         finishing_tag, w_tag, port_long_tag;
   logic                     divider_busy, divider_writes_in_6;
@@ -331,6 +341,7 @@ module core
       .divider_writes_in_6(writes_in_6_of[p]), .finishing_valid(finishing_valid[p]),
       .finishing_tag(finishing_tag[p]), .w_valid(w_valid[p]), .w_tag(w_tag[p]), .w_result(w_result[p]),
       .w_flags(w_flags[p]), .w_redirect(w_redirect[p]), .w_target(w_target[p]), .w_fell_through(w_fell_through[p]),
+      .w_resteer(w_resteer[p]), .w_resteer_target(w_resteer_target[p]), .w_resteer_state(w_resteer_state[p]),
       .w_string_setup(w_string_setup[p]), .w_string_batch(w_string_batch[p]), .w_string_miss(w_string_miss[p]),
       .w_string_eip(w_string_eip[p]));
   end
@@ -527,11 +538,35 @@ module core
     end
   end
 
+  // a resteer: the oldest branch an integer port finds went where fetch didn't, unless a branch older than it
+  // resteered already (steering: rename waits for that one's flush), or in a flush's clock (younger than the
+  // redirect). One chosen as a redirect retires is younger too, but needs no test: a branch's redirect resteered
+  // (and the branch is older), and another's flush, in the resteer's clock, refetches first
+  always_ff @(posedge clk) begin
+    automatic logic chosen = 1'b0;
+    automatic tag_t tag = steered;
+    for (int i = 0; i < PORTS; i++)
+      if (w_resteer[i] && (!(steering || chosen) || tag_t'(w_tag[i] - retire_tag[0]) < tag_t'(tag - retire_tag[0])))
+      begin
+        chosen = 1'b1;
+        tag = w_tag[i];
+        resteer_target <= w_resteer_target[i];
+        resteer_state <= w_resteer_state[i];
+      end
+    chosen = chosen && !flush;
+    resteer <= !reset && chosen;
+    if (reset || flush) steering <= 1'b0;
+    else if (chosen) {steering, steered} <= {1'b1, tag};
+  end
+  logic [WIDTH-1:0] steered_retiring;
+  always_comb for (int k = 0; k < WIDTH; k++) steered_retiring[k] = steering && retire_tag[k] == steered;
+
   // commit (in order: a younger retirement's write to the same register lands last)
   always_ff @(posedge clk) begin
     committing <= reset ? '0 : retire;           // (none while a flush holds retirement)
     commit_tag <= retire_tag;
     flush <= !reset && |(retire & retire_redirect);
+    flush_fetch <= !reset && |(retire & retire_redirect & ~steered_retiring);
     commit_redirect <= retire & retire_redirect;
     for (int k = 0; k < WIDTH; k++) begin
       commit_fall_through[k] <= retire_eip[k] + 32'(retire_length[k]);
