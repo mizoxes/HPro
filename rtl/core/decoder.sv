@@ -37,7 +37,14 @@
 // the decoders' (as hpro_pkg says): each takes it from the instruction
 // before and passes it on, changed by CLD and STD. So are the prefixes an
 // instruction's earlier ones leave (FORM_PREFIX: no micro-op), with the
-// first one's address, the instruction's. Combinational.
+// first one's address, the instruction's.
+// A branch is predicted as the model's decoder does (perf/predict.c): a
+// direct jump or call taken, a Jcc, LOOP or JECXZ taken when it goes back;
+// a return to the return stack's top (the front end's); another indirect
+// jump's target is its fall-through (none predicted); unless fetch turned
+// at it, or found an entry for it (step4_plan.md M4a3: below). A branch
+// predicted taken where fetch went on `turns` the front end to its target
+// (a decode redirect). Combinational.
 module decoder
   import hpro_pkg::*;
 #(
@@ -51,11 +58,16 @@ module decoder
   input  logic             identification,   // ID (POPF changes it only by a redirect)
   input  prefixes_t        prefixes,     // the prefixes before its own
   input  logic [4:0]       step,         // the sequencer's clock within the instruction (0: its first)
+  input  logic [31:0]      return_address,   // the return stack's top
+  input  fetched_t         fetched,      // what fetch predicted for it (step4_plan.md M4a3)
   output uop_t [UOPS_PER_INSTRUCTION-1:0] uops,   // the first `count` are the instruction's, this clock's
   output logic [2:0]       count,
   output logic             more,         // another clock follows (the instruction stays)
   output logic             direction_after,
   output prefixes_t        prefixes_after,
+  output logic             turns,        // fetch must go on elsewhere than it does: at turn_target
+  output logic             stale,        // what fetch predicted is wrong (its entry to be cleared)
+  output logic [31:0]      turn_target,
   output string_t          string_instruction
 );
   form_t     form;
@@ -845,25 +857,67 @@ module decoder
   assign more = known && (routine ? routine_more : beyond_four && !step[0]);
 
   // placed: each position takes its role's micro-op (an AND-OR, not a chain of overrides), with the
-  // instruction's address (its first prefix's); a locked instruction's load and store address marked
+  // instruction's address (its first prefix's); a locked instruction's load and store address marked; a
+  // branch's kind and its instruction's length
   function automatic uop_t when(input logic chosen, input uop_t uop);
     when = chosen ? uop : '0;
   endfunction
+  uop_t [UOPS_PER_INSTRUCTION-1:0] placed;
   always_comb
     for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) begin
-      uops[k] = when(!known && k == 0, unknown_uop)
-              | when(known && routine, routine_uops[k])
-              | when(known && !routine && clock_roles[k] == ROLE_LOAD, load_uop)
-              | when(known && !routine && clock_roles[k] == ROLE_PRE, pre)
-              | when(known && !routine && clock_roles[k] == ROLE_OPERATION, operation)
-              | when(known && !routine && clock_roles[k] == ROLE_POST, post)
-              | when(known && !routine && clock_roles[k] == ROLE_STORE_ADDRESS, store_address_uop)
-              | when(known && !routine && clock_roles[k] == ROLE_STORE_DATA, store_data_uop)
-              | when(known && !routine && clock_roles[k] == ROLE_ADJUST, adjust_uop)
-              | when(known && !routine && clock_roles[k] == ROLE_BRANCH, branch_uop);
-      uops[k].eip = own.eip;
-      uops[k].last = !more && 3'(k) == count - 3'd1;
-      if (locked && uops[k].kind == KIND_LOAD) uops[k].function_code[1:0] = 2'(LOAD_LOCKED);
-      if (locked && uops[k].kind == KIND_STORE_ADDRESS) uops[k].function_code[STORE_UNLOCKS] = 1'b1;
+      placed[k] = when(!known && k == 0, unknown_uop)
+                | when(known && routine, routine_uops[k])
+                | when(known && !routine && clock_roles[k] == ROLE_LOAD, load_uop)
+                | when(known && !routine && clock_roles[k] == ROLE_PRE, pre)
+                | when(known && !routine && clock_roles[k] == ROLE_OPERATION, operation)
+                | when(known && !routine && clock_roles[k] == ROLE_POST, post)
+                | when(known && !routine && clock_roles[k] == ROLE_STORE_ADDRESS, store_address_uop)
+                | when(known && !routine && clock_roles[k] == ROLE_STORE_DATA, store_data_uop)
+                | when(known && !routine && clock_roles[k] == ROLE_ADJUST, adjust_uop)
+                | when(known && !routine && clock_roles[k] == ROLE_BRANCH, branch_uop);
+      placed[k].eip = own.eip;
+      placed[k].last = !more && 3'(k) == count - 3'd1;
+      if (placed[k].kind == KIND_BRANCH || placed[k].kind == KIND_LOOP || placed[k].kind == KIND_JUMP) begin
+        placed[k].branch = placed[k].kind == KIND_JUMP ? (calls ? BRANCH_INDIRECT_CALL
+                                                          : form == FORM_RETURN ? BRANCH_RETURN : BRANCH_INDIRECT)
+                         : placed[k].kind == KIND_LOOP || placed[k].conditional ? BRANCH_CONDITIONAL
+                         : opcode == 8'hE8 ? BRANCH_CALL : BRANCH_JUMP;
+        placed[k].length = 4'(next_eip - own.eip);
+      end
+      if (locked && placed[k].kind == KIND_LOAD) placed[k].function_code[1:0] = 2'(LOAD_LOCKED);
+      if (locked && placed[k].kind == KIND_STORE_ADDRESS) placed[k].function_code[STORE_UNLOCKS] = 1'b1;
+    end
+
+  // the prediction. What fetch predicted holds when fetch turned at a branch of the entry's kind (and a direct
+  // one's target); else it is stale, and the decoder predicts again (the entry to be cleared). Without a turn,
+  // a conditional branch with an entry is predicted not taken (its counter said so: the model predicts by the
+  // counter when there is an entry), and the rest statically: a direct jump or call taken, a relative branch
+  // taken when it goes back (below the instruction's first byte: the model's), a return to the return stack's
+  // top. A turn the decoder predicts (or a stale one) redirects fetch: `turns`, in the instruction's last clock
+  // (its branch's)
+  branch_t branch_kind;                  // the instruction's branch (none: no branch)
+  logic    backward, direct, trusted, by_counter, relative_taken;
+  always_comb begin
+    branch_kind = BRANCH_NONE;
+    for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) if (3'(k) < count && placed[k].branch != BRANCH_NONE) branch_kind = placed[k].branch;
+  end
+  assign backward = relative_target < own.eip;
+  assign direct = branch_kind == BRANCH_CONDITIONAL || branch_kind == BRANCH_JUMP || branch_kind == BRANCH_CALL;
+  assign stale = fetched.jumped && !more && (branch_kind != fetched.kind || direct && relative_target != fetched.target);
+  assign trusted = fetched.jumped && !stale;
+  assign by_counter = !fetched.jumped && fetched.note.hit && branch_kind == BRANCH_CONDITIONAL;
+  assign relative_taken = trusted || !by_counter && (branch_kind == BRANCH_JUMP || branch_kind == BRANCH_CALL || backward);
+  assign turns = stale || !fetched.jumped && !more && (direct && relative_taken || branch_kind == BRANCH_RETURN);
+  assign turn_target = direct && relative_taken ? relative_target : branch_kind == BRANCH_RETURN ? return_address
+                     : next_eip;
+  always_comb
+    for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) begin
+      uops[k] = placed[k];
+      if (placed[k].branch != BRANCH_NONE) begin
+        uops[k].predicted_taken = placed[k].kind != KIND_JUMP && relative_taken;
+        uops[k].btb = stale ? '0 : fetched.note;
+      end
+      if (placed[k].kind == KIND_JUMP)
+        uops[k].immediate = trusted ? fetched.target : branch_kind == BRANCH_RETURN ? return_address : next_eip;
     end
 endmodule

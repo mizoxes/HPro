@@ -25,7 +25,8 @@ typedef struct {
 
     /* branch prediction */
     int btb_entries, btb_ways;
-    int history_bits;               /* gshare: the global history's length; the table has 2^bits counters */
+    int history_bits;               /* gshare: the global history's length; the table has 2^bits counters (0: each
+                                       BTB entry's own counter) */
     int return_stack;               /* the return stack's depth */
 
     /* the out-of-order core */

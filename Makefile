@@ -7,7 +7,7 @@ BUILD := build
 
 .PHONY: all test clean
 all: test
-test: host_check model_programs model_random_system hasm_check perf_test core_random core_system core_lock core_string core_directed
+test: host_check model_programs model_random_system hasm_check perf_test core_random core_system core_lock core_string core_predict core_directed
 clean:
 	rm -rf $(BUILD)
 
@@ -217,6 +217,15 @@ core_string: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@for s in $$(seq 0 7); do \
 	  $(BUILD)/core_tb/Vcore $(BUILD)/core_string/string.bin $$s > /dev/null || { echo "core_string: bus seed $$s failed"; exit 1; }; \
 	done; echo "core_string: the string instructions passed on 8 buses"
+# core_predict: tb/core/predict.asm (branch prediction's wrong turns: hidden jumps, carried turns, changed
+# targets, an overflowed return stack) on 8 buses
+.PHONY: core_predict
+core_predict: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
+	@mkdir -p $(BUILD)/core_predict
+	@$(BUILD)/hasm tb/core/predict.asm -o $(BUILD)/core_predict/predict.bin
+	@for s in $$(seq 0 7); do \
+	  $(BUILD)/core_tb/Vcore $(BUILD)/core_predict/predict.bin $$s > /dev/null || { echo "core_predict: bus seed $$s failed"; exit 1; }; \
+	done; echo "core_predict: the predictor's wrong turns passed on 8 buses"
 # core_directed: HSoC's directed programs in the integer set, each against the model to its end (`jmp $` or
 # HLT) on 4 buses: its tests/cpu ones and h86's (H86_REF's tests/programs, edited by HSoC's tests/h86/adapt.sed
 # as HSoC's cpu_h86 does; both trees read, never written). The rest need M5 (x87) or M6 (system: h86's stack,

@@ -29,7 +29,7 @@ static btb_entry_t *btb_find(predictor_t *predictor, uint32_t eip) {
     return 0;
 }
 
-static void btb_install(predictor_t *predictor, uint32_t eip, uint32_t target) {
+static void btb_install(predictor_t *predictor, uint32_t eip, uint32_t target) {   /* (as taken) */
     if (!predictor->btb_sets) return;
     btb_entry_t *set = &predictor->btb[(eip % (uint32_t)predictor->btb_sets) * (uint32_t)predictor->btb_ways];
     btb_entry_t *victim = &set[0];
@@ -37,7 +37,7 @@ static void btb_install(predictor_t *predictor, uint32_t eip, uint32_t target) {
         if (!set[way].valid) { victim = &set[way]; break; }
         if (set[way].last_use < victim->last_use) victim = &set[way];
     }
-    *victim = (btb_entry_t){ .eip = eip, .target = target, .valid = 1, .last_use = ++predictor->btb_uses };
+    *victim = (btb_entry_t){ .eip = eip, .target = target, .valid = 1, .counter = 2, .last_use = ++predictor->btb_uses };
 }
 
 static void stack_push(predictor_t *predictor, uint32_t address) {
@@ -60,14 +60,14 @@ prediction_t predict(predictor_t *predictor, branch_kind_t kind, uint32_t eip, i
     switch (kind) {
     case BRANCH_CONDITIONAL: {
         uint32_t index = (eip ^ predictor->history) & ((1u << predictor->history_bits) - 1);
-        uint8_t *counter = &predictor->counters[index];
+        uint8_t *counter = predictor->history_bits ? &predictor->counters[index] : entry ? &entry->counter : 0;
         if (entry) outcome = (*counter >= 2) == taken ? PREDICT_CORRECT : PREDICT_MISPREDICT;
         else {
             int backward = direct_target < eip;
             outcome = backward != taken ? PREDICT_MISPREDICT : taken ? PREDICT_DECODE_REDIRECT : PREDICT_CORRECT;
         }
-        if (taken && *counter < 3) (*counter)++;
-        if (!taken && *counter > 0) (*counter)--;
+        if (counter && taken && *counter < 3) (*counter)++;
+        if (counter && !taken && *counter > 0) (*counter)--;
         predictor->history = predictor->history << 1 | (uint32_t)taken;
         break;
     }

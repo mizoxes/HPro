@@ -13,7 +13,8 @@
 // retiring micro-ops are loads (their load queue entries are freed), store
 // data (their stores are committed), and write DF, and which end their
 // instructions (the last, or one marked `exits` that redirects: a REPE's
-// exit; a REP's check that redirects to the instruction itself ends none).
+// exit; a REP's check that redirects to the instruction itself ends none),
+// and, for the predictor, each branch's kind, length and BTB note.
 module rob
   import hpro_pkg::*;
 #(
@@ -37,6 +38,9 @@ module rob
   input  logic [WIDTH-1:0]             allocate_exits,         // ... or its last when it redirects (uop_t)
   input  logic [WIDTH-1:0]             allocate_load,
   input  logic [WIDTH-1:0]             allocate_store,         // a store's data
+  input  branch_t [WIDTH-1:0]          allocate_branch,        // an instruction's branch (uop_t)
+  input  logic [WIDTH-1:0][3:0]        allocate_length,        // ... its instruction's length
+  input  btb_note_t [WIDTH-1:0]        allocate_btb,           // ... the BTB's entry as fetch found it
   output tag_t [WIDTH-1:0]             new_tag,       // the tags the allocations take
   output logic                         room,          // WIDTH entries are free (a flop)
   // completion
@@ -69,12 +73,18 @@ module rob
   output logic [RETIRES-1:0][31:0]     retire_target,
   output logic [RETIRES-1:0]           retire_last,
   output logic [RETIRES-1:0]           retire_load,
-  output logic [RETIRES-1:0]           retire_store
+  output logic [RETIRES-1:0]           retire_store,
+  output branch_t [RETIRES-1:0]        retire_branch,
+  output logic [RETIRES-1:0][3:0]      retire_length,
+  output btb_note_t [RETIRES-1:0]      retire_btb
 );
   logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, writes_flags, writes_decoded_flags, last, exits, load, store;
   register_t                    destination [ROB_ENTRIES];
   logic [31:0]                  value [ROB_ENTRIES], eip [ROB_ENTRIES], target [ROB_ENTRIES];
   flags_t                       flags [ROB_ENTRIES];
+  branch_t                      branch [ROB_ENTRIES];
+  logic [3:0]                   length [ROB_ENTRIES];
+  btb_note_t                    btb [ROB_ENTRIES];
   tag_t                         head, tail;   // positions with the wrap bit
   logic [RETIRES-1:0]           released;     // last clock's retirements, cleared now
   logic [RETIRES-1:0][ROB_INDEX-1:0] released_entry;
@@ -118,6 +128,9 @@ module rob
       retire_last[k] = last[oldest[k]] || redirect[oldest[k]] && exits[oldest[k]];
       retire_load[k] = load[oldest[k]];
       retire_store[k] = store[oldest[k]];
+      retire_branch[k] = branch[oldest[k]];
+      retire_length[k] = length[oldest[k]];
+      retire_btb[k] = btb[oldest[k]];
     end
   end
   // how many bits are set (of up to eight)
@@ -189,6 +202,9 @@ module rob
           exits[allocating[k]] <= allocate_exits[k];
           load[allocating[k]] <= allocate_load[k];
           store[allocating[k]] <= allocate_store[k];
+          branch[allocating[k]] <= allocate_branch[k];
+          length[allocating[k]] <= allocate_length[k];
+          btb[allocating[k]] <= allocate_btb[k];
           redirect[allocating[k]] <= 1'b0;
         end
       tail <= tail + count(8'(allocate));

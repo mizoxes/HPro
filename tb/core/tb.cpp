@@ -136,6 +136,7 @@ int main(int argc, char **argv) {
     if (argc == 4) core.rootp->core__DOT__tsc = strtoull(argv[3], nullptr, 0);
 
     unsigned long clocks = 0, instructions = 0, since_retirement = 0, locked = 0;   // (locked: locked instructions run)
+    unsigned long flushes = 0;                     // redirects at retirement (mispredicts)
     std::vector<size_t> stored;                    // the bytes stored since the model's last step
     uint64_t rdtsc_value = 0, last_tsc = 0;        // the retiring RDTSC's EDX:EAX; the last one's
     bool draining = false;                         // at the end: until the last stores are written
@@ -185,6 +186,7 @@ int main(int argc, char **argv) {
                               root->core__DOT__commit_value[2]};
         uint32_t destinations = root->core__DOT__commit_destination;   // three register_t: {valid, number, high_byte}
         bool unknown = core.decode_unknown;
+        flushes += root->core__DOT__flush;
         core.clk = 1;
         core.eval();
         clocks++;
@@ -216,8 +218,9 @@ int main(int argc, char **argv) {
                         bus.locks);
                 return 1;
             }
-            printf("%s: passed (%lu instructions, %lu clocks; bus: %lu cycles, %lu line reads, %lu uncached reads, "
-                   "%lu I/O cycles, %lu locked sequences, %lu BOFF#)\n", argv[1], instructions, clocks, bus.cycles,
+            printf("%s: passed (%lu instructions, %lu clocks, %lu flushes; bus: %lu cycles, %lu line reads, "
+                   "%lu uncached reads, %lu I/O cycles, %lu locked sequences, %lu BOFF#)\n", argv[1], instructions,
+                   clocks, flushes, bus.cycles,
                    bus.lines, bus.uncached, bus.ios, bus.locks, bus.boffs);
             return 0;
         }

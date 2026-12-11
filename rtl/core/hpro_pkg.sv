@@ -5,6 +5,7 @@
 package hpro_pkg;
 
   localparam int ROB_ENTRIES = 32;
+  localparam int RETURNS = 8;            // the return stack's entries (spec §4)
   localparam int ROB_INDEX   = $clog2(ROB_ENTRIES);
   localparam int INTEGER_PORTS = 2;      // the integer units: port 0 with the shifter
   localparam int INTEGER_ENTRIES = 12;   // the integer queue (8 let a load's consumers fill it: 8 SCAS 10.7
@@ -51,7 +52,7 @@ package hpro_pkg;
                     // for a source of 0
     KIND_BRANCH,    // a relative jump: conditional (the condition in function) or not
     KIND_LOOP,      // a relative jump on ECX (source a) and ZF (loop_t)
-    KIND_JUMP,      // an indirect jump: to source a
+    KIND_JUMP,      // an indirect jump: to source a (the immediate: the target predicted)
     KIND_NOP,
     KIND_MULTIPLY,  // a multiplier's product of a and b at the size (MULTIPLY_SIGNED, MULTIPLY_HIGH), 4 clocks
     KIND_SYSTEM,    // a value of the processor's (system_function_t): CPUID's for the leaf in a, the time-stamp counter
@@ -95,6 +96,40 @@ package hpro_pkg;
   localparam int SHIFT_SHLD = 8, SHIFT_SHRD = 9;   // the shifter's double shifts
   localparam int DIVIDE_SIGNED = 0;      // function bit 0: IDIV (else DIV)
   localparam int DIVIDE_REMAINDER = 1;   // function bit 1: the remainder of the divide before (DIV r16/r32's eDX)
+  // a branch micro-op's kind, for the predictor (the model's: perf/predict.c); none for the micro-ops that are
+  // no instruction's branch (a REPE's exit)
+  typedef enum logic [2:0] {BRANCH_NONE, BRANCH_CONDITIONAL, BRANCH_JUMP, BRANCH_CALL, BRANCH_RETURN, BRANCH_INDIRECT,
+                            BRANCH_INDIRECT_CALL} branch_t;
+  function automatic logic calls_kind(input branch_t b);
+    calls_kind = b == BRANCH_CALL || b == BRANCH_INDIRECT_CALL;
+  endfunction
+  // the BTB (btb.sv): an entry (empty: kind BRANCH_NONE), kept in the block holding the branch's first byte
+  localparam int BTB_SETS = 64, BTB_WAYS = 8;   // (a block's branches share a set: fetch reads them at once)
+  localparam int BTB_TAG = $clog2(BTB_SETS) + 4;   // the tag's lowest address bit
+  typedef logic [$clog2(BTB_WAYS)-1:0] btb_way_t;
+  typedef struct packed {
+    branch_t      kind;
+    logic [1:0]   counter;               // a conditional's: taken from 2
+    logic         crosses;               // the branch ends in the next block
+    logic [3:0]   last;                  // its last byte in the block it ends in
+    logic [31:BTB_TAG] tag;
+    logic [31:0]  target;
+  } btb_entry_t;
+  // what fetch found for a branch, carried to retirement to train the BTB: its entry (in the block of its first
+  // byte, ending at its last), the entry's way and counter
+  typedef struct packed {
+    logic       hit;
+    btb_way_t   way;
+    logic [1:0] counter;
+  } btb_note_t;
+  // what fetch predicted for an instruction: it turned at its end (to target, by an entry of that kind), and its
+  // entry
+  typedef struct packed {
+    logic        jumped;
+    logic [31:0] target;
+    branch_t     kind;
+    btb_note_t   note;
+  } fetched_t;
   typedef enum logic [3:0] {LOOP_NE, LOOP_E, LOOP_ANY, LOOP_JECXZ} loop_t;   // (LOOPNE E0, LOOPE E1, LOOP E2, JECXZ E3)
 
   // an instruction's form: its micro-ops' roles, in order (the decoder builds each role's micro-op; the fetch
@@ -292,10 +327,15 @@ package hpro_pkg;
     register_t    source_b;              // the second operand (else the immediate); an address's index; a store's data
     logic         reads_flags;
     logic         use_immediate;         // the second operand is `immediate`
-    logic [31:0]  immediate;             // an immediate, an address's displacement, or a branch's target
+    logic [31:0]  immediate;             // an immediate, an address's displacement, a branch's target, or an
+                                         // indirect jump's predicted (its fall-through when none)
     logic [1:0]   scale;                 // an address's index scale
     segment_t     segment;               // an address's segment
     logic         conditional;           // a branch: conditional (Jcc) or always (JMP)
+    branch_t      branch;                // an instruction's branch: its kind
+    btb_note_t    btb;                   // ... the BTB's entry for it, as fetch found it
+    logic         predicted_taken;       // a branch (KIND_BRANCH, KIND_LOOP): fetch went on at its target
+    logic [3:0]   length;                // a branch's instruction's length from `eip` (its fall-through's offset)
     logic [31:0]  eip;                   // the instruction's first byte (the ROB keeps it)
     logic         last;                  // the instruction's last micro-op
     logic         exits;                 // ... or, when it redirects, its last (a REPE's or REPNE's exit)

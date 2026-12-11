@@ -1,7 +1,8 @@
 /* predict.h: the branch predictor the front end consults as it fetches a
  * branch: a BTB (the target, and that it is a branch), a gshare direction
- * table of 2-bit counters indexed by the address and the global history,
- * and a return stack. Updated in program order with the trace's outcome,
+ * table of 2-bit counters indexed by the address and the global history
+ * (with no history bits: each BTB entry's own counter, HPro M4a3's), and a
+ * return stack. Updated in program order with the trace's outcome,
  * as if at once (no delay between prediction and update). */
 #ifndef PREDICT_H
 #define PREDICT_H
@@ -18,6 +19,7 @@ typedef enum {
 typedef struct {
     uint32_t eip, target;
     int      valid;
+    uint8_t  counter;               /* (no history) a conditional's 2-bit counter, taken from 2 */
     uint64_t last_use;
 } btb_entry_t;
 

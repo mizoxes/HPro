@@ -12,7 +12,19 @@
 //          second's) into the micro-op queue, whose head rename reads.
 // The stages move together, when the queue has room for four. A flush (a
 // redirect at retirement) empties them all and fetch starts again at its
-// target. DF is decode's (hpro_pkg): the decoders pass it from one
+// target. Fetch turns at the branches the BTB (btb.sv) predicts taken
+// (fetch_queue.sv), and the aligner follows. A branch the decoder predicts
+// taken where fetch went on, or a turn fetch made that the decoder finds
+// stale (or an instruction crossing a turn: align.sv), turns fetch the
+// clock after it is decoded (a decode redirect, registered): the stages
+// before decode are emptied, the second decoder's instruction dropped
+// after it, and a stale entry cleared. The BTB is trained at commit
+// (core.sv), a clear from here first. The return stack (8 entries,
+// circular): a call fetch turns at pushes its return address, a return
+// pops it, and the decoders push and pop for the others; each quarter
+// keeps the top from before its block, which a decode redirect restores
+// (the quarter of its instruction's first byte), and a flush restores the copy
+// commit keeps (core.sv). DF is decode's (hpro_pkg): the decoders pass it from one
 // instruction to the next as their instructions move on; a flush starts it
 // again from the committed DF. ID too (only a flush changes it). So are the
 // prefixes alone (decoder.sv); a flush drops them.
@@ -27,6 +39,15 @@ module front_end
   input  logic [31:0]                    flush_target,
   input  logic                           flush_direction,   // the committed DF
   input  logic                           flush_identification,   // ... and ID
+  input  logic [RETURNS-1:0][31:0]       flush_returns,          // ... and the return stack
+  input  logic [$clog2(RETURNS)-1:0]     flush_return_top,
+  // the BTB's training (core.sv): a write, and a set's way to replace
+  input  logic                           train,
+  input  logic [$clog2(BTB_SETS)-1:0]    train_set,
+  input  btb_way_t                       train_way,
+  input  btb_entry_t                     train_entry,
+  input  logic                           train_install,
+  output btb_way_t                       victim_way,       // (train_set's)
   // instruction memory: a block asked for in one clock is answered in the next
   output logic                           fetch_request,
   output logic [31:4]                    fetch_block,
@@ -50,10 +71,48 @@ module front_end
   shape_t [1:0][63:0]    ring_shapes;
   logic [3:0][31:4] ring_blocks;
   logic [6:0]       ring_head, next_head, available;
+  logic             decode_redirect;     // a branch decoded last clock turns fetch (below)
+  logic [31:0]      decode_target;
+  logic             refetch;             // fetch starts again: a flush or a decode redirect
+  assign refetch = flush || decode_redirect;
+  // the BTB: read with the block asked for; written by a clear (a stale entry, from decode) or else training
+  btb_entry_t [BTB_WAYS-1:0] btb_ways;
+  logic             clearing;            // the decode redirect clears the entry that turned fetch
+  logic [$clog2(BTB_SETS)-1:0] clear_set;
+  btb_way_t         clear_way;
+  btb u_btb (.clk, .reset, .read_block(fetch_block), .ways(btb_ways), .write(decode_redirect && clearing || train),
+             .write_set(decode_redirect && clearing ? clear_set : train_set),
+             .write_way(decode_redirect && clearing ? clear_way : train_way),
+             .write_entry(decode_redirect && clearing ? '0 : train_entry),
+             .install(!(decode_redirect && clearing) && train_install), .victim_set(train_set), .victim_way);
+  // each quarter's prediction (fetch_queue.sv)
+  logic [3:0]        ring_jumps;
+  logic [3:0][3:0]   ring_starts;
+  logic [3:0][5:0]   ring_jump_from;
+  logic [3:0][31:0]  ring_jump_target;
+  btb_way_t [3:0]    ring_jump_way;
+  branch_t [3:0]     ring_jump_kind;
+  logic [3:0]        ring_jump_crosses;
+  logic [3:0][BTB_WAYS-1:0] ring_entry_hit;
+  logic [3:0][BTB_WAYS-1:0][3:0] ring_entry_last;
+  logic [3:0][BTB_WAYS-1:0] ring_entry_crosses;
+  logic [3:0][BTB_WAYS-1:0][1:0] ring_entry_counter;
+  logic [6:0]        ring_tail;
+  logic              arriving, turn_call, turn_return;
+  logic [1:0]        arriving_quarter;
+  logic [31:0]       turn_return_address;
+  logic [RETURNS-1:0][31:0] returns;        // the return stack: return_top its newest
+  logic [$clog2(RETURNS)-1:0] return_top;
   fetch_queue u_fetch (.clk, .reset, .fetch_request, .fetch_block, .fetch_bytes, .bytes(ring_bytes),
                        .lengths(ring_lengths), .ends(ring_ends), .wraps(ring_wraps), .shapes(ring_shapes),
-                       .blocks(ring_blocks), .head(ring_head), .available, .next_head, .redirect(flush),
-                       .redirect_target(flush_target));
+                       .blocks(ring_blocks), .head(ring_head), .available, .tail(ring_tail), .next_head,
+                       .redirect(refetch), .redirect_target(flush ? flush_target : decode_target),
+                       .ways(btb_ways), .return_address(returns[return_top]), .jumps(ring_jumps),
+                       .jump_from(ring_jump_from), .jump_target(ring_jump_target), .jump_way(ring_jump_way),
+                       .jump_kind(ring_jump_kind), .jump_crosses(ring_jump_crosses), .starts(ring_starts),
+                       .entry_hit(ring_entry_hit), .entry_last(ring_entry_last), .entry_crosses(ring_entry_crosses),
+                       .entry_counter(ring_entry_counter),
+                       .writing(arriving), .writing_quarter(arriving_quarter), .turn_call, .turn_return, .turn_return_address);
 
   // decode moves on when the micro-op queue has room for four micro-ops; the aligned instructions with it,
   // unless the first has more clocks (moves)
@@ -63,19 +122,46 @@ module front_end
   logic [1:0][3:0]       found_length;
   shape_t [1:0]          found_shape;
   logic [1:0][31:0]      found_address;
-  assign advance = room && !flush;
+  logic [1:0][5:0]       found_at, found_last;
+  logic [1:0]            found_jumped;
+  logic                  crossing;
+  assign advance = room && !flush;   // (a decode redirect's clock: the instructions decoded are dropped)
   assign moves = advance && !hold;
   // a 66h alone passed on to the next instruction (ahead66): kept by a prefix alone, dropped by any other
   logic             ahead66;
   align u_align (.bytes(ring_bytes), .lengths(ring_lengths), .ends(ring_ends), .wraps(ring_wraps),
                  .shapes(ring_shapes), .blocks(ring_blocks), .head(ring_head), .available, .take(moves), .ahead66,
+                 .tail(ring_tail), .jumps(ring_jumps), .jump_from(ring_jump_from), .starts(ring_starts),
                  .valid(found), .window(found_window), .length(found_length), .shape(found_shape),
-                 .address(found_address), .next_head);
+                 .address(found_address), .at(found_at), .last(found_last), .jumped(found_jumped), .crossing, .next_head);
+  // what fetch predicted for each instruction found: its turn (the quarter of its last byte's) and its entry (in
+  // the quarter of its first byte, ending at its last byte); the entry's set and way (to clear it), and the
+  // return stack's top from before its first byte's block
+  logic [3:0][$clog2(RETURNS)-1:0] quarter_top;
+  fetched_t [1:0]                  found_fetched;
+  logic [1:0][$clog2(BTB_SETS)-1:0] found_set;
+  btb_way_t [1:0]                  found_way;
+  logic [1:0][$clog2(RETURNS)-1:0] found_top;
+  always_comb
+    for (int i = 0; i < 2; i++) begin
+      automatic logic [1:0] q = found_last[i][5:4], first = found_at[i][5:4];
+      found_fetched[i] = '0;
+      found_fetched[i].jumped = found_jumped[i];
+      found_fetched[i].target = ring_jump_target[q];
+      found_fetched[i].kind = ring_jump_kind[q];
+      for (int w = BTB_WAYS - 1; w >= 0; w--)
+        if (ring_entry_hit[first][w] && ring_entry_last[first][w] == found_last[i][3:0]
+            && ring_entry_crosses[first][w] == (q != first))
+          found_fetched[i].note = '{hit: 1'b1, way: btb_way_t'(w), counter: ring_entry_counter[first][w]};
+      found_set[i] = ring_blocks[first][$clog2(BTB_SETS)+3:4];
+      found_way[i] = ring_jump_way[q];
+      found_top[i] = quarter_top[first];
+    end
   function automatic logic passes66(input logic passed, input shape_t shape, input logic [7:0] first_byte);
     passes66 = shape.opcode.form == FORM_PREFIX && (passed || first_byte == 8'h66);
   endfunction
   always_ff @(posedge clk) begin
-    if (reset || flush) ahead66 <= 1'b0;
+    if (reset || refetch) ahead66 <= 1'b0;
     else if (moves && found[1]) ahead66 <= passes66(1'b0, found_shape[1], found_window[1][0]);
     else if (moves && found[0]) ahead66 <= passes66(ahead66, found_shape[0], found_window[0][0]);
   end
@@ -85,14 +171,22 @@ module front_end
   logic [1:0][3:0]       aligned_length;
   shape_t [1:0]          aligned_shape;
   logic [1:0][31:0]      aligned_eip;
+  fetched_t [1:0]        aligned_fetched;
+  logic [1:0][$clog2(BTB_SETS)-1:0] aligned_set;
+  btb_way_t [1:0]        aligned_way;
+  logic [1:0][$clog2(RETURNS)-1:0] aligned_top;
   always_ff @(posedge clk) begin
-    if (reset || flush) aligned <= '0;
+    if (reset || refetch) aligned <= '0;
     else if (moves) begin
       aligned <= found;
       aligned_window <= found_window;
       aligned_length <= found_length;
       aligned_shape <= found_shape;
       aligned_eip <= found_address;
+      aligned_fetched <= found_fetched;
+      aligned_set <= found_set;
+      aligned_way <= found_way;
+      aligned_top <= found_top;
     end
   end
 
@@ -109,14 +203,18 @@ module front_end
   logic [1:0][2:0]       decoder_count, count;   // each one's micro-ops this clock
   logic [1:0]            decoder_more, more;     // ... and another clock follows (the first's: the sequencer's)
   logic [4:0]            step;              // the first's clock within it
+  logic [1:0]            turns, stale;      // each one turns fetch (its prediction stale or not fetch's)
+  logic [1:0][31:0]      turn_target;
   genvar d;
   generate
   for (d = 0; d < 2; d++) begin : g_decoder
     decoder #(.SEQUENCER(d == 0)) u_decoder (
       .window(aligned_window[d]), .length(aligned_length[d]), .eip(aligned_eip[d]), .shape(aligned_shape[d]),
       .direction(d == 0 ? direction : direction_after[0]), .identification, .prefixes(d == 0 ? prefixes : '0),
-      .step(d == 0 ? step : 5'd0), .uops(decoder_uops[d]), .count(decoder_count[d]), .more(decoder_more[d]),
-      .direction_after(direction_after[d]), .prefixes_after(prefixes_after[d]),
+      .step(d == 0 ? step : 5'd0), .return_address(returns[return_top]), .fetched(aligned_fetched[d]),
+      .uops(decoder_uops[d]), .count(decoder_count[d]), .more(decoder_more[d]),
+      .direction_after(direction_after[d]), .prefixes_after(prefixes_after[d]), .turns(turns[d]), .stale(stale[d]),
+      .turn_target(turn_target[d]),
       .string_instruction(string_instruction[d]));
   end
   endgenerate
@@ -126,8 +224,29 @@ module front_end
   logic [2:0]            string_count;
   logic                  string_more;
   assign string_first = aligned[0] ? string_instruction[0] : '0;
+  // the first turns fetch: its decoder says so, or it is a string fetch turned at (stale: no branch), in its last
+  // clock
+  logic       first_turns;
+  assign first_turns = string_first.valid ? aligned_fetched[0].jumped && !string_more : turns[0];
   logic [1:0] giving;                       // each decoder gives its micro-ops this clock (the second, in the
-  assign giving = {aligned[1] && !hold, aligned[0]};   // first's last)
+  assign giving = decode_redirect ? 2'b00   // first's last, and not after a first that turns)
+                : {aligned[1] && !hold && !first_turns, aligned[0]};
+  logic [1:0] turning;                      // ... and turns fetch
+  assign turning = giving & {turns[1], first_turns};
+  // the decode redirect, next clock: the first turning instruction's, else an instruction crossing a turn (the
+  // aligner's: fetched again from it); with the entry to clear
+  always_ff @(posedge clk)
+    if (reset || flush || !advance || decode_redirect) decode_redirect <= 1'b0;
+    else begin
+      decode_redirect <= |turning || moves && crossing;
+      decode_target <= turning[0] ? (string_first.valid ? string_first.next_eip : turn_target[0])
+                     : turning[1] ? turn_target[1] : found_address[0];
+      clearing <= turning[0] ? string_first.valid || stale[0] : turning[1] ? stale[1] : 1'b1;
+      clear_set <= turning[0] ? aligned_set[0] : turning[1] ? aligned_set[1]
+                 : ring_blocks[ring_head[5:4]][$clog2(BTB_SETS)+3:4]
+                   - $clog2(BTB_SETS)'(ring_jump_crosses[ring_head[5:4]]);
+      clear_way <= turning[0] ? aligned_way[0] : turning[1] ? aligned_way[1] : ring_jump_way[ring_head[5:4]];
+    end
   // ECX, ESI and EDI as the instructions decoded leave them, while the last to write each is MOV r, imm32 (a
   // REP's batch is predicted from them: the sequencer's check catches a wrong one, as on a path a flush
   // discards)
@@ -146,7 +265,7 @@ module front_end
                        && decoding[i][k].size == 2'd2;
               known_value[r] <= decoding[i][k].immediate;
             end
-  string_sequencer u_strings (.clk, .reset, .flush, .instruction(string_first), .advance, .setup(string_setup),
+  string_sequencer u_strings (.clk, .reset, .flush(refetch), .instruction(string_first), .advance, .setup(string_setup),
                               .batch(string_batch), .miss(string_miss), .miss_eip(string_miss_eip), .known,
                               .known_value, .followed(aligned[1]),
                               .uops(string_uops), .count(string_count), .more(string_more));
@@ -168,16 +287,46 @@ module front_end
     if (reset || flush) decoded_valid <= '0;
     else if (advance) begin
       decoded_valid <= giving;
-      if (aligned[0] && !hold) direction <= aligned[1] ? direction_after[1] : direction_after[0];
-      if (aligned[0] && !hold) prefixes <= aligned[1] ? prefixes_after[1] : prefixes_after[0];
+      if (giving[0] && !hold) direction <= giving[1] ? direction_after[1] : direction_after[0];
+      if (giving[0] && !hold) prefixes <= giving[1] ? prefixes_after[1] : prefixes_after[0];
       decoded <= decoding;
       decoded_count <= count;
     end
-    if (reset || flush) step <= 5'd0;
+    if (reset || refetch) step <= 5'd0;
     else if (advance) step <= hold ? step + 5'd1 : 5'd0;
     if (reset) {identification, direction} <= 2'b00;
     else if (flush) {identification, direction} <= {flush_identification, flush_direction};
-    if (reset || flush) prefixes <= '0;
+    if (reset || refetch) prefixes <= '0;
+  end
+  // the return stack: a decode redirect first restores the top from before the quarter of its instruction's first
+  // byte (a crossing's, the head's quarter: where the crossing instruction starts); then the calls and returns given
+  // that fetch didn't turn at (in order), then the arriving block's turn (younger), unless a redirect drops it
+  always_ff @(posedge clk) begin
+    if (reset) return_top <= '0;
+    else if (flush) {returns, return_top} <= {flush_returns, flush_return_top};
+    else begin
+      automatic logic [$clog2(RETURNS)-1:0] top = return_top;
+      automatic logic redirecting = advance && (|turning || moves && crossing) && !decode_redirect;
+      if (advance && |turning && !decode_redirect) top = aligned_top[turning[0] ? 0 : 1];
+      else if (redirecting) top = quarter_top[ring_head[5:4]];
+      if (advance)
+        for (int i = 0; i < 2; i++)
+          for (int k = 0; k < SLOTS; k++)
+            if (giving[i] && 3'(k) < count[i] && !(aligned_fetched[i].jumped && !stale[i])) begin
+              if (calls_kind(decoding[i][k].branch)) begin
+                top = top + 1'b1;
+                returns[top] <= decoding[i][k].eip + 32'(decoding[i][k].length);
+              end else if (decoding[i][k].branch == BRANCH_RETURN) top = top - 1'b1;
+            end
+      if (arriving && !redirecting) begin
+        quarter_top[arriving_quarter] <= top;
+        if (turn_call) begin
+          top = top + 1'b1;
+          returns[top] <= turn_return_address;
+        end else if (turn_return) top = top - 1'b1;
+      end
+      return_top <= top;
+    end
   end
   uop_t [SLOTS-1:0]      placed;
   logic [SLOTS-1:0]      placed_valid;

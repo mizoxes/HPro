@@ -7,7 +7,11 @@ usage: random_program.py SEED COUNT [reg|memory|cache|io|full|wide|mem|widemem][
 Code at 0 (below 4 KB), data and the stack at 0x1000-0x1FFF, all inside the
 8 KB the testbench preloads into both caches. The prologue sets every
 register (EBX, ESI, EDI, EBP point into the data; ESP to its top); the body
-is COUNT random instructions; the end is `jmp .` (the testbench stops on it).
+is COUNT random instructions, run three times (HPro M4: the branch predictor
+trained, then meeting other data), each pass from the prologue's pointers and
+stack, with the data registers, the flags and memory as the last left them
+(the passes counted at PASS_COUNT); the end is `jmp .` (the testbench stops
+on it).
 `reg` (HPro step 4, milestone M1; tb/core, `make core_random`): register and immediate instructions only, the
 out-of-order skeleton's subset (no memory, no stack, no microcode).
 `memory` (HPro milestone M2a): half `reg`, half memory operands (loads, stores, read-modify-writes of every
@@ -102,6 +106,7 @@ def region():
 # stack stays above 0x1C00), each table's slots in one cache set
 POINTER_TABLE = [0x1800 + 0x2000 * k for k in range(8)]
 HANDLE_TABLE = [0x1840 + 0x2000 * k for k in range(8)]
+PASSES, PASS_COUNT = 3, 0x1A00          # (the count, beyond every store's reach too)
 
 def pointer_chase():
     """a pointer loaded from the table (or through a handle), used at once"""
@@ -675,10 +680,11 @@ def sequenced():
                 a, c, a, register_only(), c)
         return "mov dword ptr [ebx+8], OFFSET %s\n    %s\n    jmp %s\n%s:\n    %s\n%s:" % (
             a, b(0x66, 0xFF, 0x53, 8), c, a, b(0x66, 0xC3), c)
-    if k == 7:                                      # CALL ESP: the return address popped, ESP put back
-        call = "call esp" if bits == 32 else b(0x66, 0xFF, 0xD4)
-        return "mov ecx, esp\n    mov esp, OFFSET %s\n    %s\n%s:\n    pop %s\n    mov esp, ecx" % (
-            a, call, a, "edx" if bits == 32 else "dx")
+    if k == 7:                                      # CALL ESP: the return address popped, ESP put back; in the
+        call = "call esp" if bits == 32 else b(0x66, 0xFF, 0xD4)   # last pass only (its push writes over its own
+        return ("cmp dword ptr [0%Xh], 1\n    jne %s\n    "          # bytes: code written is M4d's)
+                "mov ecx, esp\n    mov esp, OFFSET %s\n    %s\n%s:\n    pop %s\n    mov esp, ecx\n%s:" % (
+                    PASS_COUNT, c, a, call, a, "edx" if bits == 32 else "dx", c))
     if k == 9:                                      # (BTS m, r's offset kept within the data, as above)
         bits = r.choice([8, 16, 32, 32])
         m = "%s%s" % (size_ptr(bits), mem())
@@ -828,12 +834,13 @@ def one():
     return "xchg %s, %s" % (reg(bits, True), reg(bits, True))
 
 print("_start:")
-for name, value in (("eax", r.getrandbits(32)), ("ecx", r.getrandbits(32)), ("edx", r.getrandbits(32)),
-                    ("ebx", region() if MEM or CACHE else 0x1100 + r.randrange(0, 0x100)),
-                    ("esi", region() if MEM or CACHE else 0x1300 + r.randrange(0, 0x100)),
-                    ("edi", region() if MEM or CACHE else 0x1500 + r.randrange(0, 0x100)),
-                    ("ebp", region() if MEM or CACHE else 0x1700 + r.randrange(0, 0x100)),
-                    ("esp", 0x1FF0)):
+DATA_VALUES = [("eax", r.getrandbits(32)), ("ecx", r.getrandbits(32)), ("edx", r.getrandbits(32))]
+POINTERS = [("ebx", region() if MEM or CACHE else 0x1100 + r.randrange(0, 0x100)),
+            ("esi", region() if MEM or CACHE else 0x1300 + r.randrange(0, 0x100)),
+            ("edi", region() if MEM or CACHE else 0x1500 + r.randrange(0, 0x100)),
+            ("ebp", region() if MEM or CACHE else 0x1700 + r.randrange(0, 0x100)),
+            ("esp", 0x1FF0)]
+for name, value in DATA_VALUES + POINTERS:
     print("    mov %s, 0%Xh" % (name, value))
 if CACHE:
     for pointer, handle in zip(POINTER_TABLE, HANDLE_TABLE):
@@ -847,8 +854,12 @@ if X87:
             for dword in value:
                 print("    mov dword ptr [%s%+d], 0%Xh" % (base, offset, dword))
                 offset += 4
+print("    mov dword ptr [0%Xh], %d\npass:" % (PASS_COUNT, PASSES))
+for name, value in POINTERS:
+    print("    mov %s, 0%Xh" % (name, value))
 for _ in range(count):
     print("    " + one())
+print("    dec dword ptr [0%Xh]\n    jnz pass" % PASS_COUNT)
 if X87:
     print("    fnsave [1900h]")                             # the whole state into the data (compared at the end)
 print("    jmp $")

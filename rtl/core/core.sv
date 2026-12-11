@@ -94,9 +94,15 @@ module core
   // again at its target
   logic                   flush;
   logic [31:0]            flush_target;
-  // ... and the decoders start again from the DF and ID the committing micro-ops leave
+  // ... and the decoders start again from the DF and ID the committing micro-ops leave, and with the return
+  // stack as committed calls and returns leave it
   logic                   architectural_direction, committed_direction;
   logic                   architectural_identification, committed_identification;
+  branch_t [WIDTH-1:0]    commit_branch;
+  logic [WIDTH-1:0][3:0]  commit_length;
+  btb_note_t [WIDTH-1:0]  commit_btb;
+  logic [RETURNS-1:0][31:0]   architectural_returns, committed_returns;
+  logic [$clog2(RETURNS)-1:0] architectural_return_top, committed_return_top;
   always_comb begin
     flush_target = commit_target[0];
     for (int k = 1; k < WIDTH; k++) if (commit_redirect[k]) flush_target = commit_target[k];
@@ -104,7 +110,53 @@ module core
     for (int k = 0; k < WIDTH; k++)
       if (committing[k] && commit_writes_decoded_flags[k])
         {committed_identification, committed_direction} = {commit_value[k][ID], commit_value[k][DF]};
+    {committed_returns, committed_return_top} = {architectural_returns, architectural_return_top};
+    for (int k = 0; k < WIDTH; k++)
+      if (committing[k] && calls_kind(commit_branch[k])) begin
+        committed_return_top = committed_return_top + 1'b1;
+        committed_returns[committed_return_top] = commit_eip[k] + 32'(commit_length[k]);
+      end else if (committing[k] && commit_branch[k] == BRANCH_RETURN)
+        committed_return_top = committed_return_top - 1'b1;
   end
+
+  // the BTB's training (front_end.sv), from the oldest committing branch that changes its entry, as the model
+  // trains (perf/predict.c): taken without an entry, one is made (a conditional's counter 2: the model's 1, then
+  // this taken); a conditional's counter moves; an indirect jump or call that went elsewhere than predicted gets
+  // its new target. Taken is a target other than the fall-through (the model's test); the entry is the block of
+  // the branch's first byte. One write a clock: a dropped one only delays training
+  logic                        train, train_install;
+  logic [$clog2(BTB_SETS)-1:0] train_set;
+  btb_way_t                    train_way, victim_way, hit_way;
+  btb_entry_t                  train_entry;
+  always_comb begin
+    train = 1'b0;
+    train_install = 1'b0;
+    train_set = '0;
+    hit_way = '0;
+    train_entry = '0;
+    for (int k = WIDTH - 1; k >= 0; k--) begin
+      automatic logic [31:0] fall_through = commit_eip[k] + 32'(commit_length[k]);
+      automatic logic [31:0] last_byte = fall_through - 32'd1;
+      automatic logic        taken = commit_target[k] != fall_through;
+      automatic btb_note_t   note = commit_btb[k];
+      automatic logic        conditional = commit_branch[k] == BRANCH_CONDITIONAL;
+      automatic logic [1:0]  counter = !note.hit ? 2'd2 : taken ? note.counter + 2'(note.counter != 2'd3)
+                                                          : note.counter - 2'(note.counter != 2'd0);
+      automatic logic        changes = conditional ? (note.hit ? counter != note.counter : taken)
+                                     : !note.hit && taken
+                                       || note.hit && commit_redirect[k] && (commit_branch[k] == BRANCH_INDIRECT
+                                                                             || commit_branch[k] == BRANCH_INDIRECT_CALL);
+      if (committing[k] && commit_branch[k] != BRANCH_NONE && changes) begin
+        train = 1'b1;
+        train_install = !note.hit;
+        train_set = commit_eip[k][$clog2(BTB_SETS)+3:4];
+        hit_way = note.way;
+        train_entry = '{kind: commit_branch[k], counter: counter, crosses: last_byte[31:4] != commit_eip[k][31:4],
+                        last: last_byte[3:0], tag: commit_eip[k][31:BTB_TAG], target: commit_target[k]};
+      end
+    end
+  end
+  assign train_way = train_install ? victim_way : hit_way;
 
   // ---- the front end: fetch, align, decode, the micro-op queue ----
   logic [WIDTH-1:0] uop_valid;                 // the micro-op queue's head, renamed this clock when it can be
@@ -117,7 +169,9 @@ module core
   logic [PORTS-1:0][31:0] w_string_eip; // ... the instruction's
   front_end #(.READS(WIDTH)) u_front_end (
     .clk, .reset, .flush, .flush_target, .flush_direction(committed_direction),
-    .flush_identification(committed_identification),
+    .flush_identification(committed_identification), .flush_returns(committed_returns),
+    .flush_return_top(committed_return_top), .train, .train_set, .train_way, .train_entry, .train_install,
+    .victim_way,
     .fetch_request, .fetch_block, .fetch_bytes, .string_setup(|w_string_setup),
     .string_batch(w_string_setup[1] ? w_string_batch[1] : w_string_batch[0]),
     .string_miss(|w_string_miss), .string_miss_eip(w_string_miss[1] ? w_string_eip[1] : w_string_eip[0]),
@@ -408,6 +462,9 @@ module core
   register_t [WIDTH-1:0]  allocate_destination;
   logic [WIDTH-1:0]       allocate_writes_flags, allocate_writes_decoded_flags, allocate_last, allocate_exits;
   logic [WIDTH-1:0]       allocate_load, allocate_store;
+  branch_t [WIDTH-1:0]    allocate_branch, retire_branch;
+  logic [WIDTH-1:0][3:0]  allocate_length, retire_length;
+  btb_note_t [WIDTH-1:0]  allocate_btb, retire_btb;
   logic [WIDTH-1:0][31:0] allocate_eip, retire_value, retire_eip;
   flags_t [WIDTH-1:0]     retire_flags;
   always_comb
@@ -419,13 +476,16 @@ module core
       allocate_last[k] = renamed[k].last;
       allocate_exits[k] = renamed[k].exits;
       allocate_load[k] = renamed[k].kind == KIND_LOAD;
+      allocate_branch[k] = renamed[k].branch;
+      allocate_length[k] = renamed[k].length;
+      allocate_btb[k] = renamed[k].btb;
       allocate_store[k] = renamed[k].kind == KIND_STORE_DATA || renamed[k].kind == KIND_LOAD && renamed[k].size == 2'd3;
     end
   rob #(.WIDTH(WIDTH), .RETIRES(WIDTH), .PORTS(PORTS), .DONES(2), .READS(READS)) u_rob (
     .clk, .reset, .flush, .hold(flush),
     .allocate(dispatch), .allocate_destination, .allocate_writes_flags, .allocate_writes_decoded_flags, .allocate_eip,
     .allocate_last, .allocate_exits,
-    .allocate_load, .allocate_store, .new_tag, .room(rob_room),
+    .allocate_load, .allocate_store, .allocate_branch, .allocate_length, .allocate_btb, .new_tag, .room(rob_room),
     .complete(w_valid), .complete_tag(w_tag), .complete_value(w_result), .complete_flags(w_flags),
     .complete_redirect(w_redirect), .complete_target(w_target),
     .load_complete(load_w_valid), .load_complete_tag(load_w_tag), .load_complete_value(load_w_value),
@@ -433,7 +493,8 @@ module core
     .read_tag, .read_hit, .read_value, .read_flags,
     .retire, .retire_tag, .retire_destination, .retire_writes_flags, .retire_writes_decoded_flags, .retire_value,
     .retire_flags,
-    .retire_eip, .retire_redirect, .retire_target, .retire_last, .retire_load, .retire_store);
+    .retire_eip, .retire_redirect, .retire_target, .retire_last, .retire_load, .retire_store, .retire_branch,
+    .retire_length, .retire_btb);
 
   logic [1:0] loads_retiring, stores_retiring;
   always_comb begin
@@ -461,7 +522,11 @@ module core
     commit_eip <= retire_eip;
     commit_flags <= retire_flags;
     commit_last <= retire_last;
+    commit_branch <= retire_branch;
+    commit_length <= retire_length;
+    commit_btb <= retire_btb;
     if (reset) begin
+      architectural_return_top <= '0;
       architectural <= '0;
       architectural_flags <= '0;
       architectural_direction <= 1'b0;
@@ -473,6 +538,7 @@ module core
       end
       architectural_direction <= committed_direction;
       architectural_identification <= committed_identification;
+      {architectural_returns, architectural_return_top} <= {committed_returns, committed_return_top};
     end
   end
 

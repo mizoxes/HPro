@@ -105,10 +105,18 @@ module integer_unit
   assign string_mispredicted = string_setup && uop.function_code == 4'(SYSTEM_STRING_CHECK)
                             && (string_batch.count != setup.predicted.count || string_batch.more != setup.predicted.more
                                 || setup.predicted.pairs && !string_batch.pairs);
-  assign redirect = uop.kind == KIND_BRANCH && (!uop.conditional || condition)
-                 || uop.kind == KIND_LOOP && looping || uop.kind == KIND_JUMP || popf_redirect || string_mispredicted;
-  assign target = uop.kind == KIND_JUMP ? (uop.size == 2'd1 ? {16'd0, a[15:0]} : a)
-                : string_mispredicted ? uop.eip : uop.immediate;
+  // a branch redirects when it goes where fetch didn't: a relative one taken or not against its prediction, an
+  // indirect one to a target other than the one predicted (its immediate); to where it goes
+  logic        relative, taken;
+  logic [31:0] jump_target;
+  assign relative = uop.kind == KIND_BRANCH || uop.kind == KIND_LOOP;
+  assign taken = uop.kind == KIND_BRANCH ? !uop.conditional || condition : looping;
+  assign jump_target = uop.size == 2'd1 ? {16'd0, a[15:0]} : a;
+  assign redirect = relative && taken != uop.predicted_taken || uop.kind == KIND_JUMP && jump_target != uop.immediate
+                 || popf_redirect || string_mispredicted;
+  assign target = uop.kind == KIND_JUMP ? jump_target
+                : string_mispredicted ? uop.eip
+                : relative && !taken ? uop.eip + 32'(uop.length) : uop.immediate;
 
   // KIND_SYSTEM's value: CPUID's register for the leaf (leaf 0: the highest leaf, 1, and "HSoC-486-CPU" in EBX,
   // EDX, ECX; leaf 1: family 4 model 8, an FPU and the TSC; others 0), or a half of the counter

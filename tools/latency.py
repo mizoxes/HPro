@@ -10,7 +10,20 @@ clock (MOVS, CMPS two, by its sequencer); with REP, Agner's micro-op counts at i
 64 elements with the pointers aligned by 8 his fast strings (pentopt, 26.3): REP MOVSD 215+2n, REP STOSD
 185+1.5n.
 
-usage: latency.py HASM VCORE WORKDIR   (exit 1 when an instruction is slower than on the Pentium Pro)
+The branches (M4) are throughput, once predicted: copies of a body in a loop run long enough to train the
+predictor, timed in steady state: the clocks of 2R iterations less those of R, with 3K copies less with K (the
+first iteration's training cancels), over the 2K copies' R iterations.
+Agner gives each taken JMP, Jcc, CALL and RET 2 clocks (his reciprocal throughput: the P6 takes one a clock
+on port 1 and fetches a taken branch's target a clock after it); a Jcc not taken, J(E)CXZ not taken: 1 (a
+port 1 micro-op); LOOP's 11 micro-ops at three a clock.
+
+The predictor's training (TRAINED) is counted in flushes (redirects at retirement): in the run of a body that
+its row names, a copy may cost none (the run's flushes less the run before's, with 3K copies less with K): a
+taken Jcc's second run (its entry made taken, as the model's counter after one taken), and a RET after a decode
+turn (fetch went on past the turning JMP and turned at a trained CALL: the return stack is put back).
+
+usage: latency.py HASM VCORE WORKDIR   (exit 1 when an instruction is slower than on the Pentium Pro, or a
+trained run flushes)
 Each milestone adds its instructions to CASES.
 """
 import re, subprocess, sys
@@ -106,6 +119,51 @@ CASES = [
 ]
 N = 64
 
+# name, the prologue, the body of copy i (its label its own: b{i}), the instructions in a copy, the Pentium Pro's
+# clocks an instruction. The loop counts in EBP and leaves ZF clear; f: is a RET. A taken branch's copy is 8
+# bytes, two a block: the BTB keeps a block's branches in one set of four ways (fetch reads them at once)
+PAD = "db " + ", ".join(["0CCh"] * 6)
+BRANCHES = [
+    ("jmp short",        "",                   "jmp short b{i}\n    %s\nb{i}:" % PAD,                1, 2),
+    ("jnz taken",        "",                   "jnz b{i}\n    %s\nb{i}:" % PAD,                      1, 2),
+    ("jz not taken",     "",                   "jz b{i}\nb{i}:",                                      1, 1),
+    ("jmp r",            "",                   "mov ecx, OFFSET b{i}\n    jmp ecx\n    db 0CCh\nb{i}:", 2, 1),
+    ("call; ret",        "",                   "call f",                                              2, 2),
+    ("call r; ret",      "mov ecx, OFFSET f",  "call ecx",                                            2, 2),
+    ("loop taken",       "mov ecx, 0FFFFFFFh", "loop b{i}\n    %s\nb{i}:" % PAD,                     1, 11 / 3),
+    ("jecxz not taken",  "mov ecx, 1",         "jecxz b{i}\nb{i}:",                                   1, 1),
+]
+ITERATIONS, K = 32, 6
+
+# name, the body of copy i (its parts: each part's copies in turn), its routine (after the loop), the run checked.
+# g: is a RET past four blocks of NOPs (fetch meets no RET before a decode redirect); every copy's CALL is
+# trained (committed) before the first turn
+TRAINED = [
+    ("jnz taken, run 2",   ["jnz b{i}\n    %s\nb{i}:" % PAD], "", 2),
+    ("ret after a turn",   ["call c{i}", "call h{i}"], "ALIGN 16\nh{i}: jmp short q{i}\nc{i}: call g\nq{i}: ret", 1),
+]
+
+def branch_run(name, prologue, parts, copies, iterations, routine=""):
+    """the clocks and the flushes of the loop's run"""
+    path = "%s/branch" % work
+    with open(path + ".asm", "w") as f:
+        f.write("_start:\n    mov eax, 0\n    mov esp, 1FF0h\n")
+        if prologue:
+            f.write("    %s\n" % prologue)
+        f.write("    mov ebp, %d\n    or ebp, ebp\ntop:\n" % iterations)
+        for body in parts:
+            for i in range(copies):
+                f.write("    %s\n" % body.format(i=i))
+        f.write("    dec ebp\n    jnz top\n    jmp $\nf:  ret\ng:\n    DB 64 DUP (90h)\n    ret\n")
+        for i in range(copies if routine else 0):
+            f.write("%s\n" % routine.format(i=i))
+    subprocess.run([hasm, path + ".asm", "-o", path + ".bin"], check=True)
+    run = subprocess.run([vcore, path + ".bin", "0"], capture_output=True, text=True)
+    found = re.search(r"passed \(\d+ instructions, (\d+) clocks, (\d+) flushes", run.stdout)
+    if not found:
+        sys.exit("latency: %s failed on the core:\n%s%s" % (name, run.stdout, run.stderr))
+    return int(found.group(1)), int(found.group(2))
+
 def clocks(name, prologue, link, length):
     path = "%s/chain" % work
     with open(path + ".asm", "w") as f:
@@ -122,13 +180,27 @@ def clocks(name, prologue, link, length):
         sys.exit("latency: %s failed on the core:\n%s%s" % (name, run.stdout, run.stderr))
     return int(found.group(1))
 
-slower = 0
+slower = flushing = 0
 print("%-18s %8s %12s" % ("instruction", "HPro", "Pentium Pro"))
 for name, prologue, link, instructions, p6 in CASES:
     each = (clocks(name, prologue, link, 3 * N) - clocks(name, prologue, link, N)) / (2 * N * instructions)
     over = each > p6 + 0.05
     slower += over
     print("%-18s %8.2f %12g%s" % (name, each, p6, "   SLOWER" if over else ""))
-if slower:
-    sys.exit("latency: %d instructions slower than on the Pentium Pro" % slower)
-print("latency: no instruction slower than on the Pentium Pro")
+for name, prologue, body, instructions, p6 in BRANCHES:
+    clocks_of = lambda copies, iterations: branch_run(name, prologue, [body], copies, iterations)[0]
+    each = ((clocks_of(3 * K, 2 * ITERATIONS) - clocks_of(3 * K, ITERATIONS))
+            - (clocks_of(K, 2 * ITERATIONS) - clocks_of(K, ITERATIONS))) / (2 * K * ITERATIONS * instructions)
+    over = each > p6 + 0.05
+    slower += over
+    print("%-18s %8.2f %12g%s" % (name, each, p6, "   SLOWER" if over else ""))
+print("%-18s %8s" % ("trained", "flushes"))
+for name, parts, routine, checked in TRAINED:
+    flushes_of = lambda copies, iterations: branch_run(name, "", parts, copies, iterations, routine)[1] if iterations else 0
+    each = ((flushes_of(3 * K, checked) - flushes_of(3 * K, checked - 1))
+            - (flushes_of(K, checked) - flushes_of(K, checked - 1))) / (2 * K)
+    flushing += each > 0
+    print("%-18s %8.2f%s" % (name, each, "   FLUSHES" if each > 0 else ""))
+if slower or flushing:
+    sys.exit("latency: %d instructions slower than on the Pentium Pro, %d trained runs flushing" % (slower, flushing))
+print("latency: no instruction slower than on the Pentium Pro, no trained run flushing")
