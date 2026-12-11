@@ -107,19 +107,25 @@ package hpro_pkg;
   localparam int BTB_SETS = 64, BTB_WAYS = 8;   // (a block's branches share a set: fetch reads them at once)
   localparam int BTB_TAG = $clog2(BTB_SETS) + 4;   // the tag's lowest address bit
   typedef logic [$clog2(BTB_WAYS)-1:0] btb_way_t;
+  // gshare (gshare.sv): the global history's bits, one for each conditional fetch knows (a BTB entry), taken or
+  // not; 2^GSHARE_HISTORY counters in rows of 16
+  localparam int GSHARE_HISTORY = 16;
+  localparam int GSHARE_ROWS = 2 ** (GSHARE_HISTORY - 4), GSHARE_ROW = GSHARE_HISTORY - 4;
+  typedef logic [GSHARE_HISTORY-1:0] history_t;
   typedef struct packed {
     branch_t      kind;
-    logic [1:0]   counter;               // a conditional's: taken from 2
     logic         crosses;               // the branch ends in the next block
     logic [3:0]   last;                  // its last byte in the block it ends in
     logic [31:BTB_TAG] tag;
     logic [31:0]  target;
   } btb_entry_t;
-  // what fetch found for a branch, carried to retirement to train the BTB: its entry (in the block of its first
-  // byte, ending at its last), the entry's way and counter
+  // what fetch found for a branch, carried to retirement to train the BTB and gshare: its entry (in the block of
+  // its first byte, ending at its last) and the entry's way; the history its block's gshare row was read with, and
+  // its counter there
   typedef struct packed {
     logic       hit;
     btb_way_t   way;
+    history_t   history;
     logic [1:0] counter;
   } btb_note_t;
   // what fetch predicted for an instruction: it turned at its end (to target, by an entry of that kind), and its

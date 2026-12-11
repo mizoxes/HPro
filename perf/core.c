@@ -247,7 +247,7 @@ static uint64_t issue(core_t *core, uop_class_t cls, uint64_t earliest) {
 static uint64_t rename_clock(core_t *core, uop_class_t cls, uint64_t decoded) {
     const config_t *config = &core->config;
     uint64_t candidate[WAIT_COUNT] = { 0 };
-    candidate[WAIT_FRONT_END] = decoded + (uint64_t)config->front_end_depth;
+    candidate[WAIT_FRONT_END] = max64(decoded + (uint64_t)config->front_end_depth, core->rename_after);
     candidate[WAIT_ROB] = ring_freed(&core->rob, 0) + 1;
     if (cls == UOP_LOAD) candidate[WAIT_LOAD_QUEUE] = ring_freed(&core->load_queue, 0) + 1;
     if (cls == UOP_STORE_ADDRESS) candidate[WAIT_STORE_QUEUE] = ring_freed(&core->store_queue, 0) + 1;
@@ -267,6 +267,14 @@ static uint64_t rename_clock(core_t *core, uop_class_t cls, uint64_t decoded) {
 static void share(int total, int uops, int index, int *first, int *count) {
     *first = uops ? index * total / uops : 0;
     *count = uops ? (index + 1) * total / uops - *first : 0;
+}
+
+/* a mispredict found: the branch done at `done`, retiring at `retired`; fetch (and rename) start again on
+ * the right path as config.recovery says */
+static void recover(core_t *core, uint64_t done, uint64_t retired) {
+    const config_t *config = &core->config;
+    core->redirect = (config->recovery == 1 ? retired : done) + (uint64_t)config->mispredict_penalty;
+    if (config->recovery == 2) core->rename_after = retired + 1;
 }
 
 void core_step(core_t *core, const trace_record_t *record, uint32_t next_eip) {
@@ -304,7 +312,7 @@ void core_step(core_t *core, const trace_record_t *record, uint32_t next_eip) {
 
     /* the micro-ops */
     int load_index = 0, store_index = 0;
-    uint64_t store_address_done = 0, last_done = decoded;
+    uint64_t store_address_done = 0, last_done = decoded, last_retired = decoded;
     queued_store_t *store = 0;
     for (int k = 0; k < insn.uop_count; k++) {
         const uop_t *uop = &insn.uops[k];
@@ -346,7 +354,7 @@ void core_step(core_t *core, const trace_record_t *record, uint32_t next_eip) {
             ring_push(&core->store_queue, store->written);
             store = 0;
         }
-        if (uop->cls == UOP_BRANCH || k == insn.uop_count - 1) last_done = done;
+        if (uop->cls == UOP_BRANCH || k == insn.uop_count - 1) last_done = done, last_retired = retired;
         core->uops++;
     }
 
@@ -354,11 +362,11 @@ void core_step(core_t *core, const trace_record_t *record, uint32_t next_eip) {
     if (insn.branch != BRANCH_NONE) {
         uint32_t direct_target = record->eip + record->length + (uint32_t)insn.displacement;
         prediction_t outcome = predict(&core->predictor, insn.branch, record->eip, record->length, direct_target, next_eip);
-        if (outcome == PREDICT_MISPREDICT) core->redirect = last_done + (uint64_t)config->mispredict_penalty;
+        if (outcome == PREDICT_MISPREDICT) recover(core, last_done, last_retired);
         if (outcome == PREDICT_DECODE_REDIRECT) core->redirect = decoded + 1;
         if (next_eip != record->eip + record->length) core->fetch_block = ~0u;   /* taken: a new block */
     } else if (insn.repeated && config->rep_end_mispredicts && core->repeating_eip == ~0u) {
-        core->redirect = last_done + (uint64_t)config->mispredict_penalty;
+        recover(core, last_done, last_retired);
     }
     if (next_eip != record->eip + record->length && insn.branch == BRANCH_NONE && !insn.repeated)
         core->fetch_block = ~0u;                                /* (an instruction that jumps: microcode) */
@@ -380,7 +388,8 @@ void core_reset_counters(core_t *core) {
 void core_init(core_t *core, const config_t *config) {
     core->config = *config;
     fp_stack_reset(&core->fp_stack);
-    predictor_init(&core->predictor, config->btb_entries, config->btb_ways, config->history_bits, config->return_stack);
+    predictor_init(&core->predictor, config->btb_entries, config->btb_ways, config->history_bits, config->block_history,
+                   config->return_stack);
     cache_init(&core->icache, config->icache_bytes, config->icache_ways, config->line_bytes);
     cache_init(&core->dcache, config->dcache_bytes, config->dcache_ways, config->line_bytes);
     cache_init(&core->l2, config->l2_bytes, config->l2_ways, config->line_bytes);

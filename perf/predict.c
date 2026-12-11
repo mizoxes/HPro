@@ -9,21 +9,30 @@
 #include "predict.h"
 #include <stdlib.h>
 
-void predictor_init(predictor_t *predictor, int btb_entries, int btb_ways, int history_bits, int stack_depth) {
+void predictor_init(predictor_t *predictor, int btb_entries, int btb_ways, int history_bits, int block_history,
+                    int stack_depth) {
     *predictor = (predictor_t){ 0 };
     predictor->btb_ways = btb_ways > 0 ? btb_ways : 1;
     predictor->btb_sets = btb_entries / predictor->btb_ways;
     predictor->btb = calloc((size_t)(predictor->btb_sets * predictor->btb_ways) + 1, sizeof *predictor->btb);
     predictor->history_bits = history_bits;
+    predictor->block_history = block_history;
+    predictor->block = ~0u;
     predictor->counters = malloc((size_t)1 << history_bits);
     for (size_t k = 0; k < (size_t)1 << history_bits; k++) predictor->counters[k] = 1;   /* weakly not taken */
     predictor->stack_depth = stack_depth;
     predictor->stack = calloc((size_t)stack_depth + 1, sizeof *predictor->stack);
 }
 
+/* a branch's set: by its address, or (block_history) by its block, as HPro's BTB keeps a block's branches in one
+ * set, read with the block */
+static uint32_t btb_set(const predictor_t *predictor, uint32_t eip) {
+    return (predictor->block_history ? eip >> 4 : eip) % (uint32_t)predictor->btb_sets;
+}
+
 static btb_entry_t *btb_find(predictor_t *predictor, uint32_t eip) {
     if (!predictor->btb_sets) return 0;
-    btb_entry_t *set = &predictor->btb[(eip % (uint32_t)predictor->btb_sets) * (uint32_t)predictor->btb_ways];
+    btb_entry_t *set = &predictor->btb[btb_set(predictor, eip) * (uint32_t)predictor->btb_ways];
     for (int way = 0; way < predictor->btb_ways; way++)
         if (set[way].valid && set[way].eip == eip) { set[way].last_use = ++predictor->btb_uses; return &set[way]; }
     return 0;
@@ -31,7 +40,7 @@ static btb_entry_t *btb_find(predictor_t *predictor, uint32_t eip) {
 
 static void btb_install(predictor_t *predictor, uint32_t eip, uint32_t target) {   /* (as taken) */
     if (!predictor->btb_sets) return;
-    btb_entry_t *set = &predictor->btb[(eip % (uint32_t)predictor->btb_sets) * (uint32_t)predictor->btb_ways];
+    btb_entry_t *set = &predictor->btb[btb_set(predictor, eip) * (uint32_t)predictor->btb_ways];
     btb_entry_t *victim = &set[0];
     for (int way = 0; way < predictor->btb_ways; way++) {
         if (!set[way].valid) { victim = &set[way]; break; }
@@ -59,7 +68,18 @@ prediction_t predict(predictor_t *predictor, branch_kind_t kind, uint32_t eip, i
     predictor->branches++;
     switch (kind) {
     case BRANCH_CONDITIONAL: {
-        uint32_t index = (eip ^ predictor->history) & ((1u << predictor->history_bits) - 1);
+        uint32_t history = predictor->history;
+        if (predictor->block_history) {                     /* a block's: from before it, or the block before */
+            uint32_t block = eip >> 4;
+            if (block != predictor->block || predictor->taken) {
+                int in_sequence = !predictor->taken && block == predictor->block + 1;
+                predictor->block_index_history = in_sequence ? predictor->block_start : predictor->history;
+                predictor->block_start = predictor->history;
+                predictor->block = block;
+            }
+            history = predictor->block_index_history;
+        }
+        uint32_t index = (eip ^ history) & ((1u << predictor->history_bits) - 1);
         uint8_t *counter = predictor->history_bits ? &predictor->counters[index] : entry ? &entry->counter : 0;
         if (entry) outcome = (*counter >= 2) == taken ? PREDICT_CORRECT : PREDICT_MISPREDICT;
         else {
@@ -68,7 +88,8 @@ prediction_t predict(predictor_t *predictor, branch_kind_t kind, uint32_t eip, i
         }
         if (counter && taken && *counter < 3) (*counter)++;
         if (counter && !taken && *counter > 0) (*counter)--;
-        predictor->history = predictor->history << 1 | (uint32_t)taken;
+        if (entry || !predictor->block_history)             /* (fetch knows a conditional by its entry) */
+            predictor->history = predictor->history << 1 | (uint32_t)taken;
         break;
     }
     case BRANCH_JUMP: case BRANCH_CALL:
@@ -83,6 +104,7 @@ prediction_t predict(predictor_t *predictor, branch_kind_t kind, uint32_t eip, i
         outcome = entry && entry->target == next_eip ? PREDICT_CORRECT : PREDICT_MISPREDICT;
         break;
     }
+    predictor->taken = taken;
     if (kind == BRANCH_CALL || kind == BRANCH_CALL_INDIRECT) stack_push(predictor, fall_through);
     if (taken) {
         if (entry) entry->target = next_eip;

@@ -1,9 +1,9 @@
 // btb: the branch target buffer (spec §4, step4_plan.md M4a3): 64 sets of
 // eight ways in block RAM, a set by a block's bits 9:4 (a block's branches
 // share its set: fetch reads them at once). A way is two words: kind (an
-// empty way's BRANCH_NONE), counter, whether the branch crosses into the
-// next block, its last byte and the tag (bits 31:10) in one, the target in
-// the other. The set of the block asked for in one clock
+// empty way's BRANCH_NONE), whether the branch crosses into the next block,
+// its last byte and the tag (bits 31:10) in one, the target in the other (a
+// conditional's direction is gshare's). The set of the block asked for in one clock
 // is read out in the next, as the block arrives (block_ram). One write a
 // clock: an entry into a way, or a clear. Each set's next way to replace is
 // round robin (`victim`, flops), moved by each install into the set.
@@ -37,12 +37,12 @@ module btb
     assign writing = write && write_way == btb_way_t'(w);
     block_ram #(.WORDS(BTB_SETS)) u_head (
       .clk, .read_address(read_block[SET+3:4]), .read_data(head_word), .write(writing), .write_address(write_set),
-      .write_bytes(4'hF), .write_data({write_entry.kind, write_entry.counter, write_entry.crosses,
-                                       write_entry.last, write_entry.tag}));
+      .write_bytes(4'hF), .write_data({2'b00, write_entry.kind, write_entry.crosses, write_entry.last,
+                                       write_entry.tag}));
     block_ram #(.WORDS(BTB_SETS)) u_target (
       .clk, .read_address(read_block[SET+3:4]), .read_data(target_word), .write(writing), .write_address(write_set),
       .write_bytes(4'hF), .write_data(write_entry.target));
-    assign ways[w] = {head_word, target_word};
+    assign ways[w] = {head_word[$bits(btb_entry_t)-33:0], target_word};
   end
   endgenerate
 endmodule

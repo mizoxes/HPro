@@ -17,10 +17,13 @@ Agner gives each taken JMP, Jcc, CALL and RET 2 clocks (his reciprocal throughpu
 on port 1 and fetches a taken branch's target a clock after it); a Jcc not taken, J(E)CXZ not taken: 1 (a
 port 1 micro-op); LOOP's 11 micro-ops at three a clock.
 
-The predictor's training (TRAINED) is counted in flushes (redirects at retirement): in the run of a body that
-its row names, a copy may cost none (the run's flushes less the run before's, with 3K copies less with K): a
-taken Jcc's second run (its entry made taken, as the model's counter after one taken), and a RET after a decode
-turn (fetch went on past the turning JMP and turned at a trained CALL: the return stack is put back).
+The predictor's training (TRAINED) is counted in flushes (redirects at retirement), in the run of a body that its
+row names (the run's flushes less the run before's): a copy may cost none (with 3K copies less with K), and the
+run may flush no more than the loop alone (3K copies less none: a flush a run, not a copy; fewer can be, the
+copies changing the history the loop's own branch meets): a
+taken Jcc's fourth run (its first gives it a BTB entry, so the gshare history takes it from its second; the
+third's first copies meet the history still filling with them, sixteen conditionals long, and learn it there),
+and a RET after a decode turn (fetch went on past the turning JMP and turned at a trained CALL: the return stack is put back).
 
 usage: latency.py HASM VCORE WORKDIR   (exit 1 when an instruction is slower than on the Pentium Pro, or a
 trained run flushes)
@@ -135,15 +138,18 @@ BRANCHES = [
 ]
 ITERATIONS, K = 32, 6
 
-# name, the body of copy i (its parts: each part's copies in turn), its routine (after the loop), the run checked.
-# g: is a RET past four blocks of NOPs (fetch meets no RET before a decode redirect); every copy's CALL is
-# trained (committed) before the first turn
+# name, a line at each run's start, the body of copy i (its parts: each part's copies in turn), its routine (after
+# the loop), the run checked. g: is a RET past four blocks of NOPs (fetch meets no RET before a decode redirect);
+# every copy's CALL is trained (committed) before the first turn. A JNZ by history goes one way in a run, the
+# other in the next (EBX flipped at each run's start): its own counter can't follow it, gshare's history can (the
+# copies before it in the run went its way)
 TRAINED = [
-    ("jnz taken, run 2",   ["jnz b{i}\n    %s\nb{i}:" % PAD], "", 2),
-    ("ret after a turn",   ["call c{i}", "call h{i}"], "ALIGN 16\nh{i}: jmp short q{i}\nc{i}: call g\nq{i}: ret", 1),
+    ("jnz taken, run 4",   "", ["jnz b{i}\n    %s\nb{i}:" % PAD], "", 4),
+    ("ret after a turn",   "", ["call c{i}", "call h{i}"], "ALIGN 16\nh{i}: jmp short q{i}\nc{i}: call g\nq{i}: ret", 1),
+    ("jnz by history",     "not ebx", ["test ebx, 1\n    jnz b{i}\n    DB 6 DUP (90h)\nb{i}:"], "", 12),
 ]
 
-def branch_run(name, prologue, parts, copies, iterations, routine=""):
+def branch_run(name, prologue, parts, copies, iterations, routine="", head=""):
     """the clocks and the flushes of the loop's run"""
     path = "%s/branch" % work
     with open(path + ".asm", "w") as f:
@@ -151,6 +157,8 @@ def branch_run(name, prologue, parts, copies, iterations, routine=""):
         if prologue:
             f.write("    %s\n" % prologue)
         f.write("    mov ebp, %d\n    or ebp, ebp\ntop:\n" % iterations)
+        if head:
+            f.write("    %s\n" % head)
         for body in parts:
             for i in range(copies):
                 f.write("    %s\n" % body.format(i=i))
@@ -194,13 +202,14 @@ for name, prologue, body, instructions, p6 in BRANCHES:
     over = each > p6 + 0.05
     slower += over
     print("%-18s %8.2f %12g%s" % (name, each, p6, "   SLOWER" if over else ""))
-print("%-18s %8s" % ("trained", "flushes"))
-for name, parts, routine, checked in TRAINED:
-    flushes_of = lambda copies, iterations: branch_run(name, "", parts, copies, iterations, routine)[1] if iterations else 0
-    each = ((flushes_of(3 * K, checked) - flushes_of(3 * K, checked - 1))
-            - (flushes_of(K, checked) - flushes_of(K, checked - 1))) / (2 * K)
-    flushing += each > 0
-    print("%-18s %8.2f%s" % (name, each, "   FLUSHES" if each > 0 else ""))
+print("%-18s %8s %8s" % ("trained", "a copy", "a run"))
+for name, head, parts, routine, checked in TRAINED:
+    flushes_of = lambda copies, iterations: (branch_run(name, "mov ebx, 0", parts, copies, iterations, routine, head)[1]
+                                             if iterations else 0)
+    run_of = lambda copies: flushes_of(copies, checked) - flushes_of(copies, checked - 1)
+    each, run = (run_of(3 * K) - run_of(K)) / (2 * K), run_of(3 * K) - run_of(0)
+    flushing += each > 0 or run > 0
+    print("%-18s %8.2f %8d%s" % (name, each, run, "   FLUSHES" if each > 0 or run > 0 else ""))
 if slower or flushing:
     sys.exit("latency: %d instructions slower than on the Pentium Pro, %d trained runs flushing" % (slower, flushing))
 print("latency: no instruction slower than on the Pentium Pro, no trained run flushing")

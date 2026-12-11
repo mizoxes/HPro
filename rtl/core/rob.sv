@@ -4,11 +4,12 @@
 // read by tag: a tag is an entry number and the wrap bit it was given with,
 // so it names its entry only while the entry is valid with that wrap bit.
 // Up to WIDTH allocations and RETIRES retirements a clock; retirement stops
-// after a redirect (a jump found taken, or a POPF that changes DF or ID: no
-// prediction yet). The architectural file takes a retirement's result the
+// after a redirect (a branch that went where fetch didn't, a POPF that
+// changes DF or ID, a string batch predicted wrong). The architectural file takes a retirement's result the
 // clock after it, so the entry stays valid (readable) that clock too,
 // though the head has moved past it. Completions come from the integer
-// ports (a value, flags, and a redirect), the load port (a value), and the
+// ports (a value, flags, and a redirect with its target, and whether a
+// relative branch fell through), the load port (a value), and the
 // store address and store data ports (done alone). Retirement says which
 // retiring micro-ops are loads (their load queue entries are freed), store
 // data (their stores are committed), and write DF, and which end their
@@ -50,6 +51,8 @@ module rob
   input  flags_t [PORTS-1:0]           complete_flags,
   input  logic [PORTS-1:0]             complete_redirect,       // a redirect: a jump taken, a POPF changing DF or ID
   input  logic [PORTS-1:0][31:0]       complete_target,
+  input  logic [PORTS-1:0]             complete_fell_through,   // ... a relative branch not taken: the target its
+                                                                // taken one
   input  logic                         load_complete,
   input  tag_t                         load_complete_tag,
   input  logic [31:0]                  load_complete_value,
@@ -71,6 +74,7 @@ module rob
   output logic [RETIRES-1:0][31:0]     retire_eip,
   output logic [RETIRES-1:0]           retire_redirect,
   output logic [RETIRES-1:0][31:0]     retire_target,
+  output logic [RETIRES-1:0]           retire_fell_through,
   output logic [RETIRES-1:0]           retire_last,
   output logic [RETIRES-1:0]           retire_load,
   output logic [RETIRES-1:0]           retire_store,
@@ -78,7 +82,8 @@ module rob
   output logic [RETIRES-1:0][3:0]      retire_length,
   output btb_note_t [RETIRES-1:0]      retire_btb
 );
-  logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, writes_flags, writes_decoded_flags, last, exits, load, store;
+  logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, fell_through, writes_flags, writes_decoded_flags, last, exits,
+                                load, store;
   register_t                    destination [ROB_ENTRIES];
   logic [31:0]                  value [ROB_ENTRIES], eip [ROB_ENTRIES], target [ROB_ENTRIES];
   flags_t                       flags [ROB_ENTRIES];
@@ -125,6 +130,7 @@ module rob
       retire_eip[k] = eip[oldest[k]];
       retire_redirect[k] = redirect[oldest[k]];
       retire_target[k] = target[oldest[k]];
+      retire_fell_through[k] = fell_through[oldest[k]];
       retire_last[k] = last[oldest[k]] || redirect[oldest[k]] && exits[oldest[k]];
       retire_load[k] = load[oldest[k]];
       retire_store[k] = store[oldest[k]];
@@ -177,6 +183,7 @@ module rob
           flags[completing[p]] <= complete_flags[p];
           redirect[completing[p]] <= complete_redirect[p];
           target[completing[p]] <= complete_target[p];
+          fell_through[completing[p]] <= complete_fell_through[p];
         end
       end
       if (load_complete) begin

@@ -19,7 +19,12 @@
 // clock after it is decoded (a decode redirect, registered): the stages
 // before decode are emptied, the second decoder's instruction dropped
 // after it, and a stale entry cleared. The BTB is trained at commit
-// (core.sv), a clear from here first. The return stack (8 entries,
+// (core.sv), a clear from here first. A conditional's direction is gshare's
+// (gshare.sv, step4_plan.md M4b): its row read with the block asked for and
+// the history (a bit for each conditional fetch knows, taken or not), which
+// fetch moves at each block's arrival, a decode redirect restores (from
+// before its instruction's block: each quarter keeps it, as the return
+// stack's top) and a flush restores from commit's; trained at commit. The return stack (8 entries,
 // circular): a call fetch turns at pushes its return address, a return
 // pops it, and the decoders push and pop for the others; each quarter
 // keeps the top from before its block, which a decode redirect restores
@@ -41,6 +46,7 @@ module front_end
   input  logic                           flush_identification,   // ... and ID
   input  logic [RETURNS-1:0][31:0]       flush_returns,          // ... and the return stack
   input  logic [$clog2(RETURNS)-1:0]     flush_return_top,
+  input  history_t                       flush_history,          // ... and gshare's history
   // the BTB's training (core.sv): a write, and a set's way to replace
   input  logic                           train,
   input  logic [$clog2(BTB_SETS)-1:0]    train_set,
@@ -48,6 +54,11 @@ module front_end
   input  btb_entry_t                     train_entry,
   input  logic                           train_install,
   output btb_way_t                       victim_way,       // (train_set's)
+  // gshare's training (core.sv): a counter written
+  input  logic                           gshare_write,
+  input  logic [GSHARE_ROW-1:0]          gshare_write_row,
+  input  logic [3:0]                     gshare_write_column,
+  input  logic [1:0]                     gshare_write_counter,
   // instruction memory: a block asked for in one clock is answered in the next
   output logic                           fetch_request,
   output logic [31:4]                    fetch_block,
@@ -85,6 +96,12 @@ module front_end
              .write_way(decode_redirect && clearing ? clear_way : train_way),
              .write_entry(decode_redirect && clearing ? '0 : train_entry),
              .install(!(decode_redirect && clearing) && train_install), .victim_set(train_set), .victim_way);
+  // gshare: read with the block asked for and the history (core.sv trains it)
+  history_t         history;
+  logic [15:0][1:0] gshare_counters;   // the arriving block's row
+  gshare u_gshare (.clk, .read_row(fetch_block[GSHARE_HISTORY-1:4] ^ history[GSHARE_HISTORY-1:4]),
+                   .counters(gshare_counters), .write(gshare_write), .write_row(gshare_write_row),
+                   .write_column(gshare_write_column), .write_counter(gshare_write_counter));
   // each quarter's prediction (fetch_queue.sv)
   logic [3:0]        ring_jumps;
   logic [3:0][3:0]   ring_starts;
@@ -96,7 +113,10 @@ module front_end
   logic [3:0][BTB_WAYS-1:0] ring_entry_hit;
   logic [3:0][BTB_WAYS-1:0][3:0] ring_entry_last;
   logic [3:0][BTB_WAYS-1:0] ring_entry_crosses;
-  logic [3:0][BTB_WAYS-1:0][1:0] ring_entry_counter;
+  logic [3:0][15:0][1:0] ring_rows;
+  history_t [3:0]    ring_histories;
+  logic [3:0]        history_shift;
+  logic              history_taken;
   logic [6:0]        ring_tail;
   logic              arriving, turn_call, turn_return;
   logic [1:0]        arriving_quarter;
@@ -107,12 +127,14 @@ module front_end
                        .lengths(ring_lengths), .ends(ring_ends), .wraps(ring_wraps), .shapes(ring_shapes),
                        .blocks(ring_blocks), .head(ring_head), .available, .tail(ring_tail), .next_head,
                        .redirect(refetch), .redirect_target(flush ? flush_target : decode_target),
-                       .ways(btb_ways), .return_address(returns[return_top]), .jumps(ring_jumps),
+                       .ways(btb_ways), .counters(gshare_counters), .history, .return_address(returns[return_top]),
+                       .jumps(ring_jumps),
                        .jump_from(ring_jump_from), .jump_target(ring_jump_target), .jump_way(ring_jump_way),
                        .jump_kind(ring_jump_kind), .jump_crosses(ring_jump_crosses), .starts(ring_starts),
                        .entry_hit(ring_entry_hit), .entry_last(ring_entry_last), .entry_crosses(ring_entry_crosses),
-                       .entry_counter(ring_entry_counter),
-                       .writing(arriving), .writing_quarter(arriving_quarter), .turn_call, .turn_return, .turn_return_address);
+                       .rows(ring_rows), .histories(ring_histories),
+                       .writing(arriving), .writing_quarter(arriving_quarter), .history_shift, .history_taken, .turn_call,
+                       .turn_return, .turn_return_address);
 
   // decode moves on when the micro-op queue has room for four micro-ops; the aligned instructions with it,
   // unless the first has more clocks (moves)
@@ -135,13 +157,16 @@ module front_end
                  .valid(found), .window(found_window), .length(found_length), .shape(found_shape),
                  .address(found_address), .at(found_at), .last(found_last), .jumped(found_jumped), .crossing, .next_head);
   // what fetch predicted for each instruction found: its turn (the quarter of its last byte's) and its entry (in
-  // the quarter of its first byte, ending at its last byte); the entry's set and way (to clear it), and the
-  // return stack's top from before its first byte's block
+  // the quarter of its first byte, ending at its last byte), that quarter's gshare history and the counter at its
+  // last byte; the entry's set and way (to clear it), and the return stack's top and the history from before its
+  // first byte's block
   logic [3:0][$clog2(RETURNS)-1:0] quarter_top;
+  history_t [3:0]                  quarter_history;
   fetched_t [1:0]                  found_fetched;
   logic [1:0][$clog2(BTB_SETS)-1:0] found_set;
   btb_way_t [1:0]                  found_way;
   logic [1:0][$clog2(RETURNS)-1:0] found_top;
+  history_t [1:0]                  found_history;
   always_comb
     for (int i = 0; i < 2; i++) begin
       automatic logic [1:0] q = found_last[i][5:4], first = found_at[i][5:4];
@@ -149,13 +174,18 @@ module front_end
       found_fetched[i].jumped = found_jumped[i];
       found_fetched[i].target = ring_jump_target[q];
       found_fetched[i].kind = ring_jump_kind[q];
+      found_fetched[i].note.history = ring_histories[first];
+      found_fetched[i].note.counter = ring_rows[first][found_last[i][3:0] ^ ring_histories[first][3:0]];
       for (int w = BTB_WAYS - 1; w >= 0; w--)
         if (ring_entry_hit[first][w] && ring_entry_last[first][w] == found_last[i][3:0]
-            && ring_entry_crosses[first][w] == (q != first))
-          found_fetched[i].note = '{hit: 1'b1, way: btb_way_t'(w), counter: ring_entry_counter[first][w]};
+            && ring_entry_crosses[first][w] == (q != first)) begin
+          found_fetched[i].note.hit = 1'b1;
+          found_fetched[i].note.way = btb_way_t'(w);
+        end
       found_set[i] = ring_blocks[first][$clog2(BTB_SETS)+3:4];
       found_way[i] = ring_jump_way[q];
       found_top[i] = quarter_top[first];
+      found_history[i] = quarter_history[first];
     end
   function automatic logic passes66(input logic passed, input shape_t shape, input logic [7:0] first_byte);
     passes66 = shape.opcode.form == FORM_PREFIX && (passed || first_byte == 8'h66);
@@ -175,6 +205,7 @@ module front_end
   logic [1:0][$clog2(BTB_SETS)-1:0] aligned_set;
   btb_way_t [1:0]        aligned_way;
   logic [1:0][$clog2(RETURNS)-1:0] aligned_top;
+  history_t [1:0]        aligned_history;
   always_ff @(posedge clk) begin
     if (reset || refetch) aligned <= '0;
     else if (moves) begin
@@ -187,6 +218,7 @@ module front_end
       aligned_set <= found_set;
       aligned_way <= found_way;
       aligned_top <= found_top;
+      aligned_history <= found_history;
     end
   end
 
@@ -298,15 +330,18 @@ module front_end
     else if (flush) {identification, direction} <= {flush_identification, flush_direction};
     if (reset || refetch) prefixes <= '0;
   end
-  // the return stack: a decode redirect first restores the top from before the quarter of its instruction's first
-  // byte (a crossing's, the head's quarter: where the crossing instruction starts); then the calls and returns given
-  // that fetch didn't turn at (in order), then the arriving block's turn (younger), unless a redirect drops it
+  // a decode redirect decided this clock (turning, or an instruction crossing a turn): the return stack and the
+  // history go back to before the quarter of its instruction's first byte (a crossing's, the head's quarter: where
+  // the crossing instruction starts), and the arriving block's turn is dropped
+  logic redirecting;
+  assign redirecting = advance && (|turning || moves && crossing) && !decode_redirect;
+  // the return stack: a decode redirect first restores its top; then the calls and returns given that fetch didn't
+  // turn at (in order), then the arriving block's turn (younger), unless a redirect drops it
   always_ff @(posedge clk) begin
     if (reset) return_top <= '0;
     else if (flush) {returns, return_top} <= {flush_returns, flush_return_top};
     else begin
       automatic logic [$clog2(RETURNS)-1:0] top = return_top;
-      automatic logic redirecting = advance && (|turning || moves && crossing) && !decode_redirect;
       if (advance && |turning && !decode_redirect) top = aligned_top[turning[0] ? 0 : 1];
       else if (redirecting) top = quarter_top[ring_head[5:4]];
       if (advance)
@@ -328,6 +363,17 @@ module front_end
       return_top <= top;
     end
   end
+  // the history: a decode redirect restores it; an arriving block shifts in its conditionals (each quarter keeping
+  // the history from before its block)
+  always_ff @(posedge clk)
+    if (reset) history <= '0;
+    else if (flush) history <= flush_history;
+    else if (advance && |turning && !decode_redirect) history <= aligned_history[turning[0] ? 0 : 1];
+    else if (redirecting) history <= quarter_history[ring_head[5:4]];
+    else if (arriving) begin
+      quarter_history[arriving_quarter] <= history;
+      history <= history << history_shift | history_t'(history_taken);
+    end
   uop_t [SLOTS-1:0]      placed;
   logic [SLOTS-1:0]      placed_valid;
   always_comb

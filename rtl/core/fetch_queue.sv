@@ -20,19 +20,23 @@
 // before another prefix is an instruction of its own, length 1, whose prefix
 // the decoders pass on (instruction_shape.sv). A redirect empties the ring
 // and starts again at the target, from its offset in its block.
-// Prediction (step4_plan.md M4a3): the BTB's ways for a block come with it
-// (an entry is kept in the block of its branch's first byte); of those at
-// or after the stream's start in it, the first predicted taken (any kind
-// but a conditional; a conditional from counter 2; one crossing into the
-// next block last) turns fetch: its target (a return's: the return stack's
+// Prediction (step4_plan.md M4a3, M4b): the BTB's ways for a block come
+// with it (an entry is kept in the block of its branch's first byte), and
+// its gshare row, read with the history as the block was asked for; of the
+// ways at or after the stream's start in it, the first predicted taken (any
+// kind but a conditional; a conditional by its counter from 2, at its last
+// byte's offset xor the history; one crossing into the next block last)
+// turns fetch, and the history takes a zero for each conditional before
+// the turn (predicted not taken) and a one for a conditional turn: its target (a return's: the return stack's
 // top) is asked for the clock after, and the block asked for meanwhile is
 // dropped. A branch crossing into the next block carries its turn there
 // (`carry`): that block is still asked for, then the target, and it takes
 // the jump. Each quarter keeps its jump (where it goes on after the
 // branch, the target, the way, the kind, and whether the branch crossed
-// into it), its start, and its ways' hits (with each one's last byte and
-// counter), and a block always fills a quarter from its start (the bytes
-// before a target's offset, and after a jump, are no instruction's).
+// into it), its start, its ways' hits (with each one's last byte), its
+// gshare row and the history it was read with, and a block always fills a
+// quarter from its start (the bytes before a target's offset, and after a
+// jump, are no instruction's).
 module fetch_queue (
   input  logic          clk,
   input  logic          reset,
@@ -55,8 +59,11 @@ module fetch_queue (
   // a redirect: everything in the ring and in flight is dropped
   input  logic          redirect,
   input  logic [31:0]   redirect_target,
-  // the BTB's ways for the arriving block (read with the block asked for), and the return stack's top
+  // the BTB's ways and the gshare row for the arriving block (read with the block asked for, the row with the
+  // history), and the return stack's top
   input  hpro_pkg::btb_entry_t [hpro_pkg::BTB_WAYS-1:0] ways,
+  input  logic [15:0][1:0]  counters,
+  input  hpro_pkg::history_t history,
   input  logic [31:0]       return_address,
   // each quarter's prediction
   output logic [3:0]        jumps,            // fetch turned after a branch in it
@@ -69,10 +76,15 @@ module fetch_queue (
   output logic [3:0][hpro_pkg::BTB_WAYS-1:0] entry_hit,   // [quarter][way]: an entry of its block at or after
   output logic [3:0][hpro_pkg::BTB_WAYS-1:0][3:0] entry_last,   // its start; the entry's branch's last byte
   output logic [3:0][hpro_pkg::BTB_WAYS-1:0]      entry_crosses,   // ... in the next block
-  output logic [3:0][hpro_pkg::BTB_WAYS-1:0][1:0] entry_counter,
-  // a block written into the ring this clock (its quarter), and its turn's call or return (the return stack's)
+  output logic [3:0][15:0][1:0] rows,         // its gshare row
+  output hpro_pkg::history_t [3:0] histories, // ... read with this history
+  // a block written into the ring this clock (its quarter), the history's shift for its conditionals (a zero for
+  // each one predicted not taken, then a one for a conditional turn), and its turn's call or return (the return
+  // stack's)
   output logic              writing,
   output logic [1:0]        writing_quarter,
+  output logic [3:0]        history_shift,
+  output logic              history_taken,
   output logic              turn_call,
   output logic              turn_return,
   output logic [31:0]       turn_return_address   // a call's: the byte after it
@@ -84,6 +96,7 @@ module fetch_queue (
   logic             in_flight;                // a block was asked for last clock: it arrives now
   logic [31:4]      in_flight_block;
   logic [3:0]       skip, in_flight_skip;     // bytes before the stream in the next block (a target's offset)
+  hpro_pkg::history_t in_flight_history;      // the history its gshare row was read with
   logic             dropping;                 // the block in flight was asked for as fetch turned: dropped
   // a turn carried into the next block (the branch crosses into it): the block is asked for (then the target),
   // and it takes the jump
@@ -102,7 +115,7 @@ module fetch_queue (
 
   // the arriving block's prediction: its ways that hit at or after the stream's start (one crossing out: any
   // start), and the first of them predicted taken; none in a block a turn was carried into
-  logic [hpro_pkg::BTB_WAYS-1:0] hit, taken;
+  logic [hpro_pkg::BTB_WAYS-1:0] hit, taken, conditional;
   logic        turn;
   hpro_pkg::btb_way_t turn_way;
   logic [31:0] turn_target;
@@ -112,7 +125,8 @@ module fetch_queue (
     for (int e = 0; e < hpro_pkg::BTB_WAYS; e++) begin
       hit[e] = !carry.valid && ways[e].kind != hpro_pkg::BRANCH_NONE
                && ways[e].tag == in_flight_block[31:hpro_pkg::BTB_TAG] && (ways[e].crosses || ways[e].last >= in_flight_skip);
-      taken[e] = hit[e] && (ways[e].kind != hpro_pkg::BRANCH_CONDITIONAL || ways[e].counter[1]);
+      conditional[e] = hit[e] && ways[e].kind == hpro_pkg::BRANCH_CONDITIONAL;
+      taken[e] = hit[e] && (!conditional[e] || counters[ways[e].last ^ in_flight_history[3:0]][1]);
       if (taken[e] && (!turn || {ways[e].crosses, ways[e].last} < {ways[turn_way].crosses, ways[turn_way].last}))
       begin
         turn = 1'b1;
@@ -121,6 +135,11 @@ module fetch_queue (
     end
     turn = turn && writing;
     turn_target = ways[turn_way].kind == hpro_pkg::BRANCH_RETURN ? return_address : ways[turn_way].target;
+    history_taken = turn && conditional[turn_way];
+    history_shift = 4'(history_taken);
+    for (int e = 0; e < hpro_pkg::BTB_WAYS; e++)
+      if (conditional[e] && (!turn || {ways[e].crosses, ways[e].last} < {ways[turn_way].crosses, ways[turn_way].last}))
+        history_shift = history_shift + 4'd1;
   end
   assign turn_call = turn && hpro_pkg::calls_kind(ways[turn_way].kind);
   assign turn_return = turn && ways[turn_way].kind == hpro_pkg::BRANCH_RETURN;
@@ -204,6 +223,7 @@ module fetch_queue (
       in_flight <= fetch_request;
       in_flight_block <= next_block;
       in_flight_skip <= skip;
+      in_flight_history <= history;
       dropping <= turn && !ways[turn_way].crosses && fetch_request;
       // the next block asked for: a turn's target; when a turn is carried, the block it crosses into, then the
       // target; else the block after
@@ -234,8 +254,9 @@ module fetch_queue (
         for (int e = 0; e < hpro_pkg::BTB_WAYS; e++) begin
           entry_last[quarter][e] <= ways[e].last;
           entry_crosses[quarter][e] <= ways[e].crosses;
-          entry_counter[quarter][e] <= ways[e].counter;
         end
+        rows[quarter] <= counters;
+        histories[quarter] <= in_flight_history;
         tail_predecoded <= arriving[15:16-LOOKAHEAD];
         for (int b = 0; b < 16; b++) bytes[{quarter, 4'(b)}] <= fetch_bytes[8 * b +: 8];
         for (int k = 0; k < 16; k++) begin

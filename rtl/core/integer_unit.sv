@@ -1,8 +1,9 @@
 // integer_unit: one integer port's execution (spec §4): from a micro-op, its
 // operands as operand read and the bypass prepared them, and the flags, the
 // destination's whole register (a narrow result merged into the old value),
-// the new flags, and a jump's outcome (taken, and its target: the immediate,
-// or operand a for an indirect jump). HSoC's ALU, shifter and bit unit do
+// the new flags, and a branch's outcome: a redirect when it went where fetch
+// didn't, its target (the immediate, or operand a for an indirect jump), and
+// whether a relative one fell through. HSoC's ALU, shifter and bit unit do
 // the arithmetic. Port 0 has the shifter (SHIFTER); the queue never sends a
 // shift to port 1. A double shift (SHLD, SHRD) shifts its third source,
 // the destination's old value, taking bits from a, by the count in b (by
@@ -27,6 +28,7 @@ module integer_unit
   output flags_t       flags,            // all six, written or kept
   output logic         redirect,         // a branch taken
   output logic [31:0]  target,
+  output logic         fell_through,     // ... a relative branch not taken (target: where it would have gone)
   output string_batch_t string_batch     // a REP string's setup's or check's (the sequencer's)
 );
   // the ALU: the ALU group, INC/DEC (add or subtract the immediate 1), NEG (0 - b)
@@ -106,7 +108,8 @@ module integer_unit
                             && (string_batch.count != setup.predicted.count || string_batch.more != setup.predicted.more
                                 || setup.predicted.pairs && !string_batch.pairs);
   // a branch redirects when it goes where fetch didn't: a relative one taken or not against its prediction, an
-  // indirect one to a target other than the one predicted (its immediate); to where it goes
+  // indirect one to a target other than the one predicted (its immediate); to where it goes, or a relative one
+  // not taken to its fall-through (commit adds the length: the target stays, for the BTB)
   logic        relative, taken;
   logic [31:0] jump_target;
   assign relative = uop.kind == KIND_BRANCH || uop.kind == KIND_LOOP;
@@ -114,9 +117,8 @@ module integer_unit
   assign jump_target = uop.size == 2'd1 ? {16'd0, a[15:0]} : a;
   assign redirect = relative && taken != uop.predicted_taken || uop.kind == KIND_JUMP && jump_target != uop.immediate
                  || popf_redirect || string_mispredicted;
-  assign target = uop.kind == KIND_JUMP ? jump_target
-                : string_mispredicted ? uop.eip
-                : relative && !taken ? uop.eip + 32'(uop.length) : uop.immediate;
+  assign target = uop.kind == KIND_JUMP ? jump_target : string_mispredicted ? uop.eip : uop.immediate;
+  assign fell_through = relative && !taken;
 
   // KIND_SYSTEM's value: CPUID's register for the leaf (leaf 0: the highest leaf, 1, and "HSoC-486-CPU" in EBX,
   // EDX, ECX; leaf 1: family 4 model 8, an FPU and the TSC; others 0), or a half of the counter

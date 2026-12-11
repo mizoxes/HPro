@@ -35,8 +35,8 @@ void config_defaults(config_t *config) {
 #define FIELD(name) { #name, offsetof(config_t, name) }
 static const struct { const char *name; size_t offset; } FIELDS[] = {
     FIELD(fetch_bytes), FIELD(decode_width), FIELD(complex_decoders), FIELD(microcode_uops), FIELD(uop_queue),
-    FIELD(front_end_depth), FIELD(mispredict_penalty), FIELD(fxch_free), FIELD(rep_end_mispredicts),
-    FIELD(btb_entries), FIELD(btb_ways), FIELD(history_bits), FIELD(return_stack),
+    FIELD(front_end_depth), FIELD(mispredict_penalty), FIELD(recovery), FIELD(fxch_free), FIELD(rep_end_mispredicts),
+    FIELD(btb_entries), FIELD(btb_ways), FIELD(history_bits), FIELD(block_history), FIELD(return_stack),
     FIELD(rename_width), FIELD(rob_entries), FIELD(scheduler_entries), FIELD(integer_queue), FIELD(memory_queue),
     FIELD(fp_queue), FIELD(wakeup_extra), FIELD(retire_width),
     FIELD(load_queue), FIELD(store_queue), FIELD(alu_ports), FIELD(fp_ports), FIELD(memory_disambiguation),

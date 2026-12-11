@@ -86,7 +86,9 @@ module core
   tag_t [WIDTH-1:0]       retire_tag;          // (the ROB's: [0] is the oldest micro-op, which the load queue needs)
   register_t [WIDTH-1:0]  commit_destination /* verilator public_flat_rd */;   // (the testbench reads RDTSC's)
   logic [WIDTH-1:0][31:0] commit_value /* verilator public_flat_rd */;
-  logic [WIDTH-1:0][31:0] commit_eip, commit_target;
+  logic [WIDTH-1:0][31:0] commit_eip, commit_target;   // (the target: the next instruction's address)
+  logic [WIDTH-1:0][31:0] commit_fall_through, commit_jump_target;   // eip + length; a branch's taken target
+  logic [WIDTH-1:0]       commit_taken;           // a branch taken (a relative one that didn't fall through)
   logic [WIDTH-1:0]       commit_redirect;
   flags_t [WIDTH-1:0]     commit_flags;
   logic [1:0]             loads_committing, stores_committing;   // (the load queue frees, the store queue commits)
@@ -103,6 +105,7 @@ module core
   btb_note_t [WIDTH-1:0]  commit_btb;
   logic [RETURNS-1:0][31:0]   architectural_returns, committed_returns;
   logic [$clog2(RETURNS)-1:0] architectural_return_top, committed_return_top;
+  history_t                   architectural_history, committed_history;   // gshare's: a bit a known conditional
   always_comb begin
     flush_target = commit_target[0];
     for (int k = 1; k < WIDTH; k++) if (commit_redirect[k]) flush_target = commit_target[k];
@@ -114,36 +117,45 @@ module core
     for (int k = 0; k < WIDTH; k++)
       if (committing[k] && calls_kind(commit_branch[k])) begin
         committed_return_top = committed_return_top + 1'b1;
-        committed_returns[committed_return_top] = commit_eip[k] + 32'(commit_length[k]);
+        committed_returns[committed_return_top] = commit_fall_through[k];
       end else if (committing[k] && commit_branch[k] == BRANCH_RETURN)
         committed_return_top = committed_return_top - 1'b1;
+    committed_history = architectural_history;
+    for (int k = 0; k < WIDTH; k++)
+      if (committing[k] && commit_branch[k] == BRANCH_CONDITIONAL && commit_btb[k].hit)
+        committed_history = {committed_history[GSHARE_HISTORY-2:0], commit_taken[k]};
   end
 
   // the BTB's training (front_end.sv), from the oldest committing branch that changes its entry, as the model
-  // trains (perf/predict.c): taken without an entry, one is made (a conditional's counter 2: the model's 1, then
-  // this taken); a conditional's counter moves; an indirect jump or call that went elsewhere than predicted gets
-  // its new target. Taken is a target other than the fall-through (the model's test); the entry is the block of
-  // the branch's first byte. One write a clock: a dropped one only delays training
+  // trains (perf/predict.c): taken without an entry, one is made; an indirect jump or call that went
+  // elsewhere than predicted gets its new target. The entry is the block of the branch's first byte, its target
+  // the taken one. And gshare's, from the oldest committing conditional whose counter moves (the counter fetch
+  // read, at the history its row was read with). One write a clock each: a dropped one only delays training
   logic                        train, train_install;
   logic [$clog2(BTB_SETS)-1:0] train_set;
   btb_way_t                    train_way, victim_way, hit_way;
   btb_entry_t                  train_entry;
+  logic                        gshare_write;
+  logic [GSHARE_ROW-1:0]       gshare_write_row;
+  logic [3:0]                  gshare_write_column;
+  logic [1:0]                  gshare_write_counter;
   always_comb begin
     train = 1'b0;
     train_install = 1'b0;
     train_set = '0;
     hit_way = '0;
     train_entry = '0;
+    gshare_write = 1'b0;
+    gshare_write_row = '0;
+    gshare_write_column = '0;
+    gshare_write_counter = '0;
     for (int k = WIDTH - 1; k >= 0; k--) begin
-      automatic logic [31:0] fall_through = commit_eip[k] + 32'(commit_length[k]);
-      automatic logic [31:0] last_byte = fall_through - 32'd1;
-      automatic logic        taken = commit_target[k] != fall_through;
+      automatic logic [31:0] last_byte = commit_fall_through[k] - 32'd1;
       automatic btb_note_t   note = commit_btb[k];
       automatic logic        conditional = commit_branch[k] == BRANCH_CONDITIONAL;
-      automatic logic [1:0]  counter = !note.hit ? 2'd2 : taken ? note.counter + 2'(note.counter != 2'd3)
-                                                          : note.counter - 2'(note.counter != 2'd0);
-      automatic logic        changes = conditional ? (note.hit ? counter != note.counter : taken)
-                                     : !note.hit && taken
+      automatic logic [1:0]  counter = commit_taken[k] ? note.counter + 2'(note.counter != 2'd3)
+                                             : note.counter - 2'(note.counter != 2'd0);
+      automatic logic        changes = !note.hit && commit_taken[k]
                                        || note.hit && commit_redirect[k] && (commit_branch[k] == BRANCH_INDIRECT
                                                                              || commit_branch[k] == BRANCH_INDIRECT_CALL);
       if (committing[k] && commit_branch[k] != BRANCH_NONE && changes) begin
@@ -151,8 +163,14 @@ module core
         train_install = !note.hit;
         train_set = commit_eip[k][$clog2(BTB_SETS)+3:4];
         hit_way = note.way;
-        train_entry = '{kind: commit_branch[k], counter: counter, crosses: last_byte[31:4] != commit_eip[k][31:4],
-                        last: last_byte[3:0], tag: commit_eip[k][31:BTB_TAG], target: commit_target[k]};
+        train_entry = '{kind: commit_branch[k], crosses: last_byte[31:4] != commit_eip[k][31:4],
+                        last: last_byte[3:0], tag: commit_eip[k][31:BTB_TAG], target: commit_jump_target[k]};
+      end
+      if (committing[k] && conditional && counter != note.counter) begin
+        gshare_write = 1'b1;
+        gshare_write_row = commit_eip[k][GSHARE_HISTORY-1:4] ^ note.history[GSHARE_HISTORY-1:4];
+        gshare_write_column = last_byte[3:0] ^ note.history[3:0];
+        gshare_write_counter = counter;
       end
     end
   end
@@ -171,7 +189,8 @@ module core
     .clk, .reset, .flush, .flush_target, .flush_direction(committed_direction),
     .flush_identification(committed_identification), .flush_returns(committed_returns),
     .flush_return_top(committed_return_top), .train, .train_set, .train_way, .train_entry, .train_install,
-    .victim_way,
+    .victim_way, .flush_history(committed_history), .gshare_write, .gshare_write_row, .gshare_write_column,
+    .gshare_write_counter,
     .fetch_request, .fetch_block, .fetch_bytes, .string_setup(|w_string_setup),
     .string_batch(w_string_setup[1] ? w_string_batch[1] : w_string_batch[0]),
     .string_miss(|w_string_miss), .string_miss_eip(w_string_miss[1] ? w_string_eip[1] : w_string_eip[0]),
@@ -288,6 +307,7 @@ module core
 
   // the integer ports: their finishing and write stages (each bypasses to all), their long wakeups; port 1's
   // divider
+  logic [PORTS-1:0]         w_fell_through;
   logic [PORTS-1:0]         finishing_valid, w_valid, w_redirect, port_long_wake, divider_busy_of, writes_in_6_of;
   tag_t [PORTS-1:0]         finishing_tag, w_tag, port_long_tag;
   logic                     divider_busy, divider_writes_in_6;
@@ -310,7 +330,7 @@ module core
       .long_wake(port_long_wake[p]), .long_tag(port_long_tag[p]), .divider_busy(divider_busy_of[p]),
       .divider_writes_in_6(writes_in_6_of[p]), .finishing_valid(finishing_valid[p]),
       .finishing_tag(finishing_tag[p]), .w_valid(w_valid[p]), .w_tag(w_tag[p]), .w_result(w_result[p]),
-      .w_flags(w_flags[p]), .w_redirect(w_redirect[p]), .w_target(w_target[p]),
+      .w_flags(w_flags[p]), .w_redirect(w_redirect[p]), .w_target(w_target[p]), .w_fell_through(w_fell_through[p]),
       .w_string_setup(w_string_setup[p]), .w_string_batch(w_string_batch[p]), .w_string_miss(w_string_miss[p]),
       .w_string_eip(w_string_eip[p]));
   end
@@ -459,6 +479,7 @@ module core
   logic [WIDTH-1:0]       retire_load, retire_store;
   register_t [WIDTH-1:0]  retire_destination;
   logic [WIDTH-1:0][31:0] retire_target;
+  logic [WIDTH-1:0]       retire_fell_through;
   register_t [WIDTH-1:0]  allocate_destination;
   logic [WIDTH-1:0]       allocate_writes_flags, allocate_writes_decoded_flags, allocate_last, allocate_exits;
   logic [WIDTH-1:0]       allocate_load, allocate_store;
@@ -487,13 +508,13 @@ module core
     .allocate_last, .allocate_exits,
     .allocate_load, .allocate_store, .allocate_branch, .allocate_length, .allocate_btb, .new_tag, .room(rob_room),
     .complete(w_valid), .complete_tag(w_tag), .complete_value(w_result), .complete_flags(w_flags),
-    .complete_redirect(w_redirect), .complete_target(w_target),
+    .complete_redirect(w_redirect), .complete_target(w_target), .complete_fell_through(w_fell_through),
     .load_complete(load_w_valid), .load_complete_tag(load_w_tag), .load_complete_value(load_w_value),
     .done_complete({data_valid, address_valid}), .done_complete_tag({data_tag, address_tag}),
     .read_tag, .read_hit, .read_value, .read_flags,
     .retire, .retire_tag, .retire_destination, .retire_writes_flags, .retire_writes_decoded_flags, .retire_value,
     .retire_flags,
-    .retire_eip, .retire_redirect, .retire_target, .retire_last, .retire_load, .retire_store, .retire_branch,
+    .retire_eip, .retire_redirect, .retire_target, .retire_fell_through, .retire_last, .retire_load, .retire_store, .retire_branch,
     .retire_length, .retire_btb);
 
   logic [1:0] loads_retiring, stores_retiring;
@@ -512,7 +533,12 @@ module core
     commit_tag <= retire_tag;
     flush <= !reset && |(retire & retire_redirect);
     commit_redirect <= retire & retire_redirect;
-    commit_target <= retire_target;
+    for (int k = 0; k < WIDTH; k++) begin
+      commit_fall_through[k] <= retire_eip[k] + 32'(retire_length[k]);
+      commit_target[k] <= retire_fell_through[k] ? retire_eip[k] + 32'(retire_length[k]) : retire_target[k];
+    end
+    commit_jump_target <= retire_target;
+    commit_taken <= ~retire_fell_through;
     loads_committing <= loads_retiring;
     stores_committing <= stores_retiring;
     commit_destination <= retire_destination;
@@ -527,6 +553,7 @@ module core
     commit_btb <= retire_btb;
     if (reset) begin
       architectural_return_top <= '0;
+      architectural_history <= '0;
       architectural <= '0;
       architectural_flags <= '0;
       architectural_direction <= 1'b0;
@@ -539,6 +566,7 @@ module core
       architectural_direction <= committed_direction;
       architectural_identification <= committed_identification;
       {architectural_returns, architectural_return_top} <= {committed_returns, committed_return_top};
+      architectural_history <= committed_history;
     end
   end
 

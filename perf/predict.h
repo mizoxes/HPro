@@ -29,6 +29,10 @@ typedef struct {
     uint64_t     btb_uses;
     int          history_bits;
     uint32_t     history;
+    int          block_history;     /* (config.h) */
+    uint32_t     block, block_start; /* the fetch block of the last conditional, the history as it began */
+    uint32_t     block_index_history;  /* the history its conditionals are indexed with */
+    int          taken;             /* the last branch was taken (the next block is a target) */
     uint8_t     *counters;          /* 2^history_bits 2-bit counters */
     int          stack_depth;       /* the return stack: a ring */
     unsigned     stack_top;         /* pushes less pops (wraps: an underflow reads a stale entry) */
@@ -36,7 +40,8 @@ typedef struct {
     uint64_t     branches, decode_redirects, mispredicts;
 } predictor_t;
 
-void predictor_init(predictor_t *predictor, int btb_entries, int btb_ways, int history_bits, int stack_depth);
+void predictor_init(predictor_t *predictor, int btb_entries, int btb_ways, int history_bits, int block_history,
+                    int stack_depth);
 /* predicts the branch at `eip` (`length` bytes; a direct branch's target `direct_target`), then learns
  * where it went: `next_eip` */
 prediction_t predict(predictor_t *predictor, branch_kind_t kind, uint32_t eip, int length, uint32_t direct_target,

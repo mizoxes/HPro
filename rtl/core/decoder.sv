@@ -890,8 +890,8 @@ module decoder
 
   // the prediction. What fetch predicted holds when fetch turned at a branch of the entry's kind (and a direct
   // one's target); else it is stale, and the decoder predicts again (the entry to be cleared). Without a turn,
-  // a conditional branch with an entry is predicted not taken (its counter said so: the model predicts by the
-  // counter when there is an entry), and the rest statically: a direct jump or call taken, a relative branch
+  // a conditional branch with an entry is predicted not taken (its gshare counter said so: the model predicts by
+  // the counter when there is an entry), and the rest statically: a direct jump or call taken, a relative branch
   // taken when it goes back (below the instruction's first byte: the model's), a return to the return stack's
   // top. A turn the decoder predicts (or a stale one) redirects fetch: `turns`, in the instruction's last clock
   // (its branch's)
@@ -915,7 +915,8 @@ module decoder
       uops[k] = placed[k];
       if (placed[k].branch != BRANCH_NONE) begin
         uops[k].predicted_taken = placed[k].kind != KIND_JUMP && relative_taken;
-        uops[k].btb = stale ? '0 : fetched.note;
+        uops[k].btb = fetched.note;
+        uops[k].btb.hit = fetched.note.hit && !stale;
       end
       if (placed[k].kind == KIND_JUMP)
         uops[k].immediate = trusted ? fetched.target : branch_kind == BRANCH_RETURN ? return_address : next_eip;

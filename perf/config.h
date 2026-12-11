@@ -19,7 +19,9 @@ typedef struct {
     int microcode_uops;             /* micro-ops a clock from the microcode sequencer (longer instructions) */
     int uop_queue;                  /* micro-ops between the decoders and rename */
     int front_end_depth;            /* clocks from decode to rename */
-    int mispredict_penalty;         /* clocks from a mispredicted branch's execution to its target's fetch */
+    int mispredict_penalty;         /* clocks from a mispredict's recovery to its target's fetch */
+    int recovery;                   /* where a mispredict is recovered: 0 at the branch (its execution), 1 at its
+                                       retirement (HPro M4a), 2 fetch at the branch, rename after its retirement */
     int fxch_free;                  /* FXCH costs no micro-op (renamed away) */
     int rep_end_mispredicts;        /* a REP string's last element costs a mispredict (the P6's) */
 
@@ -27,6 +29,12 @@ typedef struct {
     int btb_entries, btb_ways;
     int history_bits;               /* gshare: the global history's length; the table has 2^bits counters (0: each
                                        BTB entry's own counter) */
+    int block_history;              /* 0: each conditional indexed with the history just before it (the model's);
+                                       1: a fetch block's with the history from before it, and a block reached in
+                                       sequence from before the block before (HPro M4b: a row read a block, asked
+                                       for as the block before arrives); the history only of conditionals with a
+                                       BTB entry (the ones fetch knows); a BTB set a block's (fetch reads it with
+                                       the block) */
     int return_stack;               /* the return stack's depth */
 
     /* the out-of-order core */

@@ -64,6 +64,7 @@ typedef struct {
     uint32_t     fetch_block;       /* the aligned block fetched at fetch_clock (~0: none) */
     uint64_t     fetch_clock;
     uint64_t     redirect;          /* the next instruction is fetched no earlier (a taken branch, a mispredict) */
+    uint64_t     rename_after;      /* the next micro-op is renamed no earlier (recovery 2: a mispredict's retirement) */
     stage_t      decode;
     int          complex_used;      /* complex decoders taken in decode.clock */
     uint32_t     repeating_eip;     /* a REP string whose elements come from microcode (~0: none) */
