@@ -1,4 +1,4 @@
-// decoder: milestone M3c's decoder (step4_plan.md): one instruction, lined
+// decoder: milestone M3d's decoder (step4_plan.md): one instruction, lined
 // up at byte 0 by the aligner, into up to four micro-ops (hpro_pkg). Its
 // form (opcode_form.sv, worked out by the fetch queue and kept in the ring
 // with the bytes: the shape) gives their roles in order; each role's
@@ -19,32 +19,36 @@
 //                  return address;
 //   adjust         ESP's move (PUSH, POP, CALL, RET, LEAVE);
 //   branch         the jump that ends CALL, RET, LOOP and JMP m.
-// Its set: opcode_form's. Anything else is one `unknown` micro-op
-// (rename stops at it; the testbench reports it). DF is the decoders' (as
-// hpro_pkg says): each takes it from the instruction before and passes it
-// on, changed by CLD and STD. Combinational.
+// Its set: opcode_form's, without LOCK (M3d2). Anything else is one
+// `unknown` micro-op (rename stops at it; the testbench reports it). DF is
+// the decoders' (as hpro_pkg says): each takes it from the instruction
+// before and passes it on, changed by CLD and STD. So are the prefixes an
+// instruction's earlier ones leave (FORM_PREFIX: no micro-op), with the
+// first one's address, the instruction's. Combinational.
 module decoder
   import hpro_pkg::*;
 (
   input  logic [15:0][7:0] window,       // the instruction, from byte 0
   input  logic [3:0]       length,       // its length (the aligner's): an immediate ends it
-  input  logic [31:0]      eip,          // its first byte's address
+  input  logic [31:0]      eip,          // its first byte's address (after the prefixes passed on)
   input  shape_t           shape,        // its form and count
   input  logic             direction,    // DF before it
-  output uop_t [UOPS_PER_INSTRUCTION-1:0] uops,   // the first `shape.count` are the instruction's
-  output logic             direction_after
+  input  prefixes_t        prefixes,     // the prefixes before its own
+  output uop_t [UOPS_PER_INSTRUCTION-1:0] uops,   // the first `count` are the instruction's
+  output logic [2:0]       count,
+  output logic             direction_after,
+  output prefixes_t        prefixes_after
 );
   form_t     form;
-  logic      known;
-  logic [2:0] count;
+  logic      known;                      // in the set: the shape's, and no LOCK
   sequence_t roles;
   assign form = shape.opcode.form;
-  assign known = shape.opcode.known;
-  assign count = shape.opcode.count;
   assign roles = form_sequence(form);
 
-  // the prefix (one at most: the shape says whether), the opcode (after 0Fh in the two-byte map), the ModRM
-  // byte and its fields
+  // its prefixes: its own (byte 0, counted with it, or alone: FORM_PREFIX) after those passed on (the last
+  // segment override and REP counts, as the model's); then the opcode (after 0Fh in the two-byte map), the
+  // ModRM byte and its fields
+  prefixes_t  own;                       // its prefixes with its own
   logic       operand16, two_byte, overridden;
   segment_t   override;                  // a segment override's segment
   logic [3:0] at;                        // the opcode's position
@@ -53,18 +57,28 @@ module decoder
   logic [2:0] reg_field, rm;
   logic       memory;                    // the ModRM names memory
   always_comb begin
-    overridden = 1'b1;
-    case (window[0])
-      8'h26:   override = SEGMENT_ES;
-      8'h2E:   override = SEGMENT_CS;
-      8'h36:   override = SEGMENT_SS;
-      8'h3E:   override = SEGMENT_DS;
-      8'h64:   override = SEGMENT_FS;
-      8'h65:   override = SEGMENT_GS;
-      default: begin override = SEGMENT_DS; overridden = 1'b0; end
-    endcase
-    overridden = overridden && shape.prefixed;
-    operand16 = shape.prefixed && window[0] == 8'h66;
+    own = prefixes;
+    if (!prefixes.pending) own.eip = eip;
+    own.pending = 1'b1;
+    if (shape.prefixed || form == FORM_PREFIX)
+      case (window[0])
+        8'h26:   {own.overridden, own.segment} = {1'b1, SEGMENT_ES};
+        8'h2E:   {own.overridden, own.segment} = {1'b1, SEGMENT_CS};
+        8'h36:   {own.overridden, own.segment} = {1'b1, SEGMENT_SS};
+        8'h3E:   {own.overridden, own.segment} = {1'b1, SEGMENT_DS};
+        8'h64:   {own.overridden, own.segment} = {1'b1, SEGMENT_FS};
+        8'h65:   {own.overridden, own.segment} = {1'b1, SEGMENT_GS};
+        8'h66:   own.operand16 = 1'b1;
+        8'hF0:   own.lock = 1'b1;
+        8'hF2:   own.repeat_prefix = REPEAT_NE;
+        default: own.repeat_prefix = REPEAT_E;          // F3h
+      endcase
+    prefixes_after = form == FORM_PREFIX ? own : '0;
+    known = shape.opcode.known && !(own.lock && form != FORM_PREFIX);
+    count = known ? shape.opcode.count : 3'd1;
+    overridden = own.overridden;
+    override = own.overridden ? own.segment : SEGMENT_DS;
+    operand16 = own.operand16;
     two_byte = shape.two_byte;
     at = 4'(shape.prefixed) + 4'(shape.two_byte);
   end
@@ -167,7 +181,6 @@ module decoder
   typedef enum logic [2:0] {ADDRESS_MODRM, ADDRESS_STACK, ADDRESS_MOFFS, ADDRESS_TABLE, ADDRESS_PORT} address_t;
   function automatic uop_t address(input address_t kind, input logic [31:0] stack_offset);
     address = '0;
-    address.eip = eip;
     address.segment = overridden ? override : SEGMENT_DS;
     case (kind)
       ADDRESS_MODRM: begin
@@ -620,9 +633,6 @@ module decoder
       KIND_BRANCH:  operation.reads_flags = operation.conditional;
       default: ;
     endcase
-    operation.eip = eip;
-    pre.eip = eip;
-    post.eip = eip;
   end
 
   // the memory roles: the load's and the store's addresses, the load's destination, the store's data, ESP's move
@@ -702,11 +712,9 @@ module decoder
     adjust_uop.destination = ESP;
     adjust_uop.source_a = ESP;
     adjust_uop.immediate = adjustment;
-    adjust_uop.eip = eip;
     // the closing jump: LOOP's on ECX and ZF, CALL rel32's to its target, CALL r's to the register, RET's and
     // JMP m's to the temporary
     branch_uop = '0;
-    branch_uop.eip = eip;
     branch_uop.size = 2'd2;
     branch_uop.immediate = relative_target;
     if (form == FORM_LOOP) begin
@@ -727,7 +735,8 @@ module decoder
 
   assign direction_after = known && one_byte_map && opcode[7:1] == 7'b1111110 ? opcode[0] : direction;   // CLD, STD
 
-  // placed: each position takes its role's micro-op (an AND-OR, not a chain of overrides)
+  // placed: each position takes its role's micro-op (an AND-OR, not a chain of overrides), with the
+  // instruction's address (its first prefix's)
   function automatic uop_t when(input logic chosen, input uop_t uop);
     when = chosen ? uop : '0;
   endfunction
@@ -742,6 +751,7 @@ module decoder
               | when(known && roles.role[k] == ROLE_STORE_DATA, store_data_uop)
               | when(known && roles.role[k] == ROLE_ADJUST, adjust_uop)
               | when(known && roles.role[k] == ROLE_BRANCH, branch_uop);
+      uops[k].eip = own.eip;
       uops[k].last = 3'(k) == count - 3'd1;
     end
 endmodule

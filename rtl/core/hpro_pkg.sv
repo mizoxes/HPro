@@ -106,7 +106,8 @@ package hpro_pkg;
     FORM_LOOP,               // ECX's decrement, the jump on it
     FORM_CALL,               // the return address pushed, the jump
     FORM_RETURN,             // the return address loaded, ESP's adjustment, the jump
-    FORM_LOAD_BRANCH         // JMP m: the target loaded, the jump
+    FORM_LOAD_BRANCH,        // JMP m: the target loaded, the jump
+    FORM_PREFIX              // a prefix before the one its instruction counts: no micro-op (the decoders pass it on)
   } form_t;
   typedef struct packed {
     logic [2:0]                              count;
@@ -125,6 +126,9 @@ package hpro_pkg;
     logic          two_byte;             // the two-byte map's (0Fh before the opcode)
     opcode_shape_t opcode;
   } shape_t;
+  localparam shape_t PREFIX_SHAPE = '{prefixed: 1'b0, two_byte: 1'b0,
+                                      opcode: '{known: 1'b1, form: FORM_PREFIX, count: 3'd0}};
+
   function automatic sequence_t form_sequence(input form_t form);
     case (form)
       FORM_OPERATION:         form_sequence = '{3'd1, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_OPERATION}};
@@ -148,6 +152,7 @@ package hpro_pkg;
       FORM_LOOP:              form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_BRANCH, ROLE_OPERATION}};
       FORM_CALL:              form_sequence = '{3'd4, '{ROLE_BRANCH, ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS}};
       FORM_RETURN:            form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_BRANCH, ROLE_ADJUST, ROLE_LOAD}};
+      FORM_PREFIX:            form_sequence = '{3'd0, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_LOAD}};
       default:                form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_BRANCH, ROLE_LOAD}};   // FORM_LOAD_BRANCH
     endcase
   endfunction
@@ -169,6 +174,18 @@ package hpro_pkg;
 
   // the segment registers, in the encoding's order
   typedef enum logic [2:0] {SEGMENT_ES, SEGMENT_CS, SEGMENT_SS, SEGMENT_DS, SEGMENT_FS, SEGMENT_GS} segment_t;
+
+  // the prefixes an instruction's earlier ones (FORM_PREFIX) leave for it, passed from decoder to decoder
+  typedef enum logic [1:0] {REPEAT_NONE, REPEAT_NE, REPEAT_E} repeat_t;   // (none, F2h REPNE, F3h REP/REPE)
+  typedef struct packed {
+    logic        pending;                // a prefix came before
+    logic [31:0] eip;                    // ... the first one's address: the instruction's
+    logic        operand16;              // 66h
+    logic        overridden;             // a segment override (the last one counts)
+    segment_t    segment;                // ... its segment
+    logic        lock;                   // F0h
+    repeat_t     repeat_prefix;          // F2h, F3h (the last one counts)
+  } prefixes_t;
 
   // a register operand: a renamed register and, for a byte operand, whether it is bits 15:8 (AH CH DH BH)
   typedef struct packed {

@@ -1,7 +1,8 @@
 // front_end: the in-order front of the core (spec §4), a clock each:
 //   fetch  the fetch queue asks memory for 16-byte blocks in order;
 //   align  up to two instructions found at the ring's head, each lined up
-//          (two only when they make four micro-ops at most);
+//          (two only when they make four micro-ops at most, and not after a
+//          prefix alone: align.sv);
 //   decode each into its micro-ops, registered as each decoder's;
 //   queue  placed in order (the first instruction's micro-ops, then the
 //          second's) into the micro-op queue, whose head rename reads.
@@ -9,7 +10,8 @@
 // redirect at retirement) empties them all and fetch starts again at its
 // target. DF is decode's (hpro_pkg): the decoders pass it from one
 // instruction to the next as their instructions move on; a flush starts it
-// again from the committed DF.
+// again from the committed DF. So are the prefixes alone (decoder.sv); a
+// flush drops them.
 module front_end
   import hpro_pkg::*;
 #(
@@ -31,10 +33,10 @@ module front_end
 );
   // fetch and align: up to two instructions a clock
   logic [31:0][7:0] ring_bytes;
-  logic [31:0][3:0] ring_lengths;
-  logic [31:0][4:0] ring_ends;
-  logic [31:0]      ring_wraps;
-  shape_t [31:0]    ring_shapes;
+  logic [1:0][31:0][3:0] ring_lengths;   // [66h passed on][byte]
+  logic [1:0][31:0][4:0] ring_ends;
+  logic [1:0][31:0]      ring_wraps;
+  shape_t [1:0][31:0]    ring_shapes;
   logic [1:0][31:4] half_block;
   logic [5:0]       ring_head, next_head, available;
   fetch_queue u_fetch (.clk, .reset, .fetch_request, .fetch_block, .fetch_bytes, .bytes(ring_bytes),
@@ -50,10 +52,20 @@ module front_end
   shape_t [1:0]          found_shape;
   logic [1:0][31:0]      found_address;
   assign advance = room && !flush;
+  // a 66h alone passed on to the next instruction (ahead66): kept by a prefix alone, dropped by any other
+  logic             ahead66;
   align u_align (.bytes(ring_bytes), .lengths(ring_lengths), .ends(ring_ends), .wraps(ring_wraps),
-                 .shapes(ring_shapes), .half_block, .head(ring_head), .available, .take(advance), .valid(found),
-                 .window(found_window), .length(found_length), .shape(found_shape), .address(found_address),
-                 .next_head);
+                 .shapes(ring_shapes), .half_block, .head(ring_head), .available, .take(advance), .ahead66,
+                 .valid(found), .window(found_window), .length(found_length), .shape(found_shape),
+                 .address(found_address), .next_head);
+  function automatic logic passes66(input logic passed, input shape_t shape, input logic [7:0] first_byte);
+    passes66 = shape.opcode.form == FORM_PREFIX && (passed || first_byte == 8'h66);
+  endfunction
+  always_ff @(posedge clk) begin
+    if (reset || flush) ahead66 <= 1'b0;
+    else if (advance && found[1]) ahead66 <= passes66(1'b0, found_shape[1], found_window[1][0]);
+    else if (advance && found[0]) ahead66 <= passes66(ahead66, found_shape[0], found_window[0][0]);
+  end
 
   logic [1:0]            aligned;
   logic [1:0][15:0][7:0] aligned_window;
@@ -76,12 +88,17 @@ module front_end
   uop_t [1:0][SLOTS-1:0] decoding;
   logic                  direction;         // DF before the aligned instructions
   logic [1:0]            direction_after;   // ... after each
+  prefixes_t             prefixes;          // the prefixes alone before the first (the aligner pairs no
+                                            // instruction after a prefix alone: the second has its own)
+  prefixes_t [1:0]       prefixes_after;    // ... after each
+  logic [1:0][2:0]       count;             // each one's micro-ops
   genvar d;
   generate
   for (d = 0; d < 2; d++) begin : g_decoder
     decoder u_decoder (.window(aligned_window[d]), .length(aligned_length[d]), .eip(aligned_eip[d]),
                        .shape(aligned_shape[d]), .direction(d == 0 ? direction : direction_after[0]),
-                       .uops(decoding[d]), .direction_after(direction_after[d]));
+                       .prefixes(d == 0 ? prefixes : '0), .uops(decoding[d]), .count(count[d]),
+                       .direction_after(direction_after[d]), .prefixes_after(prefixes_after[d]));
   end
   endgenerate
   uop_t [1:0][SLOTS-1:0] decoded;
@@ -92,11 +109,13 @@ module front_end
     else if (advance) begin
       decoded_valid <= aligned;
       if (aligned[0]) direction <= aligned[1] ? direction_after[1] : direction_after[0];
+      if (aligned[0]) prefixes <= aligned[1] ? prefixes_after[1] : prefixes_after[0];
       decoded <= decoding;
-      decoded_count <= {aligned_shape[1].opcode.count, aligned_shape[0].opcode.count};
+      decoded_count <= count;
     end
     if (reset) direction <= 1'b0;
     else if (flush) direction <= flush_direction;
+    if (reset || flush) prefixes <= '0;
   end
   uop_t [SLOTS-1:0]      placed;
   logic [SLOTS-1:0]      placed_valid;

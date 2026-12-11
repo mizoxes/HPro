@@ -8,13 +8,15 @@
 // there would be: its length and where it ends (the next one's start, and
 // whether that wraps the ring), and its shape (hpro_pkg: its form, from
 // opcode_form, and its micro-ops' count), worked out once as its block arrives (HSoC's
-// predecode and instruction_length, D20). A length needs the bytes up
+// predecode and instruction_length, D20), each twice: as it is, and with a
+// 66h passed on from a prefix alone before it ([1]: 66h changes an
+// immediate's size and some shapes). A length needs the bytes up
 // to four after its start, so the last five of the newest block get theirs
-// when the next block comes (until then their length is 0, unknown). One
-// prefix of the decoders' set (66h, a segment override, REP, REPNE) is
-// counted with its instruction; any other prefix, or a second, is an
-// instruction of its own, length 1 (the decoder's unknown). A redirect empties the
-// ring and starts again at the target, from its offset in its block.
+// when the next block comes (until then their length is 0, unknown). A
+// prefix directly before the opcode is counted with its instruction; one
+// before another prefix is an instruction of its own, length 1, whose prefix
+// the decoders pass on (instruction_shape.sv). A redirect empties the ring
+// and starts again at the target, from its offset in its block.
 // (M4 adds prediction.)
 module fetch_queue (
   input  logic          clk,
@@ -25,10 +27,11 @@ module fetch_queue (
   input  logic [127:0]  fetch_bytes,          // the block asked for in the previous clock, byte 0 lowest
   // the aligner
   output logic [31:0][7:0]  bytes,            // the ring
-  output logic [31:0][3:0]  lengths,          // an instruction's length from each byte (0: not known yet)
-  output logic [31:0][4:0]  ends,             // where it ends: the next instruction's start
-  output logic [31:0]       wraps,            // the end is past the ring's last byte
-  output hpro_pkg::shape_t [31:0] shapes,     // its shape
+  // [66h passed on][byte]:
+  output logic [1:0][31:0][3:0]  lengths,     // an instruction's length from each byte (0: not known yet)
+  output logic [1:0][31:0][4:0]  ends,        // where it ends: the next instruction's start
+  output logic [1:0][31:0]       wraps,       // the end is past the ring's last byte
+  output hpro_pkg::shape_t [1:0][31:0] shapes,   // its shape
   output logic [1:0][31:4]  half_block,       // the block in each half of the ring
   output logic [5:0]        head,             // with its wrap bit
   output logic [5:0]        available,        // bytes from the head, 0 to 32
@@ -58,9 +61,9 @@ module fetch_queue (
   logic [15:0][PD-1:0]               arriving;
   logic [LOOKAHEAD+15:0][PD-1:0]     span;
   logic [LOOKAHEAD+15:0][7:0]        span_bytes;
-  hpro_pkg::shape_t [15:0]           span_shape;
-  logic [15:0][3:0]                  span_length;
-  logic [15:0][5:0]                  span_end;
+  hpro_pkg::shape_t [1:0][15:0]      span_shape;    // [66h passed on][position]
+  logic [1:0][15:0][3:0]             span_length;
+  logic [1:0][15:0][5:0]             span_end;
   logic [15:0][4:0]                  span_at;
   genvar i;
   generate
@@ -100,36 +103,15 @@ module fetch_queue (
   endgenerate
   generate
   for (i = 0; i < 16; i++) begin : g_length
-    logic [12:1] plain, prefixed;              // from byte i; from byte i + 1 after its prefix
-    logic        plain_prefix, prefixed_prefix;
-    logic        prefix;                       // byte i is a prefix of the set
-    logic        operand16;                    // ... 66h
-    logic [4:0]  at;
-    instruction_length u_plain (.byte0(span[i]), .byte1(span[i + 1]), .byte2(span[i + 2]), .byte3(span[i + 3]),
-                                .opsize16(1'b0), .prefix(plain_prefix), .length(plain));
-    instruction_length u_prefixed (.byte0(span[i + 1]), .byte1(span[i + 2]), .byte2(span[i + 3]),
-                                   .byte3(span[i + 4]), .opsize16(operand16), .prefix(prefixed_prefix),
-                                   .length(prefixed));
+    logic [4:0] at;
     assign at = i < LOOKAHEAD ? {!half, 4'(16 - LOOKAHEAD + i)} : {half, 4'(i - LOOKAHEAD)};
-    assign operand16 = span_bytes[i] == 8'h66;
-    always_comb
-      case (span_bytes[i])
-        8'h66, 8'h26, 8'h2E, 8'h36, 8'h3E, 8'h64, 8'h65, 8'hF2, 8'hF3: prefix = 1'b1;
-        default: prefix = 1'b0;
-      endcase
-    logic two_byte;                            // 0Fh after the prefix, if any
-    assign two_byte = span_bytes[i + int'(prefix)] == 8'h0F;
-    assign span_shape[i] = {prefix, two_byte,   // (shape_t's order)
-                            opcode_shape[i + int'(prefix) + int'(two_byte)][two_byte][operand16]};
-    always_comb begin
-      span_length[i] = 4'd0;
-      for (int n = 1; n <= 12; n++) begin
-        if (prefix && prefixed[n]) span_length[i] = 4'(n + 1);
-        if (!prefix && plain[n]) span_length[i] = 4'(n);
-      end
-    end
     assign span_at[i] = at;
-    assign span_end[i] = 6'(at) + 6'(span_length[i]);
+    for (w = 0; w < 2; w++) begin : g_passed
+      instruction_shape u_shape (.predecoded(span[i +: 5]), .bytes(span_bytes[i +: 3]),
+                                 .opcode_shape(opcode_shape[i +: 3]), .operand16_ahead(1'(w)),
+                                 .length(span_length[w][i]), .shape(span_shape[w][i]));
+      assign span_end[w][i] = 6'(at) + 6'(span_length[w][i]);
+    end
   end
   endgenerate
 
@@ -155,12 +137,14 @@ module fetch_queue (
         tail_predecoded <= arriving[15:16-LOOKAHEAD];
         for (int b = 0; b < 16; b++) bytes[{half, 4'(b)}] <= fetch_bytes[8 * b +: 8];
         for (int k = 0; k < 16; k++) begin
-          lengths[span_at[k]] <= span_length[k];
-          ends[span_at[k]] <= span_end[k][4:0];
-          wraps[span_at[k]] <= span_end[k][5];
-          shapes[span_at[k]] <= span_shape[k];
+          for (int p = 0; p < 2; p++) begin
+            lengths[p][span_at[k]] <= span_length[p][k];
+            ends[p][span_at[k]] <= span_end[p][k][4:0];
+            wraps[p][span_at[k]] <= span_end[p][k][5];
+            shapes[p][span_at[k]] <= span_shape[p][k];
+          end
         end
-        for (int b = 16 - LOOKAHEAD; b < 16; b++) lengths[{half, 4'(b)}] <= 4'd0;
+        for (int b = 16 - LOOKAHEAD; b < 16; b++) for (int p = 0; p < 2; p++) lengths[p][{half, 4'(b)}] <= 4'd0;
       end
     end
   end

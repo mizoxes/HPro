@@ -24,7 +24,8 @@ MOVZX/MOVSX, SETcc, BSWAP, LAHF/SAHF, TEST eAX, MOV moffs, XLAT, PUSH and POP of
 RET (RET n), indirect CALL and JMP, JECXZ and the LOOPs, WAIT, CLD/STD, PUSHF/POPF (the arithmetic flags and DF);
 segment overrides and ignored REP prefixes; MUL, IMUL (every form), DIV and IDIV (M3b; each divide's operands
 set just before so its quotient fits: #DE is M6's); BT, BTS, BTR, BTC (r, r; r/m, imm), BSF, BSR (sources of 0
-too), SHLD, SHRD (r/m, r, imm; r, r, CL), CMPXCHG and XADD r, r of every size (M3c).
+too), SHLD, SHRD (r/m, r, imm; r, r, CL), CMPXCHG and XADD r, r of every size (M3c); runs of up to four
+prefixes, 66h anywhere among them, before instructions whose length it changes (M3d1, written as bytes).
 `mem` (bring-up step 2, the memory-shape mode): the data pointers move among
 regions 16 KB apart up to 1 MB (the same cache sets, other tags), so lines
 are evicted and filled again, and accesses cross lines.
@@ -137,7 +138,9 @@ def direct():
     """one of M3a's direct instructions, M3b's multiplies and divides, M3c's bit and double-shift instructions,
     CMPXCHG and XADD (registers and memory)"""
     bits = r.choice([8, 16, 32, 32])
-    k = r.randrange(23)
+    k = r.randrange(24)
+    if k == 23:
+        return prefix_run()
     if k >= 21:
         return bit_or_double_shift()
     if k == 20:
@@ -195,8 +198,6 @@ def direct():
         return "mov ecx, %d\n%s:\n    %s\n    %s %s" % (r.randrange(1, 5), a,
                                                       r.choice(["inc eax", "add edx, 3", "nop", "cmp eax, edx"]),
                                                       r.choice(["loop", "loope", "loopne"]), a)
-    if k in (11, 12) and bits == 16:                # (one prefix: a second, after 66h, comes with M3d)
-        bits = 32
     if k == 11:                                     # a segment override (every base 0)
         return "mov %s, %s%s:%s" % (reg(bits, True), size_ptr(bits), r.choice(["es", "cs", "ss", "ds", "fs", "gs"]), mem())
     if k == 12:
@@ -485,6 +486,32 @@ def multiply(bits):
         return "imul %s, %s" % (reg(bits, True), source)
     immediate = r.choice([r.randrange(-128, 128), r.getrandbits(bits) - (1 << (bits - 1))])
     return "imul %s, %s, %d" % (reg(bits, True), source, immediate)
+
+def prefix_run():
+    """1-4 prefixes (segment overrides, REP, REPNE, 66h anywhere among them), then an instruction whose length
+    66h changes, as bytes: ALU r/m, imm (a register, or [EBX+d8]), ALU r/m, imm8, MOV r, imm, TEST eAX, imm;
+    or whose form it changes: MOVZX, MOVSX r, [EBX+d8] (a 32-bit MOVZX loads straight into its register)"""
+    # (no CS override: these write memory)
+    run = [r.choice([0x26, 0x36, 0x3E, 0x64, 0x65, 0xF2, 0xF3]) for _ in range(r.randrange(0, 4))]
+    operand16 = r.randrange(2) or not run
+    if operand16:
+        run.insert(r.randrange(len(run) + 1), 0x66)
+    def immediate():
+        return list(r.getrandbits(16 if operand16 else 32).to_bytes(2 if operand16 else 4, "little"))
+    target = r.randrange(3)                         # EAX, ECX, EDX
+    k = r.randrange(5)
+    if k == 4:
+        body = [0x0F, r.choice([0xB6, 0xB7, 0xBE, 0xBF]), 0x43 | target << 3, r.randrange(-16, 16) & 0xFF]
+    elif k == 0:
+        op = r.randrange(8)
+        body = [0x81] + (r.choice([[0xC0 | op << 3 | target], [0x43 | op << 3, r.randrange(-16, 16) & 0xFF]])) + immediate()
+    elif k == 1:
+        body = [0x83, 0x43 | r.randrange(8) << 3, r.randrange(-16, 16) & 0xFF, r.getrandbits(8)]
+    elif k == 2:
+        body = [0xB8 | target] + immediate()
+    else:
+        body = [0xA9] + immediate()
+    return "db " + ", ".join("0%02Xh" % b for b in run + body)
 
 def bit_or_double_shift():
     """BT* r, r or r/m, imm; BSF or BSR r, r/m (now and then of 0); SHLD or SHRD r/m, r, imm or r, r, CL"""
