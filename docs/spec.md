@@ -131,16 +131,16 @@ D12).
 
 | part | the design |
 |---|---|
-| fetch | 16 bytes a clock from an 8 KB 4-way code cache (16-byte lines) |
-| decode | 2 decoders a clock, one of them complex (up to 4 micro-ops); a microcode sequencer, 4 micro-ops a clock, for longer instructions and REP string elements; a 12-entry micro-op queue |
+| fetch | 16 bytes a clock from an 8 KB 4-way code cache (16-byte lines), into a ring of four blocks (M3d3: two let the decoders run dry on long instructions) |
+| decode | 2 decoders a clock, one of them complex (up to 4 micro-ops); a microcode sequencer, 4 micro-ops a clock, for longer instructions and REP string elements (a string's last clock takes the next instruction of one micro-op; a REP's count read by a setup micro-op, or predicted and checked; MOVS and STOS eight bytes a pair of micro-ops when DF is clear and the pointers aligned by 8: M3d3); a 12-entry micro-op queue |
 | prediction | a 512-entry 4-way BTB, gshare with 14 bits of history, an 8-entry return stack; a direct branch the BTB misses is redirected at decode |
 | micro-ops | the P6's split: a load; the operation; a store address and store data |
 | rename | 3 micro-ops a clock; one map entry for each GPR, the flags, the 8 x87 value names, and the x87 status and control words; a partial register write merges (reads the whole register); the x87 stack is renamed, FXCH costs no micro-op |
 | ROB | 32 entries, retiring 3 a clock in order; events (faults, interrupts, #DB, page misses) act at retirement |
-| schedulers | split by port class, each with a one-clock wakeup/select loop (dependent one-clock micro-ops back to back): integer, 8 entries; memory, 8 entries; x87, 6 entries |
-| ports | ALU 0 (with the shifter, LEA, the multiplier: DSP, 4 clocks, and the divider); ALU 1 (with branches); load; store address; store data; x87 |
+| schedulers | split by port class, each with a one-clock wakeup/select loop (dependent one-clock micro-ops back to back): integer, 12 entries (M3d3), port 0 its oldest ready, port 1 its youngest, an ALU micro-op going where it is picked; memory, 16 entries (M3d3: a load waits there for older stores' addresses); x87, 6 entries |
+| ports | ALU 0 (with the shifter and LEA); ALU 1 (with the divider); each with branches and a multiplier (DSP, 4 clocks); load; store address; store data; x87 |
 | x87 | a pipelined adder (3 clocks), a pipelined multiplier on DSP blocks (5 clocks), an iterative divider and square root; long operations in microcode (D21: no slower than the Pentium Pro) |
-| loads and stores | load-to-use 3 clocks; a 12-entry load queue; a 16-entry store queue (D22), a load taking the youngest older store that covers it; a load waits for every older store's address; stores are written after they retire |
+| loads and stores | load-to-use 3 clocks; a 16-entry load queue (M3d3); a 16-entry store queue (D22), a load taking the youngest older store that covers it; a load waits for every older store's address; stores are written after they retire |
 
 ## 5. Caches, memory, bus
 

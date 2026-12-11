@@ -7,7 +7,10 @@ package hpro_pkg;
   localparam int ROB_ENTRIES = 32;
   localparam int ROB_INDEX   = $clog2(ROB_ENTRIES);
   localparam int INTEGER_PORTS = 2;      // the integer units: port 0 with the shifter
-  localparam int INTEGER_ENTRIES = 8;    // the integer queue
+  localparam int INTEGER_ENTRIES = 12;   // the integer queue (8 let a load's consumers fill it: 8 SCAS 10.7
+                                         // clocks, the P6's 9)
+  localparam int MEMORY_ENTRIES = 16;    // the memory queue (a load waits there for older stores' addresses: 8
+                                         // held a load and a store a clock to one access a clock together)
   localparam int REGISTERS = 10;         // renamed registers: the eight GPRs and the two temporaries
   localparam int TEMPORARY = 8;          // the register a value passes through between an instruction's micro-ops
   localparam int TEMPORARY2 = 9;         // a second, where two values pass at once (BT* m, r's address beside the
@@ -15,7 +18,8 @@ package hpro_pkg;
   localparam int UOPS_PER_INSTRUCTION = 4;   // the most a decoder gives a clock (an instruction past four takes
                                              // more clocks, alone: the sequencer's)
   localparam int STORE_ENTRIES = 16;     // the store queue
-  localparam int LOAD_ENTRIES = 12;      // the load queue
+  localparam int LOAD_ENTRIES = 16;      // the load queue (a load holds one until it retires: 12 held 8 CMPS,
+                                         // a load a clock, to 17.25 clocks, the P6's 17)
 
   // a result's name: its ROB entry and the ROB's wrap bit at allocation, so a tag still names its
   // entry's occupant only while that occupant is the one it was given to
@@ -74,8 +78,11 @@ package hpro_pkg;
                            } bit_function_t;                      // (HSoC's bit unit's operations)
   typedef enum logic [3:0] {SYSTEM_CPUID_EAX, SYSTEM_CPUID_EBX, SYSTEM_CPUID_ECX, SYSTEM_CPUID_EDX,
                             SYSTEM_TSC_LOW,                       // the counter's low half
-                            SYSTEM_TSC_HIGH                       // its high half, a the low half read before (one
-                           } system_function_t;                   // less if the low half has wrapped since)
+                            SYSTEM_TSC_HIGH,                      // its high half, a the low half read before (one
+                                                                  // less if the low half has wrapped since)
+                            SYSTEM_STRING_SETUP,                  // a REP string's batch from ECX (string_batch_t)
+                            SYSTEM_STRING_CHECK                   // ... and a redirect to the instruction itself
+                           } system_function_t;                   // when it isn't the one predicted (immediate)
   localparam int DF = 10;                // DF's bit in the flags image
   localparam int MULTIPLY_SIGNED = 0;    // function bit 0: IMUL (else MUL)
   localparam int MULTIPLY_HIGH = 1;      // function bit 1: the product's high half (MUL and IMUL r16/r32's eDX)
@@ -112,6 +119,7 @@ package hpro_pkg;
                              // CMPXCHG r, r: the compare, then each write; XADD r8, r8 in one register
     FORM_LEAVE,              // ESP from EBP, EBP loaded, ESP's adjustment
     FORM_TABLE,              // XLAT: the index from AL, the load into AL
+    FORM_OUT,                // OUT: eAX into the temporary, then the port write, which takes it at the head
     FORM_LOOP,               // ECX's decrement, the jump on it
     FORM_CALL,               // the return address pushed, the jump
     FORM_RETURN,             // the return address loaded, ESP's adjustment, the jump
@@ -122,7 +130,8 @@ package hpro_pkg;
     FORM_LOAD_CALL,          // CALL m: the target loaded, the return address pushed, the jump
     FORM_PRE_CALL,           // CALL ESP: ESP into the temporary first
     FORM_ROUTINE,            // PUSHA, POPA, ENTER, BT* m, r: routine.sv's (its count: four, so it is alone)
-    FORM_EXCHANGE            // XCHG m, r: the load into the temporary, the register stored, the temporary moved
+    FORM_EXCHANGE,           // XCHG m, r: the load into the temporary, the register stored, the temporary moved
+    FORM_STRING              // MOVS, CMPS, STOS, LODS, SCAS, INS, OUTS: string_sequencer.sv's (count four: alone)
   } form_t;
   typedef struct packed {
     logic [2:0]                              count;
@@ -165,6 +174,7 @@ package hpro_pkg;
       FORM_PRE_OPERATION_POST: form_sequence = '{3'd3, '0, '{ROLE_LOAD, ROLE_POST, ROLE_OPERATION, ROLE_PRE}};
       FORM_LEAVE:             form_sequence = '{3'd3, '0, '{ROLE_LOAD, ROLE_ADJUST, ROLE_LOAD, ROLE_PRE}};
       FORM_TABLE:             form_sequence = '{3'd2, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_PRE}};
+      FORM_OUT:               form_sequence = '{3'd2, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_PRE}};
       FORM_LOOP:              form_sequence = '{3'd2, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_BRANCH, ROLE_OPERATION}};
       FORM_CALL:              form_sequence = '{3'd4, '0, '{ROLE_BRANCH, ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS}};
       FORM_RETURN:            form_sequence = '{3'd3, '0, '{ROLE_LOAD, ROLE_BRANCH, ROLE_ADJUST, ROLE_LOAD}};
@@ -183,6 +193,7 @@ package hpro_pkg;
                                 '{ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_PRE}};
       FORM_ROUTINE:           form_sequence = '{3'd4, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_LOAD}};
       FORM_EXCHANGE:          form_sequence = '{3'd4, '0, '{ROLE_OPERATION, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_LOAD}};
+      FORM_STRING:            form_sequence = '{3'd4, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_LOAD}};
       default:                form_sequence = '{3'd2, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_BRANCH, ROLE_LOAD}};   // FORM_LOAD_BRANCH
     endcase
   endfunction
@@ -222,6 +233,43 @@ package hpro_pkg;
     repeat_t     repeat_prefix;          // F2h, F3h (the last one counts)
   } prefixes_t;
 
+  // a string instruction, as the decoder gives it to the string sequencer (string_sequencer.sv)
+  typedef enum logic [2:0] {STRING_MOVS, STRING_CMPS, STRING_STOS, STRING_LODS, STRING_SCAS, STRING_INS, STRING_OUTS
+                           } string_operation_t;
+  typedef struct packed {
+    logic              valid;            // the instruction is one, in the set
+    string_operation_t operation;
+    logic [1:0]        size;             // its element's: 0 byte, 1 word, 2 dword
+    repeat_t           repeat_prefix;
+    segment_t          segment;          // the source's (DS, or an override; the destination's is ES)
+    logic              direction;        // DF: the pointers step down
+    logic [31:0]       eip, next_eip;    // its address (its first prefix's), the next instruction's
+  } string_t;
+  // a REP string's batch, as its setup makes it (integer_unit.sv): at most STRING_BATCH elements, whether ECX
+  // has more (the sequencer then sets up again), and whether its MOVS or STOS may move eight bytes a pair of
+  // micro-ops (DF clear, the pointers aligned by 8, MOVS's two apart)
+  localparam int STRING_BATCH = 4096;
+  typedef struct packed {
+    logic        pairs;
+    logic        more;
+    logic [12:0] count;
+  } string_batch_t;
+  // the setup's and the check's immediate: what the batch is made of, and the check's prediction
+  typedef struct packed {
+    logic          moves_ecx;            // ECX moves past the batch (MOVS, STOS, LODS, INS, OUTS: the others
+                                         // move it an element at a time)
+    logic          pairs_wanted;         // MOVS or STOS, DF clear
+    logic          pairs_read;           // ... MOVS: ESI's alignment counts too
+    string_batch_t predicted;            // (the check's)
+  } string_setup_t;
+  function automatic string_batch_t batch_of(input logic [31:0] ecx, input logic [31:0] esi, input logic [31:0] edi,
+                                             input string_setup_t setup);
+    batch_of.more = ecx > 32'(STRING_BATCH);
+    batch_of.count = batch_of.more ? 13'(STRING_BATCH) : ecx[12:0];
+    batch_of.pairs = setup.pairs_wanted && ((setup.pairs_read ? esi : 32'd0) | edi) % 8 == 0
+                  && !(setup.pairs_read && esi == edi);
+  endfunction
+
   // a register operand: a renamed register and, for a byte operand, whether it is bits 15:8 (AH CH DH BH)
   typedef struct packed {
     logic       valid;
@@ -232,7 +280,8 @@ package hpro_pkg;
   typedef struct packed {
     kind_t        kind;
     logic [3:0]   function_code;         // the operation within the kind (above)
-    logic [1:0]   size;                  // 0 byte, 1 word, 2 dword
+    logic [1:0]   size;                  // 0 byte, 1 word, 2 dword; 3 eight bytes (a fast string's pair: its
+                                         // store, and its copy load, whose bytes go to that store)
     register_t    destination;           // written (merged into the whole register when narrower)
     logic         writes_flags;
     logic         writes_direction;      // DF from bit 10 of the value, at commit (CLD, STD, POPF)
@@ -246,6 +295,7 @@ package hpro_pkg;
     logic         conditional;           // a branch: conditional (Jcc) or always (JMP)
     logic [31:0]  eip;                   // the instruction's first byte (the ROB keeps it)
     logic         last;                  // the instruction's last micro-op
+    logic         exits;                 // ... or, when it redirects, its last (a REPE's or REPNE's exit)
     logic         unknown;               // outside the decoder's subset: rename stops at it
   } uop_t;
 
@@ -266,6 +316,8 @@ package hpro_pkg;
   endfunction
   function automatic logic reads_destination(input uop_t uop);
     reads_destination = uop.kind == KIND_LOAD && uop.function_code[LOAD_MERGES]
+                     || uop.kind == KIND_SYSTEM && (uop.function_code == 4'(SYSTEM_STRING_SETUP)
+                                                    || uop.function_code == 4'(SYSTEM_STRING_CHECK))
                      || uop.kind == KIND_MULTIPLY && uop.size != 2'd2
                      || uop.kind == KIND_DIVIDE && !uop.function_code[DIVIDE_REMAINDER]
                      || merges_into_third(uop);

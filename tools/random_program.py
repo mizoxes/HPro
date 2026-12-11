@@ -4,7 +4,7 @@ testbench (tb/cpu), in MASM syntax (HASM).
 
 usage: random_program.py SEED COUNT [reg|memory|cache|io|full|wide|mem|widemem][x87] > program.asm
 
-Code at 0 (up to 2 KB), data and the stack at 0x1000-0x1FFF, all inside the
+Code at 0 (below 4 KB), data and the stack at 0x1000-0x1FFF, all inside the
 8 KB the testbench preloads into both caches. The prologue sets every
 register (EBX, ESI, EDI, EBP point into the data; ESP to its top); the body
 is COUNT random instructions; the end is `jmp .` (the testbench stops on it).
@@ -29,7 +29,8 @@ set just before so its quotient fits: #DE is M6's); BT, BTS, BTR, BTC (r, r; r/m
 too), SHLD, SHRD (r/m, r, imm; r, r, CL), CMPXCHG and XADD r, r of every size (M3c); runs of up to four
 prefixes, 66h anywhere among them, before instructions whose length it changes (M3d1, written as bytes);
 the sequencer's (M3d2): PUSHA, POPA, ENTER, BT* m, r, SHLD/SHRD m, r, CL, CMPXCHG m, XADD m, CALL m, CALL ESP,
-CPUID, RDTSC and the locked forms (LOCK on every lockable read-modify-write of memory, XCHG m, r).
+CPUID, RDTSC and the locked forms (LOCK on every lockable read-modify-write of memory, XCHG m, r); the string
+instructions (M3d3), each size, without REP and with REP, REPE, REPNE, DF either way, a segment override.
 `mem` (bring-up step 2, the memory-shape mode): the data pointers move among
 regions 16 KB apart up to 1 MB (the same cache sets, other tags), so lines
 are evicted and filled again, and accesses cross lines.
@@ -132,6 +133,44 @@ def port_access():
     if r.randrange(2):
         return alias + ("in %s, %d" % (accumulator, port) if inward else "out %d, %s" % (port, accumulator))
     return alias + "mov dx, %d\n    %s" % (port, "in %s, dx" % accumulator if inward else "out dx, %s" % accumulator)
+
+def string_instruction():
+    """a string instruction (M3d3) on its own buffers (each region's 0x1300-0x17FF, past the data and below the
+    tables: in region 7 inside KEN#'s uncached window), ESI, EDI, ECX and EBP saved around it: any of the seven,
+    each size, without REP or with REP, REPE or REPNE (0 to 20 elements, 0 now and then), DF set now and then, a
+    segment override on the source now and then; INS and OUTS at one of the 32 ports. The buffers aligned by 8 now
+    and then, the destination now and then the source, or 8 or 16 bytes on or 8 back (a fast string's pairs reading
+    what they wrote), up to 40 elements now and then. Run 1 to 4 times in a loop
+    (EBP counts), ECX set by MOV ECX, imm32 (the front end knows it), or the same count otherwise, or one that
+    changes each time: the sequencer's predicted batches, right and wrong"""
+    aligned = not r.randrange(2)
+    def buffer():
+        return (0x2000 * r.randrange(8) + 0x1400 + r.randrange(0x100)) & (~7 if aligned else ~0)
+    operation = r.choice(["movs", "cmps", "stos", "lods", "scas", "ins", "outs"])
+    size = r.choice("bwd")
+    compares = operation in ("cmps", "scas")
+    repeat = r.choice(["", "rep ", "repe ", "repne "] if compares else ["", "rep ", "rep "])
+    override = r.choice(["", "", "es ", "ds "]) if operation in ("movs", "cmps", "lods", "outs") else ""
+    down = not r.randrange(4)
+    count = r.choice([0, 1, 2, r.randrange(21), r.randrange(21), r.randrange(41)])
+    source = buffer()
+    destination = r.choice([buffer(), buffer(), source + r.choice([0, 8, 16, -8])])
+    again = label()
+    lines = ["push esi", "push edi", "push ecx", "push ebp", "mov ebp, %d" % r.randrange(1, 5),
+             "%s:" % again, "mov esi, 0%Xh" % source, "mov edi, 0%Xh" % destination,
+             r.choice(["mov ecx, %d" % count, "xor ecx, ecx\n    add ecx, %d" % count,
+                       "lea ecx, [ebp*4+%d]" % (count - 4)])]
+    if operation in ("ins", "outs"):
+        lines.append("mov dx, %d" % r.randrange(32))
+    if operation in ("stos", "scas"):
+        lines.append("mov %s, %d" % ({"b": "al", "w": "ax", "d": "eax"}[size], r.choice([0, r.randrange(256)])))
+    if down:
+        lines.append("std")
+    lines.append("%s%s%s%s" % (override, repeat, operation, size))
+    if down:
+        lines.append("cld")
+    lines += ["dec ebp", "jnz %s" % again, "pop ebp", "pop ecx", "pop edi", "pop esi"]
+    return "\n    ".join(lines)
 
 LABEL = [0]
 def label():
@@ -586,7 +625,8 @@ def sequenced():
     CL, CMPXCHG m, r (equal now and then), XADD m, r, CALL m and CALL ESP (ESP moved to a label first, so
     its push overwrites code already run); CPUID (leaves 0, 1 and others; EBX, a data pointer, saved around
     it) and RDTSC (the testbench checks its value and gives it to the model); the locked forms (LOCK on each
-    lockable read-modify-write of memory, XCHG m, r; the bus slave checks the locked sequence); now and then a 66h alone before one written as 32-bit, passed on
+    lockable read-modify-write of memory, XCHG m, r; the bus slave checks the locked sequence); the string
+    instructions (string_instruction: M3d3's sequencer); now and then a 66h alone before one written as 32-bit, passed on
     to it over its clocks (66h, 3Eh: the 66h a prefix before a prefix)"""
     def b(*bytes_):
         return "db " + ", ".join("0%02Xh" % (x & 0xFF) for x in bytes_)
@@ -594,7 +634,9 @@ def sequenced():
     passed = "db 66h, 3Eh\n    " if bits == 32 and not r.randrange(3) else ""
     m = "%s%s" % (size_ptr(bits), mem())
     a, c = label(), label()
-    k = r.randrange(11)
+    k = r.randrange(12)
+    if k == 11:
+        return string_instruction()
     if k == 0:                                      # (slots: EAX 7, ECX 6, EDX 5, ESP 3)
         slot = r.choice([7, 6, 5, 3])
         between = r.choice([register_only(), "mov %s[esp+%d], 0%Xh" % (size_ptr(bits), slot * bits // 8,

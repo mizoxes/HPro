@@ -12,7 +12,8 @@
 // store address and store data ports (done alone). Retirement says which
 // retiring micro-ops are loads (their load queue entries are freed), store
 // data (their stores are committed), and write DF, and which end their
-// instructions.
+// instructions (the last, or one marked `exits` that redirects: a REPE's
+// exit; a REP's check that redirects to the instruction itself ends none).
 module rob
   import hpro_pkg::*;
 #(
@@ -33,6 +34,7 @@ module rob
   input  logic [WIDTH-1:0]             allocate_writes_direction,   // DF from the value (CLD, STD, POPF)
   input  logic [WIDTH-1:0][31:0]       allocate_eip,
   input  logic [WIDTH-1:0]             allocate_last,          // the instruction's last micro-op
+  input  logic [WIDTH-1:0]             allocate_exits,         // ... or its last when it redirects (uop_t)
   input  logic [WIDTH-1:0]             allocate_load,
   input  logic [WIDTH-1:0]             allocate_store,         // a store's data
   output tag_t [WIDTH-1:0]             new_tag,       // the tags the allocations take
@@ -69,7 +71,7 @@ module rob
   output logic [RETIRES-1:0]           retire_load,
   output logic [RETIRES-1:0]           retire_store
 );
-  logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, writes_flags, writes_direction, last, load, store;
+  logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, writes_flags, writes_direction, last, exits, load, store;
   register_t                    destination [ROB_ENTRIES];
   logic [31:0]                  value [ROB_ENTRIES], eip [ROB_ENTRIES], target [ROB_ENTRIES];
   flags_t                       flags [ROB_ENTRIES];
@@ -113,7 +115,7 @@ module rob
       retire_eip[k] = eip[oldest[k]];
       retire_redirect[k] = redirect[oldest[k]];
       retire_target[k] = target[oldest[k]];
-      retire_last[k] = last[oldest[k]];
+      retire_last[k] = last[oldest[k]] || redirect[oldest[k]] && exits[oldest[k]];
       retire_load[k] = load[oldest[k]];
       retire_store[k] = store[oldest[k]];
     end
@@ -184,6 +186,7 @@ module rob
           writes_direction[allocating[k]] <= allocate_writes_direction[k];
           eip[allocating[k]] <= allocate_eip[k];
           last[allocating[k]] <= allocate_last[k];
+          exits[allocating[k]] <= allocate_exits[k];
           load[allocating[k]] <= allocate_load[k];
           store[allocating[k]] <= allocate_store[k];
           redirect[allocating[k]] <= 1'b0;

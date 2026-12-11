@@ -7,7 +7,10 @@
 // instruction's micro-ops over as many clocks as they take (`step`, from
 // 0; `more` while another follows), four a clock, the roles past four in
 // the second, a routine's (FORM_ROUTINE: PUSHA, POPA, ENTER, BT* m, r)
-// from routine.sv; the front end holds the instruction meanwhile.
+// from routine.sv; the front end holds the instruction meanwhile. A string
+// instruction (FORM_STRING) it describes (`string_instruction`) for the
+// string sequencer (string_sequencer.sv), whose micro-ops the front end
+// takes in place of these.
 // Between them a value goes through the temporary register: a load writes
 // it, the operation reads it (and writes it when the result is stored), the
 // store data reads it. The roles:
@@ -15,6 +18,7 @@
 //                  XLAT's table) or a port (IN, OUT);
 //   pre, post      the moves around the operation (XCHG through the
 //                  temporary, LEAVE's ESP from EBP, XLAT's index from AL,
+//                  OUT's eAX into the temporary, which the port write takes,
 //                  XADD's), its second half (MUL's high half, DIV's
 //                  remainder: into eDX; CMPXCHG's destination), or what it
 //                  needs first (CMPXCHG's compare, SHLD by CL's count);
@@ -50,7 +54,8 @@ module decoder
   output logic [2:0]       count,
   output logic             more,         // another clock follows (the instruction stays)
   output logic             direction_after,
-  output prefixes_t        prefixes_after
+  output prefixes_t        prefixes_after,
+  output string_t          string_instruction
 );
   form_t     form;
   logic      known;                      // in the set: the shape's, and LOCK only where it may be
@@ -531,6 +536,12 @@ module decoder
           pre.destination = ESP;
           pre.source_b = EBP;
         end
+        8'hE6, 8'hE7, 8'hEE, 8'hEF: begin // OUT: eAX into the temporary first (the port write takes it at the head)
+          pre.kind = KIND_MOVE;
+          pre.size = 2'd2;
+          pre.destination = TEMPORARY_REGISTER;
+          pre.source_b = gpr(3'd0, 2'd2);
+        end
         8'hD7: begin                      // XLAT: the temporary from AL, then the load at EBX + it into AL
           pre.kind = KIND_CONVERT;
           pre.function_code = 4'(CONVERT_ZERO8);
@@ -708,15 +719,15 @@ module decoder
     // the load straight into its register: MOV r, m, MOVZX r32, m, MOV eAX, moffs, IN, XLAT, POP, LEAVE's EBP,
     // POP ESP (OUT writes none); else the temporary. Into a register narrower than a dword it merges.
     case (form)
-      FORM_LOAD:  load_destination = port ? (opcode[1] ? NO_REGISTER : gpr(3'd0, group_size))
-                                   : moffs ? gpr(3'd0, group_size) : pop_esp ? ESP
+      FORM_LOAD:  load_destination = port || moffs ? gpr(3'd0, group_size) : pop_esp ? ESP
                                    : two_byte ? gpr(reg_field, 2'd2) : gpr(reg_field, group_size);
       FORM_TABLE: load_destination = gpr(3'd0, 2'd0);
       FORM_POP:   load_destination = gpr(opcode == 8'h8F ? rm : opcode[2:0], 2'd2);
       FORM_LEAVE: load_destination = EBP;
+      FORM_OUT:   load_destination = NO_REGISTER;
       default:    load_destination = TEMPORARY_REGISTER;
     endcase
-    load_merges = (form == FORM_LOAD && !two_byte && !pop_esp && group_size != 2'd2 && !(port && opcode[1]))
+    load_merges = (form == FORM_LOAD && !two_byte && !pop_esp && group_size != 2'd2)
                || form == FORM_TABLE || (form == FORM_POP || form == FORM_LEAVE) && operand16;
     // the store's data: the temporary, a register, an immediate (MOV m, imm; PUSH imm), the return address
     store_source = TEMPORARY_REGISTER;
@@ -784,6 +795,26 @@ module decoder
   end
 
   assign direction_after = known && one_byte_map && opcode[7:1] == 7'b1111110 ? opcode[0] : direction;   // CLD, STD
+
+  // a string instruction, for the string sequencer: INS 6C, OUTS 6E, MOVS A4, CMPS A6, STOS AA, LODS AC, SCAS AE
+  always_comb begin
+    string_instruction.valid = SEQUENCER && known && form == FORM_STRING;
+    case ({opcode[7], opcode[3:1]})
+      4'b0110: string_instruction.operation = STRING_INS;
+      4'b0111: string_instruction.operation = STRING_OUTS;
+      4'b1010: string_instruction.operation = STRING_MOVS;
+      4'b1011: string_instruction.operation = STRING_CMPS;
+      4'b1101: string_instruction.operation = STRING_STOS;
+      4'b1110: string_instruction.operation = STRING_LODS;
+      default: string_instruction.operation = STRING_SCAS;
+    endcase
+    string_instruction.size = group_size;
+    string_instruction.repeat_prefix = own.repeat_prefix;
+    string_instruction.segment = override;
+    string_instruction.direction = direction;
+    string_instruction.eip = own.eip;
+    string_instruction.next_eip = eip + 32'(length);
+  end
 
   // the sequencer: a routine's micro-ops (routine.sv); a form past four gives its first four, then the rest
   uop_t [UOPS_PER_INSTRUCTION-1:0] routine_uops;

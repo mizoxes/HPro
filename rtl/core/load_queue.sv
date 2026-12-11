@@ -17,7 +17,8 @@
 // fill ends without a line (KEN# didn't make it cacheable), the loads
 // waiting on a miss wait instead to be the oldest (the ROB's head), with
 // every older store written (an access at the head goes on the bus after
-// them, and no store forwards to it); IN, OUT and a locked read wait so
+// them, and no store forwards to it; a copy load's own store, its bytes'
+// destination, is written after it: hpro_pkg's size 3); IN, OUT and a locked read wait so
 // from their first block. Then their retry is a head access (at_head: data_memory.sv), and
 // they wait for its end like any miss. A retry is chosen a clock ahead (`retry_next`, from flops), so the memory
 // queue grants no load in the clock the retry takes the port.
@@ -146,7 +147,8 @@ module load_queue
     for (int i = 0; i < LOAD_ENTRIES; i++)
       if (waiting[i]) begin
         if (waits_for_head[i])
-          ready_next[i] = tag[i] == oldest_tag && written_store == store[i] && stores_quiet;
+          ready_next[i] = tag[i] == oldest_tag && stores_quiet
+                       && written_store == store[i] - store_position_t'(size[i] == 2'd3);
         else if (missed[i] && fill_ended && fill_uncached && !at_head[i]) to_head[i] = 1'b1;
         else if (missed[i] ? fill_ended
                            : freed(waits_on[i], until_written[i], data_coming, coming_store, store_written,

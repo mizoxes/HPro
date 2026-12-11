@@ -6,12 +6,17 @@
 // head) when the cache releases it, its bytes in the cache's arrays (or on
 // their way to memory).
 // An access is kept as its dword and the byte lanes it covers in that dword
-// and the next (at most four bytes, so at most two dwords).
+// and the next (at most four bytes, so at most two dwords; or a fast
+// string's eight, aligned: hpro_pkg's size 3, whose data comes from its copy
+// load, `copy`).
 // A load searches the stores older than it (those before its store
 // position) for the youngest that overlaps it: when that store covers the
 // load and has its data, the load takes the store's bytes; otherwise the load
 // is blocked until the store's data arrives or, if the store already has it
-// (an overlap it doesn't cover), until the store is written. For speed, the
+// (an overlap it doesn't cover), until the store is written. Neither an
+// eight-byte store's bytes nor any store's go to a copy load: an eight-byte
+// one's are only ever written (a load waiting for its data, which a copy
+// load gives, is freed by its write, as every load waiting on a store is). For speed, the
 // entries' ages are compared ahead of the search (from flops) and the
 // youngest is picked one-hot; the load takes the store's bytes a clock later
 // (a second port, given the pick). The bytes are the same then: an entry's
@@ -44,7 +49,11 @@ module store_queue
   // the store-data micro-op: the data in the low bytes
   input  logic                         data_write,
   input  store_position_t              data_store,
-  input  logic [31:0]                  data,
+  input  logic [63:0]                  data,
+  // a copy load's bytes, for its store
+  input  logic                         copy,
+  input  store_position_t              copy_store,
+  input  logic [63:0]                  copy_data,
   // the stores committing this clock
   input  logic [$clog2(RETIRES + 1)-1:0] commit_count,
   // the oldest store; and for the memory queue, by position: every store before it had its address last clock
@@ -75,17 +84,17 @@ module store_queue
   input  logic                         release_head       // the oldest store is written: it is freed
 );
   localparam int INDEX = $clog2(STORE_ENTRIES);
-  logic [STORE_ENTRIES-1:0]   valid, wrap, address_known, data_known, unlocks;
+  logic [STORE_ENTRIES-1:0]   valid, wrap, address_known, data_known, unlocks, wide;
   logic [31:2]                dword [STORE_ENTRIES];
   logic [1:0]                 offset [STORE_ENTRIES];       // the address's byte in its dword
   logic [7:0]                 lanes [STORE_ENTRIES];
-  logic [31:0]                store_data [STORE_ENTRIES];
+  logic [63:0]                store_data [STORE_ENTRIES];
   store_position_t            committed;                    // past the newest committed store
   store_position_t            sending;                      // the oldest store not sent (head <= sending <= committed)
 
   // the lanes an access of a size covers from a byte of its dword
   function automatic logic [7:0] lanes_of(input logic [1:0] low, input logic [1:0] size);
-    lanes_of = (size == 2'd0 ? 8'h01 : size == 2'd1 ? 8'h03 : 8'h0F) << low;
+    lanes_of = (size == 2'd0 ? 8'h01 : size == 2'd1 ? 8'h03 : size == 2'd2 ? 8'h0F : 8'hFF) << low;
   endfunction
   function automatic logic [INDEX-1:0] index(input store_position_t p);
     index = p[INDEX-1:0];
@@ -99,7 +108,7 @@ module store_queue
   logic [STORE_ENTRIES-1:0][INDEX-1:0] from_head;
   store_position_t [WIDTH-1:0]         allocating;
   logic [WIDTH-1:0][INDEX-1:0]         allocating_entry;
-  logic [INDEX-1:0]                    address_entry, data_entry;
+  logic [INDEX-1:0]                    address_entry, data_entry, copy_entry;
   always_comb begin
     for (int k = 0; k < STORE_ENTRIES; k++) from_head[k] = index(head + store_position_t'(k));
     for (int k = 0; k < WIDTH; k++) begin
@@ -108,6 +117,7 @@ module store_queue
     end
     address_entry = index(address_store);
     data_entry = index(data_store);
+    copy_entry = index(copy_store);
   end
   // a position's distance from another (from the head; head given, so the blocks reading it stay plain)
   function automatic store_position_t distance(input store_position_t position, input store_position_t from);
@@ -152,7 +162,7 @@ module store_queue
       if (youngest[s]) blocked_on = blocked_on | {wrap[s], INDEX'(s)};
     end
     forward_store = youngest;
-    forward = |(youngest & covers & data_known);
+    forward = |(youngest & covers & data_known & ~wide) && load_size != 2'd3;
     blocked = |overlaps && !forward;
     blocked_until_written = |(youngest & data_known);
   end
@@ -161,7 +171,7 @@ module store_queue
   always_comb begin
     forward_data = '0;
     for (int s = 0; s < STORE_ENTRIES; s++)
-      if (forwarding_store[s]) forward_data = forward_data | store_data[s] >> {forwarding_offset - offset[s], 3'd0};
+      if (forwarding_store[s]) forward_data = forward_data | 32'(store_data[s] >> {forwarding_offset - offset[s], 3'd0});
   end
 
   // the oldest store not sent
@@ -171,7 +181,7 @@ module store_queue
   assign write = sending != committed;
   assign write_dword = dword[next_sent];
   assign write_lanes = lanes[next_sent];
-  assign write_data = {32'd0, store_data[next_sent]} << {offset[next_sent], 3'd0};
+  assign write_data = store_data[next_sent] << {offset[next_sent], 3'd0};
   assign write_unlocks = unlocks[next_sent];
 
   always_ff @(posedge clk) begin
@@ -188,11 +198,16 @@ module store_queue
         dword[address_entry] <= address[31:2];
         offset[address_entry] <= address[1:0];
         lanes[address_entry] <= lanes_of(address[1:0], address_size);
+        wide[address_entry] <= address_size == 2'd3;
         unlocks[address_entry] <= address_unlocks;
       end
       if (data_write) begin
         data_known[data_entry] <= 1'b1;
         store_data[data_entry] <= data;
+      end
+      if (copy) begin
+        data_known[copy_entry] <= 1'b1;
+        store_data[copy_entry] <= copy_data;
       end
       if (write && write_accepted) sending <= sending + store_position_t'(1);
       if (release_head) valid[oldest] <= 1'b0;

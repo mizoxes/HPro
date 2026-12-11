@@ -1,9 +1,12 @@
 // integer_queue: the integer scheduler (spec §4; the loop measured in
 // rtl/explore/explore_scheduler.sv). Holds renamed micro-ops until their
-// sources are on their way, then issues each port's oldest ready one. A
-// micro-op is given its port when it is written: shifts and LEA to port 0
-// (the unit with the shifter), divides to port 1 (the divider's), the
-// others alternately. Up to WIDTH are written a clock, in program order,
+// sources are on their way, then issues them: port 0 its oldest ready one,
+// port 1 its oldest ready one that only it may take, else its youngest
+// (unless that is port 0's): the two picks side by side, not one after the
+// other. Shifts and LEA are port 0's (the unit with the shifter), divides
+// port 1's (the divider's); the others go where they are picked (a port
+// given at the write left one port idle while the other had two ready: 8
+// SCAS 12 clocks, the P6's 9). Up to WIDTH are written a clock, in program order,
 // into the lowest free slots. A source is ready once its producer wakes it:
 // a one-clock integer micro-op as it is granted (its consumer is granted
 // the clock after it and executes the clock after it), a long one (multiply,
@@ -68,7 +71,8 @@ module integer_queue
 );
   localparam int WRITER = $clog2(WIDTH + 1);
 
-  logic [ENTRIES-1:0]             port;           // (two ports)
+  logic [ENTRIES-1:0]             either;         // may use either port
+  logic [ENTRIES-1:0]             port;           // ... else its port (two)
   uop_t                           uop [ENTRIES];
   tag_t                           tag [ENTRIES];
   logic [ENTRIES-1:0][2:0]        in_rob, ready;
@@ -82,7 +86,6 @@ module integer_queue
   logic                           divide_granted, divide_starting;   // a divide granted last clock, the clock before
   tag_t                           source [ENTRIES][3];
   logic [ENTRIES-1:0][ENTRIES-1:0] older;
-  logic                           alternate;      // the port the next micro-op that may use either takes
 
 
   // each source's wakeup this clock (only while its bit is clear), with the load's outcome: its ready bit
@@ -104,27 +107,38 @@ module integer_queue
       end
     end
 
-  // select: each port grants its oldest requesting entry (not one whose bit the failure clears, nor one whose
-  // write stage another has, nor a divide while the divider is taken)
-  logic [ENTRIES-1:0]             request, speculative, blocked;
+  // select: the entries each port may grant (not one whose bit the failure clears, nor one whose write stage
+  // another has on that port, nor a divide while the divider is taken); port 0 grants its oldest, port 1 its
+  // oldest of its own (a divide), else its youngest, unless port 0 grants that one
+  logic [ENTRIES-1:0]             request, speculative;
   logic                           divider_taken;
   assign divider_taken = divider_busy || divide_granted || divide_starting;
-  logic [INTEGER_PORTS-1:0][ENTRIES-1:0]  grant;
+  logic [INTEGER_PORTS-1:0][ENTRIES-1:0]  asks, grant;
+  logic [ENTRIES-1:0]             own, oldest_own, youngest;   // port 1's
   logic [INTEGER_PORTS-1:0]       granted;
   tag_t [INTEGER_PORTS-1:0]       granted_tag;
   always_comb begin
     for (int i = 0; i < ENTRIES; i++) begin
       speculative[i] = spec[i][0][0] || spec[i][1][0] || spec[i][2][0];
-      blocked[i] = one_clock[i] && long_wake[port[i]] || multiply[i] && port[i] && divider_writes_in_6
-                || divide[i] && divider_taken;
-      request[i] = valid[i] && &ready[i] && !(failed && young[i]) && !blocked[i];
+      request[i] = valid[i] && &ready[i] && !(failed && young[i]);
+      for (int p = 0; p < INTEGER_PORTS; p++)
+        asks[p][i] = request[i] && (either[i] || port[i] == 1'(p))
+                  && !(one_clock[i] && long_wake[p] || multiply[i] && p == 1 && divider_writes_in_6
+                       || divide[i] && divider_taken);
+      own[i] = asks[1][i] && !either[i];
     end
-    for (int p = 0; p < INTEGER_PORTS; p++)
-      for (int i = 0; i < ENTRIES; i++) begin
-        grant[p][i] = request[i] && port[i] == 1'(p);
-        for (int j = 0; j < ENTRIES; j++)
-          if (j != i && request[j] && port[j] == 1'(p) && older[j][i]) grant[p][i] = 1'b0;
-      end
+    for (int i = 0; i < ENTRIES; i++) begin
+      grant[0][i] = asks[0][i];
+      oldest_own[i] = own[i];
+      youngest[i] = asks[1][i];
+      for (int j = 0; j < ENTRIES; j++)
+        if (j != i) begin
+          if (asks[0][j] && older[j][i]) grant[0][i] = 1'b0;
+          if (own[j] && older[j][i]) oldest_own[i] = 1'b0;
+          if (asks[1][j] && older[i][j]) youngest[i] = 1'b0;
+        end
+    end
+    grant[1] = |own ? oldest_own : youngest & ~grant[0];
   end
   always_comb
     for (int p = 0; p < INTEGER_PORTS; p++) begin
@@ -158,20 +172,6 @@ module integer_queue
     end
   end
 
-  // the ports: alternating among the writes that may use either
-  logic [WIDTH-1:0] either_port, write_port;
-  logic             next_alternate;
-  always_comb begin
-    logic turn;
-    turn = alternate;
-    for (int k = 0; k < WIDTH; k++) begin
-      either_port[k] = write_uop[k].kind != KIND_SHIFT && write_uop[k].kind != KIND_LEA
-                    && write_uop[k].kind != KIND_DIVIDE;
-      write_port[k] = either_port[k] ? turn : write_uop[k].kind == KIND_DIVIDE;
-      if (write[k] && either_port[k]) turn = !turn;
-    end
-    next_alternate = turn;
-  end
 
   // next clock's room: WIDTH free after this clock's writes and frees. A slot is freed by a grant (not a
   // speculative one), or, held, a clock later by its load's success. The free count's compares are made
@@ -198,7 +198,6 @@ module integer_queue
       valid <= '0;
       held <= '0;
       issue_valid <= '0;
-      alternate <= 1'b0;
       divide_granted <= 1'b0;
       divide_starting <= 1'b0;
     end else begin
@@ -227,7 +226,9 @@ module integer_queue
         if (written[i]) begin
           automatic int k = int'(writer[i]);
           valid[i] <= 1'b1;
-          port[i] <= write_port[k];
+          either[i] <= write_uop[k].kind != KIND_SHIFT && write_uop[k].kind != KIND_LEA
+                    && write_uop[k].kind != KIND_DIVIDE;
+          port[i] <= write_uop[k].kind == KIND_DIVIDE;
           uop[i] <= write_uop[k];
           one_clock[i] <= !long_latency(write_uop[k]);
           multiply[i] <= write_uop[k].kind == KIND_MULTIPLY;
@@ -247,7 +248,6 @@ module integer_queue
             older[i][j] <= written[j] && writer[i] < writer[j];
           end
         end
-      alternate <= next_alternate;
       divide_granted <= |(grant[1] & divide);
       divide_starting <= divide_granted;
     end

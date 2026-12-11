@@ -26,7 +26,8 @@ module integer_unit
   output logic [31:0]  value,            // the destination's whole register
   output flags_t       flags,            // all six, written or kept
   output logic         redirect,         // a branch taken
-  output logic [31:0]  target
+  output logic [31:0]  target,
+  output string_batch_t string_batch     // a REP string's setup's or check's (the sequencer's)
 );
   // the ALU: the ALU group, INC/DEC (add or subtract the immediate 1), NEG (0 - b)
   logic [2:0]  alu_op;
@@ -89,9 +90,23 @@ module integer_unit
   logic popf_redirect;
   assign popf_redirect = uop.kind == KIND_FLAGS && a[DF] != (uop.function_code == 4'(FLAGS_POPF_SET))
                          && (uop.function_code == 4'(FLAGS_POPF_CLEAR) || uop.function_code == 4'(FLAGS_POPF_SET));
+  // a REP string's setup or check: the batch, from ECX (the third source), ESI and EDI (a, b), for the
+  // sequencer. A check whose batch isn't the one predicted redirects to the instruction itself, to run again,
+  // ECX kept (one predicted without pairs is right: the sequencer then moves an element at a time); else ECX
+  // moves past the batch (when the batch moves it: string_setup_t)
+  string_setup_t setup;
+  logic          string_setup, string_mispredicted;
+  assign setup = string_setup_t'(uop.immediate[$bits(string_setup_t)-1:0]);
+  assign string_batch = batch_of(c, a, b, setup);
+  assign string_setup = uop.kind == KIND_SYSTEM && (uop.function_code == 4'(SYSTEM_STRING_SETUP)
+                                                    || uop.function_code == 4'(SYSTEM_STRING_CHECK));
+  assign string_mispredicted = string_setup && uop.function_code == 4'(SYSTEM_STRING_CHECK)
+                            && (string_batch.count != setup.predicted.count || string_batch.more != setup.predicted.more
+                                || setup.predicted.pairs && !string_batch.pairs);
   assign redirect = uop.kind == KIND_BRANCH && (!uop.conditional || condition)
-                 || uop.kind == KIND_LOOP && looping || uop.kind == KIND_JUMP || popf_redirect;
-  assign target = uop.kind != KIND_JUMP ? uop.immediate : uop.size == 2'd1 ? {16'd0, a[15:0]} : a;
+                 || uop.kind == KIND_LOOP && looping || uop.kind == KIND_JUMP || popf_redirect || string_mispredicted;
+  assign target = uop.kind == KIND_JUMP ? (uop.size == 2'd1 ? {16'd0, a[15:0]} : a)
+                : string_mispredicted ? uop.eip : uop.immediate;
 
   // KIND_SYSTEM's value: CPUID's register for the leaf (leaf 0: the highest leaf, 1, and "HSoC-486-CPU" in EBX,
   // EDX, ECX; leaf 1: family 4 model 8, an FPU and the TSC; others 0), or a half of the counter
@@ -153,7 +168,8 @@ module integer_unit
                           end
         endcase
       KIND_SETCC:   result = {31'd0, condition};
-      KIND_SYSTEM:  result = system_value(system_function_t'(uop.function_code), a, tsc);
+      KIND_SYSTEM:  result = !string_setup ? system_value(system_function_t'(uop.function_code), a, tsc)
+                           : string_mispredicted || !setup.moves_ecx ? c : c - 32'(string_batch.count);   // ECX
       KIND_SELECT:  result = condition ? b : a;
       KIND_BIT:     begin result = bit_writes ? bit_result : a; flags = bit_flags; end
       default: ;

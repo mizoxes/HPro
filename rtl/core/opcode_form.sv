@@ -84,7 +84,9 @@ module opcode_form
         8'hE0, 8'hE1, 8'hE2: form = FORM_LOOP;                         // LOOPNE, LOOPE, LOOP
         8'hE3, 8'hE9, 8'hEB: ;                                         // JECXZ, JMP rel32 (66h: rel16), JMP rel8
         8'hE4, 8'hE5, 8'hEC, 8'hED: form = FORM_LOAD;                  // IN
-        8'hE6, 8'hE7, 8'hEE, 8'hEF: form = FORM_LOAD;                  // OUT
+        8'hE6, 8'hE7, 8'hEE, 8'hEF: form = FORM_OUT;                   // OUT
+        8'h6C, 8'h6D, 8'h6E, 8'h6F, 8'hA4, 8'hA5, 8'hA6, 8'hA7,
+        8'hAA, 8'hAB, 8'hAC, 8'hAD, 8'hAE, 8'hAF: form = FORM_STRING;  // INS, OUTS, MOVS, CMPS, STOS, LODS, SCAS
         8'hE8: form = FORM_CALL;                                       // CALL rel32 (66h: rel16)
         8'hF5, 8'hF8, 8'hF9, 8'hFC, 8'hFD: ;                           // CMC, CLC, STC, CLD, STD
         8'hF6, 8'hF7:                                                  // TEST r/m, imm; NOT; NEG; MUL, IMUL, DIV,

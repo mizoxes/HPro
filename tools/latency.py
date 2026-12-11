@@ -4,7 +4,11 @@ slower). An instruction's latency is measured as a dependency chain of it, run o
 bus: the clocks of a chain of 3N links less those of N, over 2N (what the program does around the chain
 cancels). The Pentium Pro's latencies are Agner Fog's (~/hcore/docs/ref/p6-timings-agner.txt, the load's
 from his manual); where his row is blank or missing, the chain of the instruction's micro-ops, by the counts in
-Intel's Optimization Manual (242816-003, Appendix C: XADD r, r 4, CMPXCHG r, r microcoded).
+Intel's Optimization Manual (242816-003, Appendix C: XADD r, r 4, CMPXCHG r, r microcoded). The string
+instructions are throughput, a link setting its pointers (and count) first: without REP, the P6 decodes one a
+clock (MOVS, CMPS two, by its sequencer); with REP, Agner's micro-op counts at its three a clock, REP MOVS ca. 6n, REP STOS ca. 5n, REP LODS 10+6n, REP(N)E SCAS 12+7n, REP(N)E CMPS 12+9n, and from
+64 elements with the pointers aligned by 8 his fast strings (pentopt, 26.3): REP MOVSD 215+2n, REP STOSD
+185+1.5n.
 
 usage: latency.py HASM VCORE WORKDIR   (exit 1 when an instruction is slower than on the Pentium Pro)
 Each milestone adds its instructions to CASES.
@@ -84,6 +88,21 @@ CASES = [
     ("popad (+ sub)",    "",                                              "sub esp, 32\n    popad",    1, 8),
     ("pushad; popad",    "",                                              "pushad\n    popad",        2, 8),
     ("enter i,0; leave", "",                                              "db 0C8h, 8, 0, 0\n    leave", 2, 3.5),
+    # (8 a link after the pointers' moves, a clock: the P6 decodes one a clock, MOVS and CMPS in two)
+    ("8 movsd",          "", "mov esi, 3000h\n    mov edi, 5000h\n    %s" % "\n    ".join(["movsd"] * 8), 1, 1 + 16),
+    ("8 cmpsd",          "", "mov esi, 3000h\n    mov edi, 5000h\n    %s" % "\n    ".join(["cmpsd"] * 8), 1, 1 + 16),
+    ("8 stosd",          "", "mov edi, 5000h\n    %s" % "\n    ".join(["stosd"] * 8),                     1, 1 + 8),
+    ("8 lodsd",          "", "mov esi, 3000h\n    %s" % "\n    ".join(["lodsd"] * 8),                     1, 1 + 8),
+    ("8 scasd",          "", "mov edi, 5000h\n    %s" % "\n    ".join(["scasd"] * 8),                     1, 1 + 8),
+    ("rep movsd 1",      "", "mov esi, 3000h\n    mov edi, 5000h\n    mov ecx, 1\n    rep movsd",   1, (3 + 6) / 3),
+    ("rep movsd 8",      "", "mov esi, 3000h\n    mov edi, 5000h\n    mov ecx, 8\n    rep movsd",   1, (3 + 48) / 3),
+    ("rep movsb 16",     "", "mov esi, 3000h\n    mov edi, 5000h\n    mov ecx, 16\n    rep movsb",  1, (3 + 96) / 3),
+    ("rep movsd 256",    "", "mov esi, 3000h\n    mov edi, 5000h\n    mov ecx, 256\n    rep movsd", 1, (3 + 215 + 512) / 3),
+    ("rep stosd 8",      "", "mov edi, 5000h\n    mov ecx, 8\n    rep stosd",                       1, (2 + 40) / 3),
+    ("rep stosd 256",    "", "mov edi, 5000h\n    mov ecx, 256\n    rep stosd",                     1, (2 + 185 + 384) / 3),
+    ("rep lodsd 8",      "", "mov esi, 3000h\n    mov ecx, 8\n    rep lodsd",                       1, (2 + 10 + 48) / 3),
+    ("repne scasd 8",    "mov eax, 1", "mov edi, 5000h\n    mov ecx, 8\n    repne scasd",           1, (2 + 12 + 56) / 3),
+    ("repe cmpsd 8",     "", "mov esi, 3000h\n    mov edi, 5000h\n    mov ecx, 8\n    repe cmpsd",  1, (3 + 12 + 72) / 3),
 ]
 N = 64
 

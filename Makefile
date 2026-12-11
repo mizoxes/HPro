@@ -7,7 +7,7 @@ BUILD := build
 
 .PHONY: all test clean
 all: test
-test: host_check model_programs model_random_system hasm_check perf_test core_random core_system core_lock
+test: host_check model_programs model_random_system hasm_check perf_test core_random core_system core_lock core_string
 clean:
 	rm -rf $(BUILD)
 
@@ -209,6 +209,14 @@ core_lock: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@for s in $$(seq 0 15); do \
 	  $(BUILD)/core_tb/Vcore $(BUILD)/core_lock/lock.bin $$s > /dev/null || { echo "core_lock: bus seed $$s failed"; exit 1; }; \
 	done; echo "core_lock: the locked forms passed on 16 buses"
+# core_string: tb/core/string.asm (every string instruction and repeat, DF both ways, a batch boundary) on 8 buses
+.PHONY: core_string
+core_string: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
+	@mkdir -p $(BUILD)/core_string
+	@$(BUILD)/hasm tb/core/string.asm -o $(BUILD)/core_string/string.bin
+	@for s in $$(seq 0 7); do \
+	  $(BUILD)/core_tb/Vcore $(BUILD)/core_string/string.bin $$s > /dev/null || { echo "core_string: bus seed $$s failed"; exit 1; }; \
+	done; echo "core_string: the string instructions passed on 8 buses"
 # core_fo4: the whole core in FO4 (spec §3 rule 1, D4): sv2v first (Yosys reads too little SystemVerilog), the
 # block RAMs and the DSP multipliers as black boxes timed as flops (rtl/lib/fo4). ABC's figure is the authority;
 # tools/paths.py lists the slow paths. (ABC's "constant-0 drivers added" are the read multiplexers' entries

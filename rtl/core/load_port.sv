@@ -101,6 +101,7 @@ module load_port
   output logic                           w_valid,
   output tag_t                           w_tag,
   output logic [31:0]                    w_value,
+  output logic [63:0]                    w_bytes,          // a copy load's (hpro_pkg's size 3), for its store
   output logic                           w_blocked,
   output logic                           w_failed,         // w_blocked again, for its consumers (hpro_pkg's wakeup)
   output logic [31:0]                    w_address,
@@ -243,7 +244,7 @@ module load_port
   // memory: a miss when a dword the load needs isn't in the cache and no store covers the load; the oldest
   // load's retry, when its head access isn't held; IN, OUT and a locked load, else
   logic needs_next, missed, stopped;
-  assign needs_next = m_size == 2'd2 ? m_address[1:0] != 2'd0 : m_size == 2'd1 && m_address[1:0] == 2'd3;
+  assign needs_next = m_size == 2'd3 || (m_size == 2'd2 ? m_address[1:0] != 2'd0 : m_size == 2'd1 && m_address[1:0] == 2'd3);
   assign missed = m_at_head ? !data_read_held
                             : m_function != LOAD_MEMORY || !forward && !(data_read_hit[0] && (data_read_hit[1] || !needs_next));
   assign stopped = blocked || missed;
@@ -280,6 +281,7 @@ module load_port
 
   // write: the value, merged into the old value of the register it goes into (none: zero-extended); a byte
   // into AH-BH at bits 15:8
+  assign w_bytes = w_memory;
   logic [31:0] loaded;
   assign loaded = w_forward ? forward_data : 32'(w_memory >> {w_address[1:0], 3'd0});
   always_comb

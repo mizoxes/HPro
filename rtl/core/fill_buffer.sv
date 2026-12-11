@@ -148,7 +148,8 @@ module fill_buffer
             port <= miss_at_head && is_port(miss_function);
             locked <= miss_at_head && miss_function == LOAD_LOCKED;
             port_write <= miss_function == LOAD_OUT;
-            lanes <= {4'd0, miss_size == 2'd0 ? 4'b0001 : miss_size == 2'd1 ? 4'b0011 : 4'b1111} << miss_offset;
+            lanes <= (miss_size == 2'd0 ? 8'h01 : miss_size == 2'd1 ? 8'h03 : miss_size == 2'd2 ? 8'h0F : 8'hFF)
+                     << miss_offset;
             out_bytes <= {32'd0, miss_data} << {miss_offset, 3'd0};
             second <= 1'b0;
           end

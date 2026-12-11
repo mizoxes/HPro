@@ -108,9 +108,15 @@ module core
   uop_t [WIDTH-1:0] renamed;
   logic [WIDTH-1:0] dispatch;
   logic [1:0]       dispatched;
+  logic [PORTS-1:0] w_string_setup;     // an integer port writes a REP string's batch (for the sequencer)
+  string_batch_t [PORTS-1:0] w_string_batch;   // ... the batch
+  logic [PORTS-1:0] w_string_miss;      // ... finds a predicted batch wrong
+  logic [PORTS-1:0][31:0] w_string_eip; // ... the instruction's
   front_end #(.READS(WIDTH)) u_front_end (
     .clk, .reset, .flush, .flush_target, .flush_direction(committed_direction),
-    .fetch_request, .fetch_block, .fetch_bytes,
+    .fetch_request, .fetch_block, .fetch_bytes, .string_setup(|w_string_setup),
+    .string_batch(w_string_setup[1] ? w_string_batch[1] : w_string_batch[0]),
+    .string_miss(|w_string_miss), .string_miss_eip(w_string_miss[1] ? w_string_eip[1] : w_string_eip[0]),
     .head_valid(uop_valid), .head_uop(renamed), .read_count(dispatched));
   assign decode_unknown = uop_valid[0] && renamed[0].unknown;
 
@@ -192,7 +198,7 @@ module core
   tag_t [2:0][2:0]                  memory_issue_source;
   store_position_t [2:0]            memory_issue_store;
   load_index_t [2:0]                memory_issue_load;
-  memory_queue #(.WIDTH(WIDTH)) u_memory_queue (
+  memory_queue #(.ENTRIES(MEMORY_ENTRIES), .WIDTH(WIDTH)) u_memory_queue (
     .clk, .reset, .flush, .write(dispatch & memory_uop), .write_uop(renamed), .write_tag(new_tag),
     .write_in_rob(in_rob), .write_waiting(waiting), .write_woken_now(woken_now), .write_woken_spec(woken_spec),
     .write_source(source_tag),
@@ -246,7 +252,9 @@ module core
       .long_wake(port_long_wake[p]), .long_tag(port_long_tag[p]), .divider_busy(divider_busy_of[p]),
       .divider_writes_in_6(writes_in_6_of[p]), .finishing_valid(finishing_valid[p]),
       .finishing_tag(finishing_tag[p]), .w_valid(w_valid[p]), .w_tag(w_tag[p]), .w_result(w_result[p]),
-      .w_flags(w_flags[p]), .w_redirect(w_redirect[p]), .w_target(w_target[p]));
+      .w_flags(w_flags[p]), .w_redirect(w_redirect[p]), .w_target(w_target[p]),
+      .w_string_setup(w_string_setup[p]), .w_string_batch(w_string_batch[p]), .w_string_miss(w_string_miss[p]),
+      .w_string_eip(w_string_eip[p]));
   end
   endgenerate
   assign divider_busy = divider_busy_of[1];
@@ -270,6 +278,7 @@ module core
   logic [1:0]       data_read_hit;
   logic [31:0]      load_w_address;
   logic [1:0]       load_w_size;
+  logic [63:0]      load_w_bytes;
   load_index_t      load_w_load;
   logic [31:2]      m_next_dword, m_previous_dword;
   logic [31:0]      forward_data;
@@ -290,7 +299,7 @@ module core
     .data_read_dword, .data_read_next_dword, .data_read_at_head, .data_read_bytes, .data_read_hit, .data_read_held,
     .m_valid, .m_tag, .m_address, .m_next_dword, .m_previous_dword, .m_size, .m_store, .m_load, .forward, .forward_store, .w_forward_store(forwarding_store),
     .forward_data, .blocked, .blocked_on, .blocked_until_written,
-    .w_valid(load_w_valid), .w_tag(load_w_tag), .w_value(load_w_value), .w_blocked(load_w_blocked),
+    .w_valid(load_w_valid), .w_tag(load_w_tag), .w_value(load_w_value), .w_bytes(load_w_bytes), .w_blocked(load_w_blocked),
     .w_failed(load_w_failed),
     .w_address(load_w_address), .w_size(load_w_size), .w_store(load_w_store), .w_load(load_w_load),
     .w_blocked_on(load_w_blocked_on), .w_until_written(load_w_until_written), .w_missed(load_w_missed),
@@ -326,7 +335,7 @@ module core
   logic             data_valid;
   tag_t             data_tag;
   store_position_t  data_store;
-  logic [31:0]      store_data;
+  logic [63:0]      store_data;
   assign read_tag[DATA_READ] = memory_issue_source[2][1];
   store_data_port u_store_data_port (
     .clk, .reset, .flush, .issue_valid(memory_issue_valid[2]), .issue_uop(memory_issue_uop[2]),
@@ -345,6 +354,8 @@ module core
     .address_write(address_valid), .address_store, .address(store_address), .address_size(store_size),
     .address_unlocks(store_unlocks),
     .data_write(data_valid), .data_store, .data(store_data),
+    .copy(load_w_valid && load_w_size == 2'd3), .copy_store(load_w_store - store_position_t'(1)),
+    .copy_data(load_w_bytes),
     .commit_count(stores_committing), .head(store_head), .addressed_before(stores_addressed_before),
     .load_address(m_address), .load_next_dword(m_next_dword), .load_previous_dword(m_previous_dword), .load_size(m_size), .load_store(m_store),
     .forward, .forward_store, .forwarding_store, .forwarding_offset(load_w_address[1:0]), .forward_data,
@@ -378,7 +389,7 @@ module core
     .read_at_head(data_read_at_head), .read_bytes(data_read_bytes), .read_hit(data_read_hit), .read_held(data_read_held),
     .miss(load_w_blocked && load_w_missed), .miss_dword(load_w_missed_dword), .miss_at_head(load_w_at_head),
     .miss_function(load_w_function), .miss_offset(load_w_address[1:0]), .miss_size(load_w_size),
-    .miss_data(architectural[0]), .fill_ended, .fill_uncached,   // (OUT's data: the oldest's older writers committed)
+    .miss_data(architectural[TEMPORARY]), .fill_ended, .fill_uncached,   // (OUT's data: its move committed)
     .store(store_write), .store_dword(store_write_dword), .store_lanes(store_write_lanes),
     .store_data(store_write_bytes), .store_unlocks(store_write_unlocks), .store_accepted, .store_released, .quiet(data_quiet),
     .bus_a, .bus_be_n, .bus_ads_n, .bus_m_io, .bus_d_c, .bus_w_r, .bus_blast_n, .bus_lock_n, .bus_pcd, .bus_d_out, .bus_d_drive,
@@ -391,7 +402,7 @@ module core
   register_t [WIDTH-1:0]  retire_destination;
   logic [WIDTH-1:0][31:0] retire_target;
   register_t [WIDTH-1:0]  allocate_destination;
-  logic [WIDTH-1:0]       allocate_writes_flags, allocate_writes_direction, allocate_last;
+  logic [WIDTH-1:0]       allocate_writes_flags, allocate_writes_direction, allocate_last, allocate_exits;
   logic [WIDTH-1:0]       allocate_load, allocate_store;
   logic [WIDTH-1:0][31:0] allocate_eip, retire_value, retire_eip;
   flags_t [WIDTH-1:0]     retire_flags;
@@ -402,13 +413,14 @@ module core
       allocate_writes_direction[k] = renamed[k].writes_direction;
       allocate_eip[k] = renamed[k].eip;
       allocate_last[k] = renamed[k].last;
+      allocate_exits[k] = renamed[k].exits;
       allocate_load[k] = renamed[k].kind == KIND_LOAD;
-      allocate_store[k] = renamed[k].kind == KIND_STORE_DATA;
+      allocate_store[k] = renamed[k].kind == KIND_STORE_DATA || renamed[k].kind == KIND_LOAD && renamed[k].size == 2'd3;
     end
   rob #(.WIDTH(WIDTH), .RETIRES(WIDTH), .PORTS(PORTS), .DONES(2), .READS(READS)) u_rob (
     .clk, .reset, .flush, .hold(flush),
     .allocate(dispatch), .allocate_destination, .allocate_writes_flags, .allocate_writes_direction, .allocate_eip,
-    .allocate_last,
+    .allocate_last, .allocate_exits,
     .allocate_load, .allocate_store, .new_tag, .room(rob_room),
     .complete(w_valid), .complete_tag(w_tag), .complete_value(w_result), .complete_flags(w_flags),
     .complete_redirect(w_redirect), .complete_target(w_target),

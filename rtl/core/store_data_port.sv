@@ -38,10 +38,12 @@ module store_data_port
   output logic                           d_valid,
   output tag_t                           d_tag,
   output store_position_t                d_store,
-  output logic [31:0]                    data
+  output logic [63:0]                    data      // (a fast string's eight bytes: the element repeated)
 );
   logic [31:0]              register_read, d_data;    // the data as read
   logic                     d_high_byte;
+  logic                     d_wide;              // eight bytes
+  logic [1:0]               d_element;           // ... of elements of this size
   logic [INTEGER_PORTS-1:0] d_bypass;
   assign register_read = register_value(issue_uop.source_b, issue_in_rob, read_hit, read_value,
                                         architectural[issue_uop.source_b.number],
@@ -54,7 +56,12 @@ module store_data_port
     d_data <= issue_uop.use_immediate ? issue_uop.immediate
             : issue_uop.source_b.high_byte ? {24'd0, register_read[15:8]} : register_read;
     d_high_byte <= issue_uop.source_b.high_byte;
+    d_wide <= issue_uop.size == 2'd3;
+    d_element <= issue_uop.function_code[1:0];
     d_bypass <= producer_in(issue_in_rob, issue_source, all_finishing_valid, all_finishing_tag);
   end
-  assign data = bypassed(d_data, d_bypass, d_high_byte, all_w_result);
+  logic [31:0] value, repeated;
+  assign value = bypassed(d_data, d_bypass, d_high_byte, all_w_result);
+  assign repeated = d_element == 2'd0 ? {4{value[7:0]}} : d_element == 2'd1 ? {2{value[15:0]}} : value;
+  assign data = d_wide ? {repeated, repeated} : {32'd0, value};
 endmodule

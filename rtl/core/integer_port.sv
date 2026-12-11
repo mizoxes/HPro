@@ -66,7 +66,11 @@ module integer_port
   output logic [31:0]                         w_result,
   output flags_t                              w_flags,
   output logic                                w_redirect,       // a redirect: a jump taken, a POPF changing DF
-  output logic [31:0]                         w_target
+  output logic [31:0]                         w_target,
+  output logic                                w_string_setup,   // a REP string's setup: its batch (for the
+  output string_batch_t                       w_string_batch,   // string sequencer)
+  output logic                                w_string_miss,    // a REP string's predicted batch was wrong
+  output logic [31:0]                         w_string_eip      // ... the instruction's
 );
   // read
   logic [2:0][INTEGER_PORTS-1:0] writing;      // [source][port]: the producer is in that port's write stage
@@ -99,6 +103,7 @@ module integer_port
   flags_t                        x_flags;
   logic [2:0][INTEGER_PORTS-1:0] x_bypass;              // [source][from port]
   logic [31:0]                   result, target;
+  string_batch_t                 string_batch;
   flags_t                        result_flags;
   logic                          redirect;
   always_ff @(posedge clk) begin
@@ -119,6 +124,12 @@ module integer_port
     w_result <= m3_valid ? m3_value : divider_finishing ? quotient : taking_remainder ? remainder : result;
     w_flags <= m3_valid ? m3_flags : result_flags;
     w_redirect <= x_one_clock && redirect;
+    w_string_setup <= !reset && !flush && x_one_clock && x_uop.kind == KIND_SYSTEM
+                   && x_uop.function_code == 4'(SYSTEM_STRING_SETUP);
+    w_string_miss <= !reset && !flush && x_one_clock && x_uop.kind == KIND_SYSTEM
+                  && x_uop.function_code == 4'(SYSTEM_STRING_CHECK) && redirect;
+    w_string_eip <= x_uop.eip;
+    w_string_batch <= string_batch;
     w_target <= target;
   end
 
@@ -138,7 +149,7 @@ module integer_port
   end
   integer_unit #(.SHIFTER(SHIFTER)) u_unit (.uop(x_uop), .a, .b, .base, .c, .shift_amount(shifter_amount), .shift_nothing(shifter_nothing),
                                            .flags_in(flags_operand), .tsc, .value(result), .flags(result_flags), .redirect,
-                                           .target);
+                                           .target, .string_batch);
 
   // a shift's count: as read (or the immediate), else from the write stage the bypass names, each decoded
   logic [INTEGER_PORTS:0][6:0] amounts;

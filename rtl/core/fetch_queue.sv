@@ -1,7 +1,10 @@
 `include "predecode.svh"
 // fetch_queue: fetch for milestones M1-M2 (step4_plan.md). Asks memory for one
 // aligned 16-byte block at a time (the answer comes the next clock) and
-// keeps the bytes in a ring of two blocks, between `head` (the next
+// keeps the bytes in a ring of four blocks (so it runs up to three ahead of
+// the head's: two let the aligner run dry on long instructions, as a block
+// asked for when the head leaves its quarter is aligned two clocks later),
+// between `head` (the next
 // instruction's first byte) and `tail` (past the newest byte); both carry a
 // wrap bit, so the bytes there are tail - head, and nothing moves as the
 // head advances. With each byte the ring keeps what an instruction starting
@@ -26,34 +29,35 @@ module fetch_queue (
   output logic [31:4]   fetch_block,
   input  logic [127:0]  fetch_bytes,          // the block asked for in the previous clock, byte 0 lowest
   // the aligner
-  output logic [31:0][7:0]  bytes,            // the ring
+  output logic [63:0][7:0]  bytes,            // the ring
   // [66h passed on][byte]:
-  output logic [1:0][31:0][3:0]  lengths,     // an instruction's length from each byte (0: not known yet)
-  output logic [1:0][31:0][4:0]  ends,        // where it ends: the next instruction's start
-  output logic [1:0][31:0]       wraps,       // the end is past the ring's last byte
-  output hpro_pkg::shape_t [1:0][31:0] shapes,   // its shape
-  output logic [1:0][31:4]  half_block,       // the block in each half of the ring
-  output logic [5:0]        head,             // with its wrap bit
-  output logic [5:0]        available,        // bytes from the head, 0 to 32
-  input  logic [5:0]        next_head,        // where the aligner leaves the head
+  output logic [1:0][63:0][3:0]  lengths,     // an instruction's length from each byte (0: not known yet)
+  output logic [1:0][63:0][5:0]  ends,        // where it ends: the next instruction's start
+  output logic [1:0][63:0]       wraps,       // the end is past the ring's last byte
+  output hpro_pkg::shape_t [1:0][63:0] shapes,   // its shape
+  output logic [3:0][31:4]  blocks,           // the block in each quarter of the ring
+  output logic [6:0]        head,             // with its wrap bit
+  output logic [6:0]        available,        // bytes from the head, 0 to 64
+  input  logic [6:0]        next_head,        // where the aligner leaves the head
   // a redirect: everything in the ring and in flight is dropped
   input  logic          redirect,
   input  logic [31:0]   redirect_target
 );
   localparam int PD = `PD_BITS;
   localparam int LOOKAHEAD = 5;               // bytes after a start a length may read (the prefix, then four)
-  logic [5:0]       tail;                     // past the newest byte, with its wrap bit
-  logic             half;                     // the ring half the next block goes into
+  logic [6:0]       tail;                     // past the newest byte, with its wrap bit
+  logic [1:0]       quarter, newest;          // the ring quarter the next block goes into; the newest block's
   logic [31:4]      next_block;               // the block to ask for next
   logic             in_flight;                // a block was asked for last clock: it arrives now
   logic [31:4]      in_flight_block;
   logic [3:0]       skip, in_flight_skip;     // bytes before the stream in the next block (a redirect's offset)
   logic [LOOKAHEAD-1:0][PD-1:0] tail_predecoded;   // the newest block's last bytes, predecoded
 
-  assign half = tail[4];
+  assign quarter = tail[5:4];
+  assign newest = quarter - 2'd1;
   assign available = tail - head;
   // a block is asked for when it will fit with the one in flight
-  assign fetch_request = !reset && !redirect && (available + (in_flight ? 6'd16 : 6'd0) <= 6'd16);
+  assign fetch_request = !reset && !redirect && (available + (in_flight ? 7'd16 : 7'd0) <= 7'd48);
   assign fetch_block = next_block;
 
   // the arriving block, predecoded; the instructions from the newest block's last five bytes and the
@@ -63,8 +67,8 @@ module fetch_queue (
   logic [LOOKAHEAD+15:0][7:0]        span_bytes;
   hpro_pkg::shape_t [1:0][15:0]      span_shape;    // [66h passed on][position]
   logic [1:0][15:0][3:0]             span_length;
-  logic [1:0][15:0][5:0]             span_end;
-  logic [15:0][4:0]                  span_at;
+  logic [1:0][15:0][6:0]             span_end;
+  logic [15:0][5:0]                  span_at;
   genvar i;
   generate
   for (i = 0; i < 16; i++) begin : g_byte
@@ -75,7 +79,7 @@ module fetch_queue (
   generate
   for (i = 0; i < LOOKAHEAD + 16; i++) begin : g_span_byte
     if (i < LOOKAHEAD) begin : g_old
-      assign span_bytes[i] = bytes[{!half, 4'(16 - LOOKAHEAD + i)}];
+      assign span_bytes[i] = bytes[{newest, 4'(16 - LOOKAHEAD + i)}];
     end else begin : g_new
       assign span_bytes[i] = fetch_bytes[8 * (i - LOOKAHEAD) +: 8];
     end
@@ -103,14 +107,14 @@ module fetch_queue (
   endgenerate
   generate
   for (i = 0; i < 16; i++) begin : g_length
-    logic [4:0] at;
-    assign at = i < LOOKAHEAD ? {!half, 4'(16 - LOOKAHEAD + i)} : {half, 4'(i - LOOKAHEAD)};
+    logic [5:0] at;
+    assign at = i < LOOKAHEAD ? {newest, 4'(16 - LOOKAHEAD + i)} : {quarter, 4'(i - LOOKAHEAD)};
     assign span_at[i] = at;
     for (w = 0; w < 2; w++) begin : g_passed
       instruction_shape u_shape (.predecoded(span[i +: 5]), .bytes(span_bytes[i +: 3]),
                                  .opcode_shape(opcode_shape[i +: 3]), .operand16_ahead(1'(w)),
                                  .length(span_length[w][i]), .shape(span_shape[w][i]));
-      assign span_end[w][i] = 6'(at) + 6'(span_length[w][i]);
+      assign span_end[w][i] = 7'(at) + 7'(span_length[w][i]);
     end
   end
   endgenerate
@@ -120,8 +124,8 @@ module fetch_queue (
       in_flight <= 1'b0;
       next_block <= reset ? '0 : redirect_target[31:4];
       skip <= reset ? 4'd0 : redirect_target[3:0];
-      head <= reset ? 6'd0 : {1'b0, half, redirect_target[3:0]};
-      tail <= reset ? 6'd0 : {1'b0, half, redirect_target[3:0]};
+      head <= reset ? 7'd0 : {1'b0, quarter, redirect_target[3:0]};
+      tail <= reset ? 7'd0 : {1'b0, quarter, redirect_target[3:0]};
     end else begin
       in_flight <= fetch_request;
       in_flight_block <= next_block;
@@ -132,19 +136,19 @@ module fetch_queue (
       end
       head <= next_head;
       if (in_flight) begin
-        tail <= tail + 6'd16 - 6'(in_flight_skip);
-        half_block[half] <= in_flight_block;
+        tail <= tail + 7'd16 - 7'(in_flight_skip);
+        blocks[quarter] <= in_flight_block;
         tail_predecoded <= arriving[15:16-LOOKAHEAD];
-        for (int b = 0; b < 16; b++) bytes[{half, 4'(b)}] <= fetch_bytes[8 * b +: 8];
+        for (int b = 0; b < 16; b++) bytes[{quarter, 4'(b)}] <= fetch_bytes[8 * b +: 8];
         for (int k = 0; k < 16; k++) begin
           for (int p = 0; p < 2; p++) begin
             lengths[p][span_at[k]] <= span_length[p][k];
-            ends[p][span_at[k]] <= span_end[p][k][4:0];
-            wraps[p][span_at[k]] <= span_end[p][k][5];
+            ends[p][span_at[k]] <= span_end[p][k][5:0];
+            wraps[p][span_at[k]] <= span_end[p][k][6];
             shapes[p][span_at[k]] <= span_shape[p][k];
           end
         end
-        for (int b = 16 - LOOKAHEAD; b < 16; b++) for (int p = 0; p < 2; p++) lengths[p][{half, 4'(b)}] <= 4'd0;
+        for (int b = 16 - LOOKAHEAD; b < 16; b++) for (int p = 0; p < 2; p++) lengths[p][{quarter, 4'(b)}] <= 4'd0;
       end
     end
   end

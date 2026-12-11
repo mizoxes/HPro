@@ -64,17 +64,29 @@ static bool is_rdtsc(uint32_t address) {
     return read_bytes(model_memory, address, 2) == 0x310F;
 }
 
+// an instruction's prefixes: whether LOCK and REP (F2h or F3h) are among them; the address past them
+static uint32_t past_prefixes(uint32_t address, bool &lock, bool &repeat) {
+    lock = repeat = false;
+    for (;; address++) {
+        uint8_t byte = (uint8_t)read_bytes(model_memory, address, 1);
+        if (byte == 0xF0) lock = true;
+        else if (byte == 0xF2 || byte == 0xF3) repeat = true;
+        else if (byte != 0x66 && byte != 0x67 && byte != 0x26 && byte != 0x2E && byte != 0x36 && byte != 0x3E &&
+                 byte != 0x64 && byte != 0x65) return address;
+    }
+}
 // a locked instruction (LOCK, or XCHG with memory): the bus must show a locked sequence for each
 static bool is_locked(uint32_t address) {
-    bool lock = false;
-    uint8_t byte;
-    for (;; address++) {
-        byte = (uint8_t)read_bytes(model_memory, address, 1);
-        if (byte == 0xF0) lock = true;
-        else if (byte != 0x66 && byte != 0x67 && byte != 0xF2 && byte != 0xF3 && byte != 0x26 && byte != 0x2E &&
-                 byte != 0x36 && byte != 0x3E && byte != 0x64 && byte != 0x65) break;
-    }
-    return lock || ((byte == 0x86 || byte == 0x87) && read_bytes(model_memory, address + 1, 1) >> 6 != 3);
+    bool lock, repeat;
+    uint32_t at = past_prefixes(address, lock, repeat);
+    uint8_t byte = (uint8_t)read_bytes(model_memory, at, 1);
+    return lock || ((byte == 0x86 || byte == 0x87) && read_bytes(model_memory, at + 1, 1) >> 6 != 3);
+}
+// a REP string instruction: the core retires it once, the model steps it an element at a time
+static bool is_repeated_string(uint32_t address) {
+    bool lock, repeat;
+    uint8_t byte = (uint8_t)read_bytes(model_memory, past_prefixes(address, lock, repeat), 1);
+    return repeat && ((byte >= 0x6C && byte <= 0x6F) || (byte >= 0xA4 && byte <= 0xA7) || (byte >= 0xAA && byte <= 0xAF));
 }
 
 // the model's status flags in the core's order, {OF, SF, ZF, AF, PF, CF}
@@ -245,10 +257,13 @@ int main(int argc, char **argv) {
                 last_tsc = m.tsc = rdtsc_value;
             }
             if (is_locked(eip)) locked++;
-            if (model_step(&m) != STEP_OK) {
-                fprintf(stderr, "%s: the model faulted at %08X\n", argv[1], eip);
-                return 1;
-            }
+            bool repeated = is_repeated_string(eip);
+            do
+                if (model_step(&m) != STEP_OK) {
+                    fprintf(stderr, "%s: the model faulted at %08X\n", argv[1], eip);
+                    return 1;
+                }
+            while (repeated && m.eip == eip);
             instructions++;
         }
         if (!whole) continue;
