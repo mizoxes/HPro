@@ -58,9 +58,8 @@ module load_port
   input  register_t                      retry_merged,     // the register it merges into (else none)
   input  logic                           retry_merged_in_rob,
   input  tag_t                           retry_merged_source,
-  // the ROB's answers for its sources (c's tag: the grant's, or the retry's), the architectural file, the
-  // integer finishing and write stages
-  output tag_t                           merged_read_tag,
+  // the ROB's answers for its sources (c's tag: the grant's, or the retry's: core.sv reads the ROB with them
+  // a clock ahead), the architectural file, the integer finishing and write stages
   input  logic [2:0]                     read_hit,
   input  logic [2:0][31:0]               read_value,
   input  logic [REGISTERS-1:0][31:0]     architectural,
@@ -152,7 +151,6 @@ module load_port
   assign merged = r_retry ? r_retry_merged : reads_destination(issue_uop) ? issue_uop.destination : '0;
   assign merged_in_rob = r_retry ? r_retry_merged_in_rob : issue_in_rob[2];
   assign merged_source = r_retry ? r_retry_merged_source : issue_source[2];
-  assign merged_read_tag = merged_source;
 
   // read, into the address stage
   logic             a_retry, a_at_head;

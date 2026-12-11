@@ -45,6 +45,8 @@ module memory_queue
   // the store data micro-op granted this clock (the loads waiting on its store retry now) and its store
   output logic                         data_granted,
   output store_position_t              data_granted_store,
+  // the micro-ops granted this clock: their sources (the ROB is read with them, for their read next clock)
+  output tag_t [2:0][2:0]              grant_source,
   // the micro-ops granted last clock, reading their operands now: [0] load, [1] store address, [2] store data
   output logic [2:0]                   issue_valid,
   output uop_t [2:0]                   issue_uop,
@@ -156,6 +158,13 @@ module memory_queue
     for (int p = 0; p < PORTS; p++) freed = freed + int'(|(grant[p] & ~speculative));
   end
 
+  always_comb
+    for (int p = 0; p < PORTS; p++) begin
+      grant_source[p] = '0;
+      for (int i = 0; i < ENTRIES; i++)
+        if (grant[p][i]) for (int k = 0; k < SOURCES; k++) grant_source[p][k] = source[i][k];
+    end
+
   always_ff @(posedge clk) begin
     room <= reset || flush || fits[freed];
     if (reset || flush) begin
@@ -181,7 +190,7 @@ module memory_queue
             issue_uop[p] <= uop[i];
             issue_tag[p] <= tag[i];
             issue_in_rob[p] <= in_rob[i];
-            for (int k = 0; k < SOURCES; k++) issue_source[p][k] <= source[i][k];
+            issue_source[p] <= grant_source[p];
             issue_store[p] <= store[i];
             issue_load[p] <= load[i];
           end

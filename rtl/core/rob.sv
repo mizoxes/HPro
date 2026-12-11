@@ -15,7 +15,13 @@
 // data (their stores are committed), and write DF, and which end their
 // instructions (the last, or one marked `exits` that redirects: a REPE's
 // exit; a REP's check that redirects to the instruction itself ends none),
-// and, for the predictor, each branch's kind, length and BTB note.
+// and, for the predictor, each branch's kind, length and BTB note. The
+// results, the fields given at allocation and the targets are kept in block
+// RAM (multiport_ram), read a clock ahead: an operand's read with the tag
+// given the clock before (its micro-op's grant), retirement's with the
+// entries the next head names; a word written at that edge is taken from the
+// writes, kept a clock (`passed`). The bits retirement's choice reads
+// (valid, done, redirect) are flops.
 module rob
   import hpro_pkg::*;
 #(
@@ -58,8 +64,8 @@ module rob
   input  logic [31:0]                  load_complete_value,
   input  logic [DONES-1:0]             done_complete,
   input  tag_t [DONES-1:0]             done_complete_tag,
-  // operand reads: a hit is the value in the ROB, else it is in the architectural file
-  input  tag_t [READS-1:0]             read_tag,
+  // operand reads, a clock ahead: a hit is the value in the ROB, else it is in the architectural file
+  input  tag_t [READS-1:0]             read_tag,      // the tags read next clock
   output logic [READS-1:0]             read_hit,
   output logic [READS-1:0][31:0]       read_value,
   output flags_t [READS-1:0]           read_flags,
@@ -82,15 +88,9 @@ module rob
   output logic [RETIRES-1:0][3:0]      retire_length,
   output btb_note_t [RETIRES-1:0]      retire_btb
 );
-  logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, fell_through, writes_flags, writes_decoded_flags, last, exits,
-                                load, store;
-  register_t                    destination [ROB_ENTRIES];
-  logic [31:0]                  value [ROB_ENTRIES], eip [ROB_ENTRIES], target [ROB_ENTRIES];
-  flags_t                       flags [ROB_ENTRIES];
-  branch_t                      branch [ROB_ENTRIES];
-  logic [3:0]                   length [ROB_ENTRIES];
-  btb_note_t                    btb [ROB_ENTRIES];
+  logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, fell_through;
   tag_t                         head, tail;   // positions with the wrap bit
+  tag_t                         head_next;    // ... head's next clock
   logic [RETIRES-1:0]           released;     // last clock's retirements, cleared now
   logic [RETIRES-1:0][ROB_INDEX-1:0] released_entry;
 
@@ -104,11 +104,96 @@ module rob
 
   always_comb for (int k = 0; k < WIDTH; k++) new_tag[k] = tail + tag_t'(k);
 
+  // the block RAMs: the results (the integer ports', then the load's) read by the operand reads, then by
+  // retirement; the fields given at allocation, and the integer ports' targets, read by retirement
+  typedef struct packed {
+    logic [31:0] value;
+    flags_t      flags;                       // (a load's: none, never read)
+  } result_t;
+  typedef struct packed {
+    register_t   destination;
+    logic        writes_flags, writes_decoded_flags, last, exits, load, store;
+    logic [31:0] eip;
+    branch_t     branch;
+    logic [3:0]  length;
+    btb_note_t   btb;
+  } allocated_t;
+  localparam int RESULT_READS = READS + RETIRES;
+  logic [PORTS:0]                          result_write;
+  logic [PORTS:0][ROB_INDEX-1:0]           result_entry;
+  result_t [PORTS:0]                       result_written;
+  logic [RESULT_READS-1:0][ROB_INDEX-1:0]  result_address;
+  result_t [RESULT_READS-1:0]              result_read;
+  logic [RETIRES-1:0][ROB_INDEX-1:0]       next_oldest;    // the entries next clock's head names
+  allocated_t [WIDTH-1:0]                  allocated_written;
+  allocated_t [RETIRES-1:0]                allocated_read;
+  logic [RETIRES-1:0][31:0]                target_read;
+  always_comb begin
+    for (int p = 0; p < PORTS; p++) begin
+      result_write[p] = complete[p];
+      result_entry[p] = entry(complete_tag[p]);
+      result_written[p].value = complete_value[p];
+      result_written[p].flags = complete_flags[p];
+    end
+    result_write[PORTS] = load_complete;
+    result_entry[PORTS] = entry(load_complete_tag);
+    result_written[PORTS].value = load_complete_value;
+    result_written[PORTS].flags = '0;
+    for (int k = 0; k < RETIRES; k++) next_oldest[k] = entry(head_next + tag_t'(k));
+    for (int r = 0; r < READS; r++) result_address[r] = entry(read_tag[r]);
+    for (int k = 0; k < RETIRES; k++) result_address[READS + k] = next_oldest[k];
+    for (int k = 0; k < WIDTH; k++) begin   // (field by field: Quartus takes no assignment pattern of variables)
+      allocated_written[k].destination = allocate_destination[k];
+      allocated_written[k].writes_flags = allocate_writes_flags[k];
+      allocated_written[k].writes_decoded_flags = allocate_writes_decoded_flags[k];
+      allocated_written[k].last = allocate_last[k];
+      allocated_written[k].exits = allocate_exits[k];
+      allocated_written[k].load = allocate_load[k];
+      allocated_written[k].store = allocate_store[k];
+      allocated_written[k].eip = allocate_eip[k];
+      allocated_written[k].branch = allocate_branch[k];
+      allocated_written[k].length = allocate_length[k];
+      allocated_written[k].btb = allocate_btb[k];
+    end
+  end
+  multiport_ram #(.WORDS(ROB_ENTRIES), .WIDTH($bits(result_t)), .WRITES(PORTS + 1), .READS(RESULT_READS)) u_results (
+    .clk, .write(result_write), .write_address(result_entry), .write_data(result_written),
+    .read_address(result_address), .read_data(result_read));
+  multiport_ram #(.WORDS(ROB_ENTRIES), .WIDTH($bits(allocated_t)), .WRITES(WIDTH), .READS(RETIRES)) u_allocated (
+    .clk, .write(allocate), .write_address(allocating), .write_data(allocated_written),
+    .read_address(next_oldest), .read_data(allocated_read));
+  multiport_ram #(.WORDS(ROB_ENTRIES), .WIDTH(32), .WRITES(PORTS), .READS(RETIRES)) u_targets (
+    .clk, .write(complete), .write_address(result_entry[PORTS-1:0]), .write_data(complete_target),
+    .read_address(next_oldest), .read_data(target_read));
+  // last clock's result writes, which the reads of their entries now missed
+  logic [PORTS:0]                passed;
+  logic [PORTS:0][ROB_INDEX-1:0] passed_entry;
+  result_t [PORTS:0]             passed_result;
+  logic [PORTS-1:0][31:0]        passed_target;
+  always_ff @(posedge clk) begin
+    passed <= reset ? '0 : result_write;
+    passed_entry <= result_entry;
+    passed_result <= result_written;
+    passed_target <= complete_target;
+  end
+  function automatic result_t result_of(input result_t read, input logic [ROB_INDEX-1:0] e);
+    result_of = read;
+    for (int w = 0; w <= PORTS; w++) if (passed[w] && passed_entry[w] == e) result_of = passed_result[w];
+  endfunction
+  function automatic logic [31:0] target_of(input logic [31:0] read, input logic [ROB_INDEX-1:0] e);
+    target_of = read;
+    for (int w = 0; w < PORTS; w++) if (passed[w] && passed_entry[w] == e) target_of = passed_target[w];
+  endfunction
+
+  // operand reads: the tags given last clock
+  tag_t [READS-1:0] reading;
+  always_ff @(posedge clk) reading <= read_tag;
   always_comb
     for (int r = 0; r < READS; r++) begin
-      read_hit[r] = holds(read_tag[r], valid, wrap);
-      read_value[r] = value[entry(read_tag[r])];
-      read_flags[r] = flags[entry(read_tag[r])];
+      automatic result_t result = result_of(result_read[r], entry(reading[r]));
+      read_hit[r] = holds(reading[r], valid, wrap);
+      read_value[r] = result.value;
+      read_flags[r] = result.flags;
     end
 
   // retirement: each of the oldest entries in turn while they are done, none after a redirect
@@ -117,26 +202,28 @@ module rob
     logic going;
     going = !hold;
     for (int k = 0; k < RETIRES; k++) begin
+      automatic result_t result;
       retire_tag[k] = head + tag_t'(k);
       oldest[k] = entry(retire_tag[k]);
+      result = result_of(result_read[READS + k], oldest[k]);
       going = going && valid[oldest[k]] && done[oldest[k]];
       retire[k] = going;
       going = going && !redirect[oldest[k]];
-      retire_destination[k] = destination[oldest[k]];
-      retire_writes_flags[k] = writes_flags[oldest[k]];
-      retire_writes_decoded_flags[k] = writes_decoded_flags[oldest[k]];
-      retire_value[k] = value[oldest[k]];
-      retire_flags[k] = flags[oldest[k]];
-      retire_eip[k] = eip[oldest[k]];
+      retire_destination[k] = allocated_read[k].destination;
+      retire_writes_flags[k] = allocated_read[k].writes_flags;
+      retire_writes_decoded_flags[k] = allocated_read[k].writes_decoded_flags;
+      retire_value[k] = result.value;
+      retire_flags[k] = result.flags;
+      retire_eip[k] = allocated_read[k].eip;
       retire_redirect[k] = redirect[oldest[k]];
-      retire_target[k] = target[oldest[k]];
+      retire_target[k] = target_of(target_read[k], oldest[k]);
       retire_fell_through[k] = fell_through[oldest[k]];
-      retire_last[k] = last[oldest[k]] || redirect[oldest[k]] && exits[oldest[k]];
-      retire_load[k] = load[oldest[k]];
-      retire_store[k] = store[oldest[k]];
-      retire_branch[k] = branch[oldest[k]];
-      retire_length[k] = length[oldest[k]];
-      retire_btb[k] = btb[oldest[k]];
+      retire_last[k] = allocated_read[k].last || redirect[oldest[k]] && allocated_read[k].exits;
+      retire_load[k] = allocated_read[k].load;
+      retire_store[k] = allocated_read[k].store;
+      retire_branch[k] = allocated_read[k].branch;
+      retire_length[k] = allocated_read[k].length;
+      retire_btb[k] = allocated_read[k].btb;
     end
   end
   // how many bits are set (of up to eight)
@@ -168,6 +255,9 @@ module rob
     for (int k = 0; k < RETIRES; k++) room_limit = room_limit + int'(retire[k]);
   end
 
+  // (an entry retires no sooner than three clocks after its allocation: the fields given then are in the RAM)
+  assign head_next = reset || flush ? '0 : head + count(8'(retire));
+
   always_ff @(posedge clk) begin
     room <= reset || flush || used_at_most[room_limit];
     if (reset || flush) begin
@@ -179,39 +269,22 @@ module rob
       for (int p = 0; p < PORTS; p++) begin
         if (complete[p]) begin
           done[completing[p]] <= 1'b1;
-          value[completing[p]] <= complete_value[p];
-          flags[completing[p]] <= complete_flags[p];
           redirect[completing[p]] <= complete_redirect[p];
-          target[completing[p]] <= complete_target[p];
           fell_through[completing[p]] <= complete_fell_through[p];
         end
       end
-      if (load_complete) begin
-        done[loading] <= 1'b1;
-        value[loading] <= load_complete_value;
-      end
+      if (load_complete) done[loading] <= 1'b1;
       for (int p = 0; p < DONES; p++) if (done_complete[p]) done[finishing[p]] <= 1'b1;
       for (int k = 0; k < RETIRES; k++)
         if (released[k]) valid[released_entry[k]] <= 1'b0;
       released <= retire;
       released_entry <= oldest;
-      head <= head + count(8'(retire));
+      head <= head_next;
       for (int k = 0; k < WIDTH; k++)
         if (allocate[k]) begin
           valid[allocating[k]] <= 1'b1;
           wrap[allocating[k]] <= new_tag[k][ROB_INDEX];
           done[allocating[k]] <= 1'b0;
-          destination[allocating[k]] <= allocate_destination[k];
-          writes_flags[allocating[k]] <= allocate_writes_flags[k];
-          writes_decoded_flags[allocating[k]] <= allocate_writes_decoded_flags[k];
-          eip[allocating[k]] <= allocate_eip[k];
-          last[allocating[k]] <= allocate_last[k];
-          exits[allocating[k]] <= allocate_exits[k];
-          load[allocating[k]] <= allocate_load[k];
-          store[allocating[k]] <= allocate_store[k];
-          branch[allocating[k]] <= allocate_branch[k];
-          length[allocating[k]] <= allocate_length[k];
-          btb[allocating[k]] <= allocate_btb[k];
           redirect[allocating[k]] <= 1'b0;
         end
       tail <= tail + count(8'(allocate));

@@ -60,6 +60,8 @@ module integer_queue
   input  logic                            divider_busy,     // port 1's divider: a divide under way, or its remainder
                                                             // not taken
   input  logic                            divider_writes_in_6,   // ... its quotient's write stage six clocks ahead
+  // the micro-ops granted this clock: their sources (the ROB is read with them, for their read next clock)
+  output tag_t [INTEGER_PORTS-1:0][2:0]   grant_source,
   // the micro-ops granted last clock, reading their operands now
   output logic [INTEGER_PORTS-1:0]        issue_valid,
   output uop_t [INTEGER_PORTS-1:0]        issue_uop,
@@ -192,6 +194,13 @@ module integer_queue
     for (int p = 0; p < INTEGER_PORTS; p++) freed = freed + int'(|(grant[p] & ~speculative));
   end
 
+  always_comb
+    for (int p = 0; p < INTEGER_PORTS; p++) begin
+      grant_source[p] = '0;
+      for (int i = 0; i < ENTRIES; i++)
+        if (grant[p][i]) for (int k = 0; k < 3; k++) grant_source[p][k] = source[i][k];
+    end
+
   always_ff @(posedge clk) begin
     room <= reset || flush || fits[freed];
     if (reset || flush) begin
@@ -219,7 +228,7 @@ module integer_queue
             issue_speculative[p] <= speculative[i];
             issue_uop[p] <= uop[i];
             issue_in_rob[p] <= in_rob[i];
-            for (int k = 0; k < 3; k++) issue_source[p][k] <= source[i][k];
+            issue_source[p] <= grant_source[p];
           end
       end
       for (int i = 0; i < ENTRIES; i++)

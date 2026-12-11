@@ -260,7 +260,7 @@ module core
   tag_t [PORTS-1:0]      issue_tag;
   uop_t [PORTS-1:0]      issue_uop;
   logic [PORTS-1:0][2:0] issue_in_rob;
-  tag_t [PORTS-1:0][2:0] issue_source;
+  tag_t [PORTS-1:0][2:0] issue_source, grant_source;
   integer_queue #(.WIDTH(WIDTH)) u_integer_queue (
     .clk, .reset, .flush, .write(dispatch & ~memory_uop), .write_uop(renamed), .write_tag(new_tag),
     .write_in_rob(in_rob), .write_waiting(waiting), .write_woken_now(woken_now), .write_woken_spec(woken_spec),
@@ -268,7 +268,8 @@ module core
     .granted_entries(integer_granted), .granted_speculative(integer_granted_speculative),
     .entry_tag(integer_entry_tag), .entry_one_clock(integer_entry_one_clock), .wakeup, .load_failed(load_w_failed),
     .long_wake(port_long_wake), .divider_busy,
-    .divider_writes_in_6, .issue_valid, .issue_uop, .issue_tag, .issue_in_rob, .issue_source, .issue_speculative);
+    .divider_writes_in_6, .grant_source, .issue_valid, .issue_uop, .issue_tag, .issue_in_rob, .issue_source,
+    .issue_speculative);
 
   // ---- the memory queue: select ([0] load, [1] store address, [2] store data) ----
   store_position_t                  store_head;
@@ -280,7 +281,7 @@ module core
   uop_t [2:0]                       memory_issue_uop;
   tag_t [2:0]                       memory_issue_tag;
   logic [2:0][2:0]                  memory_issue_in_rob;
-  tag_t [2:0][2:0]                  memory_issue_source;
+  tag_t [2:0][2:0]                  memory_issue_source, memory_grant_source;
   store_position_t [2:0]            memory_issue_store;
   load_index_t [2:0]                memory_issue_load;
   memory_queue #(.ENTRIES(MEMORY_ENTRIES), .WIDTH(WIDTH)) u_memory_queue (
@@ -291,6 +292,7 @@ module core
     .load_failed(load_w_failed),
     .stores_addressed_before, .load_port_held(retry_next), .data_granted, .data_granted_store,
     .issue_valid(memory_issue_valid), .issue_uop(memory_issue_uop), .issue_tag(memory_issue_tag),
+    .grant_source(memory_grant_source),
     .issue_in_rob(memory_issue_in_rob), .issue_source(memory_issue_source), .issue_store(memory_issue_store),
     .issue_load(memory_issue_load), .issue_speculative(memory_issue_speculative));
 
@@ -327,7 +329,7 @@ module core
   generate
   for (p = 0; p < PORTS; p++) begin : g_integer
     for (s = 0; s < 3; s++) begin : g_read
-      assign read_tag[p * 3 + s] = issue_source[p][s];
+      assign read_tag[p * 3 + s] = grant_source[p][s];
     end
     integer_port #(.SHIFTER(p == 0), .DIVIDER(p == 1)) u_port (
       .clk, .reset, .flush, .issue_valid(issue_valid[p]), .issue_uop(issue_uop[p]), .issue_tag(issue_tag[p]),
@@ -372,7 +374,9 @@ module core
   logic [31:2]      m_next_dword, m_previous_dword;
   logic [31:0]      forward_data;
   logic [STORE_ENTRIES-1:0] forward_store, forwarding_store;
-  assign read_tag[LOAD_READ +: 2] = memory_issue_source[0][1:0];
+  // (the ROB is read a clock ahead: with the grants' tags, the retry's merged register's)
+  assign read_tag[LOAD_READ +: 2] = memory_grant_source[0][1:0];
+  assign read_tag[LOAD_READ + 2] = retry_next ? retry_merged_source : memory_grant_source[0][2];
   load_port u_load_port (
     .clk, .reset, .flush, .issue_valid(memory_issue_valid[0]), .issue_uop(memory_issue_uop[0]),
     .issue_tag(memory_issue_tag[0]), .issue_in_rob(memory_issue_in_rob[0]), .issue_source(memory_issue_source[0]),
@@ -380,7 +384,6 @@ module core
     .issue_speculative(memory_issue_speculative[0]),
     .retry(retry_next), .retry_load, .retry_tag, .retry_address, .retry_size, .retry_store, .retry_at_head,
     .retry_function, .retry_merged, .retry_merged_in_rob, .retry_merged_source,
-    .merged_read_tag(read_tag[LOAD_READ + 2]),
     .read_hit(read_hit[LOAD_READ +: 3]), .read_value(read_value[LOAD_READ +: 3]), .architectural,
     .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid), .all_w_tag(w_tag),
     .all_w_result(w_result),
@@ -407,7 +410,7 @@ module core
   logic [31:0]      store_address;
   logic [1:0]       store_size;
   logic             store_unlocks;
-  assign read_tag[ADDRESS_READ +: 2] = memory_issue_source[1][1:0];
+  assign read_tag[ADDRESS_READ +: 2] = memory_grant_source[1][1:0];
   store_address_port u_store_address_port (
     .clk, .reset, .flush, .issue_valid(memory_issue_valid[1]), .issue_uop(memory_issue_uop[1]),
     .issue_tag(memory_issue_tag[1]), .issue_in_rob(memory_issue_in_rob[1][1:0]),
@@ -425,7 +428,7 @@ module core
   tag_t             data_tag;
   store_position_t  data_store;
   logic [63:0]      store_data;
-  assign read_tag[DATA_READ] = memory_issue_source[2][1];
+  assign read_tag[DATA_READ] = memory_grant_source[2][1];
   store_data_port u_store_data_port (
     .clk, .reset, .flush, .issue_valid(memory_issue_valid[2]), .issue_uop(memory_issue_uop[2]),
     .issue_tag(memory_issue_tag[2]), .issue_in_rob(memory_issue_in_rob[2][1]),

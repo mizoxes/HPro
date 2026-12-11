@@ -174,7 +174,7 @@ quake_asm_trace: $(BUILD)/qtrace $(BUILD)/quake_asm/quake.bin $(BUILD)/quake/id1
 # core_random: CORE_SEEDS random programs in each of the milestones' modes so far, each run to its `jmp $`
 # on a bus whose waits, bursts and BOFF# its seed chooses
 CORE_PACKAGES := rtl/core/hpro_pkg.sv rtl/core/line_pkg.sv
-CORE_LIBRARY := rtl/lib/block_ram.sv rtl/lib/multiplier.sv
+CORE_LIBRARY := rtl/lib/block_ram.sv rtl/lib/multiplier.sv rtl/lib/multiport_ram.sv
 CORE_SOURCES := $(CORE_PACKAGES) $(filter-out $(CORE_PACKAGES),$(wildcard rtl/core/*.sv)) $(CORE_LIBRARY)
 CORE_SEEDS   ?= 200
 CORE_MODES   ?= reg memory cache io full
