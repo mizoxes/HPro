@@ -67,9 +67,8 @@ module fill_buffer
   output logic         install_cancelled,
   input  logic         install_accepted,
   input  logic         install_ended,
-  // a head access, held: its first dword's address, the two dwords' bytes (the second's when it crossed)
+  // a head access, held: the two dwords' bytes (the second's when it crossed)
   output logic         held,
-  output logic [31:2]  held_dword,
   output logic [63:0]  held_bytes,
   input  logic         held_taken,           // the oldest load read them this clock
   output logic         ended,                // the access is over: a line installed (or not), or a head access held,
@@ -105,7 +104,6 @@ module fill_buffer
   assign install_bytes = line;
   assign install_cancelled = spoiled || !cacheable;
   assign held = state == HOLDING;
-  assign held_dword = dword;
   assign held_bytes = head_words;
   assign ended = install_ended || hold_began || (held && held_taken);
   assign ended_uncached = install_ended && !cacheable;

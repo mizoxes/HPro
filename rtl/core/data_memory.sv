@@ -65,12 +65,12 @@ module data_memory (
   logic         install, install_cancelled, install_accepted, install_ended;
   logic [31:4]  install_line;
   logic [127:0] install_bytes;
-  // the load's read: the cache's, or a held head access's (matched in the address stage, chosen in the
-  // memory stage, which takes it from the buffer)
+  // the load's read: the cache's, or a held head access's (found in the address stage, chosen in the memory
+  // stage, which takes it from the buffer). A held access is the oldest load's: it alone retries at the head,
+  // and stays the oldest until it takes it
   logic [63:0]  cache_bytes, held_bytes;
   logic         held;
-  logic [31:2]  held_dword;
-  always_ff @(posedge clk) read_held <= read_at_head && held && read_dword == held_dword;
+  always_ff @(posedge clk) read_held <= read_at_head && held;
   assign read_bytes = read_held ? held_bytes : cache_bytes;
   data_cache u_cache (
     .clk, .reset, .read_dword, .read_next_dword, .read_bytes(cache_bytes), .read_hit,
@@ -108,7 +108,7 @@ module data_memory (
     .read_abandoned, .transfer, .transfer_dword, .transfer_data, .line_last, .line_cacheable, .idle(fill_idle),
     .push, .push_dword, .push_lanes,
     .install, .install_line, .install_bytes, .install_cancelled, .install_accepted, .install_ended,
-    .held, .held_dword, .held_bytes, .held_taken(read_held), .ended(fill_ended), .ended_uncached(fill_uncached));
+    .held, .held_bytes, .held_taken(read_held), .ended(fill_ended), .ended_uncached(fill_uncached));
 
   // HSoC's bus interface, its other requesters idle
   /* verilator lint_off PINCONNECTEMPTY */

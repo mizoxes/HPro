@@ -55,7 +55,7 @@ module integer_queue
   output logic [INTEGER_PORTS-1:0]        issue_speculative // granted on a ready bit of age 1: cancelled at read
                                                             // by a failure (load_failed)
 );
-  localparam int SLOT = $clog2(ENTRIES);
+  localparam int WRITER = $clog2(WIDTH + 1);
 
   logic [ENTRIES-1:0]             port;           // (two ports)
   uop_t                           uop [ENTRIES];
@@ -131,19 +131,30 @@ module integer_queue
       entry_tag[i] = tag[i];
     end
 
-  // the slots written: the lowest free ones, in order; the ports: alternating among those that may use either
-  logic [WIDTH-1:0][SLOT-1:0] slot;
-  logic [WIDTH-1:0]           either_port, write_port;
-  logic                       next_alternate;
+  // the slots written: the lowest free ones, in order. Each free slot counts the free ones below it (at most
+  // WIDTH): the write of that number lands there, if there is one (the counts side by side, not a chain of
+  // choices, one a write)
+  logic [ENTRIES-1:0]             written;
+  logic [ENTRIES-1:0][WRITER-1:0] writer;          // ... by which write
   always_comb begin
-    logic [ENTRIES-1:0] taken;
-    logic               turn;
-    taken = valid | held;
+    logic [ENTRIES-1:0] free;
+    int                 below;
+    free = ~(valid | held);
+    for (int i = 0; i < ENTRIES; i++) begin
+      below = 0;
+      for (int j = 0; j < i; j++) below = below + int'(free[j]);   // (Quartus Lite has no $countones)
+      writer[i] = WRITER'(below < WIDTH ? below : WIDTH);
+      written[i] = free[i] && below < WIDTH && write[below < WIDTH ? below : 0];
+    end
+  end
+
+  // the ports: alternating among the writes that may use either
+  logic [WIDTH-1:0] either_port, write_port;
+  logic             next_alternate;
+  always_comb begin
+    logic turn;
     turn = alternate;
     for (int k = 0; k < WIDTH; k++) begin
-      slot[k] = '0;
-      for (int i = ENTRIES - 1; i >= 0; i--) if (!taken[i]) slot[k] = SLOT'(i);
-      taken[slot[k]] = 1'b1;
       either_port[k] = write_uop[k].kind != KIND_SHIFT && write_uop[k].kind != KIND_LEA;
       write_port[k] = either_port[k] && turn;
       if (write[k] && either_port[k]) turn = !turn;
@@ -201,38 +212,36 @@ module integer_queue
             for (int k = 0; k < 3; k++) issue_source[p][k] <= source[i][k];
           end
       end
-      for (int k = 0; k < WIDTH; k++)
-        if (write[k]) begin
-          valid[slot[k]] <= 1'b1;
-          port[slot[k]] <= write_port[k];
-          uop[slot[k]] <= write_uop[k];
-          tag[slot[k]] <= write_tag[k];
-          in_rob[slot[k]] <= write_in_rob[k];
-          late[slot[k]] <= write_uop[k].kind == KIND_SHIFT && !write_uop[k].use_immediate;
-          soon[slot[k]] <= 1'b0;
+      for (int i = 0; i < ENTRIES; i++)
+        if (written[i]) begin
+          automatic int k = int'(writer[i]);
+          valid[i] <= 1'b1;
+          port[i] <= write_port[k];
+          uop[i] <= write_uop[k];
+          tag[i] <= write_tag[k];
+          in_rob[i] <= write_in_rob[k];
+          late[i] <= write_uop[k].kind == KIND_SHIFT && !write_uop[k].use_immediate;
+          soon[i] <= 1'b0;
           for (int j = 0; j < 3; j++) begin
-            source[slot[k]][j] <= write_source[k][j];
-            ready[slot[k]][j] <= !write_waiting[k][j] || write_woken_now[k][j];
-            spec[slot[k]][j] <= write_woken_spec[k][j];
+            source[i][j] <= write_source[k][j];
+            ready[i][j] <= !write_waiting[k][j] || write_woken_now[k][j];
+            spec[i][j] <= write_woken_spec[k][j];
           end
-          young[slot[k]] <= write_woken_spec[k][0][1] || write_woken_spec[k][1][1] || write_woken_spec[k][2][1];
+          young[i] <= write_woken_spec[k][0][1] || write_woken_spec[k][1][1] || write_woken_spec[k][2][1];
           if (write_uop[k].kind == KIND_SHIFT && !write_uop[k].use_immediate && write_waiting[k][1]) begin
-            ready[slot[k]][1] <= 1'b0;
-            spec[slot[k]][1] <= '0;
-            young[slot[k]] <= write_woken_spec[k][0][1] || write_woken_spec[k][2][1];
-            soon[slot[k]] <= write_woken_now[k][1];
-            soon_spec[slot[k]] <= write_woken_spec[k][1];
+            ready[i][1] <= 1'b0;
+            spec[i][1] <= '0;
+            young[i] <= write_woken_spec[k][0][1] || write_woken_spec[k][2][1];
+            soon[i] <= write_woken_now[k][1];
+            soon_spec[i] <= write_woken_spec[k][1];
           end
-          // younger than every entry there; a slot's row and column are rewritten when it is
-          for (int i = 0; i < ENTRIES; i++) begin
-            older[i][slot[k]] <= valid[i] || held[i];
-            older[slot[k]][i] <= 1'b0;
+          // younger than every entry there, and than this clock's earlier writes; older than its later ones (a
+          // slot's row and column are rewritten when it is)
+          for (int j = 0; j < ENTRIES; j++) begin
+            older[j][i] <= valid[j] || held[j] || (written[j] && writer[j] < writer[i]);
+            older[i][j] <= written[j] && writer[i] < writer[j];
           end
         end
-      // among this clock's, the earlier is older
-      for (int k = 0; k < WIDTH; k++)
-        for (int m = k + 1; m < WIDTH; m++)
-          if (write[k] && write[m]) older[slot[k]][slot[m]] <= 1'b1;
       alternate <= next_alternate;
     end
   end

@@ -51,7 +51,7 @@ module memory_queue
   output logic [2:0]                   issue_speculative  // granted on a ready bit of age 1: cancelled at read
                                                           // by a failure (load_failed)
 );
-  localparam int SLOT = $clog2(ENTRIES);
+  localparam int WRITER = $clog2(WIDTH + 1);
   localparam int PORTS = 3;
 
   logic [ENTRIES-1:0]              valid;          // waiting to be granted
@@ -109,15 +109,20 @@ module memory_queue
     end
   end
 
-  // the slots written: the lowest free ones, in order
-  logic [WIDTH-1:0][SLOT-1:0] slot;
+  // the slots written: the lowest free ones, in order. Each free slot counts the free ones below it (at most
+  // WIDTH): the write of that number lands there, if there is one (the counts side by side, not a chain of
+  // choices, one a write)
+  logic [ENTRIES-1:0]             written;
+  logic [ENTRIES-1:0][WRITER-1:0] writer;          // ... by which write
   always_comb begin
-    logic [ENTRIES-1:0] taken;
-    taken = valid | held;
-    for (int k = 0; k < WIDTH; k++) begin
-      slot[k] = '0;
-      for (int i = ENTRIES - 1; i >= 0; i--) if (!taken[i]) slot[k] = SLOT'(i);
-      taken[slot[k]] = 1'b1;
+    logic [ENTRIES-1:0] free;
+    int                 below;
+    free = ~(valid | held);
+    for (int i = 0; i < ENTRIES; i++) begin
+      below = 0;
+      for (int j = 0; j < i; j++) below = below + int'(free[j]);   // (Quartus Lite has no $countones)
+      writer[i] = WRITER'(below < WIDTH ? below : WIDTH);
+      written[i] = free[i] && below < WIDTH && write[below < WIDTH ? below : 0];
     end
   end
 
@@ -170,31 +175,29 @@ module memory_queue
             issue_load[p] <= load[i];
           end
       end
-      for (int k = 0; k < WIDTH; k++)
-        if (write[k]) begin
-          valid[slot[k]] <= 1'b1;
-          port[slot[k]] <= port_of(write_uop[k].kind);
-          uop[slot[k]] <= write_uop[k];
-          tag[slot[k]] <= write_tag[k];
-          in_rob[slot[k]] <= write_in_rob[k];
-          store[slot[k]] <= write_store[k];
-          load[slot[k]] <= write_load[k];
+      for (int i = 0; i < ENTRIES; i++)
+        if (written[i]) begin
+          automatic int k = int'(writer[i]);
+          valid[i] <= 1'b1;
+          port[i] <= port_of(write_uop[k].kind);
+          uop[i] <= write_uop[k];
+          tag[i] <= write_tag[k];
+          in_rob[i] <= write_in_rob[k];
+          store[i] <= write_store[k];
+          load[i] <= write_load[k];
           for (int j = 0; j < 2; j++) begin
-            source[slot[k]][j] <= write_source[k][j];
-            ready[slot[k]][j] <= !write_waiting[k][j] || write_woken_now[k][j];
-            spec[slot[k]][j] <= write_woken_spec[k][j];
+            source[i][j] <= write_source[k][j];
+            ready[i][j] <= !write_waiting[k][j] || write_woken_now[k][j];
+            spec[i][j] <= write_woken_spec[k][j];
           end
-          young[slot[k]] <= write_woken_spec[k][0][1] || write_woken_spec[k][1][1];
-          // younger than every entry there; a slot's row and column are rewritten when it is
-          for (int i = 0; i < ENTRIES; i++) begin
-            older[i][slot[k]] <= valid[i] || held[i];
-            older[slot[k]][i] <= 1'b0;
+          young[i] <= write_woken_spec[k][0][1] || write_woken_spec[k][1][1];
+          // younger than every entry there, and than this clock's earlier writes; older than its later ones (a
+          // slot's row and column are rewritten when it is)
+          for (int j = 0; j < ENTRIES; j++) begin
+            older[j][i] <= valid[j] || held[j] || (written[j] && writer[j] < writer[i]);
+            older[i][j] <= written[j] && writer[i] < writer[j];
           end
         end
-      // among this clock's, the earlier is older
-      for (int k = 0; k < WIDTH; k++)
-        for (int m = k + 1; m < WIDTH; m++)
-          if (write[k] && write[m]) older[slot[k]][slot[m]] <= 1'b1;
     end
   end
 endmodule
