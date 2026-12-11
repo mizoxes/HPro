@@ -35,6 +35,7 @@ module opcode_form
         8'b11001???: ;                                                 // BSWAP (66h: the low word cleared, the model's)
         8'hAF: if (memory) form = FORM_LOAD_OPERATION;                 // IMUL r, r/m
         8'hA3, 8'hAB, 8'hB3, 8'hBB: if (memory) form = FORM_ROUTINE;   // BT, BTS, BTR, BTC r/m, r
+        8'h31, 8'hA2: form = FORM_ROUTINE;                             // RDTSC, CPUID
         8'hBA:                                                         // BT, BTS, BTR, BTC r/m, imm8
           if (!reg_field[2]) known = 1'b0;
           else if (memory) form = reg_field == 3'd4 ? FORM_LOAD_OPERATION : FORM_READ_MODIFY_WRITE;

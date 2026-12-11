@@ -50,6 +50,7 @@ package hpro_pkg;
     KIND_JUMP,      // an indirect jump: to source a
     KIND_NOP,
     KIND_MULTIPLY,  // a multiplier's product of a and b at the size (MULTIPLY_SIGNED, MULTIPLY_HIGH), 4 clocks
+    KIND_SYSTEM,    // a value of the processor's (system_function_t): CPUID's for the leaf in a, the time-stamp counter
     KIND_DIVIDE,    // the divider's quotient of EDX:EAX (source a, the third source) by b, on port 1; or, with
                     // DIVIDE_REMAINDER, the remainder it holds (DIVIDE_SIGNED)
     KIND_LOAD,            // the destination from memory at the address, at the size: zero-extended, or, into a
@@ -71,6 +72,10 @@ package hpro_pkg;
                            } flags_function_t;                    // (SHLD, SHRD by CL: the shift's count, flags)
   typedef enum logic [3:0] {BIT_TEST, BIT_SET, BIT_RESET, BIT_COMPLEMENT, BIT_SCAN_FORWARD, BIT_SCAN_REVERSE
                            } bit_function_t;                      // (HSoC's bit unit's operations)
+  typedef enum logic [3:0] {SYSTEM_CPUID_EAX, SYSTEM_CPUID_EBX, SYSTEM_CPUID_ECX, SYSTEM_CPUID_EDX,
+                            SYSTEM_TSC_LOW,                       // the counter's low half
+                            SYSTEM_TSC_HIGH                       // its high half, a the low half read before (one
+                           } system_function_t;                   // less if the low half has wrapped since)
   localparam int DF = 10;                // DF's bit in the flags image
   localparam int MULTIPLY_SIGNED = 0;    // function bit 0: IMUL (else MUL)
   localparam int MULTIPLY_HIGH = 1;      // function bit 1: the product's high half (MUL and IMUL r16/r32's eDX)

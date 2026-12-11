@@ -27,7 +27,9 @@ RET (RET n), indirect CALL and JMP, JECXZ and the LOOPs, WAIT, CLD/STD, PUSHF/PO
 segment overrides and ignored REP prefixes; MUL, IMUL (every form), DIV and IDIV (M3b; each divide's operands
 set just before so its quotient fits: #DE is M6's); BT, BTS, BTR, BTC (r, r; r/m, imm), BSF, BSR (sources of 0
 too), SHLD, SHRD (r/m, r, imm; r, r, CL), CMPXCHG and XADD r, r of every size (M3c); runs of up to four
-prefixes, 66h anywhere among them, before instructions whose length it changes (M3d1, written as bytes).
+prefixes, 66h anywhere among them, before instructions whose length it changes (M3d1, written as bytes);
+the sequencer's (M3d2): PUSHA, POPA, ENTER, BT* m, r, SHLD/SHRD m, r, CL, CMPXCHG m, XADD m, CALL m, CALL ESP,
+CPUID and RDTSC.
 `mem` (bring-up step 2, the memory-shape mode): the data pointers move among
 regions 16 KB apart up to 1 MB (the same cache sets, other tags), so lines
 are evicted and filled again, and accesses cross lines.
@@ -582,7 +584,8 @@ def sequenced():
     ESP's slot, which POPA skips), ENTER (any level; LEAVE, or for 66h ESP's add and POP BP, undoes it),
     BT* m, r (the offset reaching a dword before or after; an indexed address now and then), SHLD, SHRD m, r,
     CL, CMPXCHG m, r (equal now and then), XADD m, r, CALL m and CALL ESP (ESP moved to a label first, so
-    its push overwrites code already run); now and then a 66h alone before one written as 32-bit, passed on
+    its push overwrites code already run); CPUID (leaves 0, 1 and others; EBX, a data pointer, saved around
+    it) and RDTSC (the testbench checks its value and gives it to the model); now and then a 66h alone before one written as 32-bit, passed on
     to it over its clocks (66h, 3Eh: the 66h a prefix before a prefix)"""
     def b(*bytes_):
         return "db " + ", ".join("0%02Xh" % (x & 0xFF) for x in bytes_)
@@ -590,7 +593,7 @@ def sequenced():
     passed = "db 66h, 3Eh\n    " if bits == 32 and not r.randrange(3) else ""
     m = "%s%s" % (size_ptr(bits), mem())
     a, c = label(), label()
-    k = r.randrange(9)
+    k = r.randrange(10)
     if k == 0:                                      # (slots: EAX 7, ECX 6, EDX 5, ESP 3)
         slot = r.choice([7, 6, 5, 3])
         between = r.choice([register_only(), "mov %s[esp+%d], 0%Xh" % (size_ptr(bits), slot * bits // 8,
@@ -632,6 +635,9 @@ def sequenced():
         call = "call esp" if bits == 32 else b(0x66, 0xFF, 0xD4)
         return "mov ecx, esp\n    mov esp, OFFSET %s\n    %s\n%s:\n    pop %s\n    mov esp, ecx" % (
             a, call, a, "edx" if bits == 32 else "dx")
+    if k == 8:
+        return r.choice(["push ebx\n    mov eax, %d\n    cpuid\n    pop ebx" % r.choice([0, 1, r.randrange(2, 1 << 31)]),
+                         "rdtsc"])
     return "push %s\n    pop %s" % (r.choice(REG32), r.choice(DATA))   # (a short one between)
 
 def bit_or_double_shift():

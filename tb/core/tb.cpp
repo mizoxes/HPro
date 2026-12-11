@@ -14,9 +14,14 @@
 // write pipeline: a dirty byte lost when its line leaves is caught). When the core reaches
 // `jmp $`, the bench runs on until every store is in the cache or written
 // and compares the two memories, so seen, and the two port spaces.
+// RDTSC reads the caller's counter in the model: it is given the value the
+// core's RDTSC retired with (EAX's and EDX's micro-ops, as they retire),
+// checked to be a sample of the core's counter taken since the previous one
+// (HSoC's check).
 //
-// usage: Vcore PROGRAM.bin [BUS_SEED]   (exit 0 when the core reaches `jmp $` in step with the model; the
-// seed chooses the bus's waits, bursts and BOFF#: 0, the default, is the fastest bus)
+// usage: Vcore PROGRAM.bin [BUS_SEED [TSC]]   (exit 0 when the core reaches `jmp $` in step with the model; the
+// seed chooses the bus's waits, bursts and BOFF#: 0, the default, is the fastest bus; TSC, the counter after
+// reset, 0 by default: a value below a wrap of its low half tests RDTSC's two reads)
 #include "Vcore.h"
 #include "Vcore___024root.h"
 #include "bus_slave.h"
@@ -55,6 +60,10 @@ static void write_port(void *, uint16_t port, int bytes, uint32_t value) {
 }
 static int acknowledge(void *) { return 0; }
 
+static bool is_rdtsc(uint32_t address) {
+    return read_bytes(model_memory, address, 2) == 0x310F;
+}
+
 // the model's status flags in the core's order, {OF, SF, ZF, AF, PF, CF}
 static unsigned model_flags(uint32_t eflags) {
     return ((eflags >> 11 & 1) << 5) | ((eflags >> 7 & 1) << 4) | ((eflags >> 6 & 1) << 3) |
@@ -77,9 +86,9 @@ static bool agrees(const std::vector<size_t> &stored) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2 && argc != 3) { fprintf(stderr, "usage: %s PROGRAM.bin [BUS_SEED]\n", argv[0]); return 2; }
+    if (argc < 2 || argc > 4) { fprintf(stderr, "usage: %s PROGRAM.bin [BUS_SEED [TSC]]\n", argv[0]); return 2; }
     BusSlave bus;
-    bus.choose(argc == 3 ? (unsigned)strtoul(argv[2], nullptr, 0) : 0);
+    bus.choose(argc >= 3 ? (unsigned)strtoul(argv[2], nullptr, 0) : 0);
     FILE *f = fopen(argv[1], "rb");
     if (!f) { perror(argv[1]); return 2; }
     size_t size = fread(core_memory.data(), 1, core_memory.size(), f);
@@ -98,9 +107,11 @@ int main(int argc, char **argv) {
     core.reset = 1;
     for (int k = 0; k < 2; k++) { core.clk = 0; core.eval(); core.clk = 1; core.eval(); }
     core.reset = 0;
+    if (argc == 4) core.rootp->core__DOT__tsc = strtoull(argv[3], nullptr, 0);
 
     unsigned long clocks = 0, instructions = 0, since_retirement = 0;
     std::vector<size_t> stored;                    // the bytes stored since the model's last step
+    uint64_t rdtsc_value = 0, last_tsc = 0;        // the retiring RDTSC's EDX:EAX; the last one's
     bool draining = false;                         // at `jmp $`: until the last stores are written
     unsigned long drained = 0;
     for (;;) {
@@ -143,6 +154,9 @@ int main(int argc, char **argv) {
         uint32_t block = core.fetch_block;
         unsigned retired = core.retired, last = core.retired_last;   // (in order: 0, 1, 3 or 7)
         uint32_t eips[3] = {core.retired_eip[0], core.retired_eip[1], core.retired_eip[2]};
+        uint32_t values[3] = {root->core__DOT__commit_value[0], root->core__DOT__commit_value[1],
+                              root->core__DOT__commit_value[2]};
+        uint32_t destinations = root->core__DOT__commit_destination;   // three register_t: {valid, number, high_byte}
         bool unknown = core.decode_unknown;
         core.clk = 1;
         core.eval();
@@ -187,6 +201,11 @@ int main(int argc, char **argv) {
         uint32_t eip = 0;
         bool whole = false;                        // the clock's last micro-op ends its instruction
         for (int k = 0; k < 3 && (retired >> k & 1); k++) {
+            if (is_rdtsc(eips[k])) {                   // an RDTSC's half: EAX's micro-op, then EDX's
+                unsigned number = destinations >> (6 * k + 1) & 15;
+                if (number == 0) rdtsc_value = (rdtsc_value & ~0xFFFFFFFFull) | values[k];
+                if (number == 2) rdtsc_value = (rdtsc_value & 0xFFFFFFFFull) | (uint64_t)values[k] << 32;
+            }
             whole = last >> k & 1;
             if (!whole) continue;
             eip = eips[k];
@@ -196,6 +215,16 @@ int main(int argc, char **argv) {
                 return 1;
             }
             stored.clear();
+            if (is_rdtsc(eip)) {
+                uint64_t now = root->core__DOT__tsc;
+                if (rdtsc_value < last_tsc || rdtsc_value > now) {
+                    fprintf(stderr, "%s: RDTSC at %08X gave %016llX, not between the last %016llX and the counter "
+                            "%016llX\n", argv[1], eip, (unsigned long long)rdtsc_value, (unsigned long long)last_tsc,
+                            (unsigned long long)now);
+                    return 1;
+                }
+                last_tsc = m.tsc = rdtsc_value;
+            }
             if (model_step(&m) != STEP_OK) {
                 fprintf(stderr, "%s: the model faulted at %08X\n", argv[1], eip);
                 return 1;

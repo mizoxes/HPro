@@ -19,7 +19,11 @@
 //                          second temporary, the operand loaded into the
 //                          temporary, the operation, and (BTS, BTR, BTC) the
 //                          store; 66h: the offset sign-extended first (one
-//                          more).
+//                          more);
+//   CPUID (4; 23-48)       EBX, ECX, EDX, then EAX, each a value of the leaf
+//                          in EAX (integer_unit.sv);
+//   RDTSC (2; 31)          the counter's low half into EAX, then its high
+//                          half into EDX (corrected by the low half read).
 // Combinational.
 module routine
   import hpro_pkg::*;
@@ -92,10 +96,22 @@ module routine
     if (data) push_part = data_of(push_part, value);
   endfunction
 
-  logic pusha, popa, enter;
+  // a processor's value (KIND_SYSTEM) into a register, of a
+  function automatic uop_t system(input system_function_t which, input register_t destination, input register_t a);
+    system = '0;
+    system.kind = KIND_SYSTEM;
+    system.function_code = 4'(which);
+    system.size = 2'd2;
+    system.destination = destination;
+    system.source_a = a;
+  endfunction
+
+  logic pusha, popa, enter, cpuid, rdtsc;
   assign pusha = !two_byte && opcode == 8'h60;
   assign popa = !two_byte && opcode == 8'h61;
   assign enter = !two_byte && opcode == 8'hC8;
+  assign cpuid = two_byte && opcode == 8'hA2;
+  assign rdtsc = two_byte && opcode == 8'h31;
   // PUSHA's register in a clock's k-th micro-op (two each: address, data); POPA's slot above ESP (ESP's, 3,
   // skipped)
   function automatic logic [2:0] pushed(input logic [4:0] at_step, input int k);
@@ -187,6 +203,15 @@ module routine
         count = 3'd4;
       end
       more = step != level;
+    end else if (cpuid) begin          // (EAX, the leaf, last)
+      uops[0] = system(SYSTEM_CPUID_EBX, gpr(3'd3), gpr(3'd0));
+      uops[1] = system(SYSTEM_CPUID_ECX, gpr(3'd1), gpr(3'd0));
+      uops[2] = system(SYSTEM_CPUID_EDX, gpr(3'd2), gpr(3'd0));
+      uops[3] = system(SYSTEM_CPUID_EAX, gpr(3'd0), gpr(3'd0));
+    end else if (rdtsc) begin
+      uops[0] = system(SYSTEM_TSC_LOW, gpr(3'd0), NO_REGISTER);
+      uops[1] = system(SYSTEM_TSC_HIGH, gpr(3'd2), gpr(3'd0));
+      count = 3'd2;
     end else begin                     // BT* m, r
       for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) uops[k] = bit_uops[4 * int'(step[0]) + k];
       count = step[0] ? 3'(1) + 3'(writes) * 3'd2 + 3'(operand16) : 3'd4;

@@ -7,7 +7,7 @@ BUILD := build
 
 .PHONY: all test clean
 all: test
-test: host_check model_programs model_random_system hasm_check perf_test core_random
+test: host_check model_programs model_random_system hasm_check perf_test core_random core_system
 clean:
 	rm -rf $(BUILD)
 
@@ -189,6 +189,18 @@ core_random: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	  $(BUILD)/hasm $(BUILD)/core_random/p.asm -o $(BUILD)/core_random/p.bin && \
 	  $(BUILD)/core_tb/Vcore $(BUILD)/core_random/p.bin $$s > /dev/null || { echo "core_random: $$m seed $$s failed"; exit 1; }; \
 	done; done; echo "core_random: $(CORE_SEEDS) programs passed in each mode ($(CORE_MODES))"
+# core_system: tb/core/cpuid.asm (every leaf), and tb/core/rdtsc_wrap.asm with the counter started at each of
+# the 40 values below a wrap of its low half
+.PHONY: core_system
+core_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
+	@mkdir -p $(BUILD)/core_system
+	@$(BUILD)/hasm tb/core/cpuid.asm -o $(BUILD)/core_system/cpuid.bin
+	@$(BUILD)/core_tb/Vcore $(BUILD)/core_system/cpuid.bin > /dev/null || { echo "core_system: CPUID failed"; exit 1; }
+	@$(BUILD)/hasm tb/core/rdtsc_wrap.asm -o $(BUILD)/core_system/rdtsc_wrap.bin
+	@for d in $$(seq 1 40); do \
+	  $(BUILD)/core_tb/Vcore $(BUILD)/core_system/rdtsc_wrap.bin 0 $$((0x100000000 - d)) > /dev/null || \
+	    { echo "core_system: RDTSC with the counter at 2^32 - $$d failed"; exit 1; }; \
+	done; echo "core_system: CPUID passed; RDTSC passed at the 40 counters below a wrap"
 # core_fo4: the whole core in FO4 (spec §3 rule 1, D4): sv2v first (Yosys reads too little SystemVerilog), the
 # block RAMs and the DSP multipliers as black boxes timed as flops (rtl/lib/fo4). ABC's figure is the authority;
 # tools/paths.py lists the slow paths. (ABC's "constant-0 drivers added" are the read multiplexers' entries

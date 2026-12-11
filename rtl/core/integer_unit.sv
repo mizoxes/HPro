@@ -7,6 +7,7 @@
 // shift to port 1. A double shift (SHLD, SHRD) shifts its third source,
 // the destination's old value, taking bits from a, by the count in b (by
 // CL, b is FLAGS_WITH_COUNT's: the count, and the flags a count of 0 keeps).
+// CPUID's values are HSoC's (its model's exec.c).
 // Combinational.
 module integer_unit
   import hpro_pkg::*;
@@ -21,6 +22,7 @@ module integer_unit
   input  logic [6:0]   shift_amount,     // a shift's count as the shifter takes it (shift_amount.sv)
   input  logic         shift_nothing,
   input  flags_t       flags_in,
+  input  logic [63:0]  tsc,              // the time-stamp counter (clocks since reset)
   output logic [31:0]  value,            // the destination's whole register
   output flags_t       flags,            // all six, written or kept
   output logic         redirect,         // a branch taken
@@ -91,6 +93,22 @@ module integer_unit
                  || uop.kind == KIND_LOOP && looping || uop.kind == KIND_JUMP || popf_redirect;
   assign target = uop.kind != KIND_JUMP ? uop.immediate : uop.size == 2'd1 ? {16'd0, a[15:0]} : a;
 
+  // KIND_SYSTEM's value: CPUID's register for the leaf (leaf 0: the highest leaf, 1, and "HSoC-486-CPU" in EBX,
+  // EDX, ECX; leaf 1: family 4 model 8, an FPU and the TSC; others 0), or a half of the counter
+  function automatic logic [31:0] system_value(input system_function_t which, input logic [31:0] leaf,
+                                               input logic [63:0] counter);
+    system_value = 32'd0;
+    case (which)
+      SYSTEM_CPUID_EAX: system_value = leaf == 32'd0 ? 32'd1 : leaf == 32'd1 ? 32'h480 : 32'd0;
+      SYSTEM_CPUID_EBX: system_value = leaf == 32'd0 ? 32'h436F5348 : 32'd0;
+      SYSTEM_CPUID_ECX: system_value = leaf == 32'd0 ? 32'h5550432D : 32'd0;
+      SYSTEM_CPUID_EDX: system_value = leaf == 32'd0 ? 32'h3638342D : leaf == 32'd1 ? 32'h11 : 32'd0;
+      SYSTEM_TSC_LOW:   system_value = counter[31:0];
+      SYSTEM_TSC_HIGH:  system_value = counter[63:32] - 32'(counter[31:0] < leaf);
+      default: ;
+    endcase
+  endfunction
+
   // the result at the micro-op's size, then merged into the destination's old value (a's register; or the
   // third source: hpro_pkg's merges_into_third)
   logic [31:0] result, merged_into;
@@ -135,6 +153,7 @@ module integer_unit
                           end
         endcase
       KIND_SETCC:   result = {31'd0, condition};
+      KIND_SYSTEM:  result = system_value(system_function_t'(uop.function_code), a, tsc);
       KIND_SELECT:  result = condition ? b : a;
       KIND_BIT:     begin result = bit_writes ? bit_result : a; flags = bit_flags; end
       default: ;

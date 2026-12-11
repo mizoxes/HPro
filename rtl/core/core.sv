@@ -83,8 +83,9 @@ module core
   logic [WIDTH-1:0]       committing, commit_writes_flags, commit_writes_direction, commit_last;
   tag_t [WIDTH-1:0]       commit_tag;
   tag_t [WIDTH-1:0]       retire_tag;          // (the ROB's: [0] is the oldest micro-op, which the load queue needs)
-  register_t [WIDTH-1:0]  commit_destination;
-  logic [WIDTH-1:0][31:0] commit_value, commit_eip, commit_target;
+  register_t [WIDTH-1:0]  commit_destination /* verilator public_flat_rd */;   // (the testbench reads RDTSC's)
+  logic [WIDTH-1:0][31:0] commit_value /* verilator public_flat_rd */;
+  logic [WIDTH-1:0][31:0] commit_eip, commit_target;
   logic [WIDTH-1:0]       commit_redirect;
   flags_t [WIDTH-1:0]     commit_flags;
   logic [1:0]             loads_committing, stores_committing;   // (the load queue frees, the store queue commits)
@@ -217,6 +218,10 @@ module core
   logic [31:0]      load_w_value;
   logic             load_w_valid, load_w_blocked, load_w_failed;
 
+  // the time-stamp counter: clocks since reset (RDTSC's halves, read by the integer ports)
+  logic [63:0] tsc /* verilator public_flat_rw */;   // (the testbench may set it after reset)
+  always_ff @(posedge clk) tsc <= reset ? 64'd0 : tsc + 64'd1;
+
   // the integer ports: their finishing and write stages (each bypasses to all), their long wakeups; port 1's
   // divider
   logic [PORTS-1:0]         finishing_valid, w_valid, w_redirect, port_long_wake, divider_busy_of, writes_in_6_of;
@@ -233,7 +238,7 @@ module core
     integer_port #(.SHIFTER(p == 0), .DIVIDER(p == 1)) u_port (
       .clk, .reset, .flush, .issue_valid(issue_valid[p]), .issue_uop(issue_uop[p]), .issue_tag(issue_tag[p]),
       .issue_in_rob(issue_in_rob[p]), .issue_source(issue_source[p]), .issue_speculative(issue_speculative[p]),
-      .read_hit(read_hit[p * 3 +: 3]), .read_value(read_value[p * 3 +: 3]), .read_flags(read_flags[p * 3 + 2]),
+      .read_hit(read_hit[p * 3 +: 3]), .read_value(read_value[p * 3 +: 3]), .read_flags(read_flags[p * 3 + 2]), .tsc,
       .architectural, .architectural_flags,
       .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid),
       .all_w_tag(w_tag), .all_w_result(w_result), .all_w_flags(w_flags),

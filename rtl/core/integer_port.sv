@@ -38,6 +38,7 @@ module integer_port
   input  logic [2:0]                          read_hit,
   input  logic [2:0][31:0]                    read_value,
   input  flags_t                              read_flags,       // (source 2's)
+  input  logic [63:0]                         tsc,              // the time-stamp counter
   input  logic [REGISTERS-1:0][31:0]          architectural,
   input  flags_t                              architectural_flags,
   // every integer port's finishing and write stages (this one's among them)
@@ -136,7 +137,7 @@ module integer_port
     taking_remainder = x_valid && x_uop.kind == KIND_DIVIDE && x_uop.function_code[DIVIDE_REMAINDER];
   end
   integer_unit #(.SHIFTER(SHIFTER)) u_unit (.uop(x_uop), .a, .b, .base, .c, .shift_amount(shifter_amount), .shift_nothing(shifter_nothing),
-                                           .flags_in(flags_operand), .value(result), .flags(result_flags), .redirect,
+                                           .flags_in(flags_operand), .tsc, .value(result), .flags(result_flags), .redirect,
                                            .target);
 
   // a shift's count: as read (or the immediate), else from the write stage the bypass names, each decoded
