@@ -1,12 +1,13 @@
 // load_port: the load port after its grant (spec §4), a clock each:
 //   read    the address's base and index, and a narrow load's destination
-//           register (hpro_pkg's merges) (as an integer port reads, its own
-//           write stage among the bypasses; and, as there, cancelled when
-//           granted speculatively by a failure: its own write stage's);
+//           register (hpro_pkg's reads_destination), as an integer port
+//           reads (its own write stage among the bypasses; and, as there,
+//           cancelled when granted speculatively by a failure: its own
+//           write stage's);
 //   address the linear address (a source whose producer was in an integer
-//           execute stage at read takes its result from the write stage),
-//           and beside it, by adders of their own, the dwords before and
-//           after it (the store queue's search compares all three); the data
+//           port's finishing stage at read takes its result from the write
+//           stage), and beside it, by adders of their own, the dwords before
+//           and after it (the store queue's search compares all three); the data
 //           cache is asked for its dword and the next. The load wakes its
 //           consumers here, early (hpro_pkg's wakeup): they are granted to
 //           read its value from the write stage, or to be cancelled there;
@@ -57,13 +58,13 @@ module load_port
   input  logic                           retry_merged_in_rob,
   input  tag_t                           retry_merged_source,
   // the ROB's answers for its sources (c's tag: the grant's, or the retry's), the architectural file, the
-  // integer execute and write stages
+  // integer finishing and write stages
   output tag_t                           merged_read_tag,
   input  logic [2:0]                     read_hit,
   input  logic [2:0][31:0]               read_value,
   input  logic [REGISTERS-1:0][31:0]     architectural,
-  input  logic [INTEGER_PORTS-1:0]       all_x_valid,
-  input  tag_t [INTEGER_PORTS-1:0]       all_x_tag,
+  input  logic [INTEGER_PORTS-1:0]       all_finishing_valid,
+  input  tag_t [INTEGER_PORTS-1:0]       all_finishing_tag,
   input  logic [INTEGER_PORTS-1:0]       all_w_valid,
   input  tag_t [INTEGER_PORTS-1:0]       all_w_tag,
   input  logic [INTEGER_PORTS-1:0][31:0] all_w_result,
@@ -146,7 +147,7 @@ module load_port
   register_t merged;
   logic      merged_in_rob;
   tag_t      merged_source;
-  assign merged = r_retry ? r_retry_merged : merges(issue_uop) ? issue_uop.destination : '0;
+  assign merged = r_retry ? r_retry_merged : reads_destination(issue_uop) ? issue_uop.destination : '0;
   assign merged_in_rob = r_retry ? r_retry_merged_in_rob : issue_in_rob[2];
   assign merged_source = r_retry ? r_retry_merged_source : issue_source[2];
   assign merged_read_tag = merged_source;
@@ -191,8 +192,8 @@ module load_port
                               architectural[issue_uop.source_b.number],
                               producer_in(issue_in_rob[1], issue_source[1], all_w_valid, all_w_tag), all_w_result,
                               load_producer(issue_in_rob[1], issue_source[1], w_valid, w_tag), w_value);
-    for (int j = 0; j < 2; j++) a_bypass[j] <= producer_in(issue_in_rob[j], issue_source[j], all_x_valid, all_x_tag);
-    a_bypass[2] <= producer_in(merged_in_rob, merged_source, all_x_valid, all_x_tag);
+    for (int j = 0; j < 2; j++) a_bypass[j] <= producer_in(issue_in_rob[j], issue_source[j], all_finishing_valid, all_finishing_tag);
+    a_bypass[2] <= producer_in(merged_in_rob, merged_source, all_finishing_valid, all_finishing_tag);
     a_merged <= merged;
     a_merged_in_rob <= merged_in_rob;
     a_merged_source <= merged_source;

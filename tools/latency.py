@@ -30,6 +30,19 @@ CASES = [
     ("lahf, sahf",       "",                                              "lahf\n    sahf",            2, 1),
     ("xchg r,r",         "",                                              "xchg eax, ecx",              1, 2),
     ("xlat",             "mov ebx, 1100h\n    mov dword ptr [ebx], 0",   "xlat",                       1, 4),
+    # M3b: the multiplies (each half of MUL's product: MUL EDX chains both), the divides (the remainder
+    # below the divisor, so a chain of them never overflows)
+    ("imul r,r",         "mov ecx, 3",                                    "imul eax, ecx",              1, 4),
+    ("imul r,r,i",       "",                                              "imul eax, eax, 3",           1, 4),
+    ("imul r,m",         "mov ebx, 1100h\n    mov dword ptr [ebx], 3",   "imul eax, dword ptr [ebx]",  1, 4),
+    ("mul r32",          "mov ecx, 3",                                    "mul ecx",                    1, 4),
+    ("mul edx",          "",                                              "mul edx",                    1, 4),
+    ("mul r16",          "mov ecx, 3",                                    "mul cx",                     1, 4),
+    ("imul r8",          "mov ecx, 3",                                    "imul cl",                    1, 4),
+    ("div r32",          "mov ecx, 7\n    mov edx, 0",                    "div ecx",                    1, 39),
+    ("idiv r32",         "mov ecx, 7\n    mov edx, 0",                    "idiv ecx",                   1, 39),
+    ("div r16",          "mov ecx, 7\n    mov edx, 0",                    "div cx",                     1, 23),
+    ("div r8",           "mov ecx, 7",                                    "div cl",                     1, 19),
 ]
 N = 64
 

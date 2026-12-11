@@ -43,8 +43,11 @@ package hpro_pkg;
     KIND_LOOP,      // a relative jump on ECX (source a) and ZF (loop_t)
     KIND_JUMP,      // an indirect jump: to source a
     KIND_NOP,
+    KIND_MULTIPLY,  // a multiplier's product of a and b at the size (MULTIPLY_SIGNED, MULTIPLY_HIGH), 4 clocks
+    KIND_DIVIDE,    // the divider's quotient of EDX:EAX (source a, the third source) by b, on port 1; or, with
+                    // DIVIDE_REMAINDER, the remainder it holds (DIVIDE_SIGNED)
     KIND_LOAD,            // the destination from memory at the address, at the size: zero-extended, or, into a
-                          // register narrower than a dword, merged into its old value (merges below); function
+                          // register narrower than a dword, merged into its old value (reads_destination); function
                           // (load_function_t, with LOAD_MERGES): or a port's (IN), or EAX to a port (OUT)
     KIND_STORE_ADDRESS,   // a store's address and size into its store queue entry
     KIND_STORE_DATA       // a store's data (source b, else the immediate) into its store queue entry
@@ -60,6 +63,12 @@ package hpro_pkg;
                             FLAGS_POPF_CLEAR, FLAGS_POPF_SET      // decoded with DF clear, set
                            } flags_function_t;
   localparam int DF = 10;                // DF's bit in the flags image
+  localparam int MULTIPLY_SIGNED = 0;    // function bit 0: IMUL (else MUL)
+  localparam int MULTIPLY_HIGH = 1;      // function bit 1: the product's high half (MUL and IMUL r16/r32's eDX)
+  localparam int MULTIPLY_PAIRED = 2;    // function bit 2: the low half of such a pair: the high half, next, reads
+                                         // what it read, not the eAX it writes (paired below)
+  localparam int DIVIDE_SIGNED = 0;      // function bit 0: IDIV (else DIV)
+  localparam int DIVIDE_REMAINDER = 1;   // function bit 1: the remainder of the divide before (DIV r16/r32's eDX)
   typedef enum logic [3:0] {LOOP_NE, LOOP_E, LOOP_ANY, LOOP_JECXZ} loop_t;   // (LOOPNE E0, LOOPE E1, LOOP E2, JECXZ E3)
 
   // an instruction's form: its micro-ops' roles, in order (the decoder builds each role's micro-op; the fetch
@@ -79,6 +88,8 @@ package hpro_pkg;
     FORM_LOAD_PUSH,          // PUSH m: the load into the temporary first
     FORM_POP,                // the load at ESP, ESP's adjustment
     FORM_POP_STORE,          // POP m: ... then the store (its address after ESP moves)
+    FORM_OPERATION_POST,     // MUL, DIV r16/r32: the operation into eAX, the second into eDX
+    FORM_LOAD_OPERATION_POST,// ... their memory forms: the load into the temporary first
     FORM_EXCHANGE,           // XCHG r, r: the temporary takes one, the one the other, the other the temporary
     FORM_LEAVE,              // ESP from EBP, EBP loaded, ESP's adjustment
     FORM_TABLE,              // XLAT: the index from AL, the load into AL
@@ -118,6 +129,8 @@ package hpro_pkg;
       FORM_LOAD_PUSH:         form_sequence = '{3'd4, '{ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_LOAD}};
       FORM_POP:               form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_ADJUST, ROLE_LOAD}};
       FORM_POP_STORE:         form_sequence = '{3'd4, '{ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_ADJUST, ROLE_LOAD}};
+      FORM_OPERATION_POST:    form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_POST, ROLE_OPERATION}};
+      FORM_LOAD_OPERATION_POST: form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_POST, ROLE_OPERATION, ROLE_LOAD}};
       FORM_EXCHANGE:          form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_POST, ROLE_OPERATION, ROLE_PRE}};
       FORM_LEAVE:             form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_ADJUST, ROLE_LOAD, ROLE_PRE}};
       FORM_TABLE:             form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_PRE}};
@@ -130,7 +143,7 @@ package hpro_pkg;
 
   // a load's function: a memory read, or an I/O cycle at the port its address names (IN, OUT: M2c)
   typedef enum logic [1:0] {LOAD_MEMORY, LOAD_IN, LOAD_OUT} load_function_t;   // (function bits 1:0)
-  localparam int LOAD_MERGES = 2;        // function bit 2: the load merges into its register (merges below)
+  localparam int LOAD_MERGES = 2;        // function bit 2: the load merges into its register (reads_destination)
 
   // the micro-ops the memory queue holds
   function automatic logic is_memory(input kind_t kind);
@@ -167,16 +180,30 @@ package hpro_pkg;
     logic         unknown;               // outside the decoder's subset: rename stops at it
   } uop_t;
 
-  // a narrow load into a register merges its bytes into the register's old value: its third source (rename's
-  // third slot, the flags' for every other micro-op: a load reads no flags). So a narrow load writes its
-  // register in its own latency, as the Pentium Pro's does (D21), without a merge micro-op
-  // (the decoder marks it: MOV r8, m merges, MOVZX r32, m8 zero-extends)
-  function automatic logic merges(input uop_t uop);
-    merges = uop.kind == KIND_LOAD && uop.function_code[LOAD_MERGES];
+  // A micro-op that reads its destination's old value takes it as its third source (rename's third slot, the
+  // flags' for every other micro-op: these read no flags): a narrow load and a narrow multiply merge their
+  // result into it (so a narrow load writes its register in its own latency, as the Pentium Pro's does, D21,
+  // without a merge micro-op; the decoder marks it: MOV r8, m merges, MOVZX r32, m8 zero-extends), and a
+  // divide's is the dividend's low half and the quotient's merge base.
+  function automatic logic reads_destination(input uop_t uop);
+    reads_destination = uop.kind == KIND_LOAD && uop.function_code[LOAD_MERGES]
+                     || uop.kind == KIND_MULTIPLY && uop.size != 2'd2
+                     || uop.kind == KIND_DIVIDE && !uop.function_code[DIVIDE_REMAINDER];
+  endfunction
+  // the first micro-op of a pair renamed in one clock, the second's sources found beside it (as it read them)
+  function automatic logic paired(input uop_t uop);
+    paired = uop.kind == KIND_MULTIPLY && uop.function_code[MULTIPLY_PAIRED];
+  endfunction
+  // a micro-op whose result takes more than a clock: a multiply's 4, a divide's 11 to 35 (its remainder is
+  // one-clock: it takes what the divider holds)
+  function automatic logic long_latency(input uop_t uop);
+    long_latency = uop.kind == KIND_MULTIPLY || uop.kind == KIND_DIVIDE && !uop.function_code[DIVIDE_REMAINDER];
   endfunction
 
   // ---- wakeup: this clock's producers waking their consumers ----
-  // An integer micro-op wakes its consumers as it is granted. A load wakes them early, from its address
+  // An integer micro-op wakes its consumers as it is granted, three clocks before its write stage; a long one
+  // (a multiply, a divide) wakes them three clocks before its write stage too, from its port (a flop, never
+  // speculative: past its read stage, it can no longer be cancelled). A load wakes them early, from its address
   // stage, before its outcome: two clocks later it has its value, or it is blocked (a miss, or a store). So
   // a ready bit woken by a load, or by a micro-op granted on such a bit, is speculative: its age is the
   // clocks since that load's wakeup, 1 or 2 (one load wakes a clock). At age 2 the load's outcome is known:
@@ -189,8 +216,11 @@ package hpro_pkg;
                                                  // the failing load cancels)
     logic [INTEGER_ENTRIES-1:0] speculative;     // ... on a ready bit of age 1
     tag_t [INTEGER_ENTRIES-1:0] entry_tag;       // its entries' tags
+    logic [INTEGER_ENTRIES-1:0] entry_one_clock; // ... and whether each wakes at its grant (not a long one)
     logic                       load;            // a load's early wakeup
     tag_t                       load_tag;
+    logic [INTEGER_PORTS-1:0]   long_wake;       // each integer port's long micro-op three clocks from its write
+    tag_t [INTEGER_PORTS-1:0]   long_tag;        // stage
   } wakeup_t;
   typedef struct packed {
     logic  woken;                                // a source woken this clock
@@ -199,8 +229,9 @@ package hpro_pkg;
   function automatic wake_t wakes(input tag_t source, input wakeup_t w);
     wakes.woken = w.load && w.load_tag == source;
     wakes.spec = {1'b0, wakes.woken};
+    for (int p = 0; p < INTEGER_PORTS; p++) if (w.long_wake[p] && w.long_tag[p] == source) wakes.woken = 1'b1;
     for (int j = 0; j < INTEGER_ENTRIES; j++)
-      if (w.granted[j] && w.entry_tag[j] == source) begin
+      if (w.granted[j] && w.entry_one_clock[j] && w.entry_tag[j] == source) begin
         wakes.woken = 1'b1;
         if (w.speculative[j]) wakes.spec[1] = 1'b1;
       end

@@ -2,11 +2,13 @@
 // rtl/explore/explore_scheduler.sv). Holds renamed micro-ops until their
 // sources are on their way, then issues each port's oldest ready one. A
 // micro-op is given its port when it is written: shifts and LEA to port 0
-// (the unit with the shifter), the others alternately. Up to WIDTH are
-// written a clock, in program order, into the lowest free slots. A source
-// is ready once its producer wakes it: an integer micro-op as it is granted
-// (every result here takes one clock, so its consumer is granted the clock
-// after it and executes the clock after it), a load early, from its address
+// (the unit with the shifter), divides to port 1 (the divider's), the
+// others alternately. Up to WIDTH are written a clock, in program order,
+// into the lowest free slots. A source is ready once its producer wakes it:
+// a one-clock integer micro-op as it is granted (its consumer is granted
+// the clock after it and executes the clock after it), a long one (multiply,
+// divide) from its port three clocks before its write stage, the same
+// distance (hpro_pkg's wakeup), a load early, from its address
 // stage (hpro_pkg's wakeup): its consumer is granted two clocks before the
 // load has its value, and reads it from the load's write stage. Such a ready
 // bit is speculative until the load's outcome is known, two clocks after its
@@ -17,8 +19,13 @@
 // reused: a stale tag's wakeup must not touch a confirmed bit). The
 // exception to the timing is a shift's count register: execute takes the
 // count as read, not from the bypass, so that source wakes a clock later.
-// Sources: a, b and the flags. Age is a matrix: older[i][j] when entry i
-// was written before entry j.
+// A port's write stage takes one result a clock: a long wakeup on a port
+// blocks its one-clock grants that clock (they would write with it), the
+// divider's write six clocks ahead blocks port 1's multiplies, and a divide
+// waits for the divider (busy, or a divide granted in the two clocks before
+// it starts). Sources: a, b and the third (the flags, or the destination's
+// register: hpro_pkg's reads_destination). Age is a matrix: older[i][j] when
+// entry i was written before entry j.
 module integer_queue
   import hpro_pkg::*;
 #(
@@ -44,8 +51,15 @@ module integer_queue
   output logic [ENTRIES-1:0]              granted_entries,
   output logic [ENTRIES-1:0]              granted_speculative,   // ... on a ready bit of age 1
   output tag_t [ENTRIES-1:0]              entry_tag,
+  output logic [ENTRIES-1:0]              entry_one_clock,  // ... and whether it wakes at its grant (else from its
+                                                            // port: a long one)
   input  wakeup_t                         wakeup,
   input  logic                            load_failed,      // the load that woke two clocks ago is blocked
+  input  logic [INTEGER_PORTS-1:0]        long_wake,        // each port's long wakeup this clock (the wakeup's:
+                                                            // apart, as the grants are in it)
+  input  logic                            divider_busy,     // port 1's divider: a divide under way, or its remainder
+                                                            // not taken
+  input  logic                            divider_writes_in_6,   // ... its quotient's write stage six clocks ahead
   // the micro-ops granted last clock, reading their operands now
   output logic [INTEGER_PORTS-1:0]        issue_valid,
   output uop_t [INTEGER_PORTS-1:0]        issue_uop,
@@ -66,6 +80,9 @@ module integer_queue
   logic [ENTRIES-1:0]             held;           // granted last clock on a bit of age 1: its slot kept until its
                                                   // load's outcome (valid again if the load fails)
   logic [ENTRIES-1:0]             young;          // a source's bit has age 2 (from the ages: a flop for the select)
+  logic [ENTRIES-1:0]             one_clock, multiply, divide;   // the micro-op's latency class (the remainder is
+                                                                 // one-clock)
+  logic                           divide_granted, divide_starting;   // a divide granted last clock, the clock before
   logic [ENTRIES-1:0]             late;           // source b is a shift's count: it wakes a clock later
   logic [ENTRIES-1:0]             soon;           // ... and its producer woke it last clock
   spec_t [ENTRIES-1:0]            soon_spec;      // ... that wakeup's age
@@ -100,15 +117,20 @@ module integer_queue
         end
     end
 
-  // select: each port grants its oldest requesting entry (not one whose bit the failure clears)
-  logic [ENTRIES-1:0]             request, speculative;
+  // select: each port grants its oldest requesting entry (not one whose bit the failure clears, nor one whose
+  // write stage another has, nor a divide while the divider is taken)
+  logic [ENTRIES-1:0]             request, speculative, blocked;
+  logic                           divider_taken;
+  assign divider_taken = divider_busy || divide_granted || divide_starting;
   logic [INTEGER_PORTS-1:0][ENTRIES-1:0]  grant;
   logic [INTEGER_PORTS-1:0]       granted;
   tag_t [INTEGER_PORTS-1:0]       granted_tag;
   always_comb begin
     for (int i = 0; i < ENTRIES; i++) begin
       speculative[i] = spec[i][0][0] || spec[i][1][0] || spec[i][2][0];
-      request[i] = valid[i] && &ready[i] && !(failed && young[i]);
+      blocked[i] = one_clock[i] && long_wake[port[i]] || multiply[i] && port[i] && divider_writes_in_6
+                || divide[i] && divider_taken;
+      request[i] = valid[i] && &ready[i] && !(failed && young[i]) && !blocked[i];
     end
     for (int p = 0; p < INTEGER_PORTS; p++)
       for (int i = 0; i < ENTRIES; i++) begin
@@ -129,6 +151,7 @@ module integer_queue
       for (int p = 0; p < INTEGER_PORTS; p++) granted_entries[i] = granted_entries[i] || grant[p][i];
       granted_speculative[i] = speculative[i];
       entry_tag[i] = tag[i];
+      entry_one_clock[i] = one_clock[i];
     end
 
   // the slots written: the lowest free ones, in order. Each free slot counts the free ones below it (at most
@@ -155,8 +178,9 @@ module integer_queue
     logic turn;
     turn = alternate;
     for (int k = 0; k < WIDTH; k++) begin
-      either_port[k] = write_uop[k].kind != KIND_SHIFT && write_uop[k].kind != KIND_LEA;
-      write_port[k] = either_port[k] && turn;
+      either_port[k] = write_uop[k].kind != KIND_SHIFT && write_uop[k].kind != KIND_LEA
+                    && write_uop[k].kind != KIND_DIVIDE;
+      write_port[k] = either_port[k] ? turn : write_uop[k].kind == KIND_DIVIDE;
       if (write[k] && either_port[k]) turn = !turn;
     end
     next_alternate = turn;
@@ -188,6 +212,8 @@ module integer_queue
       held <= '0;
       issue_valid <= '0;
       alternate <= 1'b0;
+      divide_granted <= 1'b0;
+      divide_starting <= 1'b0;
     end else begin
       for (int i = 0; i < ENTRIES; i++) begin
         ready[i] <= ready_next[i];
@@ -218,6 +244,9 @@ module integer_queue
           valid[i] <= 1'b1;
           port[i] <= write_port[k];
           uop[i] <= write_uop[k];
+          one_clock[i] <= !long_latency(write_uop[k]);
+          multiply[i] <= write_uop[k].kind == KIND_MULTIPLY;
+          divide[i] <= write_uop[k].kind == KIND_DIVIDE && !write_uop[k].function_code[DIVIDE_REMAINDER];
           tag[i] <= write_tag[k];
           in_rob[i] <= write_in_rob[k];
           late[i] <= write_uop[k].kind == KIND_SHIFT && !write_uop[k].use_immediate;
@@ -243,6 +272,8 @@ module integer_queue
           end
         end
       alternate <= next_alternate;
+      divide_granted <= |(grant[1] & divide);
+      divide_starting <= divide_granted;
     end
   end
 endmodule

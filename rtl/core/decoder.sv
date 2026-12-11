@@ -1,4 +1,4 @@
-// decoder: milestone M3a's decoder (step4_plan.md): one instruction, lined
+// decoder: milestone M3b's decoder (step4_plan.md): one instruction, lined
 // up at byte 0 by the aligner, into up to four micro-ops (hpro_pkg). Its
 // form (opcode_form.sv, worked out by the fetch queue and kept in the ring
 // with the bytes: the shape) gives their roles in order; each role's
@@ -9,7 +9,9 @@
 //   load           from memory (the ModRM's address, the stack's, a moffs,
 //                  XLAT's table) or a port (IN, OUT);
 //   pre, post      the moves around the operation (XCHG through the
-//                  temporary, LEAVE's ESP from EBP, XLAT's index from AL);
+//                  temporary, LEAVE's ESP from EBP, XLAT's index from AL),
+//                  or its second half (MUL's high half, DIV's remainder:
+//                  into eDX);
 //   operation      the instruction's own;
 //   store address  to memory (the ModRM's address, below ESP, a moffs);
 //   store data     a register, an immediate, the temporary, or CALL's
@@ -228,6 +230,14 @@ module decoder
           operation.source_b = rm_operand(rm, opcode[0] ? 2'd1 : 2'd0, memory);
           access_size = opcode[0] ? 2'd1 : 2'd0;
         end
+        8'hAF: begin                      // IMUL r, r/m
+          operation.kind = KIND_MULTIPLY;
+          operation.function_code[MULTIPLY_SIGNED] = 1'b1;
+          operation.size = full_size;
+          operation.destination = gpr(reg_field, full_size);
+          operation.source_a = operation.destination;
+          operation.source_b = rm_operand(rm, full_size, memory);
+        end
         default: begin                    // BSWAP r32
           operation.kind = KIND_CONVERT;
           operation.function_code = 4'(CONVERT_BSWAP);
@@ -433,7 +443,16 @@ module decoder
           operation.immediate = next_eip;
           operation.writes_direction = 1'b1;
         end
-        8'hF6, 8'hF7: begin               // TEST r/m, imm; NOT; NEG
+        8'h69, 8'h6B: begin               // IMUL r, r/m, imm (6Bh's byte widens with its sign)
+          operation.kind = KIND_MULTIPLY;
+          operation.function_code[MULTIPLY_SIGNED] = 1'b1;
+          operation.size = full_size;
+          operation.destination = gpr(reg_field, full_size);
+          operation.source_a = rm_operand(rm, full_size, memory);
+          operation.use_immediate = 1'b1;
+          operation.immediate = opcode[1] ? immediate8_signed : operand16 ? immediate16 : immediate32;
+        end
+        8'hF6, 8'hF7: begin               // TEST r/m, imm; NOT; NEG; MUL, IMUL, DIV, IDIV
           operation.size = group_size;
           operation.source_a = rm_operand(rm, group_size, memory);
           case (reg_field)
@@ -444,10 +463,33 @@ module decoder
               operation.immediate = group_immediate;
             end
             3'd2: begin operation.kind = KIND_NOT; operation.destination = operation.source_a; end
-            default: begin                // NEG (the operand in b: the ALU computes 0 - b)
+            3'd3: begin                   // NEG (the operand in b: the ALU computes 0 - b)
               operation.kind = KIND_NEG;
               operation.destination = operation.source_a;
               operation.source_b = operation.source_a;
+            end
+            3'd4, 3'd5: begin             // MUL, IMUL: the product of eAX and r/m; a byte's into AX, else the low
+              operation.kind = KIND_MULTIPLY;     // half into eAX, the high half into eDX (post)
+              operation.function_code[MULTIPLY_SIGNED] = reg_field[0];
+              operation.destination = gpr(3'd0, group_size == 2'd0 ? 2'd1 : group_size);
+              operation.source_a = gpr(3'd0, group_size);
+              operation.source_b = rm_operand(rm, group_size, memory);
+              post = operation;
+              post.function_code[MULTIPLY_HIGH] = 1'b1;
+              operation.function_code[MULTIPLY_PAIRED] = group_size != 2'd0;
+              post.destination = gpr(3'd2, group_size);
+            end
+            default: begin                // DIV, IDIV: EDX:EAX (a byte's AX) by r/m: the quotient into eAX (a
+              operation.kind = KIND_DIVIDE;       // byte's AL, AH the remainder), the remainder into eDX (post)
+              operation.function_code[DIVIDE_SIGNED] = reg_field[0];
+              operation.destination = gpr(3'd0, group_size == 2'd0 ? 2'd1 : group_size);
+              operation.source_a = group_size == 2'd0 ? NO_REGISTER : gpr(3'd2, group_size);
+              operation.source_b = rm_operand(rm, group_size, memory);
+              post.kind = KIND_DIVIDE;
+              post.function_code = 4'(1 << DIVIDE_REMAINDER);
+              post.size = group_size;
+              post.destination = gpr(3'd2, group_size);
+              post.source_a = gpr(3'd0, group_size);   // (the quotient: so it is woken by it)
             end
           endcase
         end
@@ -483,6 +525,7 @@ module decoder
           default: begin operation.reads_flags = 1'b1; operation.writes_flags = 1'b1; end
         endcase
       KIND_SETCC:   operation.reads_flags = 1'b1;
+      KIND_MULTIPLY: operation.writes_flags = 1'b1;   // (post, the high half, writes none: the same flags)
       KIND_BRANCH:  operation.reads_flags = operation.conditional;
       default: ;
     endcase

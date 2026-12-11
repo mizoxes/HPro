@@ -4,17 +4,21 @@
 // register). Up to WIDTH micro-ops are renamed a clock, in program order:
 // each looks its sources up in the map as it was at the clock's start,
 // unless an older one of the same clock writes the register (then that one
-// is the producer); then their destinations take their tags, the youngest
-// last. Each entry also says whether its producer has woken its consumers
-// (an integer micro-op when granted, a load early, from its address stage:
-// hpro_pkg's wakeup), with that wakeup's age while it is speculative, and
-// whether it does so this clock (compared with the entry's own tag, so the
-// queues compare no renamed source with this clock's wakeups), so a consumer
-// knows whether to wait, and how old its ready bit is. A commit returns a register to the
-// architectural file when the map still names the committing entry. A
+// is the producer; but the first of a pair, renamed together, is not its
+// second's: hpro_pkg's paired); then their destinations take their tags,
+// the youngest last. Each entry also says whether its producer has woken
+// its consumers (an integer micro-op when granted or, long, from its port; a
+// load early, from its address stage: hpro_pkg's wakeup), with that
+// wakeup's age while it is speculative, and whether it does so this clock
+// (compared with the entry's own tag, so the queues compare no renamed
+// source with this clock's wakeups), so a consumer knows whether to wait,
+// and how old its ready bit is. A commit returns a register to the
+// architectural file when the map still names the committing entry, and a
+// micro-op renamed in that clock already reads it there. A
 // flush (a redirect at retirement) returns every register to the
-// architectural file. The third source is the flags, or a narrow load's
-// destination register (hpro_pkg's merges: what its bytes merge into).
+// architectural file. The third source is the flags, or the destination
+// register's old value for a micro-op that reads it (hpro_pkg's
+// reads_destination: a merge's base, a divide's dividend).
 module rename
   import hpro_pkg::*;
 #(
@@ -58,8 +62,8 @@ module rename
     case (k)
       0:       produces = i.destination.valid && j.source_a.valid && i.destination.number == j.source_a.number;
       1:       produces = i.destination.valid && j.source_b.valid && i.destination.number == j.source_b.number;
-      default: produces = merges(j) ? i.destination.valid && i.destination.number == j.destination.number
-                                    : i.writes_flags && j.reads_flags;
+      default: produces = reads_destination(j) ? i.destination.valid && i.destination.number == j.destination.number
+                                               : i.writes_flags && j.reads_flags;
     endcase
   endfunction
 
@@ -78,33 +82,49 @@ module rename
     flags_wake = flags_woken ? '0 : wakes(flags_tag, wakeup);
   end
 
+  // a register whose producer commits this clock is renamed as in the file (written as this clock ends,
+  // before any micro-op renamed now reads it): a source named by tag after its producer has left the ROB
+  // could find the tag reused by a younger micro-op, if it waited long enough (a load retried at the head)
+  logic [REGISTERS-1:0] register_stays;
+  logic                 flags_stay;
+  always_comb begin
+    register_stays = register_in_rob;
+    flags_stay = flags_in_rob;
+    for (int k = 0; k < RETIRES; k++) begin
+      if (retire[k] && retire_destination[k].valid && register_tag[retire_destination[k].number] == retire_tag[k])
+        register_stays[retire_destination[k].number] = 1'b0;
+      if (retire[k] && retire_writes_flags[k] && flags_tag == retire_tag[k]) flags_stay = 1'b0;
+    end
+  end
+
   wake_t [2:0] source_wake;
   always_comb
     for (int j = 0; j < WIDTH; j++) begin
-      automatic logic [3:0] merged = uop[j].destination.number;   // (a merging load's third source)
-      in_rob[j][0] = uop[j].source_a.valid && register_in_rob[uop[j].source_a.number];
-      in_rob[j][1] = uop[j].source_b.valid && register_in_rob[uop[j].source_b.number];
-      in_rob[j][2] = merges(uop[j]) ? register_in_rob[merged] : uop[j].reads_flags && flags_in_rob;
+      automatic logic [3:0] merged = uop[j].destination.number;   // (the third source when it is a register)
+      in_rob[j][0] = uop[j].source_a.valid && register_stays[uop[j].source_a.number];
+      in_rob[j][1] = uop[j].source_b.valid && register_stays[uop[j].source_b.number];
+      in_rob[j][2] = reads_destination(uop[j]) ? register_stays[merged] : uop[j].reads_flags && flags_stay;
       source_tag[j][0] = register_tag[uop[j].source_a.number];
       source_tag[j][1] = register_tag[uop[j].source_b.number];
-      source_tag[j][2] = merges(uop[j]) ? register_tag[merged] : flags_tag;
+      source_tag[j][2] = reads_destination(uop[j]) ? register_tag[merged] : flags_tag;
       woken[j][0] = register_kept[uop[j].source_a.number];
       woken[j][1] = register_kept[uop[j].source_b.number];
-      woken[j][2] = merges(uop[j]) ? register_kept[merged] : flags_kept;
+      woken[j][2] = reads_destination(uop[j]) ? register_kept[merged] : flags_kept;
       // (this clock's wakeup compared with each source's own tag, so a grant, late, comes last)
       source_wake[0] = register_woken[uop[j].source_a.number] ? '0 : wakes(source_tag[j][0], wakeup);
       source_wake[1] = register_woken[uop[j].source_b.number] ? '0 : wakes(source_tag[j][1], wakeup);
-      source_wake[2] = !merges(uop[j]) ? flags_wake
+      source_wake[2] = !reads_destination(uop[j]) ? flags_wake
                      : register_woken[merged] ? '0 : wakes(source_tag[j][2], wakeup);
       for (int k = 0; k < 3; k++) woken_now[j][k] = source_wake[k].woken;
       woken_spec[j][0] = next_spec(source_wake[0], register_spec[uop[j].source_a.number]);
       woken_spec[j][1] = next_spec(source_wake[1], register_spec[uop[j].source_b.number]);
-      woken_spec[j][2] = next_spec(source_wake[2], merges(uop[j]) ? register_spec[merged] : flags_spec);
+      woken_spec[j][2] = next_spec(source_wake[2], reads_destination(uop[j]) ? register_spec[merged] : flags_spec);
       for (int k = 0; k < 3; k++) if (!in_rob[j][k]) woken_spec[j][k] = '0;   // (a value in the file is confirmed)
-      // an older micro-op of this clock is the producer (the youngest such)
+      // an older micro-op of this clock is the producer (the youngest such; not the first of a pair for the
+      // second, which reads what the first read)
       for (int i = 0; i < j; i++)
         for (int k = 0; k < 3; k++)
-          if (produces(uop[i], uop[j], k)) begin
+          if (produces(uop[i], uop[j], k) && !(i == j - 1 && paired(uop[i]))) begin
             in_rob[j][k] = 1'b1;
             source_tag[j][k] = new_tag[i];
             woken[j][k] = 1'b0;
@@ -125,11 +145,8 @@ module rename
       flags_woken <= flags_kept || flags_wake.woken;
       flags_spec <= next_spec(flags_wake, flags_spec);
       // (commits first: an allocation in the same clock names the newer value)
-      for (int k = 0; k < RETIRES; k++) begin
-        if (retire[k] && retire_destination[k].valid && register_tag[retire_destination[k].number] == retire_tag[k])
-          register_in_rob[retire_destination[k].number] <= 1'b0;
-        if (retire[k] && retire_writes_flags[k] && flags_tag == retire_tag[k]) flags_in_rob <= 1'b0;
-      end
+      register_in_rob <= register_stays;
+      flags_in_rob <= flags_stay;
       for (int k = 0; k < WIDTH; k++) begin
         if (allocate[k] && uop[k].destination.valid) begin
           register_in_rob[uop[k].destination.number] <= 1'b1;

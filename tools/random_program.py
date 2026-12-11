@@ -22,7 +22,8 @@ set just before), some across a dword: each a cycle at the head (tb/core's ports
 `full` (HPro milestone M3, growing with it): `io`, and the decoders' direct instructions (M3a): XCHG,
 MOVZX/MOVSX, SETcc, BSWAP, LAHF/SAHF, TEST eAX, MOV moffs, XLAT, PUSH and POP of memory, LEAVE, CALL and
 RET (RET n), indirect CALL and JMP, JECXZ and the LOOPs, WAIT, CLD/STD, PUSHF/POPF (the arithmetic flags and DF);
-segment overrides and ignored REP prefixes.
+segment overrides and ignored REP prefixes; MUL, IMUL (every form), DIV and IDIV (M3b; each divide's operands
+set just before so its quotient fits: #DE is M6's).
 `mem` (bring-up step 2, the memory-shape mode): the data pointers move among
 regions 16 KB apart up to 1 MB (the same cache sets, other tags), so lines
 are evicted and filled again, and accesses cross lines.
@@ -50,7 +51,7 @@ REG = MODE == "reg"                                     # register and immediate
 MEMORY = MODE in ("memory", "cache", "io", "full")      # M1's and memory operands, PUSH and POP (M2a)
 CACHE = MODE in ("cache", "io", "full")                 # ... the data among regions in the same sets (M2b)
 IO = MODE in ("io", "full")                             # ... IN and OUT (M2c)
-FULL = MODE == "full"                                   # ... the decoders' direct instructions (M3a)
+FULL = MODE == "full"                                   # ... the decoders' direct instructions (M3a), MUL, DIV (M3b)
 X87 = "x87" in MODE                                     # x87 instructions among the integer ones
 r = random.Random(seed)
 REG32 = ["eax", "ecx", "edx", "ebx", "esi", "edi", "ebp"]           # (not esp: the stack must stay valid)
@@ -132,9 +133,13 @@ def label():
     return "L%d" % LABEL[0]
 
 def direct():
-    """one of M3a's direct instructions (registers and memory)"""
+    """one of M3a's direct instructions, or M3b's multiplies and divides (registers and memory)"""
     bits = r.choice([8, 16, 32, 32])
-    k = r.randrange(18)
+    k = r.randrange(20)
+    if k == 18:
+        return multiply(bits)
+    if k == 19:
+        return divide(bits)
     if k == 16:                                     # DF, seen by PUSHF
         return r.choice(["cld", "std", "%s\n    pushfd\n    pop edx" % r.choice(["cld", "std", "nop"])])
     if k == 17:                                     # POPF of the arithmetic flags and DF (never TF or IF)
@@ -463,6 +468,38 @@ def memory_operand():
     return "mov %s[%s%+d], %s\n    %s mov %s, %s[%s%+d]" % (
         size_ptr(store_bits), base, offset + r.randrange(0, 4), reg(store_bits), middle, reg(load_bits, True),
         size_ptr(load_bits), base, offset + r.randrange(-2, 4))
+
+def multiply(bits):
+    """MUL or IMUL of eAX by a register or memory (into AX, or eDX:eAX), or IMUL r, r/m (, imm)"""
+    source = r.choice([reg(bits), reg(bits), "%s%s" % (size_ptr(bits), mem())])
+    form = r.randrange(3) if bits != 8 else 0
+    if form == 0:
+        return "%s %s" % (r.choice(["mul", "imul"]), source)
+    if form == 1:
+        return "imul %s, %s" % (reg(bits, True), source)
+    immediate = r.choice([r.randrange(-128, 128), r.getrandbits(bits) - (1 << (bits - 1))])
+    return "imul %s, %s, %d" % (reg(bits, True), source, immediate)
+
+def divide(bits):
+    """DIV or IDIV of eDX:eAX (a byte's AX) by a divisor in a register or memory, set just before, with the
+    dividend's high half set (or sign-extended) so the quotient fits its size"""
+    signed = r.randrange(2)
+    top = 1 << bits
+    magnitude = r.randrange(6, top >> signed) if r.randrange(2) else r.randrange(6, 64)
+    divisor = -magnitude if signed and r.randrange(2) else magnitude
+    high = {8: "ah", 16: "dx", 32: "edx"}[bits]
+    if signed:
+        extend = r.choice([{8: "cbw", 16: "cwd", 32: "cdq"}[bits],
+                           "mov %s, %d" % (high, r.randrange(-(magnitude // 2) + 1, magnitude // 2))])
+    else:
+        extend = "mov %s, %d" % (high, r.randrange(magnitude))
+    register = {8: r.choice(["cl", "ch", "dl", "dh"]), 16: "cx", 32: "ecx"}[bits]
+    if r.randrange(3):
+        setup, operand = "mov %s, %d" % (register, divisor), register
+    else:
+        operand = "%s%s" % (size_ptr(bits), mem())
+        setup = "mov %s, %d" % (operand, divisor)
+    return "%s\n    %s\n    %s %s" % (setup, extend, "idiv" if signed else "div", operand)
 
 def one():
     if REG:

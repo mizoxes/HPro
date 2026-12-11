@@ -90,8 +90,8 @@ int main(void) {
         { "fadd fxch", { "D8 C1", "D9 C9", "D8 C1", "D9 C9" }, 6, 0 },
         /* the same with FXCH as a micro-op: one more clock in each FADD's chain */
         { "fadd fxch paid", { "D8 C1", "D9 C9", "D8 C1", "D9 C9" }, 8, "fxch_free=0" },
-        /* DIV ECX: 39 clocks, unpipelined; two independent ones still take 78 */
-        { "div", { "F7 F1", "F7 F1" }, 78, 0 },
+        /* DIV ECX: 36 clocks (HPro's divider, to EDX), unpipelined; two independent ones still take 72 */
+        { "div", { "F7 F1", "F7 F1" }, 72, 0 },
         /* ADD [mem], 1 twice: load 3 + add 1 + store data 1, then the next load forwards (3 + 1 + 1 again) */
         { "read-modify-write", { "83 00 01", "83 00 01" }, 10, 0 },
     };

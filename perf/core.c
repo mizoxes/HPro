@@ -209,14 +209,14 @@ static uint64_t decode_clock(core_t *core, const insn_t *insn, uint64_t fetched,
 static calendar_t *ports(core_t *core, uop_class_t cls, int *count) {
     *count = 1;
     switch (cls) {
-    case UOP_ALU:           *count = core->config.alu_ports; return core->alu;
-    case UOP_BRANCH:        return &core->alu[core->config.alu_ports - 1];
+    case UOP_ALU: case UOP_IMUL: *count = core->config.alu_ports; return core->alu;   /* (a multiplier each) */
+    case UOP_BRANCH: case UOP_DIV: return &core->alu[core->config.alu_ports - 1];
     case UOP_LOAD:          return &core->load_port;
     case UOP_STORE_ADDRESS: return &core->store_address_port;
     case UOP_STORE_DATA:    return &core->store_data_port;
     case UOP_FP_MUL: case UOP_FP_DIV: return &core->fp[core->config.fp_ports - 1];
     case UOP_FP_ADD: case UOP_FP_MOVE: case UOP_FP_CONVERT: case UOP_FP_LONG: return &core->fp[0];
-    default:                return &core->alu[0];               /* shifts, LEA, IMUL, DIV, serial */
+    default:                return &core->alu[0];               /* shifts, LEA, serial */
     }
 }
 

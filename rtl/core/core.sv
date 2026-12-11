@@ -1,4 +1,4 @@
-// core: milestone M3a's out-of-order core (step4_plan.md, spec §4). Its
+// core: milestone M3b's out-of-order core (step4_plan.md, spec §4). Its
 // pipeline, a clock each:
 //   front end (front_end.sv) fetch, align, decode into micro-ops, the
 //          micro-op queue;
@@ -11,11 +11,13 @@
 //          write stage: below);
 //   then, by port (integer_port.sv, load_port.sv, store_address_port.sv,
 //   store_data_port.sv):
-//     integer       execute, registered; write the result into its ROB
-//                   entry. Until the ROB has it, a consumer takes it from
-//                   the write stage's register: at execute (or address)
-//                   when granted the clock after its producer, at read when
-//                   the clock after that;
+//     integer       execute, registered (a multiply three clocks more, a
+//                   divide on port 1's divider 10 to 34); write the result
+//                   into its ROB entry. Until the ROB has it, a consumer
+//                   takes it from the write stage's register: at execute (or
+//                   address) when granted the clock after its producer woke
+//                   it (as granted, or a long one from its port), at read
+//                   when the clock after that;
 //     load          address, waking its consumers early (speculatively);
 //                   memory (the data cache answers the address the clock
 //                   after it, and the store queue is searched): the
@@ -111,7 +113,8 @@ module core
     .head_valid(uop_valid), .head_uop(renamed), .read_count(dispatched));
   assign decode_unknown = uop_valid[0] && renamed[0].unknown;
 
-  // ---- rename and dispatch: in order, while there is room for three everywhere ----
+  // ---- rename and dispatch: in order, while there is room for three everywhere; a pair (hpro_pkg's paired)
+  // together ----
   logic                     rob_room, integer_room, memory_room, load_room, store_room;
   logic [WIDTH-1:0]         memory_uop;      // to the memory queue (else the integer queue)
   tag_t [WIDTH-1:0]         new_tag;
@@ -122,7 +125,8 @@ module core
     going = rob_room && integer_room && memory_room && load_room && store_room && !flush;
     dispatched = '0;
     for (int k = 0; k < WIDTH; k++) begin
-      going = going && uop_valid[k] && !renamed[k].unknown;
+      going = going && uop_valid[k] && !renamed[k].unknown
+           && !(paired(renamed[k]) && (k == WIDTH - 1 || !uop_valid[k + 1 < WIDTH ? k + 1 : k]));
       dispatch[k] = going;
       dispatched = dispatched + 2'(going);
       memory_uop[k] = is_memory(renamed[k].kind);
@@ -159,6 +163,7 @@ module core
   // ---- the integer queue: select ----
   logic [INTEGER_ENTRIES-1:0] integer_granted, integer_granted_speculative;
   tag_t [INTEGER_ENTRIES-1:0] integer_entry_tag;
+  logic [INTEGER_ENTRIES-1:0] integer_entry_one_clock;
   logic [PORTS-1:0]      issue_valid, issue_speculative;
   tag_t [PORTS-1:0]      issue_tag;
   uop_t [PORTS-1:0]      issue_uop;
@@ -169,8 +174,9 @@ module core
     .write_in_rob(in_rob), .write_waiting(waiting), .write_woken_now(woken_now), .write_woken_spec(woken_spec),
     .write_source(source_tag), .room(integer_room),
     .granted_entries(integer_granted), .granted_speculative(integer_granted_speculative),
-    .entry_tag(integer_entry_tag), .wakeup, .load_failed(load_w_failed),
-    .issue_valid, .issue_uop, .issue_tag, .issue_in_rob, .issue_source, .issue_speculative);
+    .entry_tag(integer_entry_tag), .entry_one_clock(integer_entry_one_clock), .wakeup, .load_failed(load_w_failed),
+    .long_wake(port_long_wake), .divider_busy,
+    .divider_writes_in_6, .issue_valid, .issue_uop, .issue_tag, .issue_in_rob, .issue_source, .issue_speculative);
 
   // ---- the memory queue: select ([0] load, [1] store address, [2] store data) ----
   store_position_t                  store_head;
@@ -209,9 +215,11 @@ module core
   logic [31:0]      load_w_value;
   logic             load_w_valid, load_w_blocked, load_w_failed;
 
-  // the integer ports: their execute and write stages (each bypasses to all)
-  logic [PORTS-1:0]         x_valid, w_valid, w_redirect;
-  tag_t [PORTS-1:0]         x_tag, w_tag;
+  // the integer ports: their finishing and write stages (each bypasses to all), their long wakeups; port 1's
+  // divider
+  logic [PORTS-1:0]         finishing_valid, w_valid, w_redirect, port_long_wake, divider_busy_of, writes_in_6_of;
+  tag_t [PORTS-1:0]         finishing_tag, w_tag, port_long_tag;
+  logic                     divider_busy, divider_writes_in_6;
   logic [PORTS-1:0][31:0]   w_result, w_target;
   flags_t [PORTS-1:0]       w_flags;
   genvar p, s;
@@ -220,18 +228,22 @@ module core
     for (s = 0; s < 3; s++) begin : g_read
       assign read_tag[p * 3 + s] = issue_source[p][s];
     end
-    integer_port #(.SHIFTER(p == 0)) u_port (
+    integer_port #(.SHIFTER(p == 0), .DIVIDER(p == 1)) u_port (
       .clk, .reset, .flush, .issue_valid(issue_valid[p]), .issue_uop(issue_uop[p]), .issue_tag(issue_tag[p]),
       .issue_in_rob(issue_in_rob[p]), .issue_source(issue_source[p]), .issue_speculative(issue_speculative[p]),
       .read_hit(read_hit[p * 3 +: 3]), .read_value(read_value[p * 3 +: 3]), .read_flags(read_flags[p * 3 + 2]),
       .architectural, .architectural_flags,
-      .all_x_valid(x_valid), .all_x_tag(x_tag), .all_w_valid(w_valid), .all_w_tag(w_tag), .all_w_result(w_result),
-      .all_w_flags(w_flags),
+      .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid),
+      .all_w_tag(w_tag), .all_w_result(w_result), .all_w_flags(w_flags),
       .load_valid(load_w_valid), .load_tag(load_w_tag), .load_value(load_w_value), .load_failed(load_w_failed),
-      .x_valid(x_valid[p]), .x_tag(x_tag[p]), .w_valid(w_valid[p]), .w_tag(w_tag[p]), .w_result(w_result[p]),
+      .long_wake(port_long_wake[p]), .long_tag(port_long_tag[p]), .divider_busy(divider_busy_of[p]),
+      .divider_writes_in_6(writes_in_6_of[p]), .finishing_valid(finishing_valid[p]),
+      .finishing_tag(finishing_tag[p]), .w_valid(w_valid[p]), .w_tag(w_tag[p]), .w_result(w_result[p]),
       .w_flags(w_flags[p]), .w_redirect(w_redirect[p]), .w_target(w_target[p]));
   end
   endgenerate
+  assign divider_busy = divider_busy_of[1];
+  assign divider_writes_in_6 = writes_in_6_of[1];
 
   // the load port (a retry from the load queue takes it in place of a grant)
   load_index_t      retry_load, m_load;
@@ -265,7 +277,8 @@ module core
     .retry_function, .retry_merged, .retry_merged_in_rob, .retry_merged_source,
     .merged_read_tag(read_tag[LOAD_READ + 2]),
     .read_hit(read_hit[LOAD_READ +: 3]), .read_value(read_value[LOAD_READ +: 3]), .architectural,
-    .all_x_valid(x_valid), .all_x_tag(x_tag), .all_w_valid(w_valid), .all_w_tag(w_tag), .all_w_result(w_result),
+    .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid), .all_w_tag(w_tag),
+    .all_w_result(w_result),
     .segment_base, .a_valid(load_a_valid), .a_tag(load_a_tag),
     .data_read_dword, .data_read_next_dword, .data_read_at_head, .data_read_bytes, .data_read_hit, .data_read_held,
     .m_valid, .m_tag, .m_address, .m_next_dword, .m_previous_dword, .m_size, .m_store, .m_load, .forward, .forward_store, .w_forward_store(forwarding_store),
@@ -278,7 +291,9 @@ module core
     .w_merged(load_w_merged), .w_merged_in_rob(load_w_merged_in_rob), .w_merged_source(load_w_merged_source));
   // (the integer queue's speculative grants that a failure cancels wake nobody: its request masks them)
   assign wakeup = '{granted: integer_granted, speculative: integer_granted_speculative, entry_tag: integer_entry_tag,
-                    load: load_a_valid, load_tag: load_a_tag};
+                    entry_one_clock: integer_entry_one_clock,
+                    load: load_a_valid, load_tag: load_a_tag, long_wake: port_long_wake,
+                    long_tag: port_long_tag};
 
   // the store-address port
   logic             address_valid;
@@ -293,7 +308,8 @@ module core
     .issue_source(memory_issue_source[1][1:0]),
     .issue_store(memory_issue_store[1]), .issue_speculative(memory_issue_speculative[1]),
     .read_hit(read_hit[ADDRESS_READ +: 2]), .read_value(read_value[ADDRESS_READ +: 2]), .architectural,
-    .all_x_valid(x_valid), .all_x_tag(x_tag), .all_w_valid(w_valid), .all_w_tag(w_tag), .all_w_result(w_result),
+    .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid), .all_w_tag(w_tag),
+    .all_w_result(w_result),
     .load_valid(load_w_valid), .load_tag(load_w_tag), .load_value(load_w_value), .load_failed(load_w_failed),
     .segment_base, .a_valid(address_valid), .a_tag(address_tag), .a_store(address_store), .address(store_address),
     .a_size(store_size));
@@ -310,7 +326,8 @@ module core
     .issue_source(memory_issue_source[2][1]), .issue_store(memory_issue_store[2]),
     .issue_speculative(memory_issue_speculative[2]),
     .read_hit(read_hit[DATA_READ]), .read_value(read_value[DATA_READ]), .architectural,
-    .all_x_valid(x_valid), .all_x_tag(x_tag), .all_w_valid(w_valid), .all_w_tag(w_tag), .all_w_result(w_result),
+    .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid), .all_w_tag(w_tag),
+    .all_w_result(w_result),
     .load_valid(load_w_valid), .load_tag(load_w_tag), .load_value(load_w_value), .load_failed(load_w_failed),
     .d_valid(data_valid), .d_tag(data_tag), .d_store(data_store), .data(store_data));
 

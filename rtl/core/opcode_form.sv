@@ -33,6 +33,7 @@ module opcode_form
         8'hB6, 8'hB7, 8'hBE, 8'hBF:                                    // MOVZX, MOVSX (a 32-bit MOVZX loads straight in)
           if (memory) form = !opcode[3] && !operand16 ? FORM_LOAD : FORM_LOAD_OPERATION;
         8'b11001???: known = !operand16;                               // BSWAP
+        8'hAF: if (memory) form = FORM_LOAD_OPERATION;                 // IMUL r, r/m
         default: known = 1'b0;
       endcase
     else
@@ -43,6 +44,7 @@ module opcode_form
         8'b0100????, 8'b0111????, 8'b1011????: ;                       // INC/DEC r; Jcc rel8; MOV r, imm
         8'b01010???, 8'h68, 8'h6A: begin form = FORM_PUSH; known = !operand16; end      // PUSH r32, imm
         8'b01011???: begin form = opcode == 8'h5C ? FORM_LOAD : FORM_POP; known = !operand16; end   // POP r32
+        8'h69, 8'h6B: if (memory) form = FORM_LOAD_OPERATION;          // IMUL r, r/m, imm
         8'h80, 8'h81, 8'h83:                                           // the ALU group, r/m, imm
           if (memory) form = reg_field == 3'd7 ? FORM_LOAD_OPERATION : FORM_READ_MODIFY_WRITE;
         8'h84, 8'h85: if (memory) form = FORM_LOAD_OPERATION;          // TEST r/m, r
@@ -68,11 +70,13 @@ module opcode_form
         8'hE6, 8'hE7, 8'hEE, 8'hEF: form = FORM_LOAD;                  // OUT
         8'hE8: begin form = FORM_CALL; known = !operand16; end         // CALL rel32
         8'hF5, 8'hF8, 8'hF9, 8'hFC, 8'hFD: ;                           // CMC, CLC, STC, CLD, STD
-        8'hF6, 8'hF7:                                                  // TEST r/m, imm; NOT; NEG
-          case (reg_field)
+        8'hF6, 8'hF7:                                                  // TEST r/m, imm; NOT; NEG; MUL, IMUL, DIV,
+          case (reg_field)                                             // IDIV (r16, r32: into eAX and eDX)
             3'd0: if (memory) form = FORM_LOAD_OPERATION;
+            3'd1: known = 1'b0;
             3'd2, 3'd3: if (memory) form = FORM_READ_MODIFY_WRITE;
-            default: known = 1'b0;
+            default: form = opcode[0] ? (memory ? FORM_LOAD_OPERATION_POST : FORM_OPERATION_POST)
+                                      : (memory ? FORM_LOAD_OPERATION : FORM_OPERATION);
           endcase
         8'hFE, 8'hFF:
           case (reg_field)

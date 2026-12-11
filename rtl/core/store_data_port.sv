@@ -3,9 +3,9 @@
 //   read    the data: its register (as an integer port reads; and, as
 //           there, cancelled when granted speculatively by a failure), a high
 //           byte moved down, or the immediate;
-//   data    a register whose producer was in an integer execute stage at
-//           read takes its result from the write stage; written into the
-//           store's queue entry; the micro-op is done.
+//   data    a register whose producer was in an integer port's finishing
+//           stage at read takes its result from the write stage; written
+//           into the store's queue entry; the micro-op is done.
 module store_data_port
   import hpro_pkg::*;
 (
@@ -20,12 +20,12 @@ module store_data_port
   input  tag_t                           issue_source,
   input  store_position_t                issue_store,      // its store queue entry
   input  logic                           issue_speculative, // granted on a ready bit of age 1
-  // the ROB's answer for its source, the architectural file, the integer execute and write stages
+  // the ROB's answer for its source, the architectural file, the integer finishing and write stages
   input  logic                           read_hit,
   input  logic [31:0]                    read_value,
   input  logic [REGISTERS-1:0][31:0]     architectural,
-  input  logic [INTEGER_PORTS-1:0]       all_x_valid,
-  input  tag_t [INTEGER_PORTS-1:0]       all_x_tag,
+  input  logic [INTEGER_PORTS-1:0]       all_finishing_valid,
+  input  tag_t [INTEGER_PORTS-1:0]       all_finishing_tag,
   input  logic [INTEGER_PORTS-1:0]       all_w_valid,
   input  tag_t [INTEGER_PORTS-1:0]       all_w_tag,
   input  logic [INTEGER_PORTS-1:0][31:0] all_w_result,
@@ -54,7 +54,7 @@ module store_data_port
     d_data <= issue_uop.use_immediate ? issue_uop.immediate
             : issue_uop.source_b.high_byte ? {24'd0, register_read[15:8]} : register_read;
     d_high_byte <= issue_uop.source_b.high_byte;
-    d_bypass <= producer_in(issue_in_rob, issue_source, all_x_valid, all_x_tag);
+    d_bypass <= producer_in(issue_in_rob, issue_source, all_finishing_valid, all_finishing_tag);
   end
   assign data = bypassed(d_data, d_bypass, d_high_byte, all_w_result);
 endmodule

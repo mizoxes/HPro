@@ -3,7 +3,8 @@
 //   read    the address's base and index (as an integer port reads; and,
 //           as there, cancelled when granted speculatively by a failure);
 //   address the linear address (a source whose producer was in an integer
-//           execute stage at read takes its result from the write stage),
+//           port's finishing stage at read takes its result from the write
+//           stage),
 //           written with the size into the store's queue entry; the
 //           micro-op is done.
 module store_address_port
@@ -20,12 +21,12 @@ module store_address_port
   input  tag_t [1:0]                     issue_source,
   input  store_position_t                issue_store,      // its store queue entry
   input  logic                           issue_speculative, // granted on a ready bit of age 1
-  // the ROB's answers for its sources, the architectural file, the integer execute and write stages
+  // the ROB's answers for its sources, the architectural file, the integer finishing and write stages
   input  logic [1:0]                     read_hit,
   input  logic [1:0][31:0]               read_value,
   input  logic [REGISTERS-1:0][31:0]     architectural,
-  input  logic [INTEGER_PORTS-1:0]       all_x_valid,
-  input  tag_t [INTEGER_PORTS-1:0]       all_x_tag,
+  input  logic [INTEGER_PORTS-1:0]       all_finishing_valid,
+  input  tag_t [INTEGER_PORTS-1:0]       all_finishing_tag,
   input  logic [INTEGER_PORTS-1:0]       all_w_valid,
   input  tag_t [INTEGER_PORTS-1:0]       all_w_tag,
   input  logic [INTEGER_PORTS-1:0][31:0] all_w_result,
@@ -58,7 +59,7 @@ module store_address_port
                               architectural[issue_uop.source_b.number],
                               producer_in(issue_in_rob[1], issue_source[1], all_w_valid, all_w_tag), all_w_result,
                               load_producer(issue_in_rob[1], issue_source[1], load_valid, load_tag), load_value);
-    for (int j = 0; j < 2; j++) a_bypass[j] <= producer_in(issue_in_rob[j], issue_source[j], all_x_valid, all_x_tag);
+    for (int j = 0; j < 2; j++) a_bypass[j] <= producer_in(issue_in_rob[j], issue_source[j], all_finishing_valid, all_finishing_tag);
   end
   assign a_size = a_uop.size;
   address_unit u_address (.segment_base(segment_base[a_uop.segment]), .base(bypassed(a_base, a_bypass[0], 1'b0, all_w_result)),

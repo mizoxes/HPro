@@ -7,7 +7,7 @@
 void config_defaults(config_t *config) {
     static const struct { uop_class_t cls; int latency, unpipelined; } LATENCIES[] = {
         { UOP_ALU, 1, 0 },        { UOP_SHIFT, 1, 0 },          { UOP_LEA, 1, 0 },
-        { UOP_BRANCH, 1, 0 },     { UOP_IMUL, 4, 0 },           { UOP_DIV, 39, 1 },     /* DIV r32 */
+        { UOP_BRANCH, 1, 0 },     { UOP_IMUL, 4, 0 },           { UOP_DIV, 36, 1 },     /* DIV r32: EDX's */
         { UOP_LOAD, 3, 0 },       { UOP_STORE_ADDRESS, 1, 0 },  { UOP_STORE_DATA, 1, 0 },
         { UOP_FP_ADD, 3, 0 },     { UOP_FP_MUL, 5, 0 },         { UOP_FP_DIV, 38, 1 },  /* extended precision */
         { UOP_FP_MOVE, 1, 0 },    { UOP_FP_CONVERT, 3, 0 },     { UOP_FP_LONG, 60, 1 },
