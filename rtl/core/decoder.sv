@@ -339,43 +339,49 @@ module decoder
     memory_access.segment = stack_access ? SEGMENT_SS : segment;
     memory_access.eip = eip;
   end
+  // each micro-op whole, then placed: a position takes the one micro-op the shape puts there (an AND-OR, not
+  // a chain of overrides)
+  uop_t load_uop, operation_uop, store_address_uop, store_data_uop, adjustment_uop, unknown_uop;
   always_comb begin
-    uops = '0;
-    if (loads) begin
-      uops[0] = memory_access;
-      uops[0].kind = KIND_LOAD;
-      // (straight into the register: MOV r32, m, POP and IN EAX; else the temporary; OUT writes none)
-      uops[0].destination = stack_access ? gpr(opcode[2:0], 2'd2)
-                          : port_access && port_out ? NO_REGISTER
-                          : operates || stores ? TEMPORARY_REGISTER : gpr(port_access ? 3'd0 : reg_field, 2'd2);
-    end
-    if (operates) begin
-      uops[operation_at] = operation;
-      uops[operation_at].eip = eip;
-    end
-    if (stores) begin
-      uops[store_at] = memory_access;
-      uops[store_at].kind = KIND_STORE_ADDRESS;
-      uops[store_at + 2'd1] = memory_access;
-      uops[store_at + 2'd1].kind = KIND_STORE_DATA;
-      uops[store_at + 2'd1].source_a = NO_REGISTER;
-      uops[store_at + 2'd1].source_b = store_source;
-      uops[store_at + 2'd1].use_immediate = store_source == NO_REGISTER;
-      uops[store_at + 2'd1].immediate = store_immediate;
-    end
-    if (adjusts_stack) begin
-      uops[adjustment_at].kind = KIND_LEA;
-      uops[adjustment_at].size = 2'd2;
-      uops[adjustment_at].destination = ESP;
-      uops[adjustment_at].source_a = ESP;
-      uops[adjustment_at].immediate = stores ? 32'hFFFF_FFFC : 32'd4;
-      uops[adjustment_at].eip = eip;
-    end
+    load_uop = memory_access;
+    load_uop.kind = KIND_LOAD;
+    // (straight into the register: MOV r32, m, POP and IN EAX; else the temporary; OUT writes none)
+    load_uop.destination = stack_access ? gpr(opcode[2:0], 2'd2)
+                         : port_access && port_out ? NO_REGISTER
+                         : operates || stores ? TEMPORARY_REGISTER : gpr(port_access ? 3'd0 : reg_field, 2'd2);
+    operation_uop = operation;
+    operation_uop.eip = eip;
+    store_address_uop = memory_access;
+    store_address_uop.kind = KIND_STORE_ADDRESS;
+    store_data_uop = memory_access;
+    store_data_uop.kind = KIND_STORE_DATA;
+    store_data_uop.source_a = NO_REGISTER;
+    store_data_uop.source_b = store_source;
+    store_data_uop.use_immediate = store_source == NO_REGISTER;
+    store_data_uop.immediate = store_immediate;
+    adjustment_uop = '0;
+    adjustment_uop.kind = KIND_LEA;
+    adjustment_uop.size = 2'd2;
+    adjustment_uop.destination = ESP;
+    adjustment_uop.source_a = ESP;
+    adjustment_uop.immediate = stores ? 32'hFFFF_FFFC : 32'd4;
+    adjustment_uop.eip = eip;
     // an instruction outside the subset: one micro-op that stops rename
-    if (unknown) begin
-      uops[0].unknown = 1'b1;
-      uops[0].kind = KIND_NOP;
-    end
-    uops[count[1:0] - 2'd1].last = 1'b1;
+    unknown_uop = '0;
+    unknown_uop.unknown = 1'b1;
+    unknown_uop.kind = KIND_NOP;
   end
+  function automatic uop_t when(input logic chosen, input uop_t uop);
+    when = chosen ? uop : '0;
+  endfunction
+  always_comb
+    for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) begin
+      uops[k] = when(unknown && k == 0, unknown_uop)
+              | when(!unknown && loads && k == 0, load_uop)
+              | when(!unknown && operates && 2'(k) == operation_at, operation_uop)
+              | when(!unknown && stores && 2'(k) == store_at, store_address_uop)
+              | when(!unknown && stores && 2'(k) == store_at + 2'd1, store_data_uop)
+              | when(!unknown && adjusts_stack && 2'(k) == adjustment_at, adjustment_uop);
+      uops[k].last = 2'(k) == count[1:0] - 2'd1;
+    end
 endmodule
