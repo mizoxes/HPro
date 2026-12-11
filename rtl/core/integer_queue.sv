@@ -75,7 +75,6 @@ module integer_queue
 
   logic [ENTRIES-1:0]             either;         // may use either port
   logic [ENTRIES-1:0]             port;           // ... else its port (two)
-  uop_t                           uop [ENTRIES];
   tag_t                           tag [ENTRIES];
   logic [ENTRIES-1:0][2:0]        in_rob, ready;
   spec_t [ENTRIES-1:0][2:0]       spec;           // a ready bit's age while speculative
@@ -201,6 +200,27 @@ module integer_queue
         if (grant[p][i]) for (int k = 0; k < 3; k++) grant_source[p][k] = source[i][k];
     end
 
+  // the micro-ops, in block RAM (multiport_ram): each write at its slot; each port's grant read into its issue
+  // micro-op, next clock (a slot is written a clock before its micro-op can be granted)
+  logic [WIDTH-1:0]                     writing;      // each write lands in a slot
+  logic [WIDTH-1:0][$clog2(ENTRIES)-1:0] write_slot;
+  logic [INTEGER_PORTS-1:0][$clog2(ENTRIES)-1:0] grant_slot;
+  always_comb begin
+    writing = '0;
+    write_slot = '0;
+    grant_slot = '0;
+    for (int i = 0; i < ENTRIES; i++)
+      if (written[i]) begin
+        writing[writer[i]] = 1'b1;
+        write_slot[writer[i]] = $clog2(ENTRIES)'(i);
+      end
+    for (int p = 0; p < INTEGER_PORTS; p++)
+      for (int i = 0; i < ENTRIES; i++) if (grant[p][i]) grant_slot[p] = $clog2(ENTRIES)'(i);
+  end
+  multiport_ram #(.WORDS(ENTRIES), .WIDTH($bits(uop_t)), .WRITES(WIDTH), .READS(INTEGER_PORTS)) u_uops (
+    .clk, .write(writing), .write_address(write_slot), .write_data(write_uop), .read_address(grant_slot),
+    .read_data(issue_uop));
+
   always_ff @(posedge clk) begin
     room <= reset || flush || fits[freed];
     if (reset || flush) begin
@@ -226,7 +246,6 @@ module integer_queue
             valid[i] <= 1'b0;
             held[i] <= speculative[i];
             issue_speculative[p] <= speculative[i];
-            issue_uop[p] <= uop[i];
             issue_in_rob[p] <= in_rob[i];
             issue_source[p] <= grant_source[p];
           end
@@ -238,7 +257,6 @@ module integer_queue
           either[i] <= write_uop[k].kind != KIND_SHIFT && write_uop[k].kind != KIND_LEA
                     && write_uop[k].kind != KIND_DIVIDE;
           port[i] <= write_uop[k].kind == KIND_DIVIDE;
-          uop[i] <= write_uop[k];
           one_clock[i] <= !long_latency(write_uop[k]);
           multiply[i] <= write_uop[k].kind == KIND_MULTIPLY;
           divide[i] <= write_uop[k].kind == KIND_DIVIDE && !write_uop[k].function_code[DIVIDE_REMAINDER];

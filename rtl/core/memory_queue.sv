@@ -64,7 +64,6 @@ module memory_queue
 
   logic [ENTRIES-1:0]              valid;          // waiting to be granted
   logic [ENTRIES-1:0][1:0]         port;           // the kind's port
-  uop_t                            uop [ENTRIES];
   tag_t                            tag [ENTRIES];
   logic [ENTRIES-1:0][SOURCES-1:0] in_rob, ready;
   spec_t [ENTRIES-1:0][SOURCES-1:0] spec;          // a ready bit's age while speculative
@@ -165,6 +164,27 @@ module memory_queue
         if (grant[p][i]) for (int k = 0; k < SOURCES; k++) grant_source[p][k] = source[i][k];
     end
 
+  // the micro-ops, in block RAM (multiport_ram): each write at its slot; each port's grant read into its issue
+  // micro-op, next clock (a slot is written a clock before its micro-op can be granted)
+  logic [WIDTH-1:0]                     writing;      // each write lands in a slot
+  logic [WIDTH-1:0][$clog2(ENTRIES)-1:0] write_slot;
+  logic [PORTS-1:0][$clog2(ENTRIES)-1:0] grant_slot;
+  always_comb begin
+    writing = '0;
+    write_slot = '0;
+    grant_slot = '0;
+    for (int i = 0; i < ENTRIES; i++)
+      if (written[i]) begin
+        writing[writer[i]] = 1'b1;
+        write_slot[writer[i]] = $clog2(ENTRIES)'(i);
+      end
+    for (int p = 0; p < PORTS; p++)
+      for (int i = 0; i < ENTRIES; i++) if (grant[p][i]) grant_slot[p] = $clog2(ENTRIES)'(i);
+  end
+  multiport_ram #(.WORDS(ENTRIES), .WIDTH($bits(uop_t)), .WRITES(WIDTH), .READS(PORTS)) u_uops (
+    .clk, .write(writing), .write_address(write_slot), .write_data(write_uop), .read_address(grant_slot),
+    .read_data(issue_uop));
+
   always_ff @(posedge clk) begin
     room <= reset || flush || fits[freed];
     if (reset || flush) begin
@@ -187,7 +207,6 @@ module memory_queue
             valid[i] <= 1'b0;
             held[i] <= speculative[i];
             issue_speculative[p] <= speculative[i];
-            issue_uop[p] <= uop[i];
             issue_tag[p] <= tag[i];
             issue_in_rob[p] <= in_rob[i];
             issue_source[p] <= grant_source[p];
@@ -200,7 +219,6 @@ module memory_queue
           automatic int k = int'(writer[i]);
           valid[i] <= 1'b1;
           port[i] <= port_of(write_uop[k].kind);
-          uop[i] <= write_uop[k];
           tag[i] <= write_tag[k];
           in_rob[i] <= write_in_rob[k];
           store[i] <= write_store[k];
