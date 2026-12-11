@@ -54,6 +54,14 @@ module instruction_shape (
         stores = 1'b1;
         adjusts_stack = 1'b1;
       end
+      8'hE4, 8'hE5, 8'hEC, 8'hED: begin  // IN AL/eAX, imm8 or DX: the load (a narrow one merges into EAX)
+        loads = 1'b1;
+        operates = !opcode[0] || operand16;
+      end
+      8'hE6, 8'hE7, 8'hEE, 8'hEF: begin  // OUT imm8 or DX, AL/eAX: the load alone
+        loads = 1'b1;
+        operates = 1'b0;
+      end
       8'b01011???: begin                 // POP r32 (POP ESP: the load alone)
         operates = 1'b0;
         loads = 1'b1;

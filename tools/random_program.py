@@ -2,7 +2,7 @@
 """random_program.py: a random integer program for the CPU-against-model
 testbench (tb/cpu), in MASM syntax (HASM).
 
-usage: random_program.py SEED COUNT [reg|memory|cache|wide|mem|widemem][x87] > program.asm
+usage: random_program.py SEED COUNT [reg|memory|cache|io|wide|mem|widemem][x87] > program.asm
 
 Code at 0 (up to 2 KB), data and the stack at 0x1000-0x1FFF, all inside the
 8 KB the testbench preloads into both caches. The prologue sets every
@@ -17,6 +17,8 @@ size), PUSH and POP, and stores followed closely by loads of the same bytes or o
 and filled again, stores meet lines being filled, and accesses cross lines. And a pointer loaded from a
 table of them (8 slots in one set: they miss) and used at once, as a load's or a store's address or as a
 store's data: what a load's speculative wakeup must cancel when the load misses (HPro D21).
+`io` (HPro milestone M2c): `cache`, with IN and OUT of every size at 32 ports (in the immediate, or in DX
+set just before), some across a dword: each a cycle at the head (tb/core's ports count their reads).
 `mem` (bring-up step 2, the memory-shape mode): the data pointers move among
 regions 16 KB apart up to 1 MB (the same cache sets, other tags), so lines
 are evicted and filled again, and accesses cross lines.
@@ -41,8 +43,9 @@ MODE = sys.argv[3] if len(sys.argv) > 3 else ""
 WIDE = "wide" in MODE                                   # the whole integer set
 MEM = "mem" in MODE and MODE != "memory"                # the memory-shape mode
 REG = MODE == "reg"                                     # register and immediate instructions only (M1)
-MEMORY = MODE in ("memory", "cache")                    # M1's and memory operands, PUSH and POP (M2a)
-CACHE = MODE == "cache"                                 # ... the data among regions in the same sets (M2b)
+MEMORY = MODE in ("memory", "cache", "io")              # M1's and memory operands, PUSH and POP (M2a)
+CACHE = MODE in ("cache", "io")                         # ... the data among regions in the same sets (M2b)
+IO = MODE == "io"                                       # ... IN and OUT (M2c)
 X87 = "x87" in MODE                                     # x87 instructions among the integer ones
 r = random.Random(seed)
 REG32 = ["eax", "ecx", "edx", "ebx", "esi", "edi", "ebp"]           # (not esp: the stack must stay valid)
@@ -105,6 +108,18 @@ def pointer_reset():
     if MEM:
         return "mov esi, 0%Xh\n    mov edi, 0%Xh" % (region(), region())
     return "mov esi, 0%Xh\n    mov edi, 0%Xh" % (0x1300 + r.randrange(0, 0x100), 0x1500 + r.randrange(0, 0x100))
+
+def port_access():
+    """IN or OUT at one of 32 ports, in the immediate or in DX (EDX's high half whatever it was); now and
+    then after a load of memory at the port's address (the code's bytes: its line in the data cache, which
+    a port must not hit)"""
+    accumulator = r.choice(["al", "ax", "eax"])
+    port = r.randrange(0, 32)
+    inward = r.randrange(2)
+    alias = "mov ecx, dword ptr [0%Xh]\n    " % port if r.randrange(3) == 0 else ""
+    if r.randrange(2):
+        return alias + ("in %s, %d" % (accumulator, port) if inward else "out %d, %s" % (port, accumulator))
+    return alias + "mov dx, %d\n    %s" % (port, "in %s, dx" % accumulator if inward else "out dx, %s" % accumulator)
 
 LABEL = [0]
 def label():
@@ -380,6 +395,8 @@ def memory_operand():
 def one():
     if REG:
         return register_only()
+    if IO and r.randrange(6) == 0:                  # IN or OUT
+        return port_access()
     if CACHE and r.randrange(8) == 0:               # a data pointer moves to another region
         return "mov %s, 0%Xh" % (r.choice(["ebx", "esi", "edi", "ebp"]), region())
     if CACHE and r.randrange(8) == 0:               # a pointer from the table, used at once

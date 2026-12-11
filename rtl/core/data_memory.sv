@@ -4,22 +4,36 @@
 // bus interface (biu.sv, HSoC's). A committed store goes through the
 // cache's write pipeline into the write buffer, and from there out as a
 // write cycle; a missed line comes in as a line read, which starts only with
-// the write buffer empty (reads never pass writes).
-// Not yet: code reads (fetch has its own memory until M4), I/O, locked
-// cycles, special cycles, INTA, HOLD, AHOLD and EADS# (M2c, M6).
+// the write buffer empty (reads never pass writes). The oldest load's miss
+// is a head access (fill_buffer.sv): its dwords read without a line, or IN's
+// or OUT's I/O cycles, held until its retry reads them here in place of the
+// cache's (M2c).
+// Not yet: code reads (fetch has its own memory until M4), locked cycles,
+// special cycles, INTA, HOLD, AHOLD and EADS# (M6).
 module data_memory (
   input  logic         clk,
   input  logic         reset,
-  // the load's lookup: in its address stage, its dword and the next; in its memory stage, the two dwords
-  // and whether each one's line is here
+  // the load's lookup: in its address stage, its dword and the next (and whether it is the oldest load's
+  // retry, which reads a held head access); in its memory stage, the two dwords and whether each one's
+  // line is here, or (the oldest load's retry) whether its head access is held, whose bytes they then are
   input  logic [31:2]  read_dword,
   input  logic [31:2]  read_next_dword,
+  input  logic         read_at_head,
   output logic [63:0]  read_bytes,
   output logic [1:0]   read_hit,
-  // a load's miss (taken when the fill buffer is idle), and a fill's end (loads waiting for a line retry)
+  output logic         read_held,
+  // a load's miss (taken when the fill buffer is idle): a line, or the oldest load's head access (its first
+  // dword, function, first byte's offset, size, and OUT's EAX); an access's end (loads waiting for one
+  // retry), and whether it was a line KEN# didn't make cacheable (they then wait to be the oldest)
   input  logic         miss,
   input  logic [31:2]  miss_dword,
+  input  logic         miss_at_head,
+  input  hpro_pkg::load_function_t miss_function,
+  input  logic [1:0]   miss_offset,
+  input  logic [1:0]   miss_size,
+  input  logic [31:0]  miss_data,
   output logic         fill_ended,
+  output logic         fill_uncached,
   // a committed store, accepted into the cache's write pipeline, and released (written) two clocks later
   input  logic         store,
   input  logic [31:2]  store_dword,
@@ -35,6 +49,7 @@ module data_memory (
   output logic         bus_m_io, bus_d_c, bus_w_r,
   output logic         bus_blast_n,
   output logic         bus_lock_n,
+  output logic         bus_pcd,              // the cycle won't be cached (a head access: KEN# whatever)
   output logic [31:0]  bus_d_out,
   output logic         bus_d_drive,
   input  logic         bus_rdy_n, bus_brdy_n, bus_ken_n,
@@ -50,8 +65,15 @@ module data_memory (
   logic         install, install_cancelled, install_accepted, install_ended;
   logic [31:4]  install_line;
   logic [127:0] install_bytes;
+  // the load's read: the cache's, or a held head access's (matched in the address stage, chosen in the
+  // memory stage, which takes it from the buffer)
+  logic [63:0]  cache_bytes, held_bytes;
+  logic         held;
+  logic [31:2]  held_dword;
+  always_ff @(posedge clk) read_held <= read_at_head && held && read_dword == held_dword;
+  assign read_bytes = read_held ? held_bytes : cache_bytes;
   data_cache u_cache (
-    .clk, .reset, .read_dword, .read_next_dword, .read_bytes, .read_hit,
+    .clk, .reset, .read_dword, .read_next_dword, .read_bytes(cache_bytes), .read_hit,
     .store, .store_dword, .store_lanes, .store_data, .write_buffer_tight(tight), .store_accepted, .store_released,
     .push, .push_dword, .push_lanes, .push_data,
     .install, .install_line, .install_bytes, .install_cancelled, .install_accepted, .install_ended,
@@ -71,17 +93,22 @@ module data_memory (
     .pop, .count(wbuf_count), .tight, .empty);
 
   // the fill buffer and the bus interface's data read
-  logic        read_request, read_accepted, read_done, read_abandoned, fill_idle;
+  logic        read_request, read_uncached, read_accepted, read_done, read_abandoned, fill_idle;
+  logic        io_request, io_write, io_accepted, io_done;     // the head access's I/O cycle
+  logic [3:0]  io_lanes;
+  logic [31:0] io_data;
   logic [29:0] read_request_dword;
   logic        transfer, line_first, line_last, line_cacheable, line_abort;
   logic [29:0] transfer_dword;
   logic [31:0] transfer_data;
   fill_buffer u_fill (
-    .clk, .reset, .miss, .miss_dword, .read_request, .read_dword(read_request_dword), .read_accepted, .read_done,
+    .clk, .reset, .miss, .miss_dword, .miss_at_head, .miss_function, .miss_offset, .miss_size, .miss_data,
+    .read_request, .read_dword(read_request_dword), .read_uncached, .read_accepted, .read_done,
+    .io_request, .io_write, .io_lanes, .io_data, .io_accepted, .io_done,
     .read_abandoned, .transfer, .transfer_dword, .transfer_data, .line_last, .line_cacheable, .idle(fill_idle),
     .push, .push_dword, .push_lanes,
     .install, .install_line, .install_bytes, .install_cancelled, .install_accepted, .install_ended,
-    .ended(fill_ended));
+    .held, .held_dword, .held_bytes, .held_taken(read_held), .ended(fill_ended), .ended_uncached(fill_uncached));
 
   // HSoC's bus interface, its other requesters idle
   /* verilator lint_off PINCONNECTEMPTY */
@@ -93,9 +120,10 @@ module data_memory (
     .wbuf_second_data(second_data), .wbuf_second_unlock(second_unlock), .wbuf_second_pcd(second_pcd),
     .wbuf_second_pwt(second_pwt), .wbuf_pop(pop),
     .dread_req(read_request), .dread_dword(read_request_dword), .dread_be(4'hF), .dread_lock(1'b0),
-    .dread_pair(1'b0), .dread_uncached(1'b0), .dread_pcd(1'b0), .dread_pwt(1'b0), .cache_disable(1'b0),
+    .dread_pair(1'b0), .dread_uncached(read_uncached), .dread_pcd(read_uncached), .dread_pwt(1'b0), .cache_disable(1'b0),
     .dread_accept(read_accepted), .dread_done(read_done),
-    .io_req(1'b0), .io_write(1'b0), .io_dword('0), .io_be('0), .io_data('0), .io_accept(), .io_done(),
+    .io_req(io_request), .io_write, .io_dword(read_request_dword), .io_be(io_lanes), .io_data, .io_accept(io_accepted),
+    .io_done,
     .cread_req(1'b0), .cread_line('0), .cread_pcd(1'b0), .cread_pwt(1'b0),
     .store_go(1'b0), .store_line('0), .store_cs('0), .store_paged(1'b0), .store_way_hit('0), .store_frames('0),
     .store_bit11(1'b0), .code_valid(), .code_line(), .code_bytes(),
@@ -105,7 +133,7 @@ module data_memory (
     .special_done(), .inta_req(1'b0), .inta_accept(), .inta_done(), .inta_vector(), .code_dropped(),
     .install_line(), .install_bytes(),
     .a(bus_a), .be_n(bus_be_n), .ads_n(bus_ads_n), .m_io(bus_m_io), .d_c(bus_d_c), .w_r(bus_w_r),
-    .blast_n(bus_blast_n), .lock_n(bus_lock_n), .pcd(), .pwt(), .d_out(bus_d_out), .d_drive(bus_d_drive),
+    .blast_n(bus_blast_n), .lock_n(bus_lock_n), .pcd(bus_pcd), .pwt(), .d_out(bus_d_out), .d_drive(bus_d_drive),
     .rdy_n(bus_rdy_n), .brdy_n(bus_brdy_n), .ken_n(bus_ken_n), .d_in(bus_d_in),
     .hold(1'b0), .ahold(1'b0), .boff_n(bus_boff_n), .eads_n(1'b1), .snoop_a('0),
     .hlda(), .a_float(), .eads(), .eads_line(), .line_abort, .read_abandon(read_abandoned));

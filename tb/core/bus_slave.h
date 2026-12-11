@@ -1,20 +1,30 @@
-// tb/core/bus_slave.h: memory behind the i486 bus, for tb/core (from HSoC's
-// tb/cpu/bus_slave.h, cut to what the core drives so far: memory reads and
-// writes, no I/O, LOCK#, HOLD, AHOLD or EADS#). Each transfer waits 0 to
+// tb/core/bus_slave.h: memory and ports behind the i486 bus, for tb/core
+// (from HSoC's tb/cpu/bus_slave.h, cut to what the core drives so far:
+// memory reads and writes, I/O reads and writes; no LOCK#, HOLD, AHOLD or
+// EADS#). An I/O read of a port's byte adds one to it (as the testbench's
+// model's IN does), so a port read twice, or read early, shows in the
+// ports' compare. Each transfer waits 0 to
 // max_wait clocks; a read transfer ends with BRDY# (burst_percent) or RDY#;
-// KEN# makes every read a line; BOFF# comes at random (boff_rate per 1000
-// clocks), abandoning the cycle under way. The protocol is checked as it
+// KEN# makes every read a line, except in the uncached window (the top 8 KB,
+// for odd seeds: the board's VRAM, M2c) and a read with PCD (the core caches
+// nothing of it: the data book, 6.2.12); BOFF# comes at random (boff_rate per
+// 1000 clocks), abandoning the cycle under way. The protocol is checked as it
 // goes (the data book's chapter 7, HSoC's board/bus/bus.h): one cycle at a
-// time, the burst order, BLAST# on a cycle's last transfer and only there.
+// time, the burst order, BLAST# on a cycle's last transfer and only there,
+// an I/O cycle a single transfer below port 10000h. `head_access` marks the
+// ADS# of a cycle only the oldest instruction makes (I/O, or a read with
+// PCD): the testbench checks that every older store, and no younger, is in
+// memory by then.
 #include <cstdint>
 #include <cstdio>
 #include <vector>
 
 struct BusSlave {
     int max_wait = 0, burst_percent = 100, boff_rate = 0;
+    uint32_t uncached_from = ~0u;    // reads from this byte address up get KEN# inactive
     uint32_t random_state = 1;
     // the cycle under way
-    bool active = false, write = false;
+    bool active = false, write = false, io = false;   // (io: an I/O cycle)
     uint32_t dword = 0, first = 0;   // the transfer's address >> 2, and the burst order's first
     int wait = 0;
     bool line_reading = false;       // a read KEN# made a line: its transfers so far
@@ -22,8 +32,10 @@ struct BusSlave {
     bool continuing = false;         // a line ended early by RDY#: the next cycle goes on with it
     uint32_t continue_line = 0, continue_first = 0;
     bool ken = false, ken_before = false;   // KEN# driven this clock, and at the last edge
+    bool pcd = false;                // the cycle's PCD (no line, whatever KEN#)
+    bool head_access = false;        // an I/O cycle or a read with PCD started this clock
     int boff_left = 0, boff_length = 0;
-    unsigned long cycles = 0, boffs = 0, lines = 0;
+    unsigned long cycles = 0, boffs = 0, lines = 0, uncached = 0, ios = 0;   // (uncached: memory reads with PCD)
 
     // the bus's behaviour from a seed: 0 the fastest (no waits, every transfer a burst, no BOFF#)
     void choose(unsigned seed) {
@@ -32,6 +44,7 @@ struct BusSlave {
         max_wait = seed % 4;
         burst_percent = 50 + seed % 51;
         boff_rate = (seed % 3) * 10;
+        if (seed % 2) uncached_from = 0xE000;
     }
     uint32_t random() {
         random_state ^= random_state << 13; random_state ^= random_state >> 17; random_state ^= random_state << 5;
@@ -40,11 +53,12 @@ struct BusSlave {
     int error(const char *what) { fprintf(stderr, "bus: %s (address %08X)\n", what, dword << 2); return 1; }
 
     // before each clock's edge, the core's pins settled: the slave's pins for this edge (0 or an error)
-    template <class Core> int clock(Core &core, std::vector<uint8_t> &memory) {
+    template <class Core> int clock(Core &core, std::vector<uint8_t> &memory, std::vector<uint8_t> &ports) {
         size_t mask = memory.size() - 1;
         core.bus_rdy_n = 1;
         core.bus_brdy_n = 1;
         ken_before = ken;
+        head_access = false;
         // BOFF#: the cycle under way is abandoned (the core starts it again)
         if (boff_left > 0) {
             if (!core.bus_ads_n && boff_left < boff_length) return error("ADS# during BOFF#");
@@ -58,15 +72,21 @@ struct BusSlave {
         if (boff_left > 0) { ken = false; core.bus_ken_n = 1; return 0; }
         if (!core.bus_ads_n) {                      // T1: a cycle starts
             if (active) return error("ADS# inside a cycle");
-            if (!core.bus_m_io || !core.bus_d_c) return error("a cycle that isn't a memory data cycle");
+            if (!core.bus_d_c) return error("a cycle that isn't a data or I/O cycle");
             active = true;
             dword = core.bus_a; first = dword;
             write = core.bus_w_r;
+            io = !core.bus_m_io;
+            pcd = core.bus_pcd;
+            if (pcd && !write && !io) uncached++;
+            if (io) ios++;
+            if (io && dword >> 14) return error("an I/O cycle above port FFFF");
+            head_access = io || (pcd && !write);
             bool goes_on = continuing && (dword >> 2) == continue_line && !write;
             if (goes_on) first = continue_first; else line_reading = false;
             continuing = false;
             wait = max_wait ? random() % (max_wait + 1) : 0;
-            ken = !write;
+            ken = !write && !io && ((dword * 4) & mask) < uncached_from;
             core.bus_ken_n = !ken;
             cycles++;
             return 0;
@@ -79,17 +99,28 @@ struct BusSlave {
         if (write) {                                // a write: one transfer
             if (!last) return error("a write without BLAST#");
             if (!core.bus_d_drive) return error("a write without its data");
+            std::vector<uint8_t> &space = io ? ports : memory;
             for (int k = 0; k < 4; k++)
-                if (!(core.bus_be_n >> k & 1)) memory[(dword * 4 + k) & mask] = (uint8_t)(core.bus_d_out >> (8 * k));
+                if (!(core.bus_be_n >> k & 1))
+                    space[(dword * 4 + k) & (space.size() - 1)] = (uint8_t)(core.bus_d_out >> (8 * k));
             core.bus_rdy_n = 0;
             active = false;
             return 0;
         }
         uint32_t value = 0;
+        if (io) {                                   // an I/O read: the enabled ports' bytes, each then one more
+            if (!last) return error("no BLAST# on an I/O read");
+            for (int k = 0; k < 4; k++)
+                if (!(core.bus_be_n >> k & 1)) value |= (uint32_t)ports[(dword * 4 + k) & (ports.size() - 1)]++ << (8 * k);
+            core.bus_d_in = value;
+            core.bus_rdy_n = 0;
+            active = false;
+            return 0;
+        }
         for (int k = 0; k < 4; k++) value |= (uint32_t)memory[(dword * 4 + k) & mask] << (8 * k);
         core.bus_d_in = value;
         // the line: KEN# active at the edge before its first transfer
-        if (!line_reading && ken_before) { line_reading = true; line_count = 0; lines++; }
+        if (!line_reading && ken_before && !pcd) { line_reading = true; line_count = 0; lines++; }
         if (line_reading) {
             bool line_last = ++line_count == 4;
             if (last != line_last) return error(last ? "BLAST# before a line's last transfer" : "no BLAST# on a line's last transfer");

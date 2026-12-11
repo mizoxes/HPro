@@ -1,6 +1,7 @@
 // fill_buffer: a missed line on its way into the data cache (spec §5), one
-// line at a time. A load that misses asks for its line; the buffer takes it
-// when idle (else the load waits for this fill's end and tries again):
+// line at a time; or, for the oldest load, its access without a line
+// (step4_plan.md, M2c). A load that misses asks; the buffer takes it when
+// idle (else the load waits for this access's end and tries again):
 //   asking     the bus interface is asked for the load's dword (KEN# makes
 //              the read a line, from that dword in the burst order);
 //   reading    the line's dwords, as they arrive;
@@ -9,29 +10,52 @@
 //              isn't cacheable, or a store to it went to the write buffer
 //              since it was asked for (the bus may bring the line without
 //              that store's bytes);
-// then idle, with `ended` (loads waiting for a line try again). BOFF#
-// abandons the read: it is asked for again (after the write buffer
-// empties, as every data read).
-// (A line KEN# doesn't make cacheable is never installed, so its load would
-// miss again: uncached reads come with M2c, from the oldest instruction.)
-module fill_buffer (
+// then idle, with `ended` (loads waiting for a line try again), and
+// `ended_uncached` when KEN# didn't make the line cacheable (those loads then
+// wait to be the oldest). The oldest load's miss (at_head) is a head access:
+// a memory read of its dword, and of the next when its bytes cross into it,
+// each uncached (KEN# whatever); or IN's I/O reads, or OUT's I/O writes of
+// EAX, the same way, at the port (its lanes the bus enables). Then it is
+// held, with `ended`, until that load's retry takes it (`held_taken`: it
+// reads the bytes in place of the cache's; OUT none), with `ended` again: the
+// loads whose misses the held buffer refused meanwhile retry. BOFF# abandons
+// a read or an I/O cycle: it is asked for again (after the write buffer
+// empties, as every data read). (The oldest load is never flushed: nothing
+// older retires to redirect, so a held access always meets its load.)
+module fill_buffer
+  import hpro_pkg::*;
+(
   input  logic         clk,
   input  logic         reset,
-  // a load's miss: the dword it wants
+  // a load's miss: the dword it wants; for the oldest load (a head access), its first dword, its function,
+  // its first byte's offset in that dword, its size and (OUT) EAX
   input  logic         miss,
   input  logic [31:2]  miss_dword,
+  input  logic         miss_at_head,
+  input  load_function_t miss_function,
+  input  logic [1:0]   miss_offset,
+  input  logic [1:0]   miss_size,
+  input  logic [31:0]  miss_data,
   // the bus interface's data read
   output logic         read_request,
-  output logic [29:0]  read_dword,
+  output logic [29:0]  read_dword,           // (an I/O cycle's too)
+  output logic         read_uncached,        // ... a head access's: no line, KEN# whatever
   input  logic         read_accepted,
   input  logic         read_done,            // the read ended at the last edge
-  input  logic         read_abandoned,       // BOFF# dropped it: ask again
-  input  logic         transfer,             // a read transfer at this edge
+  input  logic         read_abandoned,       // BOFF# dropped the read or the I/O cycle: ask again
+  input  logic         transfer,             // a read transfer at this edge (an I/O read's too)
   input  logic [29:0]  transfer_dword,
   input  logic [31:0]  transfer_data,
   input  logic         line_last,            // ... the line's last
   input  logic         line_cacheable,       // ... and KEN# allows its install
   output logic         idle,                 // asking or idle (a data read may start)
+  // ... and its I/O cycle
+  output logic         io_request,
+  output logic         io_write,
+  output logic [3:0]   io_lanes,
+  output logic [31:0]  io_data,
+  input  logic         io_accepted,
+  input  logic         io_done,              // the cycle's transfer at this edge
   // a store going to the write buffer (one touching the line cancels its install)
   input  logic         push,
   input  logic [29:0]  push_dword,
@@ -43,22 +67,48 @@ module fill_buffer (
   output logic         install_cancelled,
   input  logic         install_accepted,
   input  logic         install_ended,
-  output logic         ended                 // the fill is over
+  // a head access, held: its first dword's address, the two dwords' bytes (the second's when it crossed)
+  output logic         held,
+  output logic [31:2]  held_dword,
+  output logic [63:0]  held_bytes,
+  input  logic         held_taken,           // the oldest load read them this clock
+  output logic         ended,                // the access is over: a line installed (or not), or a head access held,
+                                             // or taken
+  output logic         ended_uncached        // ... a line KEN# didn't make cacheable
 );
-  typedef enum logic [2:0] {IDLE, ASKING, READING, INSTALLING, WAITING} state_t;
+  typedef enum logic [2:0] {IDLE, ASKING, READING, INSTALLING, WAITING, HOLDING} state_t;
   state_t           state;
   logic [31:2]      dword;                   // the load's
   logic [3:0][31:0] line;
   logic             cacheable, spoiled;
+  logic             at_head;                 // a head access
+  logic             port, port_write;        // ... an I/O one (IN, OUT)
+  logic [7:0]       lanes;                   // ... its bytes in its two dwords
+  logic [63:0]      out_bytes;               // ... OUT's EAX at those lanes
+  logic             second;                  // ... at its second dword
+  logic [1:0][31:0] head_words;              // ... what it read
+  logic             hold_began;              // the head access's last cycle ended at the last edge
 
-  assign read_request = state == ASKING;
-  assign read_dword = dword;
+  logic        needs_next, done;
+  assign needs_next = lanes[7:4] != 4'd0;
+  assign done = port ? io_done : read_done;
+  assign read_request = state == ASKING && !port;
+  assign read_dword = second ? dword + 30'd1 : dword;
+  assign read_uncached = at_head;
+  assign io_request = state == ASKING && port;
+  assign io_write = port_write;
+  assign io_lanes = second ? lanes[7:4] : lanes[3:0];
+  assign io_data = second ? out_bytes[63:32] : out_bytes[31:0];
   assign idle = state == IDLE || state == ASKING;
   assign install = state == INSTALLING;
   assign install_line = dword[31:4];
   assign install_bytes = line;
   assign install_cancelled = spoiled || !cacheable;
-  assign ended = install_ended;
+  assign held = state == HOLDING;
+  assign held_dword = dword;
+  assign held_bytes = head_words;
+  assign ended = install_ended || hold_began || (held && held_taken);
+  assign ended_uncached = install_ended && !cacheable;
 
   // a store touching the line: its dword's lanes, or the next dword's
   logic [31:4] push_next_line;
@@ -68,6 +118,7 @@ module fill_buffer (
                             || (push_next_line == dword[31:4] && push_lanes[7:4] != 4'd0));
 
   always_ff @(posedge clk) begin
+    hold_began <= 1'b0;
     if (reset) state <= IDLE;
     else
       case (state)
@@ -77,17 +128,32 @@ module fill_buffer (
             dword <= miss_dword;
             cacheable <= 1'b0;
             spoiled <= 1'b0;
+            at_head <= miss_at_head;
+            port <= miss_at_head && miss_function != LOAD_MEMORY;
+            port_write <= miss_function == LOAD_OUT;
+            lanes <= {4'd0, miss_size == 2'd0 ? 4'b0001 : miss_size == 2'd1 ? 4'b0011 : 4'b1111} << miss_offset;
+            out_bytes <= {32'd0, miss_data} << {miss_offset, 3'd0};
+            second <= 1'b0;
           end
-        ASKING: if (read_accepted) state <= READING;
+        ASKING: if (read_accepted || io_accepted) state <= READING;
         READING:
           if (read_abandoned) state <= ASKING;
-          else if (read_done) state <= INSTALLING;
+          else if (done && !at_head) state <= INSTALLING;
+          else if (done && needs_next && !second) begin
+            state <= ASKING;
+            second <= 1'b1;
+          end else if (done) begin
+            state <= HOLDING;
+            hold_began <= 1'b1;
+          end
         INSTALLING: if (install_accepted) state <= WAITING;
         WAITING: if (install_ended) state <= IDLE;
+        HOLDING: if (held_taken) state <= IDLE;
         default: state <= IDLE;
       endcase
     if (state != IDLE && touched) spoiled <= 1'b1;
-    if (state == READING && transfer) line[transfer_dword[1:0]] <= transfer_data;
+    if (state == READING && transfer && !at_head) line[transfer_dword[1:0]] <= transfer_data;
+    if (state == READING && transfer && at_head) head_words[second] <= transfer_data;
     if (state == READING && transfer && line_last) cacheable <= line_cacheable;
   end
 endmodule

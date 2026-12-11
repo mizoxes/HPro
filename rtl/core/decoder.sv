@@ -7,7 +7,9 @@
 // Its subset (random_program.py's `memory` mode): the ALU group, TEST, MOV,
 // INC/DEC, NOT/NEG, the shifts and rotates on registers and memory; LEA;
 // CBW/CWDE/CWD/CDQ, CLC/STC/CMC, NOP; PUSH and POP of 32-bit registers,
-// PUSH of immediates; Jcc and JMP. One prefix, 66h. Anything else is a
+// PUSH of immediates; Jcc and JMP; IN and OUT (random_program.py's `io`
+// mode: a load of function IN or OUT, whose address is the port: DX or the
+// immediate). One prefix, 66h. Anything else is a
 // single `unknown` micro-op (rename stops at it; the testbench reports it).
 // Combinational. (M3 replaces it with the full decoders.)
 module decoder
@@ -42,6 +44,10 @@ module decoder
   assign memory = mod != 2'd3;
   logic       stack_access;              // PUSH or POP: the access at ESP
   assign stack_access = opcode[7:4] == 4'h5 || opcode == 8'h68 || opcode == 8'h6A;
+  logic       port_access, port_out, port_dx;   // IN or OUT (E4-E7, EC-EF); OUT; the port in DX
+  assign port_access = opcode[7:4] == 4'hE && opcode[2];
+  assign port_out = opcode[1];
+  assign port_dx = opcode[3];
 
   // little-endian immediates and displacements at a byte position
   function automatic logic [31:0] dword_at(input logic [15:0][7:0] bytes, input logic [3:0] position);
@@ -63,6 +69,7 @@ module decoder
   localparam register_t NO_REGISTER = '0;
   localparam register_t TEMPORARY_REGISTER = '{valid: 1'b1, number: 4'(TEMPORARY), high_byte: 1'b0};
   localparam register_t ESP = '{valid: 1'b1, number: 4'd4, high_byte: 1'b0};
+  localparam register_t DX = '{valid: 1'b1, number: 4'd2, high_byte: 1'b0};
 
   // the operand size of the byte/full groups (bit 0 of the opcode picks byte or full)
   logic [1:0] full_size, group_size;
@@ -246,6 +253,14 @@ module decoder
         store_source = NO_REGISTER;
         unknown = reg_field != 3'd0;
       end
+      8'hE4, 8'hE5, 8'hEC, 8'hED: begin   // IN: a narrow one merges the port's value (the temporary) into EAX
+        operation.kind = KIND_MOVE;
+        operation.size = group_size;
+        operation.destination = gpr(3'd0, group_size);
+        operation.source_a = operation.destination;
+        operation.source_b = TEMPORARY_REGISTER;
+      end
+      8'hE6, 8'hE7, 8'hEE, 8'hEF: operation.size = group_size;   // OUT: no operation (its size, the load's)
       8'hF5, 8'hF8, 8'hF9: begin          // CMC, CLC, STC
         operation.kind = KIND_FLAGS;
         operation.function_code = opcode == 8'hF8 ? 4'd0 : opcode == 8'hF9 ? 4'd1 : 4'd2;
@@ -314,11 +329,13 @@ module decoder
   always_comb begin
     memory_access = '0;
     memory_access.size = stack_access ? 2'd2 : operation.size;
-    memory_access.source_a = stack_access ? ESP : base;
-    memory_access.source_b = stack_access ? NO_REGISTER : index;
-    memory_access.scale = stack_access ? 2'd0 : sib[7:6] & {2{has_sib}};
-    // (a push's store goes below ESP)
-    memory_access.immediate = !stack_access ? displacement : stores ? 32'hFFFF_FFFC : 32'd0;
+    memory_access.source_a = stack_access ? ESP : port_access ? (port_dx ? DX : NO_REGISTER) : base;
+    memory_access.source_b = stack_access || port_access ? NO_REGISTER : index;
+    memory_access.scale = stack_access || port_access ? 2'd0 : sib[7:6] & {2{has_sib}};
+    // (a push's store goes below ESP; a port is DX, or the byte after the opcode)
+    memory_access.immediate = port_access ? (port_dx ? 32'd0 : {24'd0, window[at + 4'd1]})
+                            : !stack_access ? displacement : stores ? 32'hFFFF_FFFC : 32'd0;
+    memory_access.function_code = !port_access ? 4'(LOAD_MEMORY) : port_out ? 4'(LOAD_OUT) : 4'(LOAD_IN);
     memory_access.segment = stack_access ? SEGMENT_SS : segment;
     memory_access.eip = eip;
   end
@@ -327,9 +344,10 @@ module decoder
     if (loads) begin
       uops[0] = memory_access;
       uops[0].kind = KIND_LOAD;
-      // (straight into the register: MOV r32, m and POP; else the temporary)
+      // (straight into the register: MOV r32, m, POP and IN EAX; else the temporary; OUT writes none)
       uops[0].destination = stack_access ? gpr(opcode[2:0], 2'd2)
-                          : operates || stores ? TEMPORARY_REGISTER : gpr(reg_field, 2'd2);
+                          : port_access && port_out ? NO_REGISTER
+                          : operates || stores ? TEMPORARY_REGISTER : gpr(port_access ? 3'd0 : reg_field, 2'd2);
     end
     if (operates) begin
       uops[operation_at] = operation;

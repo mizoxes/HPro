@@ -8,17 +8,18 @@
 # the slowest path in ps and FO4, and the count of undriven wires.
 #
 # usage: tools/timing.sh WORK TOP SOURCES...
-#   TIMING_TARGET_FO4  the mapper's delay target (default 20). There is no
-#                      fixed budget (D10); the target only steers ABC.
+#   TIMING_TARGET_FO4  the mapper's delay target (default 20: the bottom of
+#                      D10's 20-25 FO4 budget); it only steers ABC.
 work=$1; top=$2; shift 2
 lib=$HOME/tools/osu/osu035_stdcells.lib
 fo4_ps=157                                  # osu035, typical: an INVX1 driving four copies of itself
 target_ps=$(( ${TIMING_TARGET_FO4:-20} * fo4_ps ))
 mkdir -p "$work"
 printf 'set_driving_cell INVX2\nset_load 0.054\n' > "$work/$top.constr"
-# dch -f: structural choices before mapping, so the mapper picks among
-# equivalent forms of each cone (HSoC: 39.8 against 41.6 FO4 on its CPU).
-echo "strash; dch -f; map -D $target_ps -r; cleanup; buffer -p -N 4; upsize -D $target_ps; dnsize -D $target_ps; stime -p" \
+# No structural choices (dch): this ABC's mapper crashes on the M2c core
+# with them (2026-12-11). Figures mapped with choices compare only with
+# their own: on the M2b core 32.9 FO4 with them, 58.9 without.
+echo "strash; map -D $target_ps -r; cleanup; buffer -p -N 4; upsize -D $target_ps; dnsize -D $target_ps; stime -p" \
   > "$work/$top.abc"
 # synth -noshare: the share pass merges equal operators across the design,
 # adding selects the RTL doesn't have. Registers marked (* keep *) keep

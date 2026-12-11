@@ -176,8 +176,8 @@ quake_asm_trace: $(BUILD)/qtrace $(BUILD)/quake_asm/quake.bin $(BUILD)/quake/id1
 CORE_PACKAGES := rtl/core/hpro_pkg.sv rtl/core/line_pkg.sv
 CORE_SOURCES := $(CORE_PACKAGES) $(filter-out $(CORE_PACKAGES),$(wildcard rtl/core/*.sv)) rtl/lib/block_ram.sv
 CORE_SEEDS   ?= 200
-CORE_MODES   ?= reg memory cache
-$(BUILD)/core_tb/Vcore: $(CORE_SOURCES) rtl/core/predecode.svh tb/core/tb.cpp $(BUILD)/model/libmodel.a
+CORE_MODES   ?= reg memory cache io
+$(BUILD)/core_tb/Vcore: $(CORE_SOURCES) rtl/core/predecode.svh tb/core/tb.cpp tb/core/bus_slave.h $(BUILD)/model/libmodel.a
 	verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
 	  -Irtl/core --top-module core -Mdir $(BUILD)/core_tb $(CORE_SOURCES) tb/core/tb.cpp $(abspath $(BUILD)/model/libmodel.a)
 .PHONY: core_random

@@ -41,10 +41,14 @@ package hpro_pkg;
     KIND_FLAGS,     // function: 0 CLC, 1 STC, 2 CMC
     KIND_BRANCH,    // a relative jump: conditional (the condition in function) or not
     KIND_NOP,
-    KIND_LOAD,            // the destination from memory at the address, at the size, zero-extended
+    KIND_LOAD,            // the destination from memory at the address, at the size, zero-extended; function
+                          // (load_function_t): or a port's (IN), or EAX to a port (OUT)
     KIND_STORE_ADDRESS,   // a store's address and size into its store queue entry
     KIND_STORE_DATA       // a store's data (source b, else the immediate) into its store queue entry
   } kind_t;
+
+  // a load's function: a memory read, or an I/O cycle at the port its address names (IN, OUT: M2c)
+  typedef enum logic [1:0] {LOAD_MEMORY, LOAD_IN, LOAD_OUT} load_function_t;
 
   // the micro-ops the memory queue holds
   function automatic logic is_memory(input kind_t kind);

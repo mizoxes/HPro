@@ -19,7 +19,13 @@
 //           to wait (and a miss asks for its line).
 // A retry from the load queue (chosen a clock ahead, so the memory queue
 // granted no load) takes the port in place of a grant, with its address
-// already made: it reads nothing and passes the address stage by.
+// already made: it reads nothing and passes the address stage by. The
+// oldest load's retry (at_head) hits only on a held head access, whose bytes
+// the data side gives in place of the cache's, and its miss asks for one
+// (data_memory.sv: an uncached line, or IN or OUT). IN and OUT (their
+// address the port: no segment base, 16 bits) never hit and never take a
+// store's bytes: they are blocked at once, to wait for the head. (At the
+// head every older store is written: the search finds none.)
 module load_port
   import hpro_pkg::*;
 (
@@ -42,6 +48,8 @@ module load_port
   input  logic [31:0]                    retry_address,
   input  logic [1:0]                     retry_size,
   input  store_position_t                retry_store,
+  input  logic                           retry_at_head,    // the oldest load's (a head access)
+  input  load_function_t                 retry_function,
   // the ROB's answers for its sources, the architectural file, the integer execute and write stages
   input  logic [1:0]                     read_hit,
   input  logic [1:0][31:0]               read_value,
@@ -58,8 +66,10 @@ module load_port
   // the data cache: asked for a dword and the next in the address stage, answered in the memory stage
   output logic [31:2]                    data_read_dword,
   output logic [31:2]                    data_read_next_dword,
+  output logic                           data_read_at_head, // the oldest load's retry
   input  logic [63:0]                    data_read_bytes,
   input  logic [1:0]                     data_read_hit,    // [0] the dword's line is there, [1] the next's
+  input  logic                           data_read_held,   // the oldest load's retry: its head access is held
   // the memory stage's search of the store queue
   output logic                           m_valid,
   output tag_t                           m_tag,
@@ -90,7 +100,10 @@ module load_port
   output store_position_t                w_blocked_on,
   output logic                           w_until_written,
   output logic                           w_missed,         // (blocked) by a miss: it waits for a line
-  output logic [31:2]                    w_missed_dword    // ... the first dword it needs that isn't there
+  output logic [31:2]                    w_missed_dword,   // ... the first dword it needs that isn't there (the
+                                                           // oldest load's: its first, for its head access)
+  output logic                           w_at_head,        // the oldest load's retry
+  output load_function_t                 w_function        // a memory read, IN or OUT
 );
   // the retry, as the read stage holds it
   logic             r_retry;
@@ -99,6 +112,8 @@ module load_port
   logic [31:0]      r_retry_address;
   logic [1:0]       r_retry_size;
   store_position_t  r_retry_store;
+  logic             r_retry_at_head;
+  load_function_t   r_retry_function;
   always_ff @(posedge clk) begin
     r_retry <= !reset && !flush && retry;
     r_retry_load <= retry_load;
@@ -106,11 +121,15 @@ module load_port
     r_retry_address <= retry_address;
     r_retry_size <= retry_size;
     r_retry_store <= retry_store;
+    r_retry_at_head <= retry_at_head;
+    r_retry_function <= retry_function;
   end
 
   // read, into the address stage
-  logic             a_retry;
+  logic             a_retry, a_at_head;
+  load_function_t   a_function;
   uop_t             a_uop;
+  logic [31:0]      a_segment_base;                // (a port's: none)
   logic [31:0]      a_base, a_index;
   logic [31:0]      a_address, a_next, a_previous;   // a retry's address as it was, and 4 after and before it
   logic [31:0]      a_displacement_next, a_displacement_previous;
@@ -121,8 +140,11 @@ module load_port
   always_ff @(posedge clk) begin
     a_valid <= !reset && !flush && ((issue_valid && !(issue_speculative && w_blocked)) || r_retry);
     a_retry <= r_retry;
+    a_at_head <= r_retry && r_retry_at_head;
     a_tag <= r_retry ? r_retry_tag : issue_tag;
     a_uop <= issue_uop;
+    a_function <= r_retry ? r_retry_function : load_function_t'(issue_uop.function_code[1:0]);
+    a_segment_base <= issue_uop.function_code == 4'(LOAD_MEMORY) ? segment_base[issue_uop.segment] : 32'd0;
     a_size <= r_retry ? r_retry_size : issue_uop.size;
     a_address <= r_retry_address;
     a_next <= r_retry_address + 32'd4;
@@ -146,15 +168,18 @@ module load_port
   logic [31:0] base, index, linear, linear_next, linear_previous, address;
   assign base = bypassed(a_base, a_bypass[0], 1'b0, all_w_result);
   assign index = bypassed(a_index, a_bypass[1], 1'b0, all_w_result);
-  address_unit u_address (.segment_base(segment_base[a_uop.segment]), .base, .index, .scale(a_uop.scale),
+  address_unit u_address (.segment_base(a_segment_base), .base, .index, .scale(a_uop.scale),
                           .displacement(a_uop.immediate), .linear);
-  address_unit u_next (.segment_base(segment_base[a_uop.segment]), .base, .index, .scale(a_uop.scale),
+  address_unit u_next (.segment_base(a_segment_base), .base, .index, .scale(a_uop.scale),
                        .displacement(a_displacement_next), .linear(linear_next));
-  address_unit u_previous (.segment_base(segment_base[a_uop.segment]), .base, .index, .scale(a_uop.scale),
+  address_unit u_previous (.segment_base(a_segment_base), .base, .index, .scale(a_uop.scale),
                            .displacement(a_displacement_previous), .linear(linear_previous));
   assign address = a_retry ? a_address : linear;
   assign data_read_dword = address[31:2];
   assign data_read_next_dword = a_retry ? a_next[31:2] : linear_next[31:2];
+  assign data_read_at_head = a_at_head;
+  logic m_at_head;
+  load_function_t m_function;
   always_ff @(posedge clk) begin
     m_valid <= !reset && !flush && a_valid;
     m_tag <= a_tag;
@@ -164,12 +189,16 @@ module load_port
     m_size <= a_size;
     m_store <= a_store;
     m_load <= a_load;
+    m_at_head <= a_at_head;
+    m_function <= a_function;
   end
 
-  // memory: a miss when a dword the load needs isn't in the cache and no store covers the load
+  // memory: a miss when a dword the load needs isn't in the cache and no store covers the load; the oldest
+  // load's retry, when its head access isn't held; IN and OUT, else
   logic needs_next, missed, stopped;
   assign needs_next = m_size == 2'd2 ? m_address[1:0] != 2'd0 : m_size == 2'd1 && m_address[1:0] == 2'd3;
-  assign missed = !forward && !(data_read_hit[0] && (data_read_hit[1] || !needs_next));
+  assign missed = m_at_head ? !data_read_held
+                            : m_function != LOAD_MEMORY || !forward && !(data_read_hit[0] && (data_read_hit[1] || !needs_next));
   assign stopped = blocked || missed;
   // ... into the write stage
   logic        w_forward;
@@ -181,13 +210,15 @@ module load_port
     w_valid <= !reset && !flush && m_valid && !stopped;
     w_blocked <= !reset && !flush && m_valid && stopped;
     failed <= !reset && !flush && m_valid && stopped;
-    w_missed <= !blocked;
-    w_missed_dword <= data_read_hit[0] ? m_next_dword : m_address[31:2];
+    w_missed <= !blocked && (m_function == LOAD_MEMORY || m_at_head);   // (IN and OUT first wait for the head)
+    w_missed_dword <= data_read_hit[0] && !m_at_head ? m_next_dword : m_address[31:2];
+    w_at_head <= m_at_head;
+    w_function <= m_function;
     w_forward <= forward;
     w_forward_store <= forward_store;
     w_memory <= data_read_bytes;
     w_tag <= m_tag;
-    w_address <= m_address;
+    w_address <= m_function == LOAD_MEMORY ? m_address : {16'd0, m_address[15:0]};
     w_size <= m_size;
     w_store <= m_store;
     w_load <= m_load;
