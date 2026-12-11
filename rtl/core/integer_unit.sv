@@ -14,7 +14,8 @@ module integer_unit
   input  logic [31:0]  a,                // operand a: a high byte moved down; the bits above the size don't-care
   input  logic [31:0]  b,                // operand b the same, or the immediate
   input  logic [31:0]  base,             // source a's whole register: what a narrow result merges into
-  input  logic [4:0]   count,            // a shift's count (read, never bypassed: the queue sees to it)
+  input  logic [6:0]   shift_amount,     // a shift's count as the shifter takes it (shift_amount.sv)
+  input  logic         shift_nothing,
   input  flags_t       flags_in,
   output logic [31:0]  value,            // the destination's whole register
   output flags_t       flags,            // all six, written or kept
@@ -34,7 +35,8 @@ module integer_unit
   flags_t      shift_flags;
   generate
   if (SHIFTER) begin : g_shifter
-    shifter u_shifter (.a, .b(32'd0), .count, .op(uop.function_code), .size(uop.size),
+    shifter u_shifter (.a, .b(32'd0), .amount(shift_amount), .nothing(shift_nothing), .op(uop.function_code),
+                       .size(uop.size),
                        .flags_in, .result(shift_result), .flags(shift_flags));
   end else begin : g_no_shifter
     assign shift_result = 'x;

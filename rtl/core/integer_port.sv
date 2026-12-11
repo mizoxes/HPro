@@ -2,12 +2,12 @@
 //   read    the operands: a register from an integer write stage or the
 //           load's when its producer is there, else the ROB (by tag), else
 //           the architectural file; a high byte moved down, the immediate in
-//           b, a shift's count, the third source's register (hpro_pkg's
-//           reads_destination). A micro-op granted on a speculative ready
+//           b, the third source's register (hpro_pkg's reads_destination). A micro-op granted on a speculative ready
 //           bit is cancelled here by its load's failure;
 //   execute the integer unit; a source whose producer was in an integer
 //           port's finishing stage at read takes that result from its write
-//           stage now. A multiply's operands go to the multiplier, a
+//           stage now (a shift's count too: the shifter's amount decoded from
+//           each place it may come from, the bypass choosing). A multiply's operands go to the multiplier, a
 //           divide's to the divider (port 1's);
 //   multiply three clocks: the multiplier's two (the product), then its
 //           half, merged, and the flags (a multiply's write stage is its
@@ -135,8 +135,36 @@ module integer_port
     x_one_clock = x_valid && !long_latency(x_uop);
     taking_remainder = x_valid && x_uop.kind == KIND_DIVIDE && x_uop.function_code[DIVIDE_REMAINDER];
   end
-  integer_unit #(.SHIFTER(SHIFTER)) u_unit (.uop(x_uop), .a, .b, .base, .count(x_count), .flags_in(flags_operand),
-                                           .value(result), .flags(result_flags), .redirect, .target);
+  integer_unit #(.SHIFTER(SHIFTER)) u_unit (.uop(x_uop), .a, .b, .base, .shift_amount(shifter_amount), .shift_nothing(shifter_nothing),
+                                           .flags_in(flags_operand), .value(result), .flags(result_flags), .redirect,
+                                           .target);
+
+  // a shift's count: as read (or the immediate), else from the write stage the bypass names, each decoded
+  logic [INTEGER_PORTS:0][6:0] amounts;
+  logic [INTEGER_PORTS:0]      nothings;
+  logic [6:0]                  shifter_amount;
+  logic                        shifter_nothing;
+  generate
+    if (SHIFTER) begin : g_count
+      shift_amount u_read (.count(x_count), .op(x_uop.function_code), .size(x_uop.size), .amount(amounts[0]),
+                           .nothing(nothings[0]));
+      for (genvar f = 0; f < INTEGER_PORTS; f++) begin : g_bypassed
+        shift_amount u_bypassed (.count(all_w_result[f][4:0]), .op(x_uop.function_code), .size(x_uop.size),
+                                 .amount(amounts[f + 1]), .nothing(nothings[f + 1]));
+      end
+    end else begin : g_no_count
+      assign {amounts, nothings} = '0;
+    end
+  endgenerate
+  always_comb begin
+    shifter_amount = amounts[0];
+    shifter_nothing = nothings[0];
+    for (int f = 0; f < INTEGER_PORTS; f++)
+      if (!x_uop.use_immediate && x_bypass[1][f]) begin
+        shifter_amount = amounts[f + 1];
+        shifter_nothing = nothings[f + 1];
+      end
+  end
 
   // multiply: the operands at the size, signed (IMUL) or not, into the multiplier; its stages carry what the
   // last one needs (the product's half, the merge base, the size)

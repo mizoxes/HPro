@@ -1,8 +1,10 @@
-// shifter: the two clocks of the shifter joined without their register, for
-// the block testbench (the CPU registers shifter_window's outputs in EX).
+// shifter: HSoC's shifter in one clock: the window (shifter_window.sv), and
+// the result and flags from it (shifter_result.sv), by the amount its count
+// gives (shift_amount.sv, decoded by the port). Combinational.
 module shifter (
   input  logic [31:0] a, b,
-  input  logic [4:0]  count,
+  input  logic [6:0]  amount,      // shift_amount's
+  input  logic        nothing,
   input  logic [3:0]  op,
   input  logic [1:0]  size,
   input  logic [5:0]  flags_in,
@@ -10,11 +12,9 @@ module shifter (
   output logic [5:0]  flags
 );
   logic [65:0] window;
-  logic [6:0]  amount;
   logic [1:0]  carry_from;
-  logic        overflow, nothing, rotate;
-  shifter_window u_window (.a, .b, .count, .op, .size, .carry_in(flags_in[0]), .window, .amount, .carry_from,
-                           .overflow, .nothing, .rotate);
+  logic        overflow, rotate;
+  shifter_window u_window (.a, .b, .op, .size, .carry_in(flags_in[0]), .window, .carry_from, .overflow, .rotate);
   shifter_result u_result (.a, .window, .amount, .carry_from, .overflow, .nothing, .rotate, .size, .flags_in,
                            .result, .flags);
 endmodule

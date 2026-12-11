@@ -17,6 +17,7 @@ CASES = [
     ("add r,r",          "mov ecx, 1",                                    "add eax, ecx",               1, 1),
     ("inc r",            "",                                              "inc eax",                    1, 1),
     ("shl r,i",          "",                                              "shl eax, 1",                 1, 1),
+    ("shl r,cl",         "",                                              "shl ecx, cl",                1, 1),
     ("lea r,m",          "mov ecx, 1",                                    "lea eax, [eax+ecx*2+4]",     1, 1),
     ("mov r,r",          "",                                              "mov ecx, eax\n    mov eax, ecx", 2, 1),
     ("add r,m (via r)",  "mov ebx, 1100h\n    mov dword ptr [ebx], 1",   "add eax, dword ptr [ebx]",   1, 1),

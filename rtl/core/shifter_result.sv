@@ -1,6 +1,6 @@
-// shifter_result: the shifter's second clock (from shifter_window's outputs,
-// registered): one funnel, the window shifted right by the amount, and the
-// flags. The window carries a guard bit below it, so the bit shifted out
+// shifter_result: the shifter's result (from shifter_window's window and
+// shift_amount's amount): one funnel, the window shifted right by the
+// amount, and the flags. The window carries a guard bit below it, so the bit shifted out
 // below the result needs no index. Combinational.
 module shifter_result (
   input  logic [31:0] a,           // the original operand (a count of 0 returns it)

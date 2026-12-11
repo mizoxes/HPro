@@ -240,9 +240,6 @@ package hpro_pkg;
   function automatic logic kept(input logic ready, input spec_t spec, input logic failed);
     kept = ready && !(spec[1] && failed);
   endfunction
-  function automatic spec_t aged(input spec_t spec);
-    aged = {spec[0], 1'b0};
-  endfunction
   // a ready bit's age next clock: the wakeup's when woken, else a clock older. A clear bit's age is none and
   // a set bit takes no wakeup, so it is an OR, not a choice (off the select loop's end)
   function automatic spec_t next_spec(input wake_t now, input spec_t spec);

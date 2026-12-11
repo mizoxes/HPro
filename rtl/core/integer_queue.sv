@@ -16,10 +16,7 @@
 // is cancelled in its read stage. So a micro-op granted on a bit of age 1
 // stays in its slot a clock (held), freed when the load has its value, else
 // waiting again. A bit takes a wakeup only while it is clear (a ROB tag is
-// reused: a stale tag's wakeup must not touch a confirmed bit). The
-// exception to the timing is a shift's count register: execute takes the
-// count as read, not from the bypass, so that source wakes a clock later.
-// A port's write stage takes one result a clock: a long wakeup on a port
+// reused: a stale tag's wakeup must not touch a confirmed bit). A port's write stage takes one result a clock: a long wakeup on a port
 // blocks its one-clock grants that clock (they would write with it), the
 // divider's write six clocks ahead blocks port 1's multiplies, and a divide
 // waits for the divider (busy, or a divide granted in the two clocks before
@@ -83,19 +80,14 @@ module integer_queue
   logic [ENTRIES-1:0]             one_clock, multiply, divide;   // the micro-op's latency class (the remainder is
                                                                  // one-clock)
   logic                           divide_granted, divide_starting;   // a divide granted last clock, the clock before
-  logic [ENTRIES-1:0]             late;           // source b is a shift's count: it wakes a clock later
-  logic [ENTRIES-1:0]             soon;           // ... and its producer woke it last clock
-  spec_t [ENTRIES-1:0]            soon_spec;      // ... that wakeup's age
   tag_t                           source [ENTRIES][3];
   logic [ENTRIES-1:0][ENTRIES-1:0] older;
   logic                           alternate;      // the port the next micro-op that may use either takes
 
 
   // each source's wakeup this clock (only while its bit is clear), with the load's outcome: its ready bit
-  // next clock, kept (unless the failure clears it) or woken, its age a clock older or the wakeup's; a
-  // shift's count woken into soon, ready a clock later
+  // next clock, kept (unless the failure clears it) or woken, its age a clock older or the wakeup's
   wake_t [ENTRIES-1:0][2:0]       wake;
-  logic [ENTRIES-1:0]             soon_kept;
   logic [ENTRIES-1:0][2:0]        ready_next;
   spec_t [ENTRIES-1:0][2:0]       spec_next;
   logic                           failed;
@@ -106,15 +98,10 @@ module integer_queue
         wake[i][k] = wakes(source[i][k], wakeup);
         if (ready[i][k]) wake[i][k] = '0;
       end
-      soon_kept[i] = kept(soon[i], soon_spec[i], failed);
-      for (int k = 0; k < 3; k++)
-        if (k == 1 && late[i]) begin
-          ready_next[i][1] = kept(ready[i][1], spec[i][1], failed) || soon_kept[i];
-          spec_next[i][1] = soon_kept[i] ? aged(soon_spec[i]) : aged(spec[i][1]);
-        end else begin
-          ready_next[i][k] = kept(ready[i][k], spec[i][k], failed) || wake[i][k].woken;
-          spec_next[i][k] = next_spec(wake[i][k], spec[i][k]);
-        end
+      for (int k = 0; k < 3; k++) begin
+        ready_next[i][k] = kept(ready[i][k], spec[i][k], failed) || wake[i][k].woken;
+        spec_next[i][k] = next_spec(wake[i][k], spec[i][k]);
+      end
     end
 
   // select: each port grants its oldest requesting entry (not one whose bit the failure clears, nor one whose
@@ -219,8 +206,6 @@ module integer_queue
         ready[i] <= ready_next[i];
         spec[i] <= spec_next[i];
         young[i] <= spec_next[i][0][1] || spec_next[i][1][1] || spec_next[i][2][1];
-        soon[i] <= late[i] && wake[i][1].woken;
-        soon_spec[i] <= wake[i][1].spec;
         // a held micro-op: its slot freed by its load's success, else waiting again (the failure clears its bit)
         held[i] <= 1'b0;
         if (held[i] && failed) valid[i] <= 1'b1;
@@ -249,21 +234,12 @@ module integer_queue
           divide[i] <= write_uop[k].kind == KIND_DIVIDE && !write_uop[k].function_code[DIVIDE_REMAINDER];
           tag[i] <= write_tag[k];
           in_rob[i] <= write_in_rob[k];
-          late[i] <= write_uop[k].kind == KIND_SHIFT && !write_uop[k].use_immediate;
-          soon[i] <= 1'b0;
           for (int j = 0; j < 3; j++) begin
             source[i][j] <= write_source[k][j];
             ready[i][j] <= !write_waiting[k][j] || write_woken_now[k][j];
             spec[i][j] <= write_woken_spec[k][j];
           end
           young[i] <= write_woken_spec[k][0][1] || write_woken_spec[k][1][1] || write_woken_spec[k][2][1];
-          if (write_uop[k].kind == KIND_SHIFT && !write_uop[k].use_immediate && write_waiting[k][1]) begin
-            ready[i][1] <= 1'b0;
-            spec[i][1] <= '0;
-            young[i] <= write_woken_spec[k][0][1] || write_woken_spec[k][2][1];
-            soon[i] <= write_woken_now[k][1];
-            soon_spec[i] <= write_woken_spec[k][1];
-          end
           // younger than every entry there, and than this clock's earlier writes; older than its later ones (a
           // slot's row and column are rewritten when it is)
           for (int j = 0; j < ENTRIES; j++) begin
