@@ -8,6 +8,8 @@
 # the slowest path in ps and FO4, and the count of undriven wires.
 #
 # usage: tools/timing.sh WORK TOP SOURCES...
+#   TIMING_CHOICES     0: map without structural choices (default: with,
+#                      dch -f)
 #   TIMING_TARGET_FO4  the mapper's delay target (default 20: the bottom of
 #                      D10's 20-25 FO4 budget); it only steers ABC.
 work=$1; top=$2; shift 2
@@ -16,10 +18,14 @@ fo4_ps=157                                  # osu035, typical: an INVX1 driving 
 target_ps=$(( ${TIMING_TARGET_FO4:-20} * fo4_ps ))
 mkdir -p "$work"
 printf 'set_driving_cell INVX2\nset_load 0.054\n' > "$work/$top.constr"
-# No structural choices (dch): this ABC's mapper crashes on the M2c core
-# with them (2026-12-11). Figures mapped with choices compare only with
-# their own: on the M2b core 32.9 FO4 with them, 58.9 without.
-echo "strash; map -D $target_ps -r; cleanup; buffer -p -N 4; upsize -D $target_ps; dnsize -D $target_ps; stime -p" \
+# Structural choices (dch -f), HSoC's flow, so the figures compare with
+# HSoC's and with D10's budget. This ABC's mapper crashed with them on the
+# M2c core (2026-12-11; not on M3a's): TIMING_CHOICES=0 maps without, a
+# figure that compares only with its own (the M2b core: 32.9 FO4 with
+# choices, 58.9 without).
+choices="dch -f; "
+[ "${TIMING_CHOICES:-1}" = 0 ] && choices=""
+echo "strash; ${choices}map -D $target_ps -r; cleanup; buffer -p -N 4; upsize -D $target_ps; dnsize -D $target_ps; stime -p" \
   > "$work/$top.abc"
 # synth -noshare: the share pass merges equal operators across the design,
 # adding selects the RTL doesn't have. Registers marked (* keep *) keep

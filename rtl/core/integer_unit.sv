@@ -1,7 +1,8 @@
 // integer_unit: one integer port's execution (spec §4): from a micro-op, its
 // operands as operand read and the bypass prepared them, and the flags, the
 // destination's whole register (a narrow result merged into the old value),
-// the new flags, and a branch's outcome. HSoC's ALU and shifter do the
+// the new flags, and a jump's outcome (taken, and its target: the immediate,
+// or operand a for an indirect jump). HSoC's ALU and shifter do the
 // arithmetic. Port 0 has the shifter (SHIFTER); the queue never sends a
 // shift to port 1. Combinational.
 module integer_unit
@@ -41,7 +42,7 @@ module integer_unit
   end
   endgenerate
 
-  // a Jcc's condition (its opcode's low nibble): the pair's first, inverted by bit 0
+  // a Jcc's or SETcc's condition (its opcode's low nibble): the pair's first, inverted by bit 0
   logic condition;
   always_comb begin
     case (uop.function_code[3:1])
@@ -56,8 +57,23 @@ module integer_unit
     endcase
     condition = condition ^ uop.function_code[0];
   end
-  assign redirect = uop.kind == KIND_BRANCH && (!uop.conditional || condition);
-  assign target = uop.immediate;
+  // a LOOP's or JECXZ's: on ECX (operand a) and ZF
+  logic ecx_zero, looping;
+  assign ecx_zero = a == 32'd0;
+  always_comb
+    case (uop.function_code[1:0])
+      2'(LOOP_NE):  looping = !ecx_zero && !flags_in[ZF];
+      2'(LOOP_E):   looping = !ecx_zero && flags_in[ZF];
+      2'(LOOP_ANY): looping = !ecx_zero;
+      default:      looping = ecx_zero;            // JECXZ
+    endcase
+  // a POPF whose DF is not the one it was decoded with: to the next instruction (its immediate)
+  logic popf_redirect;
+  assign popf_redirect = uop.kind == KIND_FLAGS && a[DF] != (uop.function_code == 4'(FLAGS_POPF_SET))
+                         && (uop.function_code == 4'(FLAGS_POPF_CLEAR) || uop.function_code == 4'(FLAGS_POPF_SET));
+  assign redirect = uop.kind == KIND_BRANCH && (!uop.conditional || condition)
+                 || uop.kind == KIND_LOOP && looping || uop.kind == KIND_JUMP || popf_redirect;
+  assign target = uop.kind == KIND_JUMP ? a : uop.immediate;
 
   // the result at the micro-op's size, then merged into the destination's old value
   logic [31:0] result;
@@ -72,19 +88,35 @@ module integer_unit
       KIND_MOVE:    result = b;
       KIND_SHIFT:   begin result = shift_result; flags = shift_flags; end
       KIND_LEA:     result = a + (b << uop.scale) + uop.immediate;
-      KIND_EXTEND:
-        case (uop.function_code[1:0])
-          2'd0: result = {16'd0, {8{b[7]}}, b[7:0]};          // CBW
-          2'd1: result = {{16{b[15]}}, b[15:0]};              // CWDE
-          2'd2: result = {16'd0, {16{b[15]}}};                // CWD
-          default: result = {32{b[31]}};                      // CDQ
+      KIND_CONVERT:
+        case (uop.function_code)
+          4'(CONVERT_CBW):    result = {16'd0, {8{b[7]}}, b[7:0]};
+          4'(CONVERT_CWDE):   result = {{16{b[15]}}, b[15:0]};
+          4'(CONVERT_CWD):    result = {16'd0, {16{b[15]}}};
+          4'(CONVERT_CDQ):    result = {32{b[31]}};
+          4'(CONVERT_ZERO8):  result = {24'd0, b[7:0]};
+          4'(CONVERT_ZERO16): result = {16'd0, b[15:0]};
+          4'(CONVERT_SIGN8):  result = {{24{b[7]}}, b[7:0]};
+          4'(CONVERT_SIGN16): result = {{16{b[15]}}, b[15:0]};
+          default:            result = {b[7:0], b[15:8], b[23:16], b[31:24]};   // BSWAP
         endcase
       KIND_FLAGS:
-        case (uop.function_code[1:0])
-          2'd0: flags[CF] = 1'b0;                             // CLC
-          2'd1: flags[CF] = 1'b1;                             // STC
-          default: flags[CF] = !flags_in[CF];                 // CMC
+        case (uop.function_code)
+          4'(FLAGS_CLC):  flags[CF] = 1'b0;
+          4'(FLAGS_STC):  flags[CF] = 1'b1;
+          4'(FLAGS_CMC):  flags[CF] = !flags_in[CF];
+          4'(FLAGS_LAHF): result = {24'd0, flags_in[SF], flags_in[ZF], 1'b0, flags_in[AF], 1'b0, flags_in[PF], 1'b1,
+                                    flags_in[CF]};
+          4'(FLAGS_SAHF): flags = {flags_in[OF], a[7], a[6], a[4], a[2], a[0]};
+          4'(FLAGS_CLD), 4'(FLAGS_STD): result = 32'(uop.function_code == 4'(FLAGS_STD)) << DF;
+          4'(FLAGS_PUSHF): result = {20'd0, flags_in[OF], uop.immediate[DF], 2'b00, flags_in[SF], flags_in[ZF], 1'b0,
+                                     flags_in[AF], 1'b0, flags_in[PF], 1'b1, flags_in[CF]};   // (IF, TF clear: M6)
+          default:        begin                                                          // POPF: the image's flags,
+                            flags = {a[11], a[7], a[6], a[4], a[2], a[0]};               // and DF on to commit
+                            result = a;
+                          end
         endcase
+      KIND_SETCC:   result = {31'd0, condition};
       default: ;
     endcase
     case (uop.size)

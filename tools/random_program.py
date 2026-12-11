@@ -2,7 +2,7 @@
 """random_program.py: a random integer program for the CPU-against-model
 testbench (tb/cpu), in MASM syntax (HASM).
 
-usage: random_program.py SEED COUNT [reg|memory|cache|io|wide|mem|widemem][x87] > program.asm
+usage: random_program.py SEED COUNT [reg|memory|cache|io|full|wide|mem|widemem][x87] > program.asm
 
 Code at 0 (up to 2 KB), data and the stack at 0x1000-0x1FFF, all inside the
 8 KB the testbench preloads into both caches. The prologue sets every
@@ -19,6 +19,10 @@ table of them (8 slots in one set: they miss) and used at once, as a load's or a
 store's data: what a load's speculative wakeup must cancel when the load misses (HPro D21).
 `io` (HPro milestone M2c): `cache`, with IN and OUT of every size at 32 ports (in the immediate, or in DX
 set just before), some across a dword: each a cycle at the head (tb/core's ports count their reads).
+`full` (HPro milestone M3, growing with it): `io`, and the decoders' direct instructions (M3a): XCHG,
+MOVZX/MOVSX, SETcc, BSWAP, LAHF/SAHF, TEST eAX, MOV moffs, XLAT, PUSH and POP of memory, LEAVE, CALL and
+RET (RET n), indirect CALL and JMP, JECXZ and the LOOPs, WAIT, CLD/STD, PUSHF/POPF (the arithmetic flags and DF);
+segment overrides and ignored REP prefixes.
 `mem` (bring-up step 2, the memory-shape mode): the data pointers move among
 regions 16 KB apart up to 1 MB (the same cache sets, other tags), so lines
 are evicted and filled again, and accesses cross lines.
@@ -43,9 +47,10 @@ MODE = sys.argv[3] if len(sys.argv) > 3 else ""
 WIDE = "wide" in MODE                                   # the whole integer set
 MEM = "mem" in MODE and MODE != "memory"                # the memory-shape mode
 REG = MODE == "reg"                                     # register and immediate instructions only (M1)
-MEMORY = MODE in ("memory", "cache", "io")              # M1's and memory operands, PUSH and POP (M2a)
-CACHE = MODE in ("cache", "io")                         # ... the data among regions in the same sets (M2b)
-IO = MODE == "io"                                       # ... IN and OUT (M2c)
+MEMORY = MODE in ("memory", "cache", "io", "full")      # M1's and memory operands, PUSH and POP (M2a)
+CACHE = MODE in ("cache", "io", "full")                 # ... the data among regions in the same sets (M2b)
+IO = MODE in ("io", "full")                             # ... IN and OUT (M2c)
+FULL = MODE == "full"                                   # ... the decoders' direct instructions (M3a)
 X87 = "x87" in MODE                                     # x87 instructions among the integer ones
 r = random.Random(seed)
 REG32 = ["eax", "ecx", "edx", "ebx", "esi", "edi", "ebp"]           # (not esp: the stack must stay valid)
@@ -125,6 +130,73 @@ LABEL = [0]
 def label():
     LABEL[0] += 1
     return "L%d" % LABEL[0]
+
+def direct():
+    """one of M3a's direct instructions (registers and memory)"""
+    bits = r.choice([8, 16, 32, 32])
+    k = r.randrange(18)
+    if k == 16:                                     # DF, seen by PUSHF
+        return r.choice(["cld", "std", "%s\n    pushfd\n    pop edx" % r.choice(["cld", "std", "nop"])])
+    if k == 17:                                     # POPF of the arithmetic flags and DF (never TF or IF)
+        return r.choice(["push 0%Xh\n    popfd" % (r.getrandbits(12) & 0xCD5),
+                         "pushfd\n    pop eax\n    xor eax, 400h\n    push eax\n    popfd",
+                         "pushfd\n    %s\n    popfd" % register_only()])
+    if k == 0:                                      # (with EAX: the one-byte 90h+r forms)
+        return "xchg %s, %s" % (reg(bits, True), reg(bits, True))
+    if k == 1:
+        source = r.choice(REG8 + REG16 + ["byte ptr %s" % mem(), "word ptr %s" % mem()])
+        wide = source in REG16 or source.startswith("word")
+        return "%s %s, %s" % (r.choice(["movzx", "movsx"]), r.choice(DATA if wide else DATA + REG16), source)
+    if k == 2:
+        return "set%s %s" % (r.choice(CC), r.choice(REG8 + ["byte ptr %s" % mem()]))
+    if k == 3:
+        return r.choice(["bswap %s" % r.choice(DATA), "lahf", "sahf", "lahf\n    xor ah, %d\n    sahf" % r.randrange(256),
+                         "fwait", "nop"])
+    if k == 4:
+        return "test %s, %d" % ({8: "al", 16: "ax", 32: "eax"}[bits], r.getrandbits(bits))
+    if k == 5:                                      # MOV to or from an absolute address (A0h-A3h)
+        acc = {8: "al", 16: "ax", 32: "eax"}[bits]
+        address = "%s[0%Xh]" % (size_ptr(bits), region() + r.randrange(-4, 4))
+        return "mov %s, %s" % (acc, address) if r.randrange(2) else "mov %s, %s" % (address, acc)
+    if k == 6:                                      # (EBX + AL: inside the data)
+        return "xlat"
+    if k == 7:
+        # (ESP-relative: POP m's address is ESP's after the pop)
+        return r.choice(["push dword ptr %s" % mem(), "pop dword ptr %s" % mem(), "push dword ptr [esp+%d]" % (4 * r.randrange(4)),
+                         "push %s\n    pop dword ptr [esp%+d]" % (r.choice(DATA), 4 * r.randrange(-2, 2)),
+                         "push dword ptr %s\n    pop dword ptr %s" % (mem(), mem()), "push esp\n    pop eax"])
+    if k == 8:                                      # (inside the frame, no EBP-relative operand)
+        return "push ebp\n    mov ebp, esp\n    push %s\n    %s\n    leave" % (r.choice(REG32), register_only())
+    if k == 9:                                      # CALL and RET: pushed arguments popped by RET n
+        a, b = label(), label()
+        n = r.choice([0, 0, 4, 8])
+        call = r.choice(["call %s" % a, "mov edx, OFFSET %s\n    call edx" % a])
+        m = mem()
+        jump = r.choice(["jmp %s" % b, "mov ecx, OFFSET %s\n    jmp ecx" % b,
+                         "mov dword ptr %s, OFFSET %s\n    jmp dword ptr %s" % (m, b, m)])
+        pushes = "".join("push 0%Xh\n    " % r.getrandbits(16) for _ in range(n // 4))
+        return "%s%s\n    %s\n%s:\n    %s\n    ret%s\n%s:" % (pushes, call, jump, a, register_only(),
+                                                           " %d" % n if n else "", b)
+    if k == 10:                                     # LOOP, LOOPE, LOOPNE with a small count; JECXZ
+        a = label()
+        if r.randrange(3) == 0:
+            return "mov ecx, %d\n    jecxz @F\n    inc eax\n@@:" % r.randrange(2)
+        return "mov ecx, %d\n%s:\n    %s\n    %s %s" % (r.randrange(1, 5), a,
+                                                      r.choice(["inc eax", "add edx, 3", "nop", "cmp eax, edx"]),
+                                                      r.choice(["loop", "loope", "loopne"]), a)
+    if k in (11, 12) and bits == 16:                # (one prefix: a second, after 66h, comes with M3d)
+        bits = 32
+    if k == 11:                                     # a segment override (every base 0)
+        return "mov %s, %s%s:%s" % (reg(bits, True), size_ptr(bits), r.choice(["es", "cs", "ss", "ds", "fs", "gs"]), mem())
+    if k == 12:
+        return "add %s%s:%s, %s" % (size_ptr(bits), r.choice(["es", "ss", "fs", "gs"]), mem(), reg(bits))
+    if k == 13:                                     # an ignored REP or REPNE prefix (before no 66h: one prefix)
+        return "db 0%Xh\n    %s" % (r.choice([0xF2, 0xF3]), r.choice(
+            ["nop", "inc %s" % r.choice(DATA), "%s %s, %s" % (r.choice(ALU), r.choice(DATA), r.choice(REG32)),
+             "mov %s, dword ptr %s" % (r.choice(DATA), mem()), "shl %s, %d" % (r.choice(DATA), r.randrange(32))]))
+    if k == 14:
+        return r.choice(["xchg eax, %s" % r.choice(DATA[1:]), "xchg ax, %s" % r.choice(REG16[1:])])
+    return "%s %s, %s" % (r.choice(["movzx", "movsx"]), r.choice(DATA), r.choice(["al", "ah", "ch", "dh", "cx"]))
 
 def wide():
     """the rest of the integer set (k >= 20)"""
@@ -395,6 +467,8 @@ def memory_operand():
 def one():
     if REG:
         return register_only()
+    if FULL and r.randrange(3) == 0:                # M3a's direct instructions
+        return direct()
     if IO and r.randrange(6) == 0:                  # IN or OUT
         return port_access()
     if CACHE and r.randrange(8) == 0:               # a data pointer moves to another region

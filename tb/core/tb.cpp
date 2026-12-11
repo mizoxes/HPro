@@ -1,6 +1,6 @@
 // tb/core: the core alone (rtl/core/core.sv) against HSoC's model (D1),
 // compared at every retired instruction: its address, then the eight
-// registers and the status flags after each clock that ends with a whole
+// registers, the status flags and DF after each clock that ends with a whole
 // instruction retired (an instruction's micro-ops may retire over two
 // clocks). The program is a flat binary at address 0 that ends at `jmp $`
 // (tools/random_program.py). The core fetches from its own copy of the
@@ -158,14 +158,14 @@ int main(int argc, char **argv) {
             instructions++;
         }
         if (!whole) continue;
-        bool same = model_flags(m.eflags) == core.flags;
+        bool same = model_flags(m.eflags) == core.flags && (m.eflags >> 10 & 1) == core.direction;
         for (int r = 0; r < 8; r++) same = same && core.registers[r] == m.reg[r];
         if (!same) {
             fprintf(stderr, "%s: after instruction %lu at %08X:\n  core ", argv[1], instructions, eip);
             for (int r = 0; r < 8; r++) fprintf(stderr, " %08X", core.registers[r]);
-            fprintf(stderr, " flags %02X\n  model", core.flags);
+            fprintf(stderr, " flags %02X DF %d\n  model", core.flags, core.direction);
             for (int r = 0; r < 8; r++) fprintf(stderr, " %08X", m.reg[r]);
-            fprintf(stderr, " flags %02X\n", model_flags(m.eflags));
+            fprintf(stderr, " flags %02X DF %d\n", model_flags(m.eflags), (int)(m.eflags >> 10 & 1));
             return 1;
         }
         if (m.eip == eip) draining = true;

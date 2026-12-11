@@ -13,7 +13,7 @@ module align (
   input  logic [31:0][3:0]      lengths,       // an instruction's length from each byte (0: not known yet)
   input  logic [31:0][4:0]      ends,          // where it ends
   input  logic [31:0]           wraps,         // the end is past the ring's last byte
-  input  logic [31:0][2:0]      counts,        // its micro-ops
+  input  hpro_pkg::shape_t [31:0] shapes,      // its shape (its micro-ops' count)
   input  logic [1:0][31:4]      half_block,    // the block in each half of the ring
   input  logic [5:0]            head,          // with its wrap bit
   input  logic [5:0]            available,     // bytes from the head
@@ -21,7 +21,7 @@ module align (
   output logic [1:0]            valid,         // whole instructions: the first, and the second after it
   output logic [1:0][15:0][7:0] window,        // each instruction at byte 0
   output logic [1:0][3:0]       length,
-  output logic [1:0][2:0]       count,         // micro-ops
+  output hpro_pkg::shape_t [1:0] shape,
   output logic [1:0][31:0]      address,
   output logic [5:0]            next_head
 );
@@ -39,7 +39,7 @@ module align (
   assign second_length = lengths[second];
   assign after_first = available - 6'(first_length);
   assign length = {second_length, first_length};
-  assign count = {counts[second], counts[first]};
+  assign shape = {shapes[second], shapes[first]};
   assign window[0] = from(bytes, first);
   assign window[1] = from(bytes, second);
   assign address[0] = {half_block[first[4]], first[3:0]};
@@ -48,7 +48,7 @@ module align (
   logic first_whole, second_whole;
   assign first_whole = first_length != 4'd0 && 6'(first_length) <= available;
   assign second_whole = first_whole && second_length != 4'd0 && 6'(second_length) <= after_first
-                        && 4'(counts[first]) + 4'(counts[second]) <= 4'd4;
+                        && 4'(shapes[first].opcode.count) + 4'(shapes[second].opcode.count) <= 4'd4;
   assign valid = {second_whole, first_whole};
   always_comb begin
     next_head = head;

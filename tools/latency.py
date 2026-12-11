@@ -12,7 +12,7 @@ import re, subprocess, sys
 
 hasm, vcore, work = sys.argv[1:4]
 
-# name, the prologue, one link of the chain, the links in it, the Pentium Pro's clocks a link
+# name, the prologue, one link of the chain, the instructions in a link, the Pentium Pro's clocks an instruction
 CASES = [
     ("add r,r",          "mov ecx, 1",                                    "add eax, ecx",               1, 1),
     ("inc r",            "",                                              "inc eax",                    1, 1),
@@ -21,6 +21,15 @@ CASES = [
     ("mov r,r",          "",                                              "mov ecx, eax\n    mov eax, ecx", 2, 1),
     ("add r,m (via r)",  "mov ebx, 1100h\n    mov dword ptr [ebx], 1",   "add eax, dword ptr [ebx]",   1, 1),
     ("mov r,m (load)",   "mov eax, 1100h\n    mov dword ptr [eax], eax",  "mov eax, dword ptr [eax]",   1, 3),
+    # M3a
+    ("movzx r,r",        "",                                              "movzx eax, al",              1, 1),
+    ("movsx r,r",        "",                                              "movsx eax, ax",              1, 1),
+    ("bswap r",          "",                                              "bswap eax",                  1, 1),
+    ("cwde",             "",                                              "cwde",                       1, 1),
+    ("setcc r",          "",                                              "cmp eax, 0\n    setz al",   2, 1),
+    ("lahf, sahf",       "",                                              "lahf\n    sahf",            2, 1),
+    ("xchg r,r",         "",                                              "xchg eax, ecx",              1, 2),
+    ("xlat",             "mov ebx, 1100h\n    mov dword ptr [ebx], 0",   "xlat",                       1, 4),
 ]
 N = 64
 
@@ -42,11 +51,11 @@ def clocks(name, prologue, link, length):
 
 slower = 0
 print("%-18s %8s %12s" % ("instruction", "HPro", "Pentium Pro"))
-for name, prologue, link, links, p6 in CASES:
-    per_link = (clocks(name, prologue, link, 3 * N) - clocks(name, prologue, link, N)) / (2 * N * links)
-    over = per_link > p6 + 0.05
+for name, prologue, link, instructions, p6 in CASES:
+    each = (clocks(name, prologue, link, 3 * N) - clocks(name, prologue, link, N)) / (2 * N * instructions)
+    over = each > p6 + 0.05
     slower += over
-    print("%-18s %8.2f %12d%s" % (name, per_link, p6, "   SLOWER" if over else ""))
+    print("%-18s %8.2f %12d%s" % (name, each, p6, "   SLOWER" if over else ""))
 if slower:
     sys.exit("latency: %d instructions slower than on the Pentium Pro" % slower)
 print("latency: no instruction slower than on the Pentium Pro")

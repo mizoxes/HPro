@@ -7,7 +7,9 @@
 //          second's) into the micro-op queue, whose head rename reads.
 // The stages move together, when the queue has room for four. A flush (a
 // redirect at retirement) empties them all and fetch starts again at its
-// target.
+// target. DF is decode's (hpro_pkg): the decoders pass it from one
+// instruction to the next as their instructions move on; a flush starts it
+// again from the committed DF.
 module front_end
   import hpro_pkg::*;
 #(
@@ -17,6 +19,7 @@ module front_end
   input  logic                           reset,
   input  logic                           flush,
   input  logic [31:0]                    flush_target,
+  input  logic                           flush_direction,   // the committed DF
   // instruction memory: a block asked for in one clock is answered in the next
   output logic                           fetch_request,
   output logic [31:4]                    fetch_block,
@@ -31,11 +34,11 @@ module front_end
   logic [31:0][3:0] ring_lengths;
   logic [31:0][4:0] ring_ends;
   logic [31:0]      ring_wraps;
-  logic [31:0][2:0] ring_counts;
+  shape_t [31:0]    ring_shapes;
   logic [1:0][31:4] half_block;
   logic [5:0]       ring_head, next_head, available;
   fetch_queue u_fetch (.clk, .reset, .fetch_request, .fetch_block, .fetch_bytes, .bytes(ring_bytes),
-                       .lengths(ring_lengths), .ends(ring_ends), .wraps(ring_wraps), .counts(ring_counts),
+                       .lengths(ring_lengths), .ends(ring_ends), .wraps(ring_wraps), .shapes(ring_shapes),
                        .half_block, .head(ring_head), .available, .next_head, .redirect(flush),
                        .redirect_target(flush_target));
 
@@ -44,18 +47,18 @@ module front_end
   logic [1:0]            found;
   logic [1:0][15:0][7:0] found_window;
   logic [1:0][3:0]       found_length;
-  logic [1:0][2:0]       found_count;
+  shape_t [1:0]          found_shape;
   logic [1:0][31:0]      found_address;
   assign advance = room && !flush;
   align u_align (.bytes(ring_bytes), .lengths(ring_lengths), .ends(ring_ends), .wraps(ring_wraps),
-                 .counts(ring_counts), .half_block, .head(ring_head), .available, .take(advance), .valid(found),
-                 .window(found_window), .length(found_length), .count(found_count), .address(found_address),
+                 .shapes(ring_shapes), .half_block, .head(ring_head), .available, .take(advance), .valid(found),
+                 .window(found_window), .length(found_length), .shape(found_shape), .address(found_address),
                  .next_head);
 
   logic [1:0]            aligned;
   logic [1:0][15:0][7:0] aligned_window;
   logic [1:0][3:0]       aligned_length;
-  logic [1:0][2:0]       aligned_count;          // (the decoders' counts, known a clock sooner)
+  shape_t [1:0]          aligned_shape;
   logic [1:0][31:0]      aligned_eip;
   always_ff @(posedge clk) begin
     if (reset || flush) aligned <= '0;
@@ -63,7 +66,7 @@ module front_end
       aligned <= found;
       aligned_window <= found_window;
       aligned_length <= found_length;
-      aligned_count <= found_count;
+      aligned_shape <= found_shape;
       aligned_eip <= found_address;
     end
   end
@@ -71,12 +74,14 @@ module front_end
   // decode, registered; then placed in order into the queue
   localparam int SLOTS = UOPS_PER_INSTRUCTION;
   uop_t [1:0][SLOTS-1:0] decoding;
-  logic [1:0][2:0]       decoding_count;    // (the same as aligned_count)
+  logic                  direction;         // DF before the aligned instructions
+  logic [1:0]            direction_after;   // ... after each
   genvar d;
   generate
   for (d = 0; d < 2; d++) begin : g_decoder
     decoder u_decoder (.window(aligned_window[d]), .length(aligned_length[d]), .eip(aligned_eip[d]),
-                       .uops(decoding[d]), .count(decoding_count[d]));
+                       .shape(aligned_shape[d]), .direction(d == 0 ? direction : direction_after[0]),
+                       .uops(decoding[d]), .direction_after(direction_after[d]));
   end
   endgenerate
   uop_t [1:0][SLOTS-1:0] decoded;
@@ -86,9 +91,12 @@ module front_end
     if (reset || flush) decoded_valid <= '0;
     else if (advance) begin
       decoded_valid <= aligned;
+      if (aligned[0]) direction <= aligned[1] ? direction_after[1] : direction_after[0];
       decoded <= decoding;
-      decoded_count <= aligned_count;
+      decoded_count <= {aligned_shape[1].opcode.count, aligned_shape[0].opcode.count};
     end
+    if (reset) direction <= 1'b0;
+    else if (flush) direction <= flush_direction;
   end
   uop_t [SLOTS-1:0]      placed;
   logic [SLOTS-1:0]      placed_valid;

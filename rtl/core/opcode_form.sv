@@ -1,0 +1,93 @@
+// opcode_form: an instruction's form (hpro_pkg's form_t: its micro-ops'
+// roles, in order) from its opcode and ModRM byte, given its map and
+// whether a 66h prefix comes first, and whether it is in the decoders' set
+// (M3a, step4_plan.md). The fetch queue works out every byte's form as its
+// block arrives, at each byte for both maps and both operand sizes, and
+// chooses by the prefix and 0Fh last (the choice off the decode's path);
+// the decoder builds the micro-ops from it, so the count and the micro-ops
+// agree. An instruction outside the set is FORM_OPERATION (one micro-op,
+// which stops rename). Combinational.
+module opcode_form
+  import hpro_pkg::*;
+(
+  input  logic [7:0] opcode,
+  input  logic [7:0] modrm,              // the byte after the opcode
+  input  logic       two_byte,           // the two-byte map's (0Fh before the opcode)
+  input  logic       operand16,          // 66h before
+  output form_t      form,
+  output logic       known               // in the set
+);
+  logic [2:0] reg_field;
+  logic       memory;
+  assign reg_field = modrm[5:3];
+  assign memory = modrm[7:6] != 2'd3;
+
+  // the form, and the set: a form by opcode (with ModRM's mod and reg where they choose)
+  always_comb begin
+    form = FORM_OPERATION;
+    known = 1'b1;
+    if (two_byte)
+      casez (opcode)
+        8'b1000????: ;                                                 // Jcc rel32
+        8'b1001????: if (memory) form = FORM_OPERATION_STORE;          // SETcc
+        8'hB6, 8'hB7, 8'hBE, 8'hBF:                                    // MOVZX, MOVSX (a 32-bit MOVZX loads straight in)
+          if (memory) form = !opcode[3] && !operand16 ? FORM_LOAD : FORM_LOAD_OPERATION;
+        8'b11001???: known = !operand16;                               // BSWAP
+        default: known = 1'b0;
+      endcase
+    else
+      casez (opcode)
+        8'b00???0??:                                                   // the ALU group with ModRM (not 0Fh: above)
+          if (memory) form = opcode[1] || opcode[5:3] == 3'd7 ? FORM_LOAD_OPERATION : FORM_READ_MODIFY_WRITE;
+        8'b00???10?: ;                                                 // AL / eAX, immediate
+        8'b0100????, 8'b0111????, 8'b1011????: ;                       // INC/DEC r; Jcc rel8; MOV r, imm
+        8'b01010???, 8'h68, 8'h6A: begin form = FORM_PUSH; known = !operand16; end      // PUSH r32, imm
+        8'b01011???: begin form = opcode == 8'h5C ? FORM_LOAD : FORM_POP; known = !operand16; end   // POP r32
+        8'h80, 8'h81, 8'h83:                                           // the ALU group, r/m, imm
+          if (memory) form = reg_field == 3'd7 ? FORM_LOAD_OPERATION : FORM_READ_MODIFY_WRITE;
+        8'h84, 8'h85: if (memory) form = FORM_LOAD_OPERATION;          // TEST r/m, r
+        8'h86, 8'h87: begin form = FORM_EXCHANGE; known = !memory; end // XCHG r/m, r (memory: locked, M3d)
+        8'h88, 8'h89: if (memory) form = FORM_STORE;                   // MOV r/m, r
+        8'h8A, 8'h8B:                                                  // MOV r, r/m (a narrow load merges)
+          if (memory) form = opcode[0] && !operand16 ? FORM_LOAD : FORM_LOAD_OPERATION;
+        8'h8D: known = memory && !operand16;                           // LEA
+        8'h8F: begin form = FORM_POP_STORE; known = memory && reg_field == 3'd0 && !operand16; end   // POP m
+        8'h90, 8'h98, 8'h99, 8'h9B, 8'h9E, 8'h9F, 8'hA8, 8'hA9: ;     // NOP, CBW.., WAIT, SAHF, LAHF, TEST eAX, imm
+        8'h91, 8'h92, 8'h93, 8'h94, 8'h95, 8'h96, 8'h97: form = FORM_EXCHANGE;   // XCHG eAX, r
+        8'h9C: begin form = FORM_OPERATION_PUSH; known = !operand16; end   // PUSHF
+        8'h9D: begin form = FORM_POP_OPERATION; known = !operand16; end    // POPF
+        8'hA0, 8'hA1: form = opcode[0] && !operand16 ? FORM_LOAD : FORM_LOAD_OPERATION;    // MOV eAX, moffs
+        8'hA2, 8'hA3: form = FORM_STORE;                               // MOV moffs, eAX
+        8'hC0, 8'hC1, 8'hD0, 8'hD1, 8'hD2, 8'hD3: if (memory) form = FORM_READ_MODIFY_WRITE;   // shifts, rotates
+        8'hC2, 8'hC3: begin form = FORM_RETURN; known = !operand16; end   // RET imm16, RET
+        8'hC6, 8'hC7: begin if (memory) form = FORM_STORE; known = reg_field == 3'd0; end   // MOV r/m, imm
+        8'hC9: begin form = FORM_LEAVE; known = !operand16; end
+        8'hD7: form = FORM_TABLE;                                      // XLAT
+        8'hE0, 8'hE1, 8'hE2: begin form = FORM_LOOP; known = !operand16; end   // LOOPNE, LOOPE, LOOP
+        8'hE3, 8'hE9, 8'hEB: known = !operand16;                       // JECXZ, JMP rel32, JMP rel8
+        8'hE4, 8'hE5, 8'hEC, 8'hED: form = opcode[0] && !operand16 ? FORM_LOAD : FORM_LOAD_OPERATION;   // IN
+        8'hE6, 8'hE7, 8'hEE, 8'hEF: form = FORM_LOAD;                  // OUT
+        8'hE8: begin form = FORM_CALL; known = !operand16; end         // CALL rel32
+        8'hF5, 8'hF8, 8'hF9, 8'hFC, 8'hFD: ;                           // CMC, CLC, STC, CLD, STD
+        8'hF6, 8'hF7:                                                  // TEST r/m, imm; NOT; NEG
+          case (reg_field)
+            3'd0: if (memory) form = FORM_LOAD_OPERATION;
+            3'd2, 3'd3: if (memory) form = FORM_READ_MODIFY_WRITE;
+            default: known = 1'b0;
+          endcase
+        8'hFE, 8'hFF:
+          case (reg_field)
+            3'd0, 3'd1: if (memory) form = FORM_READ_MODIFY_WRITE;    // INC, DEC r/m
+            3'd2: begin                                                // CALL r (m: M3d; ESP: its jump would read
+              form = FORM_CALL;                                        // the moved ESP)
+              known = opcode[0] && !memory && !operand16 && modrm[2:0] != 3'd4;
+            end
+            3'd4: begin if (memory) form = FORM_LOAD_BRANCH; known = opcode[0] && !operand16; end   // JMP r/m
+            3'd6: begin form = memory ? FORM_LOAD_PUSH : FORM_PUSH; known = opcode[0] && !operand16; end   // PUSH r/m
+            default: known = 1'b0;
+          endcase
+        default: known = 1'b0;
+      endcase
+    if (!known) form = FORM_OPERATION;
+  end
+endmodule

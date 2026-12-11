@@ -1,8 +1,7 @@
 // hpro_pkg: the types the out-of-order core's blocks share (spec §4): the
 // ROB tag that names every in-flight result, and the micro-op as the
-// decoder makes it and the queues hold it. Milestone M2a's subset:
-// register, immediate and memory integer instructions, PUSH and POP, and
-// relative branches.
+// decoder makes it and the queues hold it, and an instruction's form: the
+// roles of the micro-ops it is split into (M3a's set, opcode_form.sv).
 package hpro_pkg;
 
   localparam int ROB_ENTRIES = 32;
@@ -29,7 +28,7 @@ package hpro_pkg;
   localparam int CF = 0, PF = 1, AF = 2, ZF = 3, SF = 4, OF = 5;
 
   // what a micro-op does (its operation within the kind is `function_code`)
-  typedef enum logic [3:0] {
+  typedef enum logic [4:0] {
     KIND_ALU,       // the ALU group (function: ADD OR ADC SBB AND SUB XOR CMP); TEST is AND without a result
     KIND_INC_DEC,   // INC (function 0) or DEC (1): the ALU's add or subtract of the immediate 1, CF kept
     KIND_NOT,       // NOT: no flags
@@ -37,15 +36,96 @@ package hpro_pkg;
     KIND_MOVE,      // the second operand, sized, into the destination
     KIND_SHIFT,     // the shifter (function: ROL ROR RCL RCR SHL SHR SAL SAR)
     KIND_LEA,       // an address's offset: base + index << scale + displacement
-    KIND_EXTEND,    // function: 0 CBW, 1 CWDE, 2 CWD, 3 CDQ
-    KIND_FLAGS,     // function: 0 CLC, 1 STC, 2 CMC
+    KIND_CONVERT,   // source b reshaped (convert_t)
+    KIND_FLAGS,     // the flags (flags_function_t)
+    KIND_SETCC,     // the condition (function: a Jcc's) as a byte
     KIND_BRANCH,    // a relative jump: conditional (the condition in function) or not
+    KIND_LOOP,      // a relative jump on ECX (source a) and ZF (loop_t)
+    KIND_JUMP,      // an indirect jump: to source a
     KIND_NOP,
     KIND_LOAD,            // the destination from memory at the address, at the size, zero-extended; function
                           // (load_function_t): or a port's (IN), or EAX to a port (OUT)
     KIND_STORE_ADDRESS,   // a store's address and size into its store queue entry
     KIND_STORE_DATA       // a store's data (source b, else the immediate) into its store queue entry
   } kind_t;
+  typedef enum logic [3:0] {CONVERT_CBW, CONVERT_CWDE, CONVERT_CWD, CONVERT_CDQ, CONVERT_ZERO8, CONVERT_ZERO16,
+                            CONVERT_SIGN8, CONVERT_SIGN16, CONVERT_BSWAP} convert_t;
+  // (DF is not renamed: the decoders keep it in order and put it in the micro-ops that need it, as PUSHF's
+  // immediate; CLD, STD and POPF carry it at bit 10 of their value to the architectural DF at commit. POPF
+  // carries the DF it was decoded with in its function: when the popped DF differs, it redirects to the
+  // next instruction, so the decoders start again from the committed DF.)
+  typedef enum logic [3:0] {FLAGS_CLC, FLAGS_STC, FLAGS_CMC, FLAGS_LAHF, FLAGS_SAHF, FLAGS_CLD, FLAGS_STD,
+                            FLAGS_PUSHF,                          // the flags image (DF from the immediate)
+                            FLAGS_POPF_CLEAR, FLAGS_POPF_SET      // decoded with DF clear, set
+                           } flags_function_t;
+  localparam int DF = 10;                // DF's bit in the flags image
+  typedef enum logic [3:0] {LOOP_NE, LOOP_E, LOOP_ANY, LOOP_JECXZ} loop_t;   // (LOOPNE E0, LOOPE E1, LOOP E2, JECXZ E3)
+
+  // an instruction's form: its micro-ops' roles, in order (the decoder builds each role's micro-op; the fetch
+  // queue counts them)
+  typedef enum logic [2:0] {ROLE_LOAD, ROLE_PRE, ROLE_OPERATION, ROLE_POST, ROLE_STORE_ADDRESS, ROLE_STORE_DATA,
+                            ROLE_ADJUST, ROLE_BRANCH} role_t;
+  typedef enum logic [4:0] {
+    FORM_OPERATION,          // the operation (an unknown instruction's: the one micro-op that stops rename)
+    FORM_LOAD,               // a load into its register (MOV r32, m; IN EAX; OUT)
+    FORM_LOAD_OPERATION,     // a load into the temporary, the operation on it
+    FORM_READ_MODIFY_WRITE,  // ... and the result stored back
+    FORM_STORE,              // a store (MOV m, r/imm)
+    FORM_OPERATION_STORE,    // the operation into the temporary, stored (SETcc m)
+    FORM_PUSH,               // the store below ESP, ESP's adjustment
+    FORM_OPERATION_PUSH,     // PUSHF: the operation into the temporary, pushed
+    FORM_POP_OPERATION,      // POPF: the load at ESP into the temporary, ESP's adjustment, the operation on it
+    FORM_LOAD_PUSH,          // PUSH m: the load into the temporary first
+    FORM_POP,                // the load at ESP, ESP's adjustment
+    FORM_POP_STORE,          // POP m: ... then the store (its address after ESP moves)
+    FORM_EXCHANGE,           // XCHG r, r: the temporary takes one, the one the other, the other the temporary
+    FORM_LEAVE,              // ESP from EBP, EBP loaded, ESP's adjustment
+    FORM_TABLE,              // XLAT: the index from AL, the load, AL merged
+    FORM_LOOP,               // ECX's decrement, the jump on it
+    FORM_CALL,               // the return address pushed, the jump
+    FORM_RETURN,             // the return address loaded, ESP's adjustment, the jump
+    FORM_LOAD_BRANCH         // JMP m: the target loaded, the jump
+  } form_t;
+  typedef struct packed {
+    logic [2:0]                              count;
+    logic [UOPS_PER_INSTRUCTION-1:0][2:0]    role;   // [k] the k-th micro-op's role_t (past the count:
+                                                     // don't-care; bits, as Quartus packs no enum)
+  } sequence_t;
+  // an instruction's shape as the fetch queue works it out once, as its block arrives, and the ring keeps it
+  // with each byte (the decoder starts from it, a flop, not from the bytes)
+  typedef struct packed {
+    logic       known;                   // in the decoders' set (else the form is FORM_OPERATION)
+    form_t      form;
+    logic [2:0] count;                   // its micro-ops: the form's
+  } opcode_shape_t;                      // (what the opcode, the map and 66h decide)
+  typedef struct packed {
+    logic          prefixed;             // a prefix of the set first
+    logic          two_byte;             // the two-byte map's (0Fh before the opcode)
+    opcode_shape_t opcode;
+  } shape_t;
+  function automatic sequence_t form_sequence(input form_t form);
+    case (form)
+      FORM_OPERATION:         form_sequence = '{3'd1, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_OPERATION}};
+      FORM_LOAD:              form_sequence = '{3'd1, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_LOAD}};
+      FORM_LOAD_OPERATION:    form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_OPERATION, ROLE_LOAD}};
+      FORM_READ_MODIFY_WRITE: form_sequence = '{3'd4, '{ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_OPERATION, ROLE_LOAD}};
+      FORM_STORE:             form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_STORE_DATA, ROLE_STORE_ADDRESS}};
+      FORM_OPERATION_STORE:   form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_OPERATION}};
+      FORM_PUSH:              form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS}};
+      FORM_OPERATION_PUSH:    form_sequence = '{3'd4, '{ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_OPERATION}};
+      FORM_POP_OPERATION:     form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_OPERATION, ROLE_ADJUST, ROLE_LOAD}};
+      FORM_LOAD_PUSH:         form_sequence = '{3'd4, '{ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_LOAD}};
+      FORM_POP:               form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_ADJUST, ROLE_LOAD}};
+      FORM_POP_STORE:         form_sequence = '{3'd4, '{ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_ADJUST, ROLE_LOAD}};
+      FORM_EXCHANGE:          form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_POST, ROLE_OPERATION, ROLE_PRE}};
+      FORM_LEAVE:             form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_ADJUST, ROLE_LOAD, ROLE_PRE}};
+      FORM_TABLE:             form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_OPERATION, ROLE_LOAD, ROLE_PRE}};
+      FORM_LOOP:              form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_BRANCH, ROLE_OPERATION}};
+      FORM_CALL:              form_sequence = '{3'd4, '{ROLE_BRANCH, ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS}};
+      FORM_RETURN:            form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_BRANCH, ROLE_ADJUST, ROLE_LOAD}};
+      default:                form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_BRANCH, ROLE_LOAD}};   // FORM_LOAD_BRANCH
+    endcase
+  endfunction
 
   // a load's function: a memory read, or an I/O cycle at the port its address names (IN, OUT: M2c)
   typedef enum logic [1:0] {LOAD_MEMORY, LOAD_IN, LOAD_OUT} load_function_t;
@@ -71,6 +151,7 @@ package hpro_pkg;
     logic [1:0]   size;                  // 0 byte, 1 word, 2 dword
     register_t    destination;           // written (merged into the whole register when narrower)
     logic         writes_flags;
+    logic         writes_direction;      // DF from bit 10 of the value, at commit (CLD, STD, POPF)
     register_t    source_a;              // the first operand and the base a narrow result merges into; an address's base
     register_t    source_b;              // the second operand (else the immediate); an address's index; a store's data
     logic         reads_flags;

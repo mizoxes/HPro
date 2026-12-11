@@ -48,7 +48,7 @@ module integer_port
   output tag_t                                w_tag,
   output logic [31:0]                         w_result,
   output flags_t                              w_flags,
-  output logic                                w_redirect,       // a taken branch
+  output logic                                w_redirect,       // a redirect: a jump taken, a POPF changing DF
   output logic [31:0]                         w_target
 );
   // read
