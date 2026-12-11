@@ -5,8 +5,8 @@
 // model's IN does), so a port read twice, or read early, shows in the
 // ports' compare. Each transfer waits 0 to
 // max_wait clocks; a read transfer ends with BRDY# (burst_percent) or RDY#;
-// KEN# makes every read a line, except in the uncached window (the top 8 KB,
-// for odd seeds: the board's VRAM, M2c) and a read with PCD (the core caches
+// KEN# makes every read a line, except in the uncached window (E000h to
+// FFFFh, for odd seeds: the board's VRAM, M2c) and a read with PCD (the core caches
 // nothing of it: the data book, 6.2.12); BOFF# comes at random (boff_rate per
 // 1000 clocks), abandoning the cycle under way. The protocol is checked as it
 // goes (the data book's chapter 7, HSoC's board/bus/bus.h): one cycle at a
@@ -24,7 +24,7 @@
 
 struct BusSlave {
     int max_wait = 0, burst_percent = 100, boff_rate = 0;
-    uint32_t uncached_from = ~0u;    // reads from this byte address up get KEN# inactive
+    uint32_t uncached_from = ~0u, uncached_to = ~0u;   // reads in [from, to) get KEN# inactive
     uint32_t random_state = 1;
     // the cycle under way
     bool active = false, write = false, io = false;   // (io: an I/O cycle)
@@ -52,7 +52,7 @@ struct BusSlave {
         max_wait = seed % 4;
         burst_percent = 50 + seed % 51;
         boff_rate = (seed % 3) * 10;
-        if (seed % 2) uncached_from = 0xE000;
+        if (seed % 2) uncached_from = 0xE000, uncached_to = 0x10000;
     }
     uint32_t random() {
         random_state ^= random_state << 13; random_state ^= random_state >> 17; random_state ^= random_state << 5;
@@ -115,7 +115,8 @@ struct BusSlave {
             if (goes_on) first = continue_first; else line_reading = false;
             continuing = false;
             wait = max_wait ? random() % (max_wait + 1) : 0;
-            ken = !write && !io && ((dword * 4) & mask) < uncached_from;
+            uint32_t address = (dword * 4) & mask;
+            ken = !write && !io && !(address >= uncached_from && address < uncached_to);
             core.bus_ken_n = !ken;
             cycles++;
             return 0;

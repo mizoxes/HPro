@@ -86,10 +86,12 @@ module integer_unit
       2'(LOOP_ANY): looping = !ecx_zero;
       default:      looping = ecx_zero;            // JECXZ
     endcase
-  // a POPF whose DF is not the one it was decoded with: to the next instruction (its immediate)
-  logic popf_redirect;
-  assign popf_redirect = uop.kind == KIND_FLAGS && a[DF] != (uop.function_code == 4'(FLAGS_POPF_SET))
-                         && (uop.function_code == 4'(FLAGS_POPF_CLEAR) || uop.function_code == 4'(FLAGS_POPF_SET));
+  // a POPF whose DF or ID is not the one it was decoded with: to the next instruction (its immediate). POPFW
+  // pops no ID: it keeps the decoders'
+  logic popf, popped_id, popf_redirect;
+  assign popf = uop.kind == KIND_FLAGS && uop.function_code[3:2] == 2'b11;
+  assign popped_id = uop.size == 2'd2 ? a[ID] : uop.function_code[1];
+  assign popf_redirect = popf && {popped_id, a[DF]} != uop.function_code[1:0];
   // a REP string's setup or check: the batch, from ECX (the third source), ESI and EDI (a, b), for the
   // sequencer. A check whose batch isn't the one predicted redirects to the instruction itself, to run again,
   // ECX kept (one predicted without pairs is right: the sequencer then moves an element at a time); else ECX
@@ -158,13 +160,15 @@ module integer_unit
           4'(FLAGS_LAHF): result = {24'd0, flags_in[SF], flags_in[ZF], 1'b0, flags_in[AF], 1'b0, flags_in[PF], 1'b1,
                                     flags_in[CF]};
           4'(FLAGS_SAHF): flags = {flags_in[OF], a[7], a[6], a[4], a[2], a[0]};
-          4'(FLAGS_CLD), 4'(FLAGS_STD): result = 32'(uop.function_code == 4'(FLAGS_STD)) << DF;
-          4'(FLAGS_PUSHF): result = {20'd0, flags_in[OF], uop.immediate[DF], 2'b00, flags_in[SF], flags_in[ZF], 1'b0,
-                                     flags_in[AF], 1'b0, flags_in[PF], 1'b1, flags_in[CF]};   // (IF, TF clear: M6)
+          4'(FLAGS_CLD), 4'(FLAGS_STD): result = uop.immediate;                       // DF, ID
+          4'(FLAGS_PUSHF): result = {10'd0, uop.immediate[ID], 9'd0, flags_in[OF], uop.immediate[DF], 2'b00,
+                                     flags_in[SF], flags_in[ZF], 1'b0, flags_in[AF], 1'b0, flags_in[PF], 1'b1,
+                                     flags_in[CF]};                               // (IF, TF clear: M6)
           4'(FLAGS_WITH_COUNT): result = {18'd0, flags_in, a[7:0]};
           default:        begin                                                          // POPF: the image's flags,
-                            flags = {a[11], a[7], a[6], a[4], a[2], a[0]};               // and DF on to commit
-                            result = a;
+                            flags = {a[11], a[7], a[6], a[4], a[2], a[0]};               // and DF and ID on to
+                            result = a;                                                  // commit
+                            result[ID] = popped_id;
                           end
         endcase
       KIND_SETCC:   result = {31'd0, condition};
@@ -175,7 +179,7 @@ module integer_unit
       default: ;
     endcase
     merged_into = merges_into_third(uop) ? c : base;
-    case (uop.size)
+    case (popf ? 2'd2 : uop.size)              // (POPF's value is the image whole: its size is what it popped)
       2'd0: value = uop.destination.high_byte ? {merged_into[31:16], result[7:0], merged_into[7:0]}
                                               : {merged_into[31:8], result[7:0]};
       2'd1: value = {merged_into[31:16], result[15:0]};

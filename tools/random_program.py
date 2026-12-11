@@ -198,9 +198,10 @@ def direct():
         return divide(bits)
     if k == 16:                                     # DF, seen by PUSHF
         return r.choice(["cld", "std", "%s\n    pushfd\n    pop edx" % r.choice(["cld", "std", "nop"])])
-    if k == 17:                                     # POPF of the arithmetic flags and DF (never TF or IF)
-        return r.choice(["push 0%Xh\n    popfd" % (r.getrandbits(12) & 0xCD5),
-                         "pushfd\n    pop eax\n    xor eax, 400h\n    push eax\n    popfd",
+    if k == 17:                                     # POPF of the arithmetic flags, DF and ID (never TF or IF)
+        return r.choice(["push 0%Xh\n    popfd" % (r.getrandbits(12) & 0xCD5 | r.choice([0, 0x200000])),
+                         "pushfd\n    pop eax\n    xor eax, %s\n    push eax\n    popfd"
+                         % r.choice(["400h", "200000h", "200400h"]),
                          "pushfd\n    %s\n    popfd" % register_only()])
     if k == 0:                                      # (with EAX: the one-byte 90h+r forms)
         return "xchg %s, %s" % (reg(bits, True), reg(bits, True))
@@ -762,7 +763,7 @@ def one():
         return "mov %s, 0%Xh\n    mov dword ptr [%s%+d], %s\n    %s%smov %s, dword ptr [%s%s%+d]" % (
             base, region() & ~15, base, offset, r.choice(REG32), behind, late, r.choice(DATA), base,
             "+edx" if late else "", r.choice([offset, (offset + 4 * r.randrange(1, 4)) % 16]))
-    # a store just below KEN#'s uncached window (tb/core/bus_slave.h: 0xE000 up, on odd bus seeds), and a load
+    # a store just below KEN#'s uncached window (tb/core/bus_slave.h: 0xE000 to 0xFFFF, on odd bus seeds), and a load
     # across into it: the oldest load's access, its first bytes from the cache's line
     if CACHE and r.randrange(32) == 0:
         return "mov dword ptr [0DFFCh], %s\n    mov %s, dword ptr [0%Xh]" % (

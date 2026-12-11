@@ -48,6 +48,7 @@ module decoder
   input  logic [31:0]      eip,          // its first byte's address (after the prefixes passed on)
   input  shape_t           shape,        // its form and count
   input  logic             direction,    // DF before it
+  input  logic             identification,   // ID (POPF changes it only by a redirect)
   input  prefixes_t        prefixes,     // the prefixes before its own
   input  logic [4:0]       step,         // the sequencer's clock within the instruction (0: its first)
   output uop_t [UOPS_PER_INSTRUCTION-1:0] uops,   // the first `count` are the instruction's, this clock's
@@ -572,22 +573,23 @@ module decoder
           operation.kind = KIND_FLAGS;
           operation.function_code = opcode[0] ? 4'(FLAGS_STD) : 4'(FLAGS_CLD);
           operation.size = 2'd2;
-          operation.writes_direction = 1'b1;
+          operation.immediate = 32'(opcode[0]) << DF | 32'(identification) << ID;
+          operation.writes_decoded_flags = 1'b1;
         end
-        8'h9C: begin                      // PUSHF: the image into the temporary, DF the decoders'
+        8'h9C: begin                      // PUSHF: the image into the temporary, DF and ID the decoders'
           operation.kind = KIND_FLAGS;
           operation.function_code = 4'(FLAGS_PUSHF);
           operation.size = 2'd2;
           operation.destination = TEMPORARY_REGISTER;
-          operation.immediate = 32'(direction) << DF;
+          operation.immediate = 32'(direction) << DF | 32'(identification) << ID;
         end
-        8'h9D: begin                      // POPF: from the temporary; a DF other than the decoders' redirects
-          operation.kind = KIND_FLAGS;
-          operation.function_code = direction ? 4'(FLAGS_POPF_SET) : 4'(FLAGS_POPF_CLEAR);
-          operation.size = 2'd2;
+        8'h9D: begin                      // POPF: from the temporary; a DF or ID other than the decoders' redirects
+          operation.kind = KIND_FLAGS;    // (POPFW, the size a word, keeps ID)
+          operation.function_code = 4'(FLAGS_POPF) | {2'b00, identification, direction};
+          operation.size = full_size;
           operation.source_a = TEMPORARY_REGISTER;
           operation.immediate = next_eip;
-          operation.writes_direction = 1'b1;
+          operation.writes_decoded_flags = 1'b1;
         end
         8'h69, 8'h6B: begin               // IMUL r, r/m, imm (6Bh's byte widens with its sign)
           operation.kind = KIND_MULTIPLY;
@@ -683,8 +685,9 @@ module decoder
         case (operation.function_code)
           4'(FLAGS_CLD), 4'(FLAGS_STD): ;
           4'(FLAGS_LAHF), 4'(FLAGS_PUSHF): operation.reads_flags = 1'b1;
-          4'(FLAGS_POPF_CLEAR), 4'(FLAGS_POPF_SET): operation.writes_flags = 1'b1;
-          default: begin operation.reads_flags = 1'b1; operation.writes_flags = 1'b1; end
+          4'(FLAGS_CLC), 4'(FLAGS_STC), 4'(FLAGS_CMC), 4'(FLAGS_SAHF), 4'(FLAGS_WITH_COUNT):
+            begin operation.reads_flags = 1'b1; operation.writes_flags = 1'b1; end
+          default: operation.writes_flags = 1'b1;   // POPF
         endcase
       KIND_SETCC:   operation.reads_flags = 1'b1;
       KIND_MULTIPLY: operation.writes_flags = 1'b1;   // (post, the high half, writes none: the same flags)

@@ -1,9 +1,10 @@
 // tb/core: the core alone (rtl/core/core.sv) against HSoC's model (D1),
 // compared at every retired instruction: its address, then the eight
-// registers, the status flags and DF after each clock that ends with a whole
+// registers, the status flags, DF and ID after each clock that ends with a whole
 // instruction retired (an instruction's micro-ops may retire over two
 // clocks). The program is a flat binary at address 0 that ends at `jmp $`
-// (tools/random_program.py). The core fetches from its own copy of the
+// (tools/random_program.py) or HLT (h86's programs; HLT itself is M6's: the
+// bench ends before it). The core fetches from its own copy of the
 // memory, a block answered the clock after it is asked for, and reads and
 // writes data through the i486 bus, behind which the same copy is
 // (bus_slave.h); the model has a copy of its own. So with the 64 K ports:
@@ -12,14 +13,14 @@
 // the bus's with the bytes stored into the cache, in lines still there, and
 // not written on the bus since (`cached` and `evicted`, from the cache's
 // write pipeline: a dirty byte lost when its line leaves is caught). When the core reaches
-// `jmp $`, the bench runs on until every store is in the cache or written
+// the end, the bench runs on until every store is in the cache or written
 // and compares the two memories, so seen, and the two port spaces.
 // RDTSC reads the caller's counter in the model: it is given the value the
 // core's RDTSC retired with (EAX's and EDX's micro-ops, as they retire),
 // checked to be a sample of the core's counter taken since the previous one
 // (HSoC's check).
 //
-// usage: Vcore PROGRAM.bin [BUS_SEED [TSC]]   (exit 0 when the core reaches `jmp $` in step with the model; the
+// usage: Vcore PROGRAM.bin [BUS_SEED [TSC]]   (exit 0 when the core reaches the end in step with the model; the
 // seed chooses the bus's waits, bursts and BOFF#: 0, the default, is the fastest bus; TSC, the counter after
 // reset, 0 by default: a value below a wrap of its low half tests RDTSC's two reads)
 #include "Vcore.h"
@@ -33,7 +34,7 @@ extern "C" {
 #include "../../model/model.h"
 }
 
-static const size_t MEMORY_BYTES = 1 << 16;
+static const size_t MEMORY_BYTES = 1 << 20;   // HSoC's directed programs reach 42000h
 static std::vector<uint8_t> core_memory(MEMORY_BYTES), model_memory(MEMORY_BYTES);
 static std::vector<int> cached(MEMORY_BYTES, -1);   // a byte stored into the data cache, its line there, not on the bus since
 static const size_t PORT_BYTES = 1 << 16;
@@ -137,7 +138,7 @@ int main(int argc, char **argv) {
     unsigned long clocks = 0, instructions = 0, since_retirement = 0, locked = 0;   // (locked: locked instructions run)
     std::vector<size_t> stored;                    // the bytes stored since the model's last step
     uint64_t rdtsc_value = 0, last_tsc = 0;        // the retiring RDTSC's EDX:EAX; the last one's
-    bool draining = false;                         // at `jmp $`: until the last stores are written
+    bool draining = false;                         // at the end: until the last stores are written
     unsigned long drained = 0;
     for (;;) {
         core.clk = 0;
@@ -193,7 +194,7 @@ int main(int argc, char **argv) {
         if (draining) {
             if (!core.stores_written) {
                 if (++drained > 10000) {
-                    fprintf(stderr, "%s: the stores not written 10000 clocks after `jmp $`\n", argv[1]);
+                    fprintf(stderr, "%s: the stores not written 10000 clocks after the end\n", argv[1]);
                     return 1;
                 }
                 continue;
@@ -267,16 +268,18 @@ int main(int argc, char **argv) {
             instructions++;
         }
         if (!whole) continue;
-        bool same = model_flags(m.eflags) == core.flags && (m.eflags >> 10 & 1) == core.direction;
+        bool same = model_flags(m.eflags) == core.flags && (m.eflags >> 10 & 1) == core.direction
+                 && (m.eflags >> 21 & 1) == core.identification;
         for (int r = 0; r < 8; r++) same = same && core.registers[r] == m.reg[r];
         if (!same) {
             fprintf(stderr, "%s: after instruction %lu at %08X:\n  core ", argv[1], instructions, eip);
             for (int r = 0; r < 8; r++) fprintf(stderr, " %08X", core.registers[r]);
-            fprintf(stderr, " flags %02X DF %d\n  model", core.flags, core.direction);
+            fprintf(stderr, " flags %02X DF %d ID %d\n  model", core.flags, core.direction, core.identification);
             for (int r = 0; r < 8; r++) fprintf(stderr, " %08X", m.reg[r]);
-            fprintf(stderr, " flags %02X DF %d\n", model_flags(m.eflags), (int)(m.eflags >> 10 & 1));
+            fprintf(stderr, " flags %02X DF %d ID %d\n", model_flags(m.eflags), (int)(m.eflags >> 10 & 1),
+                    (int)(m.eflags >> 21 & 1));
             return 1;
         }
-        if (m.eip == eip) draining = true;
+        if (m.eip == eip || read_bytes(model_memory, m.eip, 1) == 0xF4) draining = true;   // jmp $, or HLT next
     }
 }

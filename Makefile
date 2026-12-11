@@ -7,7 +7,7 @@ BUILD := build
 
 .PHONY: all test clean
 all: test
-test: host_check model_programs model_random_system hasm_check perf_test core_random core_system core_lock core_string
+test: host_check model_programs model_random_system hasm_check perf_test core_random core_system core_lock core_string core_directed
 clean:
 	rm -rf $(BUILD)
 
@@ -217,6 +217,24 @@ core_string: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@for s in $$(seq 0 7); do \
 	  $(BUILD)/core_tb/Vcore $(BUILD)/core_string/string.bin $$s > /dev/null || { echo "core_string: bus seed $$s failed"; exit 1; }; \
 	done; echo "core_string: the string instructions passed on 8 buses"
+# core_directed: HSoC's directed programs in the integer set, each against the model to its end (`jmp $` or
+# HLT) on 4 buses: its tests/cpu ones and h86's (H86_REF's tests/programs, edited by HSoC's tests/h86/adapt.sed
+# as HSoC's cpu_h86 does; both trees read, never written). The rest need M5 (x87) or M6 (system: h86's stack,
+# its IOPL and IF; muldiv, ud: #DE, #UD with no handler; ucode: CLI).
+HSOC ?= $(HOME)/HSoC
+H86_REF ?= $(HOME)/hcore/ref/h86
+DIRECTED_HSOC := fill_race flags_store io lock store_under_install
+DIRECTED_H86  := agi alu atomic bits branch loop mdtime mem memstress misc shifts string
+.PHONY: core_directed
+core_directed: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
+	@mkdir -p $(BUILD)/core_directed
+	@cp $(H86_REF)/tests/programs/pm.inc $(BUILD)/core_directed/
+	@for p in $(DIRECTED_HSOC); do $(BUILD)/hasm $(HSOC)/tests/cpu/$$p.asm -o $(BUILD)/core_directed/$$p.bin > /dev/null || exit 1; done
+	@for p in $(DIRECTED_H86); do sed -f $(HSOC)/tests/h86/adapt.sed $(H86_REF)/tests/programs/$$p.asm > $(BUILD)/core_directed/$$p.asm; \
+	  $(BUILD)/hasm $(BUILD)/core_directed/$$p.asm -o $(BUILD)/core_directed/$$p.bin > /dev/null || exit 1; done
+	@for p in $(DIRECTED_HSOC) $(DIRECTED_H86); do for s in 0 1 2 3; do \
+	  $(BUILD)/core_tb/Vcore $(BUILD)/core_directed/$$p.bin $$s > /dev/null || { echo "core_directed: $$p failed on bus seed $$s"; exit 1; }; \
+	done; done; echo "core_directed: $(words $(DIRECTED_HSOC) $(DIRECTED_H86)) programs passed on 4 buses"
 # core_fo4: the whole core in FO4 (spec §3 rule 1, D4): sv2v first (Yosys reads too little SystemVerilog), the
 # block RAMs and the DSP multipliers as black boxes timed as flops (rtl/lib/fo4). ABC's figure is the authority;
 # tools/paths.py lists the slow paths. (ABC's "constant-0 drivers added" are the read multiplexers' entries

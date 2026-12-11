@@ -14,8 +14,8 @@
 // redirect at retirement) empties them all and fetch starts again at its
 // target. DF is decode's (hpro_pkg): the decoders pass it from one
 // instruction to the next as their instructions move on; a flush starts it
-// again from the committed DF. So are the prefixes alone (decoder.sv); a
-// flush drops them.
+// again from the committed DF. ID too (only a flush changes it). So are the
+// prefixes alone (decoder.sv); a flush drops them.
 module front_end
   import hpro_pkg::*;
 #(
@@ -26,6 +26,7 @@ module front_end
   input  logic                           flush,
   input  logic [31:0]                    flush_target,
   input  logic                           flush_direction,   // the committed DF
+  input  logic                           flush_identification,   // ... and ID
   // instruction memory: a block asked for in one clock is answered in the next
   output logic                           fetch_request,
   output logic [31:4]                    fetch_block,
@@ -99,6 +100,7 @@ module front_end
   localparam int SLOTS = UOPS_PER_INSTRUCTION;
   uop_t [1:0][SLOTS-1:0] decoder_uops, decoding;   // the decoders'; what each gives (a string: the sequencer's)
   logic                  direction;         // DF before the aligned instructions
+  logic                  identification;    // ID
   logic [1:0]            direction_after;   // ... after each
   prefixes_t             prefixes;          // the prefixes alone before the first (the aligner pairs no
                                             // instruction after a prefix alone: the second has its own)
@@ -112,7 +114,7 @@ module front_end
   for (d = 0; d < 2; d++) begin : g_decoder
     decoder #(.SEQUENCER(d == 0)) u_decoder (
       .window(aligned_window[d]), .length(aligned_length[d]), .eip(aligned_eip[d]), .shape(aligned_shape[d]),
-      .direction(d == 0 ? direction : direction_after[0]), .prefixes(d == 0 ? prefixes : '0),
+      .direction(d == 0 ? direction : direction_after[0]), .identification, .prefixes(d == 0 ? prefixes : '0),
       .step(d == 0 ? step : 5'd0), .uops(decoder_uops[d]), .count(decoder_count[d]), .more(decoder_more[d]),
       .direction_after(direction_after[d]), .prefixes_after(prefixes_after[d]),
       .string_instruction(string_instruction[d]));
@@ -173,8 +175,8 @@ module front_end
     end
     if (reset || flush) step <= 5'd0;
     else if (advance) step <= hold ? step + 5'd1 : 5'd0;
-    if (reset) direction <= 1'b0;
-    else if (flush) direction <= flush_direction;
+    if (reset) {identification, direction} <= 2'b00;
+    else if (flush) {identification, direction} <= {flush_identification, flush_direction};
     if (reset || flush) prefixes <= '0;
   end
   uop_t [SLOTS-1:0]      placed;

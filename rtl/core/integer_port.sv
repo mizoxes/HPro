@@ -65,7 +65,7 @@ module integer_port
   output tag_t                                w_tag,
   output logic [31:0]                         w_result,
   output flags_t                              w_flags,
-  output logic                                w_redirect,       // a redirect: a jump taken, a POPF changing DF
+  output logic                                w_redirect,       // a redirect: a jump taken, a POPF changing DF or ID
   output logic [31:0]                         w_target,
   output logic                                w_string_setup,   // a REP string's setup: its batch (for the
   output string_batch_t                       w_string_batch,   // string sequencer)

@@ -65,15 +65,17 @@ package hpro_pkg;
   } kind_t;
   typedef enum logic [3:0] {CONVERT_CBW, CONVERT_CWDE, CONVERT_CWD, CONVERT_CDQ, CONVERT_ZERO8, CONVERT_ZERO16,
                             CONVERT_SIGN8, CONVERT_SIGN16, CONVERT_BSWAP} convert_t;
-  // (DF is not renamed: the decoders keep it in order and put it in the micro-ops that need it, as PUSHF's
-  // immediate; CLD, STD and POPF carry it at bit 10 of their value to the architectural DF at commit. POPF
-  // carries the DF it was decoded with in its function: when the popped DF differs, it redirects to the
-  // next instruction, so the decoders start again from the committed DF.)
+  // (DF and ID, the decoded flags, are not renamed: the decoders keep them in order and put them in the
+  // micro-ops that need them, as PUSHF's immediate; CLD, STD and POPF carry them at bits 10 and 21 of their
+  // value to the architectural flags at commit. POPF carries the two it was decoded with in its function:
+  // when the popped ones differ, it redirects to the next instruction, so the decoders start again from the
+  // committed ones. ID changes nothing but PUSHF's image: CPUID's detection, the i486's.)
   typedef enum logic [3:0] {FLAGS_CLC, FLAGS_STC, FLAGS_CMC, FLAGS_LAHF, FLAGS_SAHF, FLAGS_CLD, FLAGS_STD,
-                            FLAGS_PUSHF,                          // the flags image (DF from the immediate)
-                            FLAGS_POPF_CLEAR, FLAGS_POPF_SET,     // decoded with DF clear, set
-                            FLAGS_WITH_COUNT                      // the flags at bits 13:8 above a's low byte
-                           } flags_function_t;                    // (SHLD, SHRD by CL: the shift's count, flags)
+                            FLAGS_PUSHF,                          // the flags image (DF, ID from the immediate)
+                            FLAGS_WITH_COUNT,                     // the flags at bits 13:8 above a's low byte
+                                                                  // (SHLD, SHRD by CL: the shift's count, flags)
+                            FLAGS_POPF = 4'd12                    // 12 to 15: POPF, decoded with DF (bit 0)
+                           } flags_function_t;                    // and ID (bit 1)
   typedef enum logic [3:0] {BIT_TEST, BIT_SET, BIT_RESET, BIT_COMPLEMENT, BIT_SCAN_FORWARD, BIT_SCAN_REVERSE
                            } bit_function_t;                      // (HSoC's bit unit's operations)
   typedef enum logic [3:0] {SYSTEM_CPUID_EAX, SYSTEM_CPUID_EBX, SYSTEM_CPUID_ECX, SYSTEM_CPUID_EDX,
@@ -84,6 +86,7 @@ package hpro_pkg;
                             SYSTEM_STRING_CHECK                   // ... and a redirect to the instruction itself
                            } system_function_t;                   // when it isn't the one predicted (immediate)
   localparam int DF = 10;                // DF's bit in the flags image
+  localparam int ID = 21;                // ID's
   localparam int MULTIPLY_SIGNED = 0;    // function bit 0: IMUL (else MUL)
   localparam int MULTIPLY_HIGH = 1;      // function bit 1: the product's high half (MUL and IMUL r16/r32's eDX)
   localparam int MULTIPLY_PAIRED = 2;    // function bit 2: the low half of such a pair: the high half, next, reads
@@ -284,7 +287,7 @@ package hpro_pkg;
                                          // store, and its copy load, whose bytes go to that store)
     register_t    destination;           // written (merged into the whole register when narrower)
     logic         writes_flags;
-    logic         writes_direction;      // DF from bit 10 of the value, at commit (CLD, STD, POPF)
+    logic         writes_decoded_flags;  // DF and ID from bits 10 and 21 of the value, at commit (CLD, STD, POPF)
     register_t    source_a;              // the first operand and the base a narrow result merges into; an address's base
     register_t    source_b;              // the second operand (else the immediate); an address's index; a store's data
     logic         reads_flags;

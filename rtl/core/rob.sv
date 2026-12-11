@@ -4,7 +4,7 @@
 // read by tag: a tag is an entry number and the wrap bit it was given with,
 // so it names its entry only while the entry is valid with that wrap bit.
 // Up to WIDTH allocations and RETIRES retirements a clock; retirement stops
-// after a redirect (a jump found taken, or a POPF that changes DF: no
+// after a redirect (a jump found taken, or a POPF that changes DF or ID: no
 // prediction yet). The architectural file takes a retirement's result the
 // clock after it, so the entry stays valid (readable) that clock too,
 // though the head has moved past it. Completions come from the integer
@@ -31,7 +31,7 @@ module rob
   input  logic [WIDTH-1:0]             allocate,
   input  register_t [WIDTH-1:0]        allocate_destination,
   input  logic [WIDTH-1:0]             allocate_writes_flags,
-  input  logic [WIDTH-1:0]             allocate_writes_direction,   // DF from the value (CLD, STD, POPF)
+  input  logic [WIDTH-1:0]             allocate_writes_decoded_flags,   // DF and ID from the value (CLD, STD, POPF)
   input  logic [WIDTH-1:0][31:0]       allocate_eip,
   input  logic [WIDTH-1:0]             allocate_last,          // the instruction's last micro-op
   input  logic [WIDTH-1:0]             allocate_exits,         // ... or its last when it redirects (uop_t)
@@ -44,7 +44,7 @@ module rob
   input  tag_t [PORTS-1:0]             complete_tag,
   input  logic [PORTS-1:0][31:0]       complete_value,
   input  flags_t [PORTS-1:0]           complete_flags,
-  input  logic [PORTS-1:0]             complete_redirect,       // a redirect: a jump taken, a POPF changing DF
+  input  logic [PORTS-1:0]             complete_redirect,       // a redirect: a jump taken, a POPF changing DF or ID
   input  logic [PORTS-1:0][31:0]       complete_target,
   input  logic                         load_complete,
   input  tag_t                         load_complete_tag,
@@ -61,7 +61,7 @@ module rob
   output tag_t [RETIRES-1:0]           retire_tag,
   output register_t [RETIRES-1:0]      retire_destination,
   output logic [RETIRES-1:0]           retire_writes_flags,
-  output logic [RETIRES-1:0]           retire_writes_direction,
+  output logic [RETIRES-1:0]           retire_writes_decoded_flags,
   output logic [RETIRES-1:0][31:0]     retire_value,
   output flags_t [RETIRES-1:0]         retire_flags,
   output logic [RETIRES-1:0][31:0]     retire_eip,
@@ -71,7 +71,7 @@ module rob
   output logic [RETIRES-1:0]           retire_load,
   output logic [RETIRES-1:0]           retire_store
 );
-  logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, writes_flags, writes_direction, last, exits, load, store;
+  logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, writes_flags, writes_decoded_flags, last, exits, load, store;
   register_t                    destination [ROB_ENTRIES];
   logic [31:0]                  value [ROB_ENTRIES], eip [ROB_ENTRIES], target [ROB_ENTRIES];
   flags_t                       flags [ROB_ENTRIES];
@@ -109,7 +109,7 @@ module rob
       going = going && !redirect[oldest[k]];
       retire_destination[k] = destination[oldest[k]];
       retire_writes_flags[k] = writes_flags[oldest[k]];
-      retire_writes_direction[k] = writes_direction[oldest[k]];
+      retire_writes_decoded_flags[k] = writes_decoded_flags[oldest[k]];
       retire_value[k] = value[oldest[k]];
       retire_flags[k] = flags[oldest[k]];
       retire_eip[k] = eip[oldest[k]];
@@ -183,7 +183,7 @@ module rob
           done[allocating[k]] <= 1'b0;
           destination[allocating[k]] <= allocate_destination[k];
           writes_flags[allocating[k]] <= allocate_writes_flags[k];
-          writes_direction[allocating[k]] <= allocate_writes_direction[k];
+          writes_decoded_flags[allocating[k]] <= allocate_writes_decoded_flags[k];
           eip[allocating[k]] <= allocate_eip[k];
           last[allocating[k]] <= allocate_last[k];
           exits[allocating[k]] <= allocate_exits[k];
