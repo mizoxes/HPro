@@ -42,6 +42,9 @@ module memory_queue
   // the store queue, by position: every store before it has its address
   input  logic [2*STORE_ENTRIES-1:0]   stores_addressed_before,
   input  logic                         load_port_held,    // no load is granted this clock (a retry takes the port)
+  // the store data micro-op granted this clock (the loads waiting on its store retry now) and its store
+  output logic                         data_granted,
+  output store_position_t              data_granted_store,
   // the micro-ops granted last clock, reading their operands now: [0] load, [1] store address, [2] store data
   output logic [2:0]                   issue_valid,
   output uop_t [2:0]                   issue_uop,
@@ -110,6 +113,11 @@ module memory_queue
       end
       granted[p] = |grant[p];
     end
+  end
+  assign data_granted = granted[2];
+  always_comb begin
+    data_granted_store = '0;
+    for (int i = 0; i < ENTRIES; i++) if (grant[2][i]) data_granted_store = data_granted_store | store[i];
   end
 
   // the slots written: the lowest free ones, in order. Each free slot counts the free ones below it (at most

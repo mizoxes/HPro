@@ -3,11 +3,15 @@
 // blocked as it reads memory waits in its entry with its address (and,
 // a narrow load, the register it merges into and that value's producer), then
 // retries through the load port: one blocked by an older store
-// (store_queue.sv) until the store's data arrives or the store is written,
-// whichever it needs; one that missed in the data cache until a fill ends
+// (store_queue.sv) until the store's data is coming (its data micro-op
+// granted: the retry takes the port next clock, as if the load were granted
+// behind a one-clock producer, and its search finds the data written) or
+// the store is written, whichever it needs (a data micro-op cancelled at
+// read leaves the retry to block again); one that missed in the data cache until a fill ends
 // (its line's, or another's: then it misses again and asks for its own).
 // The load is written here a clock after its search, so a store event of
-// that clock counts too (kept a clock). A fill that ended then needs no
+// that clock counts too (kept a clock), and the data on its way (granted
+// last clock or the one before, its coming missed). A fill that ended then needs no
 // keeping: the load asked for its line as it was written here, and the fill
 // buffer, idle again, took it (that fill's end frees the load). When a
 // fill ends without a line (KEN# didn't make it cacheable), the loads
@@ -47,7 +51,11 @@ module load_queue
   input  register_t                      block_merged,    // the register it merges into (else none)
   input  logic                           block_merged_in_rob,
   input  tag_t                           block_merged_source,
-  // the store queue's events this clock: a store's data arrived; the oldest store was written
+  // this clock's store events: a store's data micro-op granted, read, or arrived; the oldest store written
+  input  logic                           data_coming,
+  input  store_position_t                coming_store,
+  input  logic                           data_reading,
+  input  store_position_t                reading_store,
   input  logic                           data_arrived,
   input  store_position_t                data_store,
   input  logic                           store_written,
@@ -141,7 +149,7 @@ module load_queue
           ready_next[i] = tag[i] == oldest_tag && written_store == store[i] && stores_quiet;
         else if (missed[i] && fill_ended && fill_uncached && !at_head[i]) to_head[i] = 1'b1;
         else if (missed[i] ? fill_ended
-                           : freed(waits_on[i], until_written[i], data_arrived, data_store, store_written,
+                           : freed(waits_on[i], until_written[i], data_coming, coming_store, store_written,
                                    written_store))
           ready_next[i] = 1'b1;
       end
@@ -149,8 +157,10 @@ module load_queue
     block_to_head = !block_at_head && (block_function != LOAD_MEMORY || block_missed && fill_ended && fill_uncached);
     if (block && !block_to_head
         && (block_missed ? fill_ended
-                         : freed(block_on, block_until_written, data_arrived, data_store, store_written,
+                         : freed(block_on, block_until_written, data_coming, coming_store, store_written,
                                  written_store)
+                           || freed(block_on, block_until_written, data_reading, reading_store, 1'b0, written_store)
+                           || freed(block_on, block_until_written, data_arrived, data_store, 1'b0, written_store)
                            || freed(block_on, block_until_written, data_arrived_before, data_store_before,
                                     store_written_before, written_store_before)))
       ready_next[block_load] = 1'b1;

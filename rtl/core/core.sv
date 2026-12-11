@@ -183,6 +183,8 @@ module core
   logic [2*STORE_ENTRIES-1:0]       stores_addressed_before;   // [position]: every store before it has its address
   logic                             retry_next;
   logic [2:0]                       memory_issue_valid, memory_issue_speculative;
+  logic                             data_granted;         // a store data micro-op granted (memory_queue.sv)
+  store_position_t                  data_granted_store;
   uop_t [2:0]                       memory_issue_uop;
   tag_t [2:0]                       memory_issue_tag;
   logic [2:0][2:0]                  memory_issue_in_rob;
@@ -195,7 +197,7 @@ module core
     .write_source(source_tag),
     .write_store(store_entry), .write_load(load_entry), .room(memory_room), .wakeup,
     .load_failed(load_w_failed),
-    .stores_addressed_before, .load_port_held(retry_next),
+    .stores_addressed_before, .load_port_held(retry_next), .data_granted, .data_granted_store,
     .issue_valid(memory_issue_valid), .issue_uop(memory_issue_uop), .issue_tag(memory_issue_tag),
     .issue_in_rob(memory_issue_in_rob), .issue_source(memory_issue_source), .issue_store(memory_issue_store),
     .issue_load(memory_issue_load), .issue_speculative(memory_issue_speculative));
@@ -351,7 +353,9 @@ module core
     .block_until_written(load_w_until_written), .block_missed(load_w_missed), .block_at_head(load_w_at_head),
     .block_function(load_w_function), .block_merged(load_w_merged), .block_merged_in_rob(load_w_merged_in_rob),
     .block_merged_source(load_w_merged_source),
-    .data_arrived(data_valid), .data_store, .store_written(store_released), .written_store(store_head),
+    .data_coming(data_granted), .coming_store(data_granted_store), .data_reading(memory_issue_valid[2]),
+    .reading_store(memory_issue_store[2]), .data_arrived(data_valid),
+    .data_store, .store_written(store_released), .written_store(store_head),
     .fill_ended, .fill_uncached, .oldest_tag(retire_tag[0]), .stores_quiet(data_quiet),
     .retry_next, .retry_load, .retry_tag, .retry_address, .retry_size, .retry_store, .retry_at_head, .retry_function,
     .retry_merged, .retry_merged_in_rob, .retry_merged_source);
