@@ -38,6 +38,11 @@ void emit_load(insn_t *insn, const modrm_t *operand, int destination) {
     insn->has_load = 1;
 }
 
+void emit_merging_load(insn_t *insn, const modrm_t *operand, int destination) {
+    emit(insn, UOP_LOAD, operand->base, operand->index, destination, destination, N, N);
+    insn->has_load = 1;
+}
+
 void emit_store(insn_t *insn, const modrm_t *operand, int data) {
     emit(insn, UOP_STORE_ADDRESS, operand->base, operand->index, N, N, N, N);
     emit(insn, UOP_STORE_DATA, data, N, N, N, N, N);
@@ -94,8 +99,9 @@ static void operate(insn_t *insn, const modrm_t *rm, int size, int other, int rm
         emit_load(insn, rm, REG_TEMP0);
         emit(insn, op.cls, REG_TEMP0, other, flags_in, op.writes_destination ? REG_TEMP0 : N, flags_out, N);
         if (op.writes_destination) emit_store(insn, rm, REG_TEMP0);
-    } else if (is_move(op) && !merge) {
-        emit_load(insn, rm, other);                             /* a 32-bit load into a register */
+    } else if (is_move(op)) {                                   /* a load into a register (a narrow one merges) */
+        if (merge) emit_merging_load(insn, rm, other);
+        else emit_load(insn, rm, other);
     } else {
         emit_load(insn, rm, REG_TEMP0);
         emit(insn, op.cls, op.reads_destination || merge ? other : N, REG_TEMP0, flags_in,
@@ -268,8 +274,9 @@ void decode(const uint8_t *bytes, int length, fp_stack_t *stack, int fxch_free, 
     case 0xC2: case 0xC3: pop(insn, REG_TEMP0); branch(insn, BRANCH_RETURN, REG_TEMP0, N); return;     /* RET */
     case 0xC6: case 0xC7: operate(insn, &rm, byte_size, N, 1, MOVE); return;              /* MOV r/m, imm */
     case 0xC9: emit(insn, UOP_ALU, REG_EBP, N, N, REG_ESP, N, N); pop(insn, REG_EBP); return;          /* LEAVE */
-    case 0xD7: { modrm_t table = address_in(REG_EBX); table.index = REG_EAX;              /* XLAT */
-        emit_load(insn, &table, REG_TEMP0); emit(insn, UOP_ALU, REG_EAX, REG_TEMP0, N, REG_EAX, N, N); return; }
+    case 0xD7: { modrm_t table = address_in(REG_EBX); table.index = REG_TEMP0;            /* XLAT: AL's index, */
+        emit(insn, UOP_ALU, REG_EAX, N, N, REG_TEMP0, N, N);                              /* the load into AL */
+        emit_merging_load(insn, &table, REG_EAX); return; }
     case 0xE0: case 0xE1: case 0xE2:                                                      /* LOOPNE, LOOPE, LOOP */
         emit(insn, UOP_ALU, REG_ECX, N, N, REG_ECX, N, N);
         direct_branch(insn, BRANCH_CONDITIONAL, REG_ECX, op == 0xE2 ? N : REG_FLAGS, end, 1); return;

@@ -48,15 +48,14 @@ module opcode_form
         8'h84, 8'h85: if (memory) form = FORM_LOAD_OPERATION;          // TEST r/m, r
         8'h86, 8'h87: begin form = FORM_EXCHANGE; known = !memory; end // XCHG r/m, r (memory: locked, M3d)
         8'h88, 8'h89: if (memory) form = FORM_STORE;                   // MOV r/m, r
-        8'h8A, 8'h8B:                                                  // MOV r, r/m (a narrow load merges)
-          if (memory) form = opcode[0] && !operand16 ? FORM_LOAD : FORM_LOAD_OPERATION;
+        8'h8A, 8'h8B: if (memory) form = FORM_LOAD;                    // MOV r, r/m (a narrow load merges)
         8'h8D: known = memory && !operand16;                           // LEA
         8'h8F: begin form = FORM_POP_STORE; known = memory && reg_field == 3'd0 && !operand16; end   // POP m
         8'h90, 8'h98, 8'h99, 8'h9B, 8'h9E, 8'h9F, 8'hA8, 8'hA9: ;     // NOP, CBW.., WAIT, SAHF, LAHF, TEST eAX, imm
         8'h91, 8'h92, 8'h93, 8'h94, 8'h95, 8'h96, 8'h97: form = FORM_EXCHANGE;   // XCHG eAX, r
         8'h9C: begin form = FORM_OPERATION_PUSH; known = !operand16; end   // PUSHF
         8'h9D: begin form = FORM_POP_OPERATION; known = !operand16; end    // POPF
-        8'hA0, 8'hA1: form = opcode[0] && !operand16 ? FORM_LOAD : FORM_LOAD_OPERATION;    // MOV eAX, moffs
+        8'hA0, 8'hA1: form = FORM_LOAD;                                // MOV AL / eAX, moffs
         8'hA2, 8'hA3: form = FORM_STORE;                               // MOV moffs, eAX
         8'hC0, 8'hC1, 8'hD0, 8'hD1, 8'hD2, 8'hD3: if (memory) form = FORM_READ_MODIFY_WRITE;   // shifts, rotates
         8'hC2, 8'hC3: begin form = FORM_RETURN; known = !operand16; end   // RET imm16, RET
@@ -65,7 +64,7 @@ module opcode_form
         8'hD7: form = FORM_TABLE;                                      // XLAT
         8'hE0, 8'hE1, 8'hE2: begin form = FORM_LOOP; known = !operand16; end   // LOOPNE, LOOPE, LOOP
         8'hE3, 8'hE9, 8'hEB: known = !operand16;                       // JECXZ, JMP rel32, JMP rel8
-        8'hE4, 8'hE5, 8'hEC, 8'hED: form = opcode[0] && !operand16 ? FORM_LOAD : FORM_LOAD_OPERATION;   // IN
+        8'hE4, 8'hE5, 8'hEC, 8'hED: form = FORM_LOAD;                  // IN
         8'hE6, 8'hE7, 8'hEE, 8'hEF: form = FORM_LOAD;                  // OUT
         8'hE8: begin form = FORM_CALL; known = !operand16; end         // CALL rel32
         8'hF5, 8'hF8, 8'hF9, 8'hFC, 8'hFD: ;                           // CMC, CLC, STC, CLD, STD

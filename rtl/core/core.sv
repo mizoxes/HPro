@@ -72,9 +72,10 @@ module core
 );
   localparam int PORTS = INTEGER_PORTS;
   localparam int WIDTH = 3;                  // micro-ops renamed a clock, and retired
-  localparam int READS = PORTS * 3 + 5;      // ROB reads: three an integer port, the load's and the store
-                                             // address's base and index, the store data
-  localparam int LOAD_READ = PORTS * 3, ADDRESS_READ = PORTS * 3 + 2, DATA_READ = PORTS * 3 + 4;
+  localparam int READS = PORTS * 3 + 6;      // ROB reads: three an integer port, the load's base, index and
+                                             // merged register, the store address's base and index, the store
+                                             // data
+  localparam int LOAD_READ = PORTS * 3, ADDRESS_READ = PORTS * 3 + 3, DATA_READ = PORTS * 3 + 5;
 
   // ---- commit: the clock after retirement, its results go into the architectural file and the map ----
   logic [WIDTH-1:0]       committing, commit_writes_flags, commit_writes_direction, commit_last;
@@ -172,31 +173,20 @@ module core
     .issue_valid, .issue_uop, .issue_tag, .issue_in_rob, .issue_source, .issue_speculative);
 
   // ---- the memory queue: select ([0] load, [1] store address, [2] store data) ----
-  logic [WIDTH-1:0][1:0]  memory_in_rob, memory_waiting, memory_woken_now;
-  spec_t [WIDTH-1:0][1:0] memory_woken_spec;
-  tag_t [WIDTH-1:0][1:0]  memory_source;
-  always_comb
-    for (int k = 0; k < WIDTH; k++) begin
-      memory_in_rob[k] = in_rob[k][1:0];
-      memory_waiting[k] = waiting[k][1:0];
-      memory_woken_now[k] = woken_now[k][1:0];
-      memory_woken_spec[k] = woken_spec[k][1:0];
-      memory_source[k] = source_tag[k][1:0];
-    end
   store_position_t                  store_head;
   logic [2*STORE_ENTRIES-1:0]       stores_addressed_before;   // [position]: every store before it has its address
   logic                             retry_next;
   logic [2:0]                       memory_issue_valid, memory_issue_speculative;
   uop_t [2:0]                       memory_issue_uop;
   tag_t [2:0]                       memory_issue_tag;
-  logic [2:0][1:0]                  memory_issue_in_rob;
-  tag_t [2:0][1:0]                  memory_issue_source;
+  logic [2:0][2:0]                  memory_issue_in_rob;
+  tag_t [2:0][2:0]                  memory_issue_source;
   store_position_t [2:0]            memory_issue_store;
   load_index_t [2:0]                memory_issue_load;
   memory_queue #(.WIDTH(WIDTH)) u_memory_queue (
     .clk, .reset, .flush, .write(dispatch & memory_uop), .write_uop(renamed), .write_tag(new_tag),
-    .write_in_rob(memory_in_rob), .write_waiting(memory_waiting), .write_woken_now(memory_woken_now),
-    .write_woken_spec(memory_woken_spec), .write_source(memory_source),
+    .write_in_rob(in_rob), .write_waiting(waiting), .write_woken_now(woken_now), .write_woken_spec(woken_spec),
+    .write_source(source_tag),
     .write_store(store_entry), .write_load(load_entry), .room(memory_room), .wakeup,
     .load_failed(load_w_failed),
     .stores_addressed_before, .load_port_held(retry_next),
@@ -254,6 +244,9 @@ module core
   logic [31:2]      load_w_missed_dword, data_read_dword, data_read_next_dword;
   logic             retry_at_head, data_read_at_head, data_read_held, load_w_at_head;
   load_function_t   retry_function, load_w_function;
+  register_t        retry_merged, load_w_merged;
+  logic             retry_merged_in_rob, load_w_merged_in_rob;
+  tag_t             retry_merged_source, load_w_merged_source;
   logic [63:0]      data_read_bytes;
   logic [1:0]       data_read_hit;
   logic [31:0]      load_w_address;
@@ -262,14 +255,16 @@ module core
   logic [31:2]      m_next_dword, m_previous_dword;
   logic [31:0]      forward_data;
   logic [STORE_ENTRIES-1:0] forward_store, forwarding_store;
-  assign read_tag[LOAD_READ +: 2] = memory_issue_source[0];
+  assign read_tag[LOAD_READ +: 2] = memory_issue_source[0][1:0];
   load_port u_load_port (
     .clk, .reset, .flush, .issue_valid(memory_issue_valid[0]), .issue_uop(memory_issue_uop[0]),
     .issue_tag(memory_issue_tag[0]), .issue_in_rob(memory_issue_in_rob[0]), .issue_source(memory_issue_source[0]),
     .issue_store(memory_issue_store[0]), .issue_load(memory_issue_load[0]),
     .issue_speculative(memory_issue_speculative[0]),
-    .retry(retry_next), .retry_load, .retry_tag, .retry_address, .retry_size, .retry_store, .retry_at_head, .retry_function,
-    .read_hit(read_hit[LOAD_READ +: 2]), .read_value(read_value[LOAD_READ +: 2]), .architectural,
+    .retry(retry_next), .retry_load, .retry_tag, .retry_address, .retry_size, .retry_store, .retry_at_head,
+    .retry_function, .retry_merged, .retry_merged_in_rob, .retry_merged_source,
+    .merged_read_tag(read_tag[LOAD_READ + 2]),
+    .read_hit(read_hit[LOAD_READ +: 3]), .read_value(read_value[LOAD_READ +: 3]), .architectural,
     .all_x_valid(x_valid), .all_x_tag(x_tag), .all_w_valid(w_valid), .all_w_tag(w_tag), .all_w_result(w_result),
     .segment_base, .a_valid(load_a_valid), .a_tag(load_a_tag),
     .data_read_dword, .data_read_next_dword, .data_read_at_head, .data_read_bytes, .data_read_hit, .data_read_held,
@@ -279,7 +274,8 @@ module core
     .w_failed(load_w_failed),
     .w_address(load_w_address), .w_size(load_w_size), .w_store(load_w_store), .w_load(load_w_load),
     .w_blocked_on(load_w_blocked_on), .w_until_written(load_w_until_written), .w_missed(load_w_missed),
-    .w_missed_dword(load_w_missed_dword), .w_at_head(load_w_at_head), .w_function(load_w_function));
+    .w_missed_dword(load_w_missed_dword), .w_at_head(load_w_at_head), .w_function(load_w_function),
+    .w_merged(load_w_merged), .w_merged_in_rob(load_w_merged_in_rob), .w_merged_source(load_w_merged_source));
   // (the integer queue's speculative grants that a failure cancels wake nobody: its request masks them)
   assign wakeup = '{granted: integer_granted, speculative: integer_granted_speculative, entry_tag: integer_entry_tag,
                     load: load_a_valid, load_tag: load_a_tag};
@@ -290,10 +286,11 @@ module core
   store_position_t  address_store;
   logic [31:0]      store_address;
   logic [1:0]       store_size;
-  assign read_tag[ADDRESS_READ +: 2] = memory_issue_source[1];
+  assign read_tag[ADDRESS_READ +: 2] = memory_issue_source[1][1:0];
   store_address_port u_store_address_port (
     .clk, .reset, .flush, .issue_valid(memory_issue_valid[1]), .issue_uop(memory_issue_uop[1]),
-    .issue_tag(memory_issue_tag[1]), .issue_in_rob(memory_issue_in_rob[1]), .issue_source(memory_issue_source[1]),
+    .issue_tag(memory_issue_tag[1]), .issue_in_rob(memory_issue_in_rob[1][1:0]),
+    .issue_source(memory_issue_source[1][1:0]),
     .issue_store(memory_issue_store[1]), .issue_speculative(memory_issue_speculative[1]),
     .read_hit(read_hit[ADDRESS_READ +: 2]), .read_value(read_value[ADDRESS_READ +: 2]), .architectural,
     .all_x_valid(x_valid), .all_x_tag(x_tag), .all_w_valid(w_valid), .all_w_tag(w_tag), .all_w_result(w_result),
@@ -335,10 +332,12 @@ module core
     .block(load_w_blocked), .block_load(load_w_load), .block_tag(load_w_tag), .block_address(load_w_address),
     .block_size(load_w_size), .block_store(load_w_store), .block_on(load_w_blocked_on),
     .block_until_written(load_w_until_written), .block_missed(load_w_missed), .block_at_head(load_w_at_head),
-    .block_function(load_w_function),
+    .block_function(load_w_function), .block_merged(load_w_merged), .block_merged_in_rob(load_w_merged_in_rob),
+    .block_merged_source(load_w_merged_source),
     .data_arrived(data_valid), .data_store, .store_written(store_released), .written_store(store_head),
     .fill_ended, .fill_uncached, .oldest_tag(retire_tag[0]), .stores_quiet(data_quiet),
-    .retry_next, .retry_load, .retry_tag, .retry_address, .retry_size, .retry_store, .retry_at_head, .retry_function);
+    .retry_next, .retry_load, .retry_tag, .retry_address, .retry_size, .retry_store, .retry_at_head, .retry_function,
+    .retry_merged, .retry_merged_in_rob, .retry_merged_source);
 
   // ---- the data cache, the write buffer and the bus ----
   logic        store_write, store_accepted, store_released, fill_ended, fill_uncached, data_quiet;

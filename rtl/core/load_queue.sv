@@ -1,6 +1,7 @@
 // load_queue: the loads between rename and retirement (spec §4), in
 // program order: allocated at rename, freed as they commit. A load that is
-// blocked as it reads memory waits in its entry with its address, then
+// blocked as it reads memory waits in its entry with its address (and,
+// a narrow load, the register it merges into and that value's producer), then
 // retries through the load port: one blocked by an older store
 // (store_queue.sv) until the store's data arrives or the store is written,
 // whichever it needs; one that missed in the data cache until a fill ends
@@ -43,6 +44,9 @@ module load_queue
   input  logic                           block_missed,    // ... or a line (it missed)
   input  logic                           block_at_head,   // it was the oldest load's retry (a head access)
   input  load_function_t                 block_function,  // a memory read, IN or OUT
+  input  register_t                      block_merged,    // the register it merges into (else none)
+  input  logic                           block_merged_in_rob,
+  input  tag_t                           block_merged_source,
   // the store queue's events this clock: a store's data arrived; the oldest store was written
   input  logic                           data_arrived,
   input  store_position_t                data_store,
@@ -63,7 +67,10 @@ module load_queue
   output logic [1:0]                     retry_size,
   output store_position_t                retry_store,
   output logic                           retry_at_head,    // ... the oldest load's: a head access
-  output load_function_t                 retry_function
+  output load_function_t                 retry_function,
+  output register_t                      retry_merged,
+  output logic                           retry_merged_in_rob,
+  output tag_t                           retry_merged_source
 );
   localparam int COUNT = $clog2(LOAD_ENTRIES + 1);
   // last clock's events (the clock the blocked load searched the store queue)
@@ -84,6 +91,9 @@ module load_queue
   logic [LOAD_ENTRIES-1:0] at_head;              // its retries are head accesses
   logic [LOAD_ENTRIES-1:0] waits_for_head;       // ... and it waits to be the oldest
   load_function_t          load_function [LOAD_ENTRIES];   // (unpacked: Quartus packs no enum)
+  register_t               merged [LOAD_ENTRIES];
+  logic [LOAD_ENTRIES-1:0] merged_in_rob;
+  tag_t                    merged_source [LOAD_ENTRIES];
   load_index_t             head, tail;
   logic [COUNT-1:0]        count;
 
@@ -113,6 +123,9 @@ module load_queue
   assign retry_store = store[chosen];
   assign retry_at_head = at_head[chosen];
   assign retry_function = load_function[chosen];
+  assign retry_merged = merged[chosen];
+  assign retry_merged_in_rob = merged_in_rob[chosen];
+  assign retry_merged_source = merged_source[chosen];
 
   // each waiting load's event: a fill's end (a miss: else, if the line came uncached, it goes to wait for the
   // head), the store's (a store), or being the oldest with every older store written
@@ -174,6 +187,9 @@ module load_queue
         missed[block_load] <= block_missed;
         at_head[block_load] <= block_at_head || block_to_head;
         load_function[block_load] <= block_function;
+        merged[block_load] <= block_merged;
+        merged_in_rob[block_load] <= block_merged_in_rob;
+        merged_source[block_load] <= block_merged_source;
         waits_for_head[block_load] <= block_to_head;
       end
       head <= after(head, int'(commit_count));

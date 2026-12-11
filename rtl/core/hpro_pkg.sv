@@ -43,8 +43,9 @@ package hpro_pkg;
     KIND_LOOP,      // a relative jump on ECX (source a) and ZF (loop_t)
     KIND_JUMP,      // an indirect jump: to source a
     KIND_NOP,
-    KIND_LOAD,            // the destination from memory at the address, at the size, zero-extended; function
-                          // (load_function_t): or a port's (IN), or EAX to a port (OUT)
+    KIND_LOAD,            // the destination from memory at the address, at the size: zero-extended, or, into a
+                          // register narrower than a dword, merged into its old value (merges below); function
+                          // (load_function_t, with LOAD_MERGES): or a port's (IN), or EAX to a port (OUT)
     KIND_STORE_ADDRESS,   // a store's address and size into its store queue entry
     KIND_STORE_DATA       // a store's data (source b, else the immediate) into its store queue entry
   } kind_t;
@@ -67,7 +68,7 @@ package hpro_pkg;
                             ROLE_ADJUST, ROLE_BRANCH} role_t;
   typedef enum logic [4:0] {
     FORM_OPERATION,          // the operation (an unknown instruction's: the one micro-op that stops rename)
-    FORM_LOAD,               // a load into its register (MOV r32, m; IN EAX; OUT)
+    FORM_LOAD,               // a load into its register, a narrow one merged (MOV r, m; IN; OUT)
     FORM_LOAD_OPERATION,     // a load into the temporary, the operation on it
     FORM_READ_MODIFY_WRITE,  // ... and the result stored back
     FORM_STORE,              // a store (MOV m, r/imm)
@@ -80,7 +81,7 @@ package hpro_pkg;
     FORM_POP_STORE,          // POP m: ... then the store (its address after ESP moves)
     FORM_EXCHANGE,           // XCHG r, r: the temporary takes one, the one the other, the other the temporary
     FORM_LEAVE,              // ESP from EBP, EBP loaded, ESP's adjustment
-    FORM_TABLE,              // XLAT: the index from AL, the load, AL merged
+    FORM_TABLE,              // XLAT: the index from AL, the load into AL
     FORM_LOOP,               // ECX's decrement, the jump on it
     FORM_CALL,               // the return address pushed, the jump
     FORM_RETURN,             // the return address loaded, ESP's adjustment, the jump
@@ -119,7 +120,7 @@ package hpro_pkg;
       FORM_POP_STORE:         form_sequence = '{3'd4, '{ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_ADJUST, ROLE_LOAD}};
       FORM_EXCHANGE:          form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_POST, ROLE_OPERATION, ROLE_PRE}};
       FORM_LEAVE:             form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_ADJUST, ROLE_LOAD, ROLE_PRE}};
-      FORM_TABLE:             form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_OPERATION, ROLE_LOAD, ROLE_PRE}};
+      FORM_TABLE:             form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_PRE}};
       FORM_LOOP:              form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_BRANCH, ROLE_OPERATION}};
       FORM_CALL:              form_sequence = '{3'd4, '{ROLE_BRANCH, ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS}};
       FORM_RETURN:            form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_BRANCH, ROLE_ADJUST, ROLE_LOAD}};
@@ -128,7 +129,8 @@ package hpro_pkg;
   endfunction
 
   // a load's function: a memory read, or an I/O cycle at the port its address names (IN, OUT: M2c)
-  typedef enum logic [1:0] {LOAD_MEMORY, LOAD_IN, LOAD_OUT} load_function_t;
+  typedef enum logic [1:0] {LOAD_MEMORY, LOAD_IN, LOAD_OUT} load_function_t;   // (function bits 1:0)
+  localparam int LOAD_MERGES = 2;        // function bit 2: the load merges into its register (merges below)
 
   // the micro-ops the memory queue holds
   function automatic logic is_memory(input kind_t kind);
@@ -164,6 +166,14 @@ package hpro_pkg;
     logic         last;                  // the instruction's last micro-op
     logic         unknown;               // outside the decoder's subset: rename stops at it
   } uop_t;
+
+  // a narrow load into a register merges its bytes into the register's old value: its third source (rename's
+  // third slot, the flags' for every other micro-op: a load reads no flags). So a narrow load writes its
+  // register in its own latency, as the Pentium Pro's does (D21), without a merge micro-op
+  // (the decoder marks it: MOV r8, m merges, MOVZX r32, m8 zero-extends)
+  function automatic logic merges(input uop_t uop);
+    merges = uop.kind == KIND_LOAD && uop.function_code[LOAD_MERGES];
+  endfunction
 
   // ---- wakeup: this clock's producers waking their consumers ----
   // An integer micro-op wakes its consumers as it is granted. A load wakes them early, from its address

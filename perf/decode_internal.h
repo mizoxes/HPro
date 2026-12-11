@@ -20,6 +20,9 @@ void emit(insn_t *insn, uop_class_t cls, int source0, int source1, int source2,
           int destination0, int destination1, int destination2);
 /* a load of the operand's memory into a register */
 void emit_load(insn_t *insn, const modrm_t *operand, int destination);
+/* a load into a register narrower than a dword: it merges into the register's old value (HPro's), so the
+ * register is also a source */
+void emit_merging_load(insn_t *insn, const modrm_t *operand, int destination);
 /* a store of a register to the operand's memory (address, then data) */
 void emit_store(insn_t *insn, const modrm_t *operand, int data);
 /* an instruction left to microcode: one micro-op stands for it; the decoders see `uops` */

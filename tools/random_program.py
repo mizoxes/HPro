@@ -163,7 +163,7 @@ def direct():
     if k == 7:
         # (ESP-relative: POP m's address is ESP's after the pop)
         return r.choice(["push dword ptr %s" % mem(), "pop dword ptr %s" % mem(), "push dword ptr [esp+%d]" % (4 * r.randrange(4)),
-                         "push %s\n    pop dword ptr [esp%+d]" % (r.choice(DATA), 4 * r.randrange(-2, 2)),
+                         "push %s\n    pop dword ptr [esp%+d]" % (r.choice(DATA), 4 * r.randrange(-2, 2)), "push esp\n    pop esp",
                          "push dword ptr %s\n    pop dword ptr %s" % (mem(), mem()), "push esp\n    pop eax"])
     if k == 8:                                      # (inside the frame, no EBP-relative operand)
         return "push ebp\n    mov ebp, esp\n    push %s\n    %s\n    leave" % (r.choice(REG32), register_only())

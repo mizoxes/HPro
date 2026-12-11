@@ -352,13 +352,6 @@ module decoder
           operation.source_a = gpr(3'd4, 2'd0);
           if (opcode[0]) operation.destination = gpr(3'd4, 2'd0);
         end
-        8'hA0, 8'hA1, 8'hE4, 8'hE5, 8'hEC, 8'hED: begin   // MOV AL / eAX, moffs; IN: a narrow one merges the temporary
-          operation.kind = KIND_MOVE;
-          operation.size = group_size;
-          operation.destination = gpr(3'd0, group_size);
-          operation.source_a = merge_base(operation.destination, group_size);
-          operation.source_b = TEMPORARY_REGISTER;
-        end
         8'b1011????: begin                // MOV r, immediate (B0-B7 bytes, B8-BF full)
           operation.kind = KIND_MOVE;
           operation.size = opcode[3] ? full_size : 2'd0;
@@ -393,17 +386,12 @@ module decoder
           pre.destination = ESP;
           pre.source_b = EBP;
         end
-        8'hD7: begin                      // XLAT: the temporary from AL, loaded at EBX + it, merged into AL
+        8'hD7: begin                      // XLAT: the temporary from AL, then the load at EBX + it into AL
           pre.kind = KIND_CONVERT;
           pre.function_code = 4'(CONVERT_ZERO8);
           pre.size = 2'd2;
           pre.destination = TEMPORARY_REGISTER;
           pre.source_b = gpr(3'd0, 2'd0);
-          operation.kind = KIND_MOVE;
-          operation.size = 2'd0;
-          operation.destination = gpr(3'd0, 2'd0);
-          operation.source_a = operation.destination;
-          operation.source_b = TEMPORARY_REGISTER;
           access_size = 2'd0;
         end
         8'hE0, 8'hE1, 8'hE2: begin        // LOOPNE, LOOPE, LOOP: ECX's decrement first (the flags kept)
@@ -508,29 +496,34 @@ module decoder
   address_t    load_address, store_address;
   register_t   load_destination, store_source;
   logic [31:0] store_immediate, adjustment;
-  logic        moffs, port;
+  logic        moffs, port, pop_esp, load_merges;
   assign moffs = one_byte_map && opcode[7:2] == 6'b101000;
+  assign pop_esp = one_byte_map && opcode == 8'h5C;
   assign port = one_byte_map && opcode[7:4] == 4'hE && opcode[2];
   always_comb begin
     stack_form = form == FORM_PUSH || form == FORM_LOAD_PUSH || form == FORM_OPERATION_PUSH || form == FORM_POP
               || form == FORM_POP_STORE || form == FORM_POP_OPERATION || form == FORM_LEAVE || form == FORM_CALL
-              || form == FORM_RETURN;
+              || form == FORM_RETURN || pop_esp;
     load_address = form == FORM_POP || form == FORM_POP_STORE || form == FORM_POP_OPERATION || form == FORM_LEAVE
-                   || form == FORM_RETURN ? ADDRESS_STACK
+                   || form == FORM_RETURN || pop_esp ? ADDRESS_STACK
                  : moffs ? ADDRESS_MOFFS : one_byte_map && opcode == 8'hD7 ? ADDRESS_TABLE
                  : port ? ADDRESS_PORT : ADDRESS_MODRM;
     store_address = form == FORM_PUSH || form == FORM_LOAD_PUSH || form == FORM_OPERATION_PUSH || form == FORM_CALL
                     ? ADDRESS_STACK
                   : moffs ? ADDRESS_MOFFS : ADDRESS_MODRM;
-    // the load straight into its register: MOV r32, m, MOVZX r32, m, MOV EAX, moffs, IN EAX, POP, LEAVE's EBP,
-    // POP ESP (OUT writes none); else the temporary
+    // the load straight into its register: MOV r, m, MOVZX r32, m, MOV eAX, moffs, IN, XLAT, POP, LEAVE's EBP,
+    // POP ESP (OUT writes none); else the temporary. Into a register narrower than a dword it merges.
     case (form)
-      FORM_LOAD:  load_destination = port ? (opcode[1] ? NO_REGISTER : EAX) : moffs ? EAX
-                                   : one_byte_map && opcode == 8'h5C ? ESP : gpr(reg_field, 2'd2);
+      FORM_LOAD:  load_destination = port ? (opcode[1] ? NO_REGISTER : gpr(3'd0, group_size))
+                                   : moffs ? gpr(3'd0, group_size) : pop_esp ? ESP
+                                   : two_byte ? gpr(reg_field, 2'd2) : gpr(reg_field, group_size);
+      FORM_TABLE: load_destination = gpr(3'd0, 2'd0);
       FORM_POP:   load_destination = gpr(opcode[2:0], 2'd2);
       FORM_LEAVE: load_destination = EBP;
       default:    load_destination = TEMPORARY_REGISTER;
     endcase
+    load_merges = (form == FORM_LOAD && !two_byte && !pop_esp && group_size != 2'd2 && !(port && opcode[1]))
+               || form == FORM_TABLE;
     // the store's data: the temporary, a register, an immediate (MOV m, imm; PUSH imm), the return address
     store_source = TEMPORARY_REGISTER;
     store_immediate = 32'd0;
@@ -558,6 +551,7 @@ module decoder
     load_uop.kind = KIND_LOAD;
     load_uop.size = stack_form ? 2'd2 : access_size;
     load_uop.destination = load_destination;
+    load_uop.function_code[LOAD_MERGES] = load_merges;
     store_address_uop = address(store_address, 32'hFFFF_FFFC);   // (a push's store goes below ESP)
     store_address_uop.kind = KIND_STORE_ADDRESS;
     store_address_uop.size = stack_form ? 2'd2 : access_size;

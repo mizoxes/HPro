@@ -2,7 +2,9 @@
 // addresses and store data until their sources are on their way, then
 // issues each port's oldest ready one: port 0 loads, port 1 store
 // addresses, port 2 store data. Sources: a and b (an address's base and
-// index; the store data's register in b). A source is ready once its
+// index; the store data's register in b), and c, a narrow load's
+// destination (the register its bytes merge into: hpro_pkg's merges, in
+// rename's third slot). A source is ready once its
 // producer wakes it, as in the integer queue, speculatively too: a micro-op
 // granted on a ready bit of age 1 is held a clock and cancelled in its
 // port's read stage by its load's failure. A load also waits until every
@@ -26,11 +28,11 @@ module memory_queue
   input  logic [WIDTH-1:0]             write,
   input  uop_t [WIDTH-1:0]             write_uop,
   input  tag_t [WIDTH-1:0]             write_tag,
-  input  logic [WIDTH-1:0][1:0]        write_in_rob,      // {b, a}: the value will be read from the ROB
-  input  logic [WIDTH-1:0][1:0]        write_waiting,     // the producer hasn't woken it before this clock
-  input  logic [WIDTH-1:0][1:0]        write_woken_now,   // ... and does this clock
-  input  spec_t [WIDTH-1:0][1:0]       write_woken_spec,  // the ready bit's age next clock
-  input  tag_t [WIDTH-1:0][1:0]        write_source,
+  input  logic [WIDTH-1:0][2:0]        write_in_rob,      // {c, b, a}: the value will be read from the ROB
+  input  logic [WIDTH-1:0][2:0]        write_waiting,     // the producer hasn't woken it before this clock
+  input  logic [WIDTH-1:0][2:0]        write_woken_now,   // ... and does this clock
+  input  spec_t [WIDTH-1:0][2:0]       write_woken_spec,  // the ready bit's age next clock
+  input  tag_t [WIDTH-1:0][2:0]        write_source,
   input  store_position_t [WIDTH-1:0]  write_store,       // a store's entry; a load's first younger store
   input  load_index_t [WIDTH-1:0]      write_load,        // a load's load queue entry
   output logic                         room,              // WIDTH slots are free (a flop)
@@ -44,8 +46,8 @@ module memory_queue
   output logic [2:0]                   issue_valid,
   output uop_t [2:0]                   issue_uop,
   output tag_t [2:0]                   issue_tag,
-  output logic [2:0][1:0]              issue_in_rob,
-  output tag_t [2:0][1:0]              issue_source,
+  output logic [2:0][2:0]              issue_in_rob,      // [port][source]
+  output tag_t [2:0][2:0]              issue_source,
   output store_position_t [2:0]        issue_store,
   output load_index_t [2:0]            issue_load,
   output logic [2:0]                   issue_speculative  // granted on a ready bit of age 1: cancelled at read
@@ -53,17 +55,18 @@ module memory_queue
 );
   localparam int WRITER = $clog2(WIDTH + 1);
   localparam int PORTS = 3;
+  localparam int SOURCES = 3;
 
   logic [ENTRIES-1:0]              valid;          // waiting to be granted
   logic [ENTRIES-1:0][1:0]         port;           // the kind's port
   uop_t                            uop [ENTRIES];
   tag_t                            tag [ENTRIES];
-  logic [ENTRIES-1:0][1:0]         in_rob, ready;
-  spec_t [ENTRIES-1:0][1:0]        spec;           // a ready bit's age while speculative
+  logic [ENTRIES-1:0][SOURCES-1:0] in_rob, ready;
+  spec_t [ENTRIES-1:0][SOURCES-1:0] spec;          // a ready bit's age while speculative
   logic [ENTRIES-1:0]              held;           // granted last clock on a bit of age 1: its slot kept until its
                                                    // load's outcome (valid again if the load fails)
   logic [ENTRIES-1:0]              young;          // a source's bit has age 2 (from the ages: a flop for the select)
-  tag_t                            source [ENTRIES][2];
+  tag_t                            source [ENTRIES][SOURCES];
   store_position_t                 store [ENTRIES];
   load_index_t                     load [ENTRIES];
   logic [ENTRIES-1:0][ENTRIES-1:0] older;
@@ -75,13 +78,13 @@ module memory_queue
 
   // each source's wakeup this clock (only while its bit is clear), with the load's outcome: its ready bit
   // next clock, kept (unless the failure clears it) or woken, its age a clock older or the wakeup's
-  wake_t [ENTRIES-1:0][1:0]        wake;
-  spec_t [ENTRIES-1:0][1:0]        spec_next;
+  wake_t [ENTRIES-1:0][SOURCES-1:0] wake;
+  spec_t [ENTRIES-1:0][SOURCES-1:0] spec_next;
   logic                            failed;
   assign failed = load_failed;
   always_comb
     for (int i = 0; i < ENTRIES; i++)
-      for (int k = 0; k < 2; k++) begin
+      for (int k = 0; k < SOURCES; k++) begin
         wake[i][k] = wakes(source[i][k], wakeup);
         if (ready[i][k]) wake[i][k] = '0;
         spec_next[i][k] = next_spec(wake[i][k], spec[i][k]);
@@ -95,7 +98,7 @@ module memory_queue
   always_comb begin
     for (int i = 0; i < ENTRIES; i++) begin
       older_stores_addressed[i] = stores_addressed_before[store[i]];
-      speculative[i] = spec[i][0][0] || spec[i][1][0];
+      speculative[i] = spec[i][0][0] || spec[i][1][0] || spec[i][2][0];
       request[i] = valid[i] && &ready[i] && !(failed && young[i])
                 && (port[i] != 2'd0 || (older_stores_addressed[i] && !load_port_held));
     end
@@ -153,9 +156,9 @@ module memory_queue
       issue_valid <= '0;
     end else begin
       for (int i = 0; i < ENTRIES; i++) begin
-        for (int k = 0; k < 2; k++) ready[i][k] <= kept(ready[i][k], spec[i][k], failed) || wake[i][k].woken;
+        for (int k = 0; k < SOURCES; k++) ready[i][k] <= kept(ready[i][k], spec[i][k], failed) || wake[i][k].woken;
         spec[i] <= spec_next[i];
-        young[i] <= spec_next[i][0][1] || spec_next[i][1][1];
+        young[i] <= spec_next[i][0][1] || spec_next[i][1][1] || spec_next[i][2][1];
         // a held micro-op: its slot freed by its load's success, else waiting again (the failure clears its bit)
         held[i] <= 1'b0;
         if (held[i] && failed) valid[i] <= 1'b1;
@@ -170,7 +173,7 @@ module memory_queue
             issue_uop[p] <= uop[i];
             issue_tag[p] <= tag[i];
             issue_in_rob[p] <= in_rob[i];
-            for (int k = 0; k < 2; k++) issue_source[p][k] <= source[i][k];
+            for (int k = 0; k < SOURCES; k++) issue_source[p][k] <= source[i][k];
             issue_store[p] <= store[i];
             issue_load[p] <= load[i];
           end
@@ -185,12 +188,12 @@ module memory_queue
           in_rob[i] <= write_in_rob[k];
           store[i] <= write_store[k];
           load[i] <= write_load[k];
-          for (int j = 0; j < 2; j++) begin
+          for (int j = 0; j < SOURCES; j++) begin
             source[i][j] <= write_source[k][j];
             ready[i][j] <= !write_waiting[k][j] || write_woken_now[k][j];
             spec[i][j] <= write_woken_spec[k][j];
           end
-          young[i] <= write_woken_spec[k][0][1] || write_woken_spec[k][1][1];
+          young[i] <= write_woken_spec[k][0][1] || write_woken_spec[k][1][1] || write_woken_spec[k][2][1];
           // younger than every entry there, and than this clock's earlier writes; older than its later ones (a
           // slot's row and column are rewritten when it is)
           for (int j = 0; j < ENTRIES; j++) begin

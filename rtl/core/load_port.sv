@@ -1,5 +1,6 @@
 // load_port: the load port after its grant (spec §4), a clock each:
-//   read    the address's base and index (as an integer port reads, its own
+//   read    the address's base and index, and a narrow load's destination
+//           register (hpro_pkg's merges) (as an integer port reads, its own
 //           write stage among the bypasses; and, as there, cancelled when
 //           granted speculatively by a failure: its own write stage's);
 //   address the linear address (a source whose producer was in an integer
@@ -13,13 +14,15 @@
 //           one older than it covers it, else the cache's; or it is blocked:
 //           by a store, or by a miss (the line of the first dword it needs
 //           that isn't there);
-//   write   the value, at the size (a store's bytes read now), into its ROB
+//   write   the value, at the size (a store's bytes read now), zero-extended
+//           or merged into the destination's old value, into its ROB
 //           entry, and to its consumers' read stages; or, blocked (a failure
 //           for its consumers), the load is written into its load queue entry
 //           to wait (and a miss asks for its line).
 // A retry from the load queue (chosen a clock ahead, so the memory queue
 // granted no load) takes the port in place of a grant, with its address
-// already made: it reads nothing and passes the address stage by. The
+// already made: it reads only the register it merges into (by tag: its
+// producer is done by then) and passes the address stage by. The
 // oldest load's retry (at_head) hits only on a held head access, whose bytes
 // the data side gives in place of the cache's, and its miss asks for one
 // (data_memory.sv: an uncached line, or IN or OUT). IN and OUT (their
@@ -32,12 +35,12 @@ module load_port
   input  logic                           clk,
   input  logic                           reset,
   input  logic                           flush,
-  // the load granted last clock, and its sources {b, a}
+  // the load granted last clock, and its sources {c, b, a} (c: the register a narrow load merges into)
   input  logic                           issue_valid,
   input  uop_t                           issue_uop,
   input  tag_t                           issue_tag,
-  input  logic [1:0]                     issue_in_rob,
-  input  tag_t [1:0]                     issue_source,
+  input  logic [2:0]                     issue_in_rob,
+  input  tag_t [2:0]                     issue_source,
   input  store_position_t                issue_store,      // the first store younger than it
   input  load_index_t                    issue_load,       // its load queue entry
   input  logic                           issue_speculative, // granted on a ready bit of age 1
@@ -50,9 +53,14 @@ module load_port
   input  store_position_t                retry_store,
   input  logic                           retry_at_head,    // the oldest load's (a head access)
   input  load_function_t                 retry_function,
-  // the ROB's answers for its sources, the architectural file, the integer execute and write stages
-  input  logic [1:0]                     read_hit,
-  input  logic [1:0][31:0]               read_value,
+  input  register_t                      retry_merged,     // the register it merges into (else none)
+  input  logic                           retry_merged_in_rob,
+  input  tag_t                           retry_merged_source,
+  // the ROB's answers for its sources (c's tag: the grant's, or the retry's), the architectural file, the
+  // integer execute and write stages
+  output tag_t                           merged_read_tag,
+  input  logic [2:0]                     read_hit,
+  input  logic [2:0][31:0]               read_value,
   input  logic [REGISTERS-1:0][31:0]     architectural,
   input  logic [INTEGER_PORTS-1:0]       all_x_valid,
   input  tag_t [INTEGER_PORTS-1:0]       all_x_tag,
@@ -103,7 +111,10 @@ module load_port
   output logic [31:2]                    w_missed_dword,   // ... the first dword it needs that isn't there (the
                                                            // oldest load's: its first, for its head access)
   output logic                           w_at_head,        // the oldest load's retry
-  output load_function_t                 w_function        // a memory read, IN or OUT
+  output load_function_t                 w_function,       // a memory read, IN or OUT
+  output register_t                      w_merged,         // the register it merges into, its producer (for a
+  output logic                           w_merged_in_rob,  // retry)
+  output tag_t                           w_merged_source
 );
   // the retry, as the read stage holds it
   logic             r_retry;
@@ -114,6 +125,9 @@ module load_port
   store_position_t  r_retry_store;
   logic             r_retry_at_head;
   load_function_t   r_retry_function;
+  register_t        r_retry_merged;
+  logic             r_retry_merged_in_rob;
+  tag_t             r_retry_merged_source;
   always_ff @(posedge clk) begin
     r_retry <= !reset && !flush && retry;
     r_retry_load <= retry_load;
@@ -123,7 +137,19 @@ module load_port
     r_retry_store <= retry_store;
     r_retry_at_head <= retry_at_head;
     r_retry_function <= retry_function;
+    r_retry_merged <= retry_merged;
+    r_retry_merged_in_rob <= retry_merged_in_rob;
+    r_retry_merged_source <= retry_merged_source;
   end
+
+  // the register a narrow load merges into: the grant's (its destination) or the retry's
+  register_t merged;
+  logic      merged_in_rob;
+  tag_t      merged_source;
+  assign merged = r_retry ? r_retry_merged : merges(issue_uop) ? issue_uop.destination : '0;
+  assign merged_in_rob = r_retry ? r_retry_merged_in_rob : issue_in_rob[2];
+  assign merged_source = r_retry ? r_retry_merged_source : issue_source[2];
+  assign merged_read_tag = merged_source;
 
   // read, into the address stage
   logic             a_retry, a_at_head;
@@ -134,7 +160,11 @@ module load_port
   logic [31:0]      a_address, a_next, a_previous;   // a retry's address as it was, and 4 after and before it
   logic [31:0]      a_displacement_next, a_displacement_previous;
   logic [1:0]       a_size;
-  logic [1:0][INTEGER_PORTS-1:0] a_bypass;         // [source][from port]
+  logic [2:0][INTEGER_PORTS-1:0] a_bypass;         // [source][from port]
+  register_t        a_merged;
+  logic             a_merged_in_rob;
+  tag_t             a_merged_source;
+  logic [31:0]      a_merge_base;                  // the merged register's old value
   store_position_t  a_store;
   load_index_t      a_load;
   always_ff @(posedge clk) begin
@@ -144,7 +174,7 @@ module load_port
     a_tag <= r_retry ? r_retry_tag : issue_tag;
     a_uop <= issue_uop;
     a_function <= r_retry ? r_retry_function : load_function_t'(issue_uop.function_code[1:0]);
-    a_segment_base <= issue_uop.function_code == 4'(LOAD_MEMORY) ? segment_base[issue_uop.segment] : 32'd0;
+    a_segment_base <= issue_uop.function_code[1:0] == 2'(LOAD_MEMORY) ? segment_base[issue_uop.segment] : 32'd0;
     a_size <= r_retry ? r_retry_size : issue_uop.size;
     a_address <= r_retry_address;
     a_next <= r_retry_address + 32'd4;
@@ -162,6 +192,13 @@ module load_port
                               producer_in(issue_in_rob[1], issue_source[1], all_w_valid, all_w_tag), all_w_result,
                               load_producer(issue_in_rob[1], issue_source[1], w_valid, w_tag), w_value);
     for (int j = 0; j < 2; j++) a_bypass[j] <= producer_in(issue_in_rob[j], issue_source[j], all_x_valid, all_x_tag);
+    a_bypass[2] <= producer_in(merged_in_rob, merged_source, all_x_valid, all_x_tag);
+    a_merged <= merged;
+    a_merged_in_rob <= merged_in_rob;
+    a_merged_source <= merged_source;
+    a_merge_base <= register_value(merged, merged_in_rob, read_hit[2], read_value[2], architectural[merged.number],
+                                   producer_in(merged_in_rob, merged_source, all_w_valid, all_w_tag), all_w_result,
+                                   load_producer(merged_in_rob, merged_source, w_valid, w_tag), w_value);
   end
 
   // address
@@ -180,6 +217,10 @@ module load_port
   assign data_read_at_head = a_at_head;
   logic m_at_head;
   load_function_t m_function;
+  register_t      m_merged;
+  logic           m_merged_in_rob;
+  tag_t           m_merged_source;
+  logic [31:0]    m_merge_base;
   always_ff @(posedge clk) begin
     m_valid <= !reset && !flush && a_valid;
     m_tag <= a_tag;
@@ -191,6 +232,10 @@ module load_port
     m_load <= a_load;
     m_at_head <= a_at_head;
     m_function <= a_function;
+    m_merged <= a_merged;
+    m_merged_in_rob <= a_merged_in_rob;
+    m_merged_source <= a_merged_source;
+    m_merge_base <= bypassed(a_merge_base, a_bypass[2], 1'b0, all_w_result);
   end
 
   // memory: a miss when a dword the load needs isn't in the cache and no store covers the load; the oldest
@@ -203,6 +248,7 @@ module load_port
   // ... into the write stage
   logic        w_forward;
   logic [63:0] w_memory;                         // the cache's two dwords
+  logic [31:0] w_merge_base;
   // (the failure fans out to every queue and port: a flop of its own, so w_blocked stays by the search)
   (* dont_merge *) logic failed;
   assign w_failed = failed;
@@ -224,10 +270,21 @@ module load_port
     w_load <= m_load;
     w_blocked_on <= blocked_on;
     w_until_written <= blocked_until_written;
+    w_merged <= m_merged;
+    w_merged_in_rob <= m_merged_in_rob;
+    w_merged_source <= m_merged_source;
+    w_merge_base <= m_merge_base;
   end
 
-  // write: the value
+  // write: the value, merged into the old value of the register it goes into (none: zero-extended); a byte
+  // into AH-BH at bits 15:8
   logic [31:0] loaded;
   assign loaded = w_forward ? forward_data : 32'(w_memory >> {w_address[1:0], 3'd0});
-  assign w_value = w_size == 2'd0 ? {24'd0, loaded[7:0]} : w_size == 2'd1 ? {16'd0, loaded[15:0]} : loaded;
+  always_comb
+    case (w_size)
+      2'd0:    w_value = w_merged.high_byte ? {w_merge_base[31:16], loaded[7:0], w_merge_base[7:0]}
+                                            : {w_merge_base[31:8], loaded[7:0]};
+      2'd1:    w_value = {w_merge_base[31:16], loaded[15:0]};
+      default: w_value = loaded;
+    endcase
 endmodule
