@@ -71,6 +71,7 @@ typedef struct {
 
     /* the out-of-order core */
     stage_t      rename, retire, write;
+    stage_t      issue;          /* in order (config.issue_width): the last micro-op's issue clock */
     ring_t       uop_queue, rob, load_queue, store_queue, write_buffer;
     queued_store_t *stores;         /* the store queue's entries, by store number mod store_queue */
     scheduler_t  scheduler[3];      /* one unified, or split: integer, memory, x87 (scheduler_of) */

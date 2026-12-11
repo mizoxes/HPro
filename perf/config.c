@@ -39,7 +39,7 @@ static const struct { const char *name; size_t offset; } FIELDS[] = {
     FIELD(btb_entries), FIELD(btb_ways), FIELD(history_bits), FIELD(block_history), FIELD(return_stack),
     FIELD(rename_width), FIELD(rob_entries), FIELD(scheduler_entries), FIELD(integer_queue), FIELD(memory_queue),
     FIELD(fp_queue), FIELD(wakeup_extra), FIELD(retire_width),
-    FIELD(load_queue), FIELD(store_queue), FIELD(alu_ports), FIELD(fp_ports), FIELD(memory_disambiguation),
+    FIELD(load_queue), FIELD(store_queue), FIELD(alu_ports), FIELD(fp_ports), FIELD(issue_width), FIELD(memory_disambiguation),
     FIELD(line_bytes), FIELD(icache_bytes), FIELD(icache_ways), FIELD(dcache_bytes), FIELD(dcache_ways),
     FIELD(dcache_write_back), FIELD(write_buffer), FIELD(l2_bytes), FIELD(l2_ways), FIELD(l2_latency),
     FIELD(forward_latency),

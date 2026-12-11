@@ -50,6 +50,9 @@ typedef struct {
     int alu_ports;                  /* integer ALUs; the first also shifts, multiplies, divides and does LEA,
                                        the last also branches */
     int fp_ports;                   /* x87 issue ports: 1 (adder and multiplier share it) or 2 (one each) */
+    int issue_width;                /* 0: micro-ops issue out of order; else in program order, this many a clock at
+                                       most (a micro-op waits for its operands and the ones before it, never for an
+                                       older one's result it doesn't read: a load's miss stalls its first use) */
     int memory_disambiguation;      /* 1: a load passes older stores whose addresses aren't known yet
                                        (perfect prediction); 0: it waits for them */
     int latency[UOP_CLASS_COUNT];   /* clocks from issue to a dependent micro-op's issue */
