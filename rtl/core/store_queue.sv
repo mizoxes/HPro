@@ -107,6 +107,10 @@ module store_queue
     address_entry = index(address_store);
     data_entry = index(data_store);
   end
+  // a position's distance from another (from the head; head given, so the blocks reading it stay plain)
+  function automatic store_position_t distance(input store_position_t position, input store_position_t from);
+    distance = position - from;
+  endfunction
   // the stores from the head with their addresses, up to the first without (or the tail)
   logic [$clog2(STORE_ENTRIES):0] addressed_now;
   always_comb begin
@@ -116,10 +120,10 @@ module store_queue
   end
   always_ff @(posedge clk)
     for (int p = 0; p < 2 * STORE_ENTRIES; p++)
-      addressed_before[p] <= !reset && !flush && 4'(store_position_t'(p) - head) <= 4'(addressed_now);
+      addressed_before[p] <= !reset && !flush && distance(store_position_t'(p), head) <= addressed_now;
 
   // the search: each store before the load's position that overlaps it, with its lanes in the load's two dwords
-  logic [STORE_ENTRIES-1:0][3:0] age;            // an entry's distance from the head
+  store_position_t [STORE_ENTRIES-1:0] age;            // an entry's distance from the head
   logic [STORE_ENTRIES-1:0][STORE_ENTRIES-1:0] younger;   // [s][t]: entry t is younger than entry s
   logic [STORE_ENTRIES-1:0][7:0] in_load;        // a store's lanes, placed in the load's two dwords
   logic [STORE_ENTRIES-1:0]      older, overlaps, covers, youngest;
@@ -127,8 +131,8 @@ module store_queue
   assign load_lanes = lanes_of(load_address[1:0], load_size);
   always_comb
     for (int s = 0; s < STORE_ENTRIES; s++) begin
-      age[s] = 4'({wrap[s], 3'(s)} - head);
-      older[s] = valid[s] && age[s] < 4'(load_store - head);
+      age[s] = distance({wrap[s], INDEX'(s)}, head);
+      older[s] = valid[s] && age[s] < distance(load_store, head);
       in_load[s] = dword[s] == load_address[31:2] ? lanes[s]
                  : dword[s] == load_next_dword ? {lanes[s][3:0], 4'd0}
                  : dword[s] == load_previous_dword ? {4'd0, lanes[s][7:4]} : 8'd0;
@@ -143,7 +147,7 @@ module store_queue
     blocked_on = '0;
     for (int s = 0; s < STORE_ENTRIES; s++) begin
       youngest[s] = overlaps[s] && !(|(overlaps & younger[s]));
-      if (youngest[s]) blocked_on = blocked_on | {wrap[s], 3'(s)};
+      if (youngest[s]) blocked_on = blocked_on | {wrap[s], INDEX'(s)};
     end
     forward_store = youngest;
     forward = |(youngest & covers & data_known);
@@ -193,7 +197,7 @@ module store_queue
       if (flush) begin
         // (every store not committed is younger than the flush)
         for (int s = 0; s < STORE_ENTRIES; s++)
-          if (4'({wrap[s], 3'(s)} - head) >= 4'(committed + store_position_t'(commit_count) - head)) valid[s] <= 1'b0;
+          if (age[s] >= distance(committed + store_position_t'(commit_count), head)) valid[s] <= 1'b0;
         tail <= tail_next;
       end else begin
         for (int k = 0; k < WIDTH; k++)

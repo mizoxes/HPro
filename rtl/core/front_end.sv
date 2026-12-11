@@ -3,7 +3,9 @@
 //   align  up to two instructions found at the ring's head, each lined up
 //          (two only when they make four micro-ops at most, and not after a
 //          prefix alone: align.sv);
-//   decode each into its micro-ops, registered as each decoder's;
+//   decode each into its micro-ops, registered as each decoder's (an
+//          instruction past four micro-ops stays, alone, for as many clocks
+//          as it takes: the sequencer's, decoder.sv);
 //   queue  placed in order (the first instruction's micro-ops, then the
 //          second's) into the micro-op queue, whose head rename reads.
 // The stages move together, when the queue has room for four. A flush (a
@@ -44,18 +46,20 @@ module front_end
                        .half_block, .head(ring_head), .available, .next_head, .redirect(flush),
                        .redirect_target(flush_target));
 
-  // the aligned instructions move on when the micro-op queue has room for four micro-ops
-  logic                  room, advance;
+  // decode moves on when the micro-op queue has room for four micro-ops; the aligned instructions with it,
+  // unless the first has more clocks (moves)
+  logic                  room, advance, hold, moves;
   logic [1:0]            found;
   logic [1:0][15:0][7:0] found_window;
   logic [1:0][3:0]       found_length;
   shape_t [1:0]          found_shape;
   logic [1:0][31:0]      found_address;
   assign advance = room && !flush;
+  assign moves = advance && !hold;
   // a 66h alone passed on to the next instruction (ahead66): kept by a prefix alone, dropped by any other
   logic             ahead66;
   align u_align (.bytes(ring_bytes), .lengths(ring_lengths), .ends(ring_ends), .wraps(ring_wraps),
-                 .shapes(ring_shapes), .half_block, .head(ring_head), .available, .take(advance), .ahead66,
+                 .shapes(ring_shapes), .half_block, .head(ring_head), .available, .take(moves), .ahead66,
                  .valid(found), .window(found_window), .length(found_length), .shape(found_shape),
                  .address(found_address), .next_head);
   function automatic logic passes66(input logic passed, input shape_t shape, input logic [7:0] first_byte);
@@ -63,8 +67,8 @@ module front_end
   endfunction
   always_ff @(posedge clk) begin
     if (reset || flush) ahead66 <= 1'b0;
-    else if (advance && found[1]) ahead66 <= passes66(1'b0, found_shape[1], found_window[1][0]);
-    else if (advance && found[0]) ahead66 <= passes66(ahead66, found_shape[0], found_window[0][0]);
+    else if (moves && found[1]) ahead66 <= passes66(1'b0, found_shape[1], found_window[1][0]);
+    else if (moves && found[0]) ahead66 <= passes66(ahead66, found_shape[0], found_window[0][0]);
   end
 
   logic [1:0]            aligned;
@@ -74,7 +78,7 @@ module front_end
   logic [1:0][31:0]      aligned_eip;
   always_ff @(posedge clk) begin
     if (reset || flush) aligned <= '0;
-    else if (advance) begin
+    else if (moves) begin
       aligned <= found;
       aligned_window <= found_window;
       aligned_length <= found_length;
@@ -91,16 +95,20 @@ module front_end
   prefixes_t             prefixes;          // the prefixes alone before the first (the aligner pairs no
                                             // instruction after a prefix alone: the second has its own)
   prefixes_t [1:0]       prefixes_after;    // ... after each
-  logic [1:0][2:0]       count;             // each one's micro-ops
+  logic [1:0][2:0]       count;             // each one's micro-ops this clock
+  logic [1:0]            more;              // ... and another clock follows (the first's: the sequencer's)
+  logic [4:0]            step;              // the first's clock within it
   genvar d;
   generate
   for (d = 0; d < 2; d++) begin : g_decoder
-    decoder u_decoder (.window(aligned_window[d]), .length(aligned_length[d]), .eip(aligned_eip[d]),
-                       .shape(aligned_shape[d]), .direction(d == 0 ? direction : direction_after[0]),
-                       .prefixes(d == 0 ? prefixes : '0), .uops(decoding[d]), .count(count[d]),
-                       .direction_after(direction_after[d]), .prefixes_after(prefixes_after[d]));
+    decoder #(.SEQUENCER(d == 0)) u_decoder (
+      .window(aligned_window[d]), .length(aligned_length[d]), .eip(aligned_eip[d]), .shape(aligned_shape[d]),
+      .direction(d == 0 ? direction : direction_after[0]), .prefixes(d == 0 ? prefixes : '0),
+      .step(d == 0 ? step : 5'd0), .uops(decoding[d]), .count(count[d]), .more(more[d]),
+      .direction_after(direction_after[d]), .prefixes_after(prefixes_after[d]));
   end
   endgenerate
+  assign hold = aligned[0] && more[0];
   uop_t [1:0][SLOTS-1:0] decoded;
   logic [1:0]            decoded_valid;
   logic [1:0][2:0]       decoded_count;
@@ -108,11 +116,13 @@ module front_end
     if (reset || flush) decoded_valid <= '0;
     else if (advance) begin
       decoded_valid <= aligned;
-      if (aligned[0]) direction <= aligned[1] ? direction_after[1] : direction_after[0];
-      if (aligned[0]) prefixes <= aligned[1] ? prefixes_after[1] : prefixes_after[0];
+      if (aligned[0] && !hold) direction <= aligned[1] ? direction_after[1] : direction_after[0];
+      if (aligned[0] && !hold) prefixes <= aligned[1] ? prefixes_after[1] : prefixes_after[0];
       decoded <= decoding;
       decoded_count <= count;
     end
+    if (reset || flush) step <= 5'd0;
+    else if (advance) step <= hold ? step + 5'd1 : 5'd0;
     if (reset) direction <= 1'b0;
     else if (flush) direction <= flush_direction;
     if (reset || flush) prefixes <= '0;

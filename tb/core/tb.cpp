@@ -8,12 +8,17 @@
 // writes data through the i486 bus, behind which the same copy is
 // (bus_slave.h); the model has a copy of its own. So with the 64 K ports:
 // the bus slave's and the model's, each a byte a port, a read adding one to
-// it. When the core reaches `jmp $`, the bench runs on until every store is
-// written and compares the two memories and the two port spaces.
+// it. The data cache is write-back (D22): memory as the program sees it is
+// the bus's with the bytes stored into the cache, in lines still there, and
+// not written on the bus since (`cached` and `evicted`, from the cache's
+// write pipeline: a dirty byte lost when its line leaves is caught). When the core reaches
+// `jmp $`, the bench runs on until every store is in the cache or written
+// and compares the two memories, so seen, and the two port spaces.
 //
 // usage: Vcore PROGRAM.bin [BUS_SEED]   (exit 0 when the core reaches `jmp $` in step with the model; the
 // seed chooses the bus's waits, bursts and BOFF#: 0, the default, is the fastest bus)
 #include "Vcore.h"
+#include "Vcore___024root.h"
 #include "bus_slave.h"
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +30,7 @@ extern "C" {
 
 static const size_t MEMORY_BYTES = 1 << 16;
 static std::vector<uint8_t> core_memory(MEMORY_BYTES), model_memory(MEMORY_BYTES);
+static std::vector<int> cached(MEMORY_BYTES, -1);   // a byte stored into the data cache, its line there, not on the bus since
 static const size_t PORT_BYTES = 1 << 16;
 static std::vector<uint8_t> core_ports(PORT_BYTES), model_ports(PORT_BYTES);
 
@@ -55,6 +61,21 @@ static unsigned model_flags(uint32_t eflags) {
            ((eflags >> 4 & 1) << 2) | ((eflags >> 2 & 1) << 1) | (eflags & 1);
 }
 
+// memory as the program on the core sees it: the bus's, with the bytes the data cache holds dirty
+static std::vector<uint8_t> core_view() {
+    std::vector<uint8_t> view = core_memory;
+    for (size_t a = 0; a < MEMORY_BYTES; a++)
+        if (cached[a] >= 0) view[a] = (uint8_t)cached[a];
+    return view;
+}
+// ... against the model's, but for the bytes stored since the model's last step (the oldest instruction's own,
+// when its micro-ops retire over more than a clock)
+static bool agrees(const std::vector<size_t> &stored) {
+    std::vector<uint8_t> view = core_view();
+    for (size_t a : stored) view[a] = model_memory[a];
+    return view == model_memory;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) { fprintf(stderr, "usage: %s PROGRAM.bin [BUS_SEED]\n", argv[0]); return 2; }
     BusSlave bus;
@@ -79,6 +100,7 @@ int main(int argc, char **argv) {
     core.reset = 0;
 
     unsigned long clocks = 0, instructions = 0, since_retirement = 0;
+    std::vector<size_t> stored;                    // the bytes stored since the model's last step
     bool draining = false;                         // at `jmp $`: until the last stores are written
     unsigned long drained = 0;
     for (;;) {
@@ -89,8 +111,29 @@ int main(int argc, char **argv) {
             fprintf(stderr, "%s: the bus at clock %lu (model EIP %08X)\n", argv[1], clocks, m.eip);
             return 1;
         }
-        // (the model has run exactly the instructions older than the one at the head)
-        if (bus.head_access && core_memory != model_memory) {
+        // the bytes stored this clock: on the bus (no longer the cache's alone), or into the cache; and a line
+        // leaving the cache (its dirty bytes on their way to the bus, or lost)
+        for (size_t a : bus.written) {
+            cached[a] = -1;
+            stored.push_back(a);
+        }
+        bus.written.clear();
+        auto *root = core.rootp;
+        if (root->core__DOT__u_data_memory__DOT__u_cache__DOT__evicted)
+            for (int k = 0; k < 16; k++)
+                cached[((size_t)root->core__DOT__u_data_memory__DOT__u_cache__DOT__evicted_line * 16 + k)
+                       & (MEMORY_BYTES - 1)] = -1;
+        if (root->core__DOT__u_data_memory__DOT__u_cache__DOT__cached)
+            for (int k = 0; k < 8; k++)
+                if (root->core__DOT__u_data_memory__DOT__u_cache__DOT__cached_lanes >> k & 1) {
+                    size_t a = ((size_t)root->core__DOT__u_data_memory__DOT__u_cache__DOT__cached_dword * 4 + k)
+                               & (MEMORY_BYTES - 1);
+                    cached[a] = (int)(root->core__DOT__u_data_memory__DOT__u_cache__DOT__cached_data >> (8 * k) & 0xFF);
+                    stored.push_back(a);
+                }
+        // (the model has run exactly the instructions older than the one at the head; that one's own stores
+        // may be in memory too, when its micro-ops retire over more than a clock)
+        if (bus.head_access && !agrees(stored)) {
             fprintf(stderr, "%s: an access at the head at clock %lu without the older stores in memory (model EIP %08X)\n",
                     argv[1], clocks, m.eip);
             return 1;
@@ -115,9 +158,10 @@ int main(int argc, char **argv) {
                 }
                 continue;
             }
+            std::vector<uint8_t> view = core_view();
             for (size_t a = 0; a < MEMORY_BYTES; a++)
-                if (core_memory[a] != model_memory[a]) {
-                    fprintf(stderr, "%s: memory at %05zX: core %02X, model %02X\n", argv[1], a, core_memory[a],
+                if (view[a] != model_memory[a]) {
+                    fprintf(stderr, "%s: memory at %05zX: core %02X, model %02X\n", argv[1], a, view[a],
                             model_memory[a]);
                     return 1;
                 }
@@ -151,6 +195,7 @@ int main(int argc, char **argv) {
                         instructions, eip, m.eip);
                 return 1;
             }
+            stored.clear();
             if (model_step(&m) != STEP_OK) {
                 fprintf(stderr, "%s: the model faulted at %08X\n", argv[1], eip);
                 return 1;

@@ -1,7 +1,7 @@
 // opcode_form: an instruction's form (hpro_pkg's form_t: its micro-ops'
 // roles, in order) from its opcode and ModRM byte, given its map and
 // whether a 66h prefix comes first, and whether it is in the decoders' set
-// (M3c, step4_plan.md). The fetch queue works out every byte's form as its
+// (M3d, step4_plan.md). The fetch queue works out every byte's form as its
 // block arrives, at each byte for both maps and both operand sizes, and
 // chooses by the prefix and 0Fh last (the choice off the decode's path);
 // the decoder builds the micro-ops from it, so the count and the micro-ops
@@ -34,19 +34,19 @@ module opcode_form
           if (memory) form = !opcode[3] && !operand16 ? FORM_LOAD : FORM_LOAD_OPERATION;
         8'b11001???: ;                                                 // BSWAP (66h: the low word cleared, the model's)
         8'hAF: if (memory) form = FORM_LOAD_OPERATION;                 // IMUL r, r/m
-        // M3c's (their memory forms past four micro-ops, M3d: BT* m, r; SHLD, SHRD m, r, CL; CMPXCHG, XADD m)
-        8'hA3, 8'hAB, 8'hB3, 8'hBB: known = !memory;                   // BT, BTS, BTR, BTC r, r
+        8'hA3, 8'hAB, 8'hB3, 8'hBB: if (memory) form = FORM_ROUTINE;   // BT, BTS, BTR, BTC r/m, r
         8'hBA:                                                         // BT, BTS, BTR, BTC r/m, imm8
           if (!reg_field[2]) known = 1'b0;
           else if (memory) form = reg_field == 3'd4 ? FORM_LOAD_OPERATION : FORM_READ_MODIFY_WRITE;
         8'hBC, 8'hBD: if (memory) form = FORM_LOAD_OPERATION;          // BSF, BSR r, r/m
         8'hA4, 8'hAC: if (memory) form = FORM_READ_MODIFY_WRITE;       // SHLD, SHRD r/m, r, imm8
-        8'hA5, 8'hAD: begin form = FORM_PRE_OPERATION; known = !memory; end   // SHLD, SHRD r, r, CL
-        8'hB0, 8'hB1: begin form = FORM_PRE_OPERATION_POST; known = !memory; end   // CMPXCHG r, r
-        8'hC0, 8'hC1: begin                                            // XADD r, r (r8, r8 in one register: three)
-          form = byte_halves(opcode, modrm) ? FORM_PRE_OPERATION_POST : FORM_PRE_OPERATION;
-          known = !memory;
-        end
+        8'hA5, 8'hAD:                                                  // SHLD, SHRD r/m, r, CL
+          form = memory ? FORM_LOAD_PRE_OPERATION_STORE : FORM_PRE_OPERATION;
+        8'hB0, 8'hB1:                                                  // CMPXCHG r/m, r
+          form = memory ? FORM_LOAD_PRE_OPERATION_POST_STORE : FORM_PRE_OPERATION_POST;
+        8'hC0, 8'hC1:                                                  // XADD r/m, r (r8, r8 in one register: three)
+          form = memory ? FORM_LOAD_PRE_OPERATION_STORE
+               : byte_halves(opcode, modrm) ? FORM_PRE_OPERATION_POST : FORM_PRE_OPERATION;
         default: known = 1'b0;
       endcase
     else
@@ -78,6 +78,7 @@ module opcode_form
         8'hC2, 8'hC3: form = FORM_RETURN;                              // RET imm16, RET
         8'hC6, 8'hC7: if (memory) form = FORM_STORE;                   // MOV r/m, imm (any reg field: the model's)
         8'hC9: form = FORM_LEAVE;
+        8'h60, 8'h61, 8'hC8: form = FORM_ROUTINE;                      // PUSHA, POPA, ENTER
         8'hD7: form = FORM_TABLE;                                      // XLAT
         8'hE0, 8'hE1, 8'hE2: form = FORM_LOOP;                         // LOOPNE, LOOPE, LOOP
         8'hE3, 8'hE9, 8'hEB: ;                                         // JECXZ, JMP rel32 (66h: rel16), JMP rel8
@@ -95,9 +96,9 @@ module opcode_form
         8'hFE, 8'hFF:
           case (reg_field)
             3'd0, 3'd1: if (memory) form = FORM_READ_MODIFY_WRITE;    // INC, DEC r/m
-            3'd2: begin                                                // CALL r (m: M3d2; ESP: its jump would read
-              form = FORM_CALL;                                        // the moved ESP)
-              known = opcode[0] && !memory && modrm[2:0] != 3'd4;
+            3'd2: begin                                                // CALL r/m (ESP: its jump would read the moved
+              form = memory ? FORM_LOAD_CALL : modrm[2:0] == 3'd4 ? FORM_PRE_CALL : FORM_CALL;   // ESP: a copy first)
+              known = opcode[0];
             end
             3'd4: begin if (memory) form = FORM_LOAD_BRANCH; known = opcode[0]; end   // JMP r/m
             3'd6: begin form = memory ? FORM_LOAD_PUSH : FORM_PUSH; known = opcode[0]; end   // PUSH r/m

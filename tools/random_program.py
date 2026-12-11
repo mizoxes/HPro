@@ -16,7 +16,9 @@ size), PUSH and POP, and stores followed closely by loads of the same bytes or o
 (the data cache's sets, other tags), near the same few sets, and moving now and then: lines are evicted
 and filled again, stores meet lines being filled, and accesses cross lines. And a pointer loaded from a
 table of them (8 slots in one set: they miss) and used at once, as a load's or a store's address or as a
-store's data: what a load's speculative wakeup must cancel when the load misses (HPro D21).
+store's data: what a load's speculative wakeup must cancel when the load misses (HPro D21). With the
+write-back cache (HPro D22): two stores waiting for the first's line, a load of it late, after they commit;
+and a load across into KEN#'s uncached window from a line the cache holds dirty.
 `io` (HPro milestone M2c): `cache`, with IN and OUT of every size at 32 ports (in the immediate, or in DX
 set just before), some across a dword: each a cycle at the head (tb/core's ports count their reads).
 `full` (HPro milestone M3, growing with it): `io`, and the decoders' direct instructions (M3a): XCHG,
@@ -136,9 +138,11 @@ def label():
 
 def direct():
     """one of M3a's direct instructions, M3b's multiplies and divides, M3c's bit and double-shift instructions,
-    CMPXCHG and XADD (registers and memory), M3d1's prefixes and 66h forms"""
+    CMPXCHG and XADD (registers and memory), M3d1's prefixes and 66h forms, M3d2's sequenced instructions"""
     bits = r.choice([8, 16, 32, 32])
-    k = r.randrange(25)
+    k = r.randrange(26)
+    if k == 25:
+        return sequenced()
     if k == 24:
         return operand16_form()
     if k == 23:
@@ -573,6 +577,63 @@ def operand16_form():
                          b(0xC6, 0x43 | r.randrange(1, 8) << 3, d8, r.getrandbits(8))])
     return "%s\n    pop %s" % (b(0x66, 0xFF, 0xF0 | r.randrange(8)), r.choice(["ax", "cx", "dx"]))   # PUSH r16 by FFh /6
 
+def sequenced():
+    """M3d2's instructions past four micro-ops: PUSHA, POPA (a saved data register changed between them, or
+    ESP's slot, which POPA skips), ENTER (any level; LEAVE, or for 66h ESP's add and POP BP, undoes it),
+    BT* m, r (the offset reaching a dword before or after; an indexed address now and then), SHLD, SHRD m, r,
+    CL, CMPXCHG m, r (equal now and then), XADD m, r, CALL m and CALL ESP (ESP moved to a label first, so
+    its push overwrites code already run); now and then a 66h alone before one written as 32-bit, passed on
+    to it over its clocks (66h, 3Eh: the 66h a prefix before a prefix)"""
+    def b(*bytes_):
+        return "db " + ", ".join("0%02Xh" % (x & 0xFF) for x in bytes_)
+    bits = r.choice([16, 32, 32])
+    passed = "db 66h, 3Eh\n    " if bits == 32 and not r.randrange(3) else ""
+    m = "%s%s" % (size_ptr(bits), mem())
+    a, c = label(), label()
+    k = r.randrange(9)
+    if k == 0:                                      # (slots: EAX 7, ECX 6, EDX 5, ESP 3)
+        slot = r.choice([7, 6, 5, 3])
+        between = r.choice([register_only(), "mov %s[esp+%d], 0%Xh" % (size_ptr(bits), slot * bits // 8,
+                                                                          r.getrandbits(bits))])
+        if bits == 32:
+            return "%spushad\n    %s\n    %spopad" % (passed, between, passed)
+        return "%s\n    %s\n    %s" % (b(0x66, 0x60), between, b(0x66, 0x61))
+    if k == 1:
+        size, level = r.choice([0, 4, r.randrange(0x60)]), r.choice([0, 0, 1, 2, r.randrange(32)])
+        enter = b(*([0x66] if bits == 16 else []), 0xC8, size, size >> 8, level)
+        if bits == 32:
+            return "%s\n    %s\n    leave" % (enter, register_only())
+        return "%s\n    %s\n    add esp, %d\n    %s" % (enter, register_only(), size + 2 * (level & 31), b(0x66, 0x5D))
+    if k == 2:                                      # (the offset from -64 to 95 bits: within the data)
+        operand = r.choice([m, m, "%s[ebx+edx*%d%+d]" % (size_ptr(bits), r.choice([1, 2, 4]), 4 * r.randrange(-4, 4))])
+        index = "mov edx, %d\n    " % r.randrange(4) if "edx*" in operand else ""
+        offset = {16: "cx", 32: "ecx"}[bits]
+        return "%smov ecx, %d\n    %s%s %s, %s" % (index, r.randrange(-64, 96), passed,
+                                                  r.choice(["bt", "bts", "btr", "btc"]), operand, offset)
+    if k == 3:
+        count = "mov cl, %d\n    " % r.choice([0, 1, r.randrange(32), r.randrange(256)]) if r.randrange(2) else ""
+        return "%s%s%s %s, %s, cl" % (count, passed, r.choice(["shld", "shrd"]), m, reg(bits, True))
+    if k == 4:
+        bits = r.choice([8, 16, 32, 32])
+        m = "%s%s" % (size_ptr(bits), mem())
+        acc = {8: "al", 16: "ax", 32: "eax"}[bits]
+        equal = "mov %s, %s\n    " % (acc, m) if r.randrange(2) else ""
+        return "%s%scmpxchg %s, %s" % (equal, passed if bits == 32 else "", m, reg(bits, True))
+    if k == 5:
+        bits = r.choice([8, 16, 32, 32])
+        return "%sxadd %s%s, %s" % (passed if bits == 32 else "", size_ptr(bits), mem(), reg(bits, True))
+    if k == 6:                                      # CALL m (66h: a word's target)
+        if bits == 32:
+            return "mov dword ptr [ebx+8], OFFSET %s\n    call dword ptr [ebx+8]\n    jmp %s\n%s:\n    %s\n    ret\n%s:" % (
+                a, c, a, register_only(), c)
+        return "mov dword ptr [ebx+8], OFFSET %s\n    %s\n    jmp %s\n%s:\n    %s\n%s:" % (
+            a, b(0x66, 0xFF, 0x53, 8), c, a, b(0x66, 0xC3), c)
+    if k == 7:                                      # CALL ESP: the return address popped, ESP put back
+        call = "call esp" if bits == 32 else b(0x66, 0xFF, 0xD4)
+        return "mov ecx, esp\n    mov esp, OFFSET %s\n    %s\n%s:\n    pop %s\n    mov esp, ecx" % (
+            a, call, a, "edx" if bits == 32 else "dx")
+    return "push %s\n    pop %s" % (r.choice(REG32), r.choice(DATA))   # (a short one between)
+
 def bit_or_double_shift():
     """BT* r, r or r/m, imm; BSF or BSR r, r/m (now and then of 0); SHLD or SHRD r/m, r, imm or r, r, CL"""
     bits = r.choice([16, 32, 32])
@@ -622,11 +683,25 @@ def one():
         return "mov %s, 0%Xh" % (r.choice(["ebx", "esi", "edi", "ebp"]), region())
     if CACHE and r.randrange(8) == 0:               # a pointer from the table, used at once
         return pointer_chase()
-    if CACHE and r.randrange(8) == 0:               # ... then a store, and a load of other bytes in its line
+    # ... then a store (and maybe one right behind it, elsewhere, as in the stack's line, which stays: the two
+    # wait for the first's line together),
+    # and a load in the first's line, at once or late (its address waiting for EDX, 0 after a chain of
+    # multiplies: the stores committed by then, the line maybe still coming)
+    if CACHE and r.randrange(8) == 0:
         base = r.choice(["ebx", "esi", "edi", "ebp"])
         offset = r.randrange(0, 4) * 4
-        return "mov %s, 0%Xh\n    mov dword ptr [%s%+d], %s\n    mov %s, dword ptr [%s%+d]" % (
-            base, region() & ~15, base, offset, r.choice(REG32), r.choice(DATA), base, (offset + 4 * r.randrange(1, 4)) % 16)
+        behind = r.choice(["", "mov dword ptr [%s], %s\n    " % (r.choice(["%s%+d" % (r.choice(["ebx", "esi", "edi", "ebp"]),
+                                                                                r.randrange(-8, 8) * 4), "esp-4"]),
+                                                             r.choice(REG32))])
+        late = r.choice(["", "xor edx, edx\n    " + "imul edx, edx\n    " * r.randrange(1, 8)])
+        return "mov %s, 0%Xh\n    mov dword ptr [%s%+d], %s\n    %s%smov %s, dword ptr [%s%s%+d]" % (
+            base, region() & ~15, base, offset, r.choice(REG32), behind, late, r.choice(DATA), base,
+            "+edx" if late else "", r.choice([offset, (offset + 4 * r.randrange(1, 4)) % 16]))
+    # a store just below KEN#'s uncached window (tb/core/bus_slave.h: 0xE000 up, on odd bus seeds), and a load
+    # across into it: the oldest load's access, its first bytes from the cache's line
+    if CACHE and r.randrange(32) == 0:
+        return "mov dword ptr [0DFFCh], %s\n    mov %s, dword ptr [0%Xh]" % (
+            r.choice(REG32), r.choice(DATA), r.choice([0xDFFD, 0xDFFE, 0xDFFF]))
     if MEMORY:
         return register_only() if r.randrange(2) else memory_operand()
     if X87 and r.randrange(3) == 0:

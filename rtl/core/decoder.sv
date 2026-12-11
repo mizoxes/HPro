@@ -1,8 +1,13 @@
 // decoder: milestone M3d's decoder (step4_plan.md): one instruction, lined
-// up at byte 0 by the aligner, into up to four micro-ops (hpro_pkg). Its
-// form (opcode_form.sv, worked out by the fetch queue and kept in the ring
-// with the bytes: the shape) gives their roles in order; each role's
-// micro-op is built whole, and each position takes its role's (an AND-OR).
+// up at byte 0 by the aligner, into its micro-ops (hpro_pkg), up to four a
+// clock. Its form (opcode_form.sv, worked out by the fetch queue and kept
+// in the ring with the bytes: the shape) gives their roles in order; each
+// role's micro-op is built whole, and each position takes its role's (an
+// AND-OR). Past four the decoder is the sequencer (spec §4): it gives the
+// instruction's micro-ops over as many clocks as they take (`step`, from
+// 0; `more` while another follows), four a clock, the roles past four in
+// the second, a routine's (FORM_ROUTINE: PUSHA, POPA, ENTER, BT* m, r)
+// from routine.sv; the front end holds the instruction meanwhile.
 // Between them a value goes through the temporary register: a load writes
 // it, the operation reads it (and writes it when the result is stored), the
 // store data reads it. The roles:
@@ -19,7 +24,9 @@
 //                  return address;
 //   adjust         ESP's move (PUSH, POP, CALL, RET, LEAVE);
 //   branch         the jump that ends CALL, RET, LOOP and JMP m.
-// Its set: opcode_form's, without LOCK (M3d2). Anything else is one
+// The second temporary takes a second value where two pass at once (SHLD m,
+// r, CL's count beside the loaded operand). Its set: opcode_form's, without
+// LOCK (M3d2). Anything else is one
 // `unknown` micro-op (rename stops at it; the testbench reports it). DF is
 // the decoders' (as hpro_pkg says): each takes it from the instruction
 // before and passes it on, changed by CLD and STD. So are the prefixes an
@@ -27,15 +34,19 @@
 // first one's address, the instruction's. Combinational.
 module decoder
   import hpro_pkg::*;
-(
+#(
+  parameter bit SEQUENCER = 1'b1         // past four micro-ops (the first decoder's: the aligner pairs none)
+) (
   input  logic [15:0][7:0] window,       // the instruction, from byte 0
   input  logic [3:0]       length,       // its length (the aligner's): an immediate ends it
   input  logic [31:0]      eip,          // its first byte's address (after the prefixes passed on)
   input  shape_t           shape,        // its form and count
   input  logic             direction,    // DF before it
   input  prefixes_t        prefixes,     // the prefixes before its own
-  output uop_t [UOPS_PER_INSTRUCTION-1:0] uops,   // the first `count` are the instruction's
+  input  logic [4:0]       step,         // the sequencer's clock within the instruction (0: its first)
+  output uop_t [UOPS_PER_INSTRUCTION-1:0] uops,   // the first `count` are the instruction's, this clock's
   output logic [2:0]       count,
+  output logic             more,         // another clock follows (the instruction stays)
   output logic             direction_after,
   output prefixes_t        prefixes_after
 );
@@ -75,7 +86,6 @@ module decoder
       endcase
     prefixes_after = form == FORM_PREFIX ? own : '0;
     known = shape.opcode.known && !(own.lock && form != FORM_PREFIX);
-    count = known ? shape.opcode.count : 3'd1;
     overridden = own.overridden;
     override = own.overridden ? own.segment : SEGMENT_DS;
     operand16 = own.operand16;
@@ -110,6 +120,7 @@ module decoder
   endfunction
   localparam register_t NO_REGISTER = '0;
   localparam register_t TEMPORARY_REGISTER = '{valid: 1'b1, number: 4'(TEMPORARY), high_byte: 1'b0};
+  localparam register_t TEMPORARY2_REGISTER = '{valid: 1'b1, number: 4'(TEMPORARY2), high_byte: 1'b0};
   localparam register_t EAX = '{valid: 1'b1, number: 4'd0, high_byte: 1'b0};
   localparam register_t ECX = '{valid: 1'b1, number: 4'd1, high_byte: 1'b0};
   localparam register_t EDX = '{valid: 1'b1, number: 4'd2, high_byte: 1'b0};
@@ -277,18 +288,18 @@ module decoder
           operation.source_b = rm_operand(rm, full_size, memory);
         end
         8'hA4, 8'hA5, 8'hAC, 8'hAD: begin // SHLD, SHRD r/m, r, imm8 (a count of 0: nothing) or CL (pre: the count
-          operation.kind = KIND_SHIFT;    // with the flags it keeps)
+          operation.kind = KIND_SHIFT;    // with the flags it keeps; m: into the second temporary)
           operation.function_code = opcode[3] ? 4'(SHIFT_SHRD) : 4'(SHIFT_SHLD);
           operation.size = full_size;
           access_size = full_size;
           operation.destination = rm_operand(rm, full_size, memory);
           operation.source_a = gpr(reg_field, full_size);
           if (opcode[0]) begin
-            operation.source_b = TEMPORARY_REGISTER;
+            operation.source_b = memory ? TEMPORARY2_REGISTER : TEMPORARY_REGISTER;
             pre.kind = KIND_FLAGS;
             pre.function_code = 4'(FLAGS_WITH_COUNT);
             pre.size = 2'd2;
-            pre.destination = TEMPORARY_REGISTER;
+            pre.destination = operation.source_b;
             pre.source_a = ECX;
             pre.reads_flags = 1'b1;
           end else if (immediate8[4:0] != 5'd0) begin
@@ -299,30 +310,30 @@ module decoder
             operation.kind = KIND_NOP;
           end
         end
-        8'hB0, 8'hB1: begin               // CMPXCHG r, r: CMP eAX, r/m; eAX takes r/m if they differ; r/m takes r
-          pre.kind = KIND_ALU;            // if they are equal
+        8'hB0, 8'hB1: begin               // CMPXCHG r/m, r: CMP eAX, r/m; eAX takes r/m if they differ; r/m takes r
+          pre.kind = KIND_ALU;            // if they are equal (m: stored either way, the i486's)
           pre.function_code = 4'd7;
           pre.size = group_size;
           pre.source_a = gpr(3'd0, group_size);
-          pre.source_b = gpr(rm, group_size);
+          pre.source_b = rm_operand(rm, group_size, memory);
           pre.writes_flags = 1'b1;
           operation.kind = KIND_SELECT;
           operation.function_code = 4'h5;                 // (JNE's)
           operation.size = group_size;
           operation.destination = gpr(3'd0, group_size);
           operation.source_a = operation.destination;
-          operation.source_b = gpr(rm, group_size);
+          operation.source_b = pre.source_b;
           post = operation;
           post.function_code = 4'h4;                      // (JE's)
-          post.destination = gpr(rm, group_size);
+          post.destination = pre.source_b;
           post.source_a = post.destination;
           post.source_b = gpr(reg_field, group_size);
           post.reads_flags = 1'b1;
         end
-        8'hC0, 8'hC1: begin               // XADD r, r: r takes r/m (paired, so the add reads r as it was), r/m
+        8'hC0, 8'hC1: begin               // XADD r/m, r: r takes r/m (paired, so the add reads r as it was), r/m
           operation.kind = KIND_ALU;      // takes the sum; r8, r8 in one register: the sum into the temporary
           operation.size = group_size;    // first, r/m from it last
-          operation.source_a = gpr(rm, group_size);
+          operation.source_a = rm_operand(rm, group_size, memory);
           operation.source_b = gpr(reg_field, group_size);
           operation.destination = operation.source_a;
           pre.kind = KIND_MOVE;
@@ -331,7 +342,7 @@ module decoder
           pre.destination = operation.source_b;
           pre.source_a = merge_base(operation.source_b, group_size);
           pre.source_b = operation.source_a;
-          if (byte_halves(opcode, modrm)) begin
+          if (!memory && byte_halves(opcode, modrm)) begin
             post.kind = KIND_MOVE;
             post.destination = operation.source_a;
             post.source_a = operation.source_a;
@@ -597,8 +608,13 @@ module decoder
             end
           endcase
         end
-        8'hFE, 8'hFF:                     // INC / DEC r/m; JMP r (CALL, JMP m, PUSH m: the roles below)
-          if (reg_field == 3'd4) begin
+        8'hFE, 8'hFF:                     // INC / DEC r/m; JMP r; CALL ESP's copy (CALL, JMP m, PUSH m: the roles
+          if (reg_field == 3'd2) begin    // below)
+            pre.kind = KIND_MOVE;
+            pre.size = 2'd2;
+            pre.destination = TEMPORARY_REGISTER;
+            pre.source_b = ESP;
+          end else if (reg_field == 3'd4) begin
             operation.kind = KIND_JUMP;
             operation.size = full_size;
             operation.source_a = gpr(rm, 2'd2);
@@ -652,19 +668,21 @@ module decoder
   register_t   load_destination, store_source;
   logic [31:0] store_immediate, adjustment, stack_step;
   logic        moffs, port, pop_esp, load_merges;
+  logic        calls;                    // CALL's forms: the return address pushed
+  assign calls = form == FORM_CALL || form == FORM_LOAD_CALL || form == FORM_PRE_CALL;
   assign moffs = one_byte_map && opcode[7:2] == 6'b101000;
   assign pop_esp = one_byte_map && (opcode == 8'h5C || opcode == 8'h8F && !memory && rm == 3'd4);
   assign stack_step = operand16 ? 32'd2 : 32'd4;   // (the stack's accesses are the operand's size: SS is 32-bit)
   assign port = one_byte_map && opcode[7:4] == 4'hE && opcode[2];
   always_comb begin
     stack_form = form == FORM_PUSH || form == FORM_LOAD_PUSH || form == FORM_OPERATION_PUSH || form == FORM_POP
-              || form == FORM_POP_STORE || form == FORM_POP_OPERATION || form == FORM_LEAVE || form == FORM_CALL
+              || form == FORM_POP_STORE || form == FORM_POP_OPERATION || form == FORM_LEAVE || calls
               || form == FORM_RETURN || pop_esp;
     load_address = form == FORM_POP || form == FORM_POP_STORE || form == FORM_POP_OPERATION || form == FORM_LEAVE
                    || form == FORM_RETURN || pop_esp ? ADDRESS_STACK
                  : moffs ? ADDRESS_MOFFS : one_byte_map && opcode == 8'hD7 ? ADDRESS_TABLE
                  : port ? ADDRESS_PORT : ADDRESS_MODRM;
-    store_address = form == FORM_PUSH || form == FORM_LOAD_PUSH || form == FORM_OPERATION_PUSH || form == FORM_CALL
+    store_address = form == FORM_PUSH || form == FORM_LOAD_PUSH || form == FORM_OPERATION_PUSH || calls
                     ? ADDRESS_STACK
                   : moffs ? ADDRESS_MOFFS : ADDRESS_MODRM;
     // the load straight into its register: MOV r, m, MOVZX r32, m, MOV eAX, moffs, IN, XLAT, POP, LEAVE's EBP,
@@ -692,10 +710,9 @@ module decoder
           store_source = NO_REGISTER;
           store_immediate = opcode == 8'h6A ? immediate8_signed : operand16 ? immediate16 : immediate32;
         end else store_source = opcode == 8'hFF ? gpr(rm, 2'd2) : gpr(opcode[2:0], 2'd2);
-      FORM_CALL: begin store_source = NO_REGISTER; store_immediate = next_eip; end
-      default: ;
+      default: if (calls) begin store_source = NO_REGISTER; store_immediate = next_eip; end
     endcase
-    adjustment = form == FORM_PUSH || form == FORM_LOAD_PUSH || form == FORM_OPERATION_PUSH || form == FORM_CALL
+    adjustment = form == FORM_PUSH || form == FORM_LOAD_PUSH || form == FORM_OPERATION_PUSH || calls
                ? -stack_step
                : opcode == 8'hC2 ? stack_step + immediate16 : stack_step;
   end
@@ -724,8 +741,8 @@ module decoder
     adjust_uop.destination = ESP;
     adjust_uop.source_a = ESP;
     adjust_uop.immediate = adjustment;
-    // the closing jump: LOOP's on ECX and ZF, CALL rel32's to its target, CALL r's to the register, RET's and
-    // JMP m's to the temporary
+    // the closing jump: LOOP's on ECX and ZF, CALL rel32's to its target, CALL r's to the register, RET's, JMP
+    // m's, CALL m's and CALL ESP's to the temporary
     branch_uop = '0;
     branch_uop.size = full_size;               // (a jump to a register or the temporary: 66h takes its low word)
     branch_uop.immediate = relative_target;
@@ -747,6 +764,31 @@ module decoder
 
   assign direction_after = known && one_byte_map && opcode[7:1] == 7'b1111110 ? opcode[0] : direction;   // CLD, STD
 
+  // the sequencer: a routine's micro-ops (routine.sv); a form past four gives its first four, then the rest
+  uop_t [UOPS_PER_INSTRUCTION-1:0] routine_uops;
+  logic [2:0]  routine_count;
+  logic        routine, routine_more, beyond_four;
+  logic [2:0]  form_count;               // this clock's of a form's
+  logic [UOPS_PER_INSTRUCTION-1:0][2:0] clock_roles;
+  generate
+  if (SEQUENCER) begin : g_sequencer
+    routine u_routine (.step, .two_byte, .opcode, .operand16, .modrm_address(address(ADDRESS_MODRM, 32'd0)),
+                       .operation, .bit_offset(gpr(reg_field, full_size)),
+                       .frame_size({window[at + 4'd2], window[at + 4'd1]}), .level(window[at + 4'd3][4:0]),
+                       .uops(routine_uops), .count(routine_count), .more(routine_more));
+  end else begin : g_no_sequencer
+    assign routine_uops = '0;
+    assign routine_count = 3'd0;
+    assign routine_more = 1'b0;
+  end
+  endgenerate
+  assign routine = SEQUENCER && form == FORM_ROUTINE;
+  assign beyond_four = SEQUENCER && shape.opcode.count > 3'd4;
+  assign form_count = !beyond_four ? shape.opcode.count : step[0] ? shape.opcode.count - 3'd4 : 3'd4;
+  assign clock_roles = step[0] ? roles.second : roles.first;
+  assign count = !known ? 3'd1 : routine ? routine_count : form_count;
+  assign more = known && (routine ? routine_more : beyond_four && !step[0]);
+
   // placed: each position takes its role's micro-op (an AND-OR, not a chain of overrides), with the
   // instruction's address (its first prefix's)
   function automatic uop_t when(input logic chosen, input uop_t uop);
@@ -755,15 +797,16 @@ module decoder
   always_comb
     for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) begin
       uops[k] = when(!known && k == 0, unknown_uop)
-              | when(known && roles.role[k] == ROLE_LOAD, load_uop)
-              | when(known && roles.role[k] == ROLE_PRE, pre)
-              | when(known && roles.role[k] == ROLE_OPERATION, operation)
-              | when(known && roles.role[k] == ROLE_POST, post)
-              | when(known && roles.role[k] == ROLE_STORE_ADDRESS, store_address_uop)
-              | when(known && roles.role[k] == ROLE_STORE_DATA, store_data_uop)
-              | when(known && roles.role[k] == ROLE_ADJUST, adjust_uop)
-              | when(known && roles.role[k] == ROLE_BRANCH, branch_uop);
+              | when(known && routine, routine_uops[k])
+              | when(known && !routine && clock_roles[k] == ROLE_LOAD, load_uop)
+              | when(known && !routine && clock_roles[k] == ROLE_PRE, pre)
+              | when(known && !routine && clock_roles[k] == ROLE_OPERATION, operation)
+              | when(known && !routine && clock_roles[k] == ROLE_POST, post)
+              | when(known && !routine && clock_roles[k] == ROLE_STORE_ADDRESS, store_address_uop)
+              | when(known && !routine && clock_roles[k] == ROLE_STORE_DATA, store_data_uop)
+              | when(known && !routine && clock_roles[k] == ROLE_ADJUST, adjust_uop)
+              | when(known && !routine && clock_roles[k] == ROLE_BRANCH, branch_uop);
       uops[k].eip = own.eip;
-      uops[k].last = 3'(k) == count - 3'd1;
+      uops[k].last = !more && 3'(k) == count - 3'd1;
     end
 endmodule

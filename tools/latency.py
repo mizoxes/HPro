@@ -72,6 +72,18 @@ CASES = [
     ("xadd r,r",         "mov ecx, 1",                                    "xadd eax, ecx",              1, 2),
     ("xadd r8,r8 (ah)",  "",                                              "xadd al, ah",                1, 2),
     ("cmpxchg r,r",      "mov edx, 1",                                    "cmpxchg ecx, edx",           1, 2),
+    # M3d2, the sequencer's (the Pentium Pro's microcode, Agner giving no latency): through memory, the chain on
+    # the path as add m,r's (the load's 3, the operation's, the store's forwarding 1: SHLD's 2, CMPXCHG's compare
+    # and select); PUSHA and POPA at Agner's throughput, 8 each (8 stores, 8 loads, one a clock); ENTER i,0 at
+    # its 12 p01 micro-ops on two ports, LEAVE at 1: 3.5 each
+    ("xadd m,r (memory)", "mov ebx, 1100h\n    mov dword ptr [ebx], 0\n    mov ecx, 1", "xadd dword ptr [ebx], ecx", 1, 5),
+    ("btc m,r (memory)", "mov ebx, 1100h\n    mov dword ptr [ebx], 0\n    mov ecx, 37", "btc dword ptr [ebx], ecx", 1, 5),
+    ("shld m,r,cl",      "mov ebx, 1100h\n    mov dword ptr [ebx], 0\n    mov ecx, 3", "shld dword ptr [ebx], edx, cl", 1, 6),
+    ("cmpxchg m,r",      "mov ebx, 1100h\n    mov dword ptr [ebx], 0\n    mov ecx, 1", "cmpxchg dword ptr [ebx], ecx", 1, 6),
+    ("pushad (+ add)",   "",                                              "pushad\n    add esp, 32",  1, 8),
+    ("popad (+ sub)",    "",                                              "sub esp, 32\n    popad",    1, 8),
+    ("pushad; popad",    "",                                              "pushad\n    popad",        2, 8),
+    ("enter i,0; leave", "",                                              "db 0C8h, 8, 0, 0\n    leave", 2, 3.5),
 ]
 N = 64
 

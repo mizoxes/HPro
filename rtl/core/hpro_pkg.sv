@@ -8,10 +8,13 @@ package hpro_pkg;
   localparam int ROB_INDEX   = $clog2(ROB_ENTRIES);
   localparam int INTEGER_PORTS = 2;      // the integer units: port 0 with the shifter
   localparam int INTEGER_ENTRIES = 8;    // the integer queue
-  localparam int REGISTERS = 9;          // renamed registers: the eight GPRs and the temporary
+  localparam int REGISTERS = 10;         // renamed registers: the eight GPRs and the two temporaries
   localparam int TEMPORARY = 8;          // the register a value passes through between an instruction's micro-ops
-  localparam int UOPS_PER_INSTRUCTION = 4;   // the most an instruction is split into (the decoders' limit)
-  localparam int STORE_ENTRIES = 8;      // the store queue
+  localparam int TEMPORARY2 = 9;         // a second, where two values pass at once (BT* m, r's address beside the
+                                         // value, SHLD m, r, CL's count)
+  localparam int UOPS_PER_INSTRUCTION = 4;   // the most a decoder gives a clock (an instruction past four takes
+                                             // more clocks, alone: the sequencer's)
+  localparam int STORE_ENTRIES = 16;     // the store queue
   localparam int LOAD_ENTRIES = 12;      // the load queue
 
   // a result's name: its ROB entry and the ROB's wrap bit at allocation, so a tag still names its
@@ -80,7 +83,8 @@ package hpro_pkg;
   typedef enum logic [3:0] {LOOP_NE, LOOP_E, LOOP_ANY, LOOP_JECXZ} loop_t;   // (LOOPNE E0, LOOPE E1, LOOP E2, JECXZ E3)
 
   // an instruction's form: its micro-ops' roles, in order (the decoder builds each role's micro-op; the fetch
-  // queue counts them)
+  // queue counts them). Past four, the decoder gives them over two clocks, four in the first; a routine's
+  // micro-ops are routine.sv's, over as many clocks as it takes.
   typedef enum logic [2:0] {ROLE_LOAD, ROLE_PRE, ROLE_OPERATION, ROLE_POST, ROLE_STORE_ADDRESS, ROLE_STORE_DATA,
                             ROLE_ADJUST, ROLE_BRANCH} role_t;
   typedef enum logic [4:0] {
@@ -107,11 +111,17 @@ package hpro_pkg;
     FORM_CALL,               // the return address pushed, the jump
     FORM_RETURN,             // the return address loaded, ESP's adjustment, the jump
     FORM_LOAD_BRANCH,        // JMP m: the target loaded, the jump
-    FORM_PREFIX              // a prefix before the one its instruction counts: no micro-op (the decoders pass it on)
+    FORM_PREFIX,             // a prefix before the one its instruction counts: no micro-op (the decoders pass it on)
+    FORM_LOAD_PRE_OPERATION_STORE,      // XADD m, r; SHLD, SHRD m, r, CL (the count into the second temporary)
+    FORM_LOAD_PRE_OPERATION_POST_STORE, // CMPXCHG m, r
+    FORM_LOAD_CALL,          // CALL m: the target loaded, the return address pushed, the jump
+    FORM_PRE_CALL,           // CALL ESP: ESP into the temporary first
+    FORM_ROUTINE             // PUSHA, POPA, ENTER, BT* m, r: routine.sv's (its count: four, so it is alone)
   } form_t;
   typedef struct packed {
     logic [2:0]                              count;
-    logic [UOPS_PER_INSTRUCTION-1:0][2:0]    role;   // [k] the k-th micro-op's role_t (past the count:
+    logic [UOPS_PER_INSTRUCTION-1:0][2:0]    second; // [k] the (4+k)-th micro-op's role_t
+    logic [UOPS_PER_INSTRUCTION-1:0][2:0]    first;  // [k] the k-th micro-op's role_t (past the count:
                                                      // don't-care; bits, as Quartus packs no enum)
   } sequence_t;
   // an instruction's shape as the fetch queue works it out once, as its block arrives, and the ring keeps it
@@ -131,29 +141,42 @@ package hpro_pkg;
 
   function automatic sequence_t form_sequence(input form_t form);
     case (form)
-      FORM_OPERATION:         form_sequence = '{3'd1, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_OPERATION}};
-      FORM_LOAD:              form_sequence = '{3'd1, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_LOAD}};
-      FORM_LOAD_OPERATION:    form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_OPERATION, ROLE_LOAD}};
-      FORM_READ_MODIFY_WRITE: form_sequence = '{3'd4, '{ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_OPERATION, ROLE_LOAD}};
-      FORM_STORE:             form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_STORE_DATA, ROLE_STORE_ADDRESS}};
-      FORM_OPERATION_STORE:   form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_OPERATION}};
-      FORM_PUSH:              form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS}};
-      FORM_OPERATION_PUSH:    form_sequence = '{3'd4, '{ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_OPERATION}};
-      FORM_POP_OPERATION:     form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_OPERATION, ROLE_ADJUST, ROLE_LOAD}};
-      FORM_LOAD_PUSH:         form_sequence = '{3'd4, '{ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_LOAD}};
-      FORM_POP:               form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_ADJUST, ROLE_LOAD}};
-      FORM_POP_STORE:         form_sequence = '{3'd4, '{ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_ADJUST, ROLE_LOAD}};
-      FORM_OPERATION_POST:    form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_POST, ROLE_OPERATION}};
-      FORM_LOAD_OPERATION_POST: form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_POST, ROLE_OPERATION, ROLE_LOAD}};
-      FORM_PRE_OPERATION:     form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_OPERATION, ROLE_PRE}};
-      FORM_PRE_OPERATION_POST: form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_POST, ROLE_OPERATION, ROLE_PRE}};
-      FORM_LEAVE:             form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_ADJUST, ROLE_LOAD, ROLE_PRE}};
-      FORM_TABLE:             form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_PRE}};
-      FORM_LOOP:              form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_BRANCH, ROLE_OPERATION}};
-      FORM_CALL:              form_sequence = '{3'd4, '{ROLE_BRANCH, ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS}};
-      FORM_RETURN:            form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_BRANCH, ROLE_ADJUST, ROLE_LOAD}};
-      FORM_PREFIX:            form_sequence = '{3'd0, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_LOAD}};
-      default:                form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_BRANCH, ROLE_LOAD}};   // FORM_LOAD_BRANCH
+      FORM_OPERATION:         form_sequence = '{3'd1, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_OPERATION}};
+      FORM_LOAD:              form_sequence = '{3'd1, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_LOAD}};
+      FORM_LOAD_OPERATION:    form_sequence = '{3'd2, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_OPERATION, ROLE_LOAD}};
+      FORM_READ_MODIFY_WRITE: form_sequence = '{3'd4, '0, '{ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_OPERATION, ROLE_LOAD}};
+      FORM_STORE:             form_sequence = '{3'd2, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_STORE_DATA, ROLE_STORE_ADDRESS}};
+      FORM_OPERATION_STORE:   form_sequence = '{3'd3, '0, '{ROLE_LOAD, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_OPERATION}};
+      FORM_PUSH:              form_sequence = '{3'd3, '0, '{ROLE_LOAD, ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS}};
+      FORM_OPERATION_PUSH:    form_sequence = '{3'd4, '0, '{ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_OPERATION}};
+      FORM_POP_OPERATION:     form_sequence = '{3'd3, '0, '{ROLE_LOAD, ROLE_OPERATION, ROLE_ADJUST, ROLE_LOAD}};
+      FORM_LOAD_PUSH:         form_sequence = '{3'd4, '0, '{ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_LOAD}};
+      FORM_POP:               form_sequence = '{3'd2, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_ADJUST, ROLE_LOAD}};
+      FORM_POP_STORE:         form_sequence = '{3'd4, '0, '{ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_ADJUST, ROLE_LOAD}};
+      FORM_OPERATION_POST:    form_sequence = '{3'd2, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_POST, ROLE_OPERATION}};
+      FORM_LOAD_OPERATION_POST: form_sequence = '{3'd3, '0, '{ROLE_LOAD, ROLE_POST, ROLE_OPERATION, ROLE_LOAD}};
+      FORM_PRE_OPERATION:     form_sequence = '{3'd2, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_OPERATION, ROLE_PRE}};
+      FORM_PRE_OPERATION_POST: form_sequence = '{3'd3, '0, '{ROLE_LOAD, ROLE_POST, ROLE_OPERATION, ROLE_PRE}};
+      FORM_LEAVE:             form_sequence = '{3'd3, '0, '{ROLE_LOAD, ROLE_ADJUST, ROLE_LOAD, ROLE_PRE}};
+      FORM_TABLE:             form_sequence = '{3'd2, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_PRE}};
+      FORM_LOOP:              form_sequence = '{3'd2, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_BRANCH, ROLE_OPERATION}};
+      FORM_CALL:              form_sequence = '{3'd4, '0, '{ROLE_BRANCH, ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS}};
+      FORM_RETURN:            form_sequence = '{3'd3, '0, '{ROLE_LOAD, ROLE_BRANCH, ROLE_ADJUST, ROLE_LOAD}};
+      FORM_PREFIX:            form_sequence = '{3'd0, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_LOAD}};
+      FORM_LOAD_PRE_OPERATION_STORE:
+        form_sequence = '{3'd5, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_STORE_DATA},
+                                '{ROLE_STORE_ADDRESS, ROLE_OPERATION, ROLE_PRE, ROLE_LOAD}};
+      FORM_LOAD_PRE_OPERATION_POST_STORE:
+        form_sequence = '{3'd6, '{ROLE_LOAD, ROLE_LOAD, ROLE_STORE_DATA, ROLE_STORE_ADDRESS},
+                                '{ROLE_POST, ROLE_OPERATION, ROLE_PRE, ROLE_LOAD}};
+      FORM_LOAD_CALL:
+        form_sequence = '{3'd5, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_BRANCH},
+                                '{ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_LOAD}};
+      FORM_PRE_CALL:
+        form_sequence = '{3'd5, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_BRANCH},
+                                '{ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_PRE}};
+      FORM_ROUTINE:           form_sequence = '{3'd4, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_LOAD}};
+      default:                form_sequence = '{3'd2, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_BRANCH, ROLE_LOAD}};   // FORM_LOAD_BRANCH
     endcase
   endfunction
 

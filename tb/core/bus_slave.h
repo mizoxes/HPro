@@ -14,7 +14,8 @@
 // an I/O cycle a single transfer below port 10000h. `head_access` marks the
 // ADS# of a cycle only the oldest instruction makes (I/O, or a read with
 // PCD): the testbench checks that every older store, and no younger, is in
-// memory by then.
+// memory by then. `written` lists the memory bytes the bus wrote (the
+// testbench takes them each clock).
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -34,6 +35,7 @@ struct BusSlave {
     bool ken = false, ken_before = false;   // KEN# driven this clock, and at the last edge
     bool pcd = false;                // the cycle's PCD (no line, whatever KEN#)
     bool head_access = false;        // an I/O cycle or a read with PCD started this clock
+    std::vector<size_t> written;     // the memory bytes written since the testbench took them
     int boff_left = 0, boff_length = 0;
     unsigned long cycles = 0, boffs = 0, lines = 0, uncached = 0, ios = 0;   // (uncached: memory reads with PCD)
 
@@ -101,8 +103,10 @@ struct BusSlave {
             if (!core.bus_d_drive) return error("a write without its data");
             std::vector<uint8_t> &space = io ? ports : memory;
             for (int k = 0; k < 4; k++)
-                if (!(core.bus_be_n >> k & 1))
+                if (!(core.bus_be_n >> k & 1)) {
                     space[(dword * 4 + k) & (space.size() - 1)] = (uint8_t)(core.bus_d_out >> (8 * k));
+                    if (!io) written.push_back((dword * 4 + k) & mask);
+                }
             core.bus_rdy_n = 0;
             active = false;
             return 0;

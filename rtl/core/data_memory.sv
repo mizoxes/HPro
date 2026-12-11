@@ -2,12 +2,15 @@
 // queue (spec §5): the data cache (data_cache.sv), the fill buffer for its
 // misses (fill_buffer.sv), the write buffer (write_buffer.sv) and the i486
 // bus interface (biu.sv, HSoC's). A committed store goes through the
-// cache's write pipeline into the write buffer, and from there out as a
-// write cycle; a missed line comes in as a line read, which starts only with
-// the write buffer empty (reads never pass writes). The oldest load's miss
-// is a head access (fill_buffer.sv): its dwords read without a line, or IN's
-// or OUT's I/O cycles, held until its retry reads them here in place of the
-// cache's (M2c).
+// cache's write pipeline into its line (write-back, D22: a line not here is
+// brought first, the store waiting), or, in a page that gave a line KEN#
+// didn't make cacheable, into the write buffer and from there out as a
+// write cycle; a dirty line leaving goes the same way. A missed line comes
+// in as a line read, which starts only with the write buffer empty (reads
+// never pass writes). The oldest load's miss is a head access
+// (fill_buffer.sv): its dwords read without a line, or IN's or OUT's I/O
+// cycles, held until its retry reads them here in place of the cache's
+// (M2c), but for a line the cache has (D22: it may be dirty there).
 // Not yet: code reads (fetch has its own memory until M4), locked cycles,
 // special cycles, INTA, HOLD, AHOLD and EADS# (M6).
 module data_memory (
@@ -61,23 +64,33 @@ module data_memory (
   logic [29:0] push_dword;
   logic [7:0]  push_lanes;
   logic [63:0] push_data;
+  logic        asking, uncacheable;      // a parked store's line asked for; a fill's line uncacheable
+  logic [31:4] asked_line;
   // the fill buffer's install
   logic         install, install_cancelled, install_accepted, install_ended;
   logic [31:4]  install_line;
   logic [127:0] install_bytes;
   // the load's read: the cache's, or a held head access's (found in the address stage, chosen in the memory
-  // stage, which takes it from the buffer). A held access is the oldest load's: it alone retries at the head,
-  // and stays the oldest until it takes it
-  logic [63:0]  cache_bytes, held_bytes;
-  logic         held;
+  // stage, which takes it from the buffer), but for a dword whose line the cache has (dirty there, maybe:
+  // write-back), unless it is IN's. A held access is the oldest load's: it alone retries at the head, and stays
+  // the oldest until it takes it
+  logic [63:0]  cache_bytes, held_bytes, head_bytes;
+  logic         held, held_port;
   always_ff @(posedge clk) read_held <= read_at_head && held;
-  assign read_bytes = read_held ? held_bytes : cache_bytes;
+  always_comb
+    for (int k = 0; k < 2; k++)
+      head_bytes[32 * k +: 32] = read_hit[k] && !held_port ? cache_bytes[32 * k +: 32] : held_bytes[32 * k +: 32];
+  assign read_bytes = read_held ? head_bytes : cache_bytes;
   data_cache u_cache (
     .clk, .reset, .read_dword, .read_next_dword, .read_bytes(cache_bytes), .read_hit,
     .store, .store_dword, .store_lanes, .store_data, .write_buffer_tight(tight), .store_accepted, .store_released,
-    .push, .push_dword, .push_lanes, .push_data,
+    .push, .push_dword, .push_lanes, .push_data, .asking, .asked_line, .asked_taken(store_miss), .uncacheable,
     .install, .install_line, .install_bytes, .install_cancelled, .install_accepted, .install_ended,
     .busy(cache_busy));
+
+  // the parked store's line, taken by the fill buffer when it is idle and no load misses
+  logic         store_miss, fill_free;
+  assign store_miss = asking && !miss && fill_free;
   assign quiet = !cache_busy && empty;
 
   // the write buffer's head and the entry behind it
@@ -102,13 +115,17 @@ module data_memory (
   logic [29:0] transfer_dword;
   logic [31:0] transfer_data;
   fill_buffer u_fill (
-    .clk, .reset, .miss, .miss_dword, .miss_at_head, .miss_function, .miss_offset, .miss_size, .miss_data,
+    .clk, .reset, .miss(miss || store_miss), .miss_dword(miss ? miss_dword : {asked_line, 2'd0}),
+    .miss_at_head(miss && miss_at_head), .miss_function(miss ? miss_function : hpro_pkg::LOAD_MEMORY), .miss_offset,
+    .miss_size, .miss_data, .miss_store(!miss),
     .read_request, .read_dword(read_request_dword), .read_uncached, .read_accepted, .read_done,
     .io_request, .io_write, .io_lanes, .io_data, .io_accepted, .io_done,
-    .read_abandoned, .transfer, .transfer_dword, .transfer_data, .line_last, .line_cacheable, .idle(fill_idle),
+    .read_abandoned, .transfer, .transfer_dword, .transfer_data, .line_last, .line_cacheable,
+    .idle(fill_idle), .free(fill_free),
     .push, .push_dword, .push_lanes,
     .install, .install_line, .install_bytes, .install_cancelled, .install_accepted, .install_ended,
-    .held, .held_bytes, .held_taken(read_held), .ended(fill_ended), .ended_uncached(fill_uncached));
+    .held, .held_bytes, .held_port, .held_taken(read_held), .ended(fill_ended), .ended_uncached(fill_uncached),
+    .uncacheable);
 
   // HSoC's bus interface, its other requesters idle
   /* verilator lint_off PINCONNECTEMPTY */

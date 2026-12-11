@@ -140,7 +140,7 @@ D12).
 | schedulers | split by port class, each with a one-clock wakeup/select loop (dependent one-clock micro-ops back to back): integer, 8 entries; memory, 8 entries; x87, 6 entries |
 | ports | ALU 0 (with the shifter, LEA, the multiplier: DSP, 4 clocks, and the divider); ALU 1 (with branches); load; store address; store data; x87 |
 | x87 | a pipelined adder (3 clocks), a pipelined multiplier on DSP blocks (5 clocks), an iterative divider and square root; long operations in microcode (D21: no slower than the Pentium Pro) |
-| loads and stores | load-to-use 3 clocks; a 12-entry load queue; an 8-entry store queue, a load taking the youngest older store that covers it; a load waits for every older store's address; stores are written after they retire |
+| loads and stores | load-to-use 3 clocks; a 12-entry load queue; a 16-entry store queue (D22), a load taking the youngest older store that covers it; a load waits for every older store's address; stores are written after they retire |
 
 ## 5. Caches, memory, bus
 
@@ -148,8 +148,11 @@ HSoC's i486 bus and chipset (D6), the MiSTer SDRAM board through HSoC's MC
 (D5). KEN# marks what may be cached; an uncached access or I/O goes out
 only from the oldest instruction.
 
-- **Data cache:** 32 KB, 4-way, 16-byte lines, write-through with no
-  allocation on a write miss, HSoC's 8-entry write buffer (D17).
+- **Data cache:** 32 KB, 4-way, 16-byte lines, write-back with a dirty bit
+  a dword, allocating on a store miss (the store waits for its line), one
+  store a clock (D22, over D17's write-through). HSoC's 8-entry write
+  buffer takes the dirty dwords of a line leaving, and the stores to the
+  last four pages that gave a line KEN# didn't make cacheable.
 - **No L2** for now: reconsidered if the core's clock outruns the SDRAM's
   (the model: an L2 of 256 KB gains 2.8 %).
 - **TLBs:** HSoC's (a 32-entry 4-way TLB and a 4-entry code TLB, D13).
