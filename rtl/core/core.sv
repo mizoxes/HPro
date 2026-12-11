@@ -1,4 +1,4 @@
-// core: milestone M3b's out-of-order core (step4_plan.md, spec §4). Its
+// core: milestone M3c's out-of-order core (step4_plan.md, spec §4). Its
 // pipeline, a clock each:
 //   front end (front_end.sv) fetch, align, decode into micro-ops, the
 //          micro-op queue;

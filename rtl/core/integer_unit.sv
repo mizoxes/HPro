@@ -2,9 +2,12 @@
 // operands as operand read and the bypass prepared them, and the flags, the
 // destination's whole register (a narrow result merged into the old value),
 // the new flags, and a jump's outcome (taken, and its target: the immediate,
-// or operand a for an indirect jump). HSoC's ALU and shifter do the
-// arithmetic. Port 0 has the shifter (SHIFTER); the queue never sends a
-// shift to port 1. Combinational.
+// or operand a for an indirect jump). HSoC's ALU, shifter and bit unit do
+// the arithmetic. Port 0 has the shifter (SHIFTER); the queue never sends a
+// shift to port 1. A double shift (SHLD, SHRD) shifts its third source,
+// the destination's old value, taking bits from a, by the count in b (by
+// CL, b is FLAGS_WITH_COUNT's: the count, and the flags a count of 0 keeps).
+// Combinational.
 module integer_unit
   import hpro_pkg::*;
 #(
@@ -14,6 +17,7 @@ module integer_unit
   input  logic [31:0]  a,                // operand a: a high byte moved down; the bits above the size don't-care
   input  logic [31:0]  b,                // operand b the same, or the immediate
   input  logic [31:0]  base,             // source a's whole register: what a narrow result merges into
+  input  logic [31:0]  c,                // the third source's whole register (hpro_pkg's reads_destination)
   input  logic [6:0]   shift_amount,     // a shift's count as the shifter takes it (shift_amount.sv)
   input  logic         shift_nothing,
   input  flags_t       flags_in,
@@ -31,20 +35,30 @@ module integer_unit
   alu u_alu (.a(uop.kind == KIND_NEG ? 32'd0 : a), .b, .op(alu_op), .size(uop.size), .carry_in(flags_in[CF]),
              .result(alu_result), .flags(alu_flags));
 
+  logic        double;
   logic [31:0] shift_result;
   flags_t      shift_flags;
+  assign double = double_shift(uop);
   generate
   if (SHIFTER) begin : g_shifter
-    shifter u_shifter (.a, .b(32'd0), .amount(shift_amount), .nothing(shift_nothing), .op(uop.function_code),
-                       .size(uop.size),
-                       .flags_in, .result(shift_result), .flags(shift_flags));
+    shifter u_shifter (.a(double ? c : a), .b(a), .amount(shift_amount), .nothing(shift_nothing),
+                       .op(uop.function_code), .size(uop.size), .flags_in(double ? b[13:8] : flags_in),
+                       .result(shift_result), .flags(shift_flags));
   end else begin : g_no_shifter
     assign shift_result = 'x;
     assign shift_flags = 'x;
   end
   endgenerate
 
-  // a Jcc's or SETcc's condition (its opcode's low nibble): the pair's first, inverted by bit 0
+  // the bit unit: BT* on a at b's bit (modulo the size), BSF / BSR of b at the size
+  logic [31:0] bit_value, bit_result;
+  logic        bit_writes;
+  flags_t      bit_flags;
+  assign bit_value = uop.function_code[2] ? (uop.size == 2'd1 ? {16'd0, b[15:0]} : b) : a;
+  bit_unit u_bit (.value(bit_value), .bit_index(uop.size == 2'd1 ? {1'b0, b[3:0]} : b[4:0]),
+                  .op(uop.function_code[2:0]), .flags_in, .result(bit_result), .writes(bit_writes), .flags(bit_flags));
+
+  // a Jcc's, SETcc's or select's condition (its opcode's low nibble): the pair's first, inverted by bit 0
   logic condition;
   always_comb begin
     case (uop.function_code[3:1])
@@ -77,8 +91,9 @@ module integer_unit
                  || uop.kind == KIND_LOOP && looping || uop.kind == KIND_JUMP || popf_redirect;
   assign target = uop.kind == KIND_JUMP ? a : uop.immediate;
 
-  // the result at the micro-op's size, then merged into the destination's old value
-  logic [31:0] result;
+  // the result at the micro-op's size, then merged into the destination's old value (a's register; a double
+  // shift's third source)
+  logic [31:0] result, merged_into;
   always_comb begin
     result = alu_result;
     flags = flags_in;
@@ -113,17 +128,22 @@ module integer_unit
           4'(FLAGS_CLD), 4'(FLAGS_STD): result = 32'(uop.function_code == 4'(FLAGS_STD)) << DF;
           4'(FLAGS_PUSHF): result = {20'd0, flags_in[OF], uop.immediate[DF], 2'b00, flags_in[SF], flags_in[ZF], 1'b0,
                                      flags_in[AF], 1'b0, flags_in[PF], 1'b1, flags_in[CF]};   // (IF, TF clear: M6)
+          4'(FLAGS_WITH_COUNT): result = {18'd0, flags_in, a[7:0]};
           default:        begin                                                          // POPF: the image's flags,
                             flags = {a[11], a[7], a[6], a[4], a[2], a[0]};               // and DF on to commit
                             result = a;
                           end
         endcase
       KIND_SETCC:   result = {31'd0, condition};
+      KIND_SELECT:  result = condition ? b : a;
+      KIND_BIT:     begin result = bit_writes ? bit_result : a; flags = bit_flags; end
       default: ;
     endcase
+    merged_into = double ? c : base;
     case (uop.size)
-      2'd0: value = uop.destination.high_byte ? {base[31:16], result[7:0], base[7:0]} : {base[31:8], result[7:0]};
-      2'd1: value = {base[31:16], result[15:0]};
+      2'd0: value = uop.destination.high_byte ? {merged_into[31:16], result[7:0], merged_into[7:0]}
+                                              : {merged_into[31:8], result[7:0]};
+      2'd1: value = {merged_into[31:16], result[15:0]};
       default: value = result;
     endcase
   end

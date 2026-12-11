@@ -1,4 +1,4 @@
-// decoder: milestone M3b's decoder (step4_plan.md): one instruction, lined
+// decoder: milestone M3c's decoder (step4_plan.md): one instruction, lined
 // up at byte 0 by the aligner, into up to four micro-ops (hpro_pkg). Its
 // form (opcode_form.sv, worked out by the fetch queue and kept in the ring
 // with the bytes: the shape) gives their roles in order; each role's
@@ -9,9 +9,10 @@
 //   load           from memory (the ModRM's address, the stack's, a moffs,
 //                  XLAT's table) or a port (IN, OUT);
 //   pre, post      the moves around the operation (XCHG through the
-//                  temporary, LEAVE's ESP from EBP, XLAT's index from AL),
-//                  or its second half (MUL's high half, DIV's remainder:
-//                  into eDX);
+//                  temporary, LEAVE's ESP from EBP, XLAT's index from AL,
+//                  XADD's), its second half (MUL's high half, DIV's
+//                  remainder: into eDX; CMPXCHG's destination), or what it
+//                  needs first (CMPXCHG's compare, SHLD by CL's count);
 //   operation      the instruction's own;
 //   store address  to memory (the ModRM's address, below ESP, a moffs);
 //   store data     a register, an immediate, the temporary, or CALL's
@@ -238,6 +239,96 @@ module decoder
           operation.source_a = operation.destination;
           operation.source_b = rm_operand(rm, full_size, memory);
         end
+        8'hA3, 8'hAB, 8'hB3, 8'hBB, 8'hBA: begin   // BT, BTS, BTR, BTC r/m, r (BA /4-/7: r/m, imm8)
+          operation.kind = KIND_BIT;
+          operation.function_code = {2'd0, opcode == 8'hBA ? reg_field[1:0] : opcode[4:3]};
+          operation.size = full_size;
+          access_size = full_size;
+          operation.source_a = rm_operand(rm, full_size, memory);
+          operation.destination = operation.function_code == 4'(BIT_TEST) ? NO_REGISTER : operation.source_a;
+          if (opcode == 8'hBA) begin
+            operation.use_immediate = 1'b1;
+            operation.immediate = immediate8;
+          end else operation.source_b = gpr(reg_field, full_size);
+        end
+        8'hBC, 8'hBD: begin               // BSF, BSR r, r/m (a source of 0 keeps the destination: a)
+          operation.kind = KIND_BIT;
+          operation.function_code = opcode[0] ? 4'(BIT_SCAN_REVERSE) : 4'(BIT_SCAN_FORWARD);
+          operation.size = full_size;
+          access_size = full_size;
+          operation.destination = gpr(reg_field, full_size);
+          operation.source_a = operation.destination;
+          operation.source_b = rm_operand(rm, full_size, memory);
+        end
+        8'hA4, 8'hA5, 8'hAC, 8'hAD: begin // SHLD, SHRD r/m, r, imm8 (a count of 0: nothing) or CL (pre: the count
+          operation.kind = KIND_SHIFT;    // with the flags it keeps)
+          operation.function_code = opcode[3] ? 4'(SHIFT_SHRD) : 4'(SHIFT_SHLD);
+          operation.size = full_size;
+          access_size = full_size;
+          operation.destination = rm_operand(rm, full_size, memory);
+          operation.source_a = gpr(reg_field, full_size);
+          if (opcode[0]) begin
+            operation.source_b = TEMPORARY_REGISTER;
+            pre.kind = KIND_FLAGS;
+            pre.function_code = 4'(FLAGS_WITH_COUNT);
+            pre.size = 2'd2;
+            pre.destination = TEMPORARY_REGISTER;
+            pre.source_a = ECX;
+            pre.reads_flags = 1'b1;
+          end else if (immediate8[4:0] != 5'd0) begin
+            operation.use_immediate = 1'b1;
+            operation.immediate = immediate8;
+          end else begin                  // (a count of 0: nothing)
+            operation = '0;
+            operation.kind = KIND_NOP;
+          end
+        end
+        8'hB0, 8'hB1: begin               // CMPXCHG r, r: CMP eAX, r/m; eAX takes r/m if they differ; r/m takes r
+          pre.kind = KIND_ALU;            // if they are equal
+          pre.function_code = 4'd7;
+          pre.size = group_size;
+          pre.source_a = gpr(3'd0, group_size);
+          pre.source_b = gpr(rm, group_size);
+          pre.writes_flags = 1'b1;
+          operation.kind = KIND_SELECT;
+          operation.function_code = 4'h5;                 // (JNE's)
+          operation.size = group_size;
+          operation.destination = gpr(3'd0, group_size);
+          operation.source_a = operation.destination;
+          operation.source_b = gpr(rm, group_size);
+          post = operation;
+          post.function_code = 4'h4;                      // (JE's)
+          post.destination = gpr(rm, group_size);
+          post.source_a = post.destination;
+          post.source_b = gpr(reg_field, group_size);
+          post.reads_flags = 1'b1;
+        end
+        8'hC0, 8'hC1: begin               // XADD r, r: r takes r/m (paired, so the add reads r as it was), r/m
+          operation.kind = KIND_ALU;      // takes the sum; r8, r8 in one register: the sum into the temporary
+          operation.size = group_size;    // first, r/m from it last
+          operation.source_a = gpr(rm, group_size);
+          operation.source_b = gpr(reg_field, group_size);
+          operation.destination = operation.source_a;
+          pre.kind = KIND_MOVE;
+          pre.function_code = 4'(1 << MOVE_PAIRED);
+          pre.size = group_size;
+          pre.destination = operation.source_b;
+          pre.source_a = merge_base(operation.source_b, group_size);
+          pre.source_b = operation.source_a;
+          if (byte_halves(opcode, modrm)) begin
+            post.kind = KIND_MOVE;
+            post.destination = operation.source_a;
+            post.source_a = operation.source_a;
+            post.source_b = TEMPORARY_REGISTER;
+            pre = operation;
+            pre.destination = TEMPORARY_REGISTER;
+            pre.writes_flags = 1'b1;
+            operation.kind = KIND_MOVE;
+            operation.destination = operation.source_b;
+            operation.source_b = operation.source_a;
+            operation.source_a = operation.destination;
+          end
+        end
         default: begin                    // BSWAP r32
           operation.kind = KIND_CONVERT;
           operation.function_code = 4'(CONVERT_BSWAP);
@@ -311,24 +402,20 @@ module decoder
           end
         end
         // XCHG: the temporary takes x, x takes y, y takes the temporary
-        8'h86, 8'h87, 8'h91, 8'h92, 8'h93, 8'h94, 8'h95, 8'h96, 8'h97: begin
-          automatic logic accumulator = opcode[4];
-          automatic logic [1:0] size = accumulator ? full_size : group_size;
-          automatic register_t x = accumulator ? gpr(3'd0, size) : gpr(rm, size);
-          automatic register_t y = accumulator ? gpr(opcode[2:0], size) : gpr(reg_field, size);
+        8'h86, 8'h87, 8'h91, 8'h92, 8'h93, 8'h94, 8'h95, 8'h96, 8'h97: begin   // (x: the operation's destination,
+          operation.kind = KIND_MOVE;                                          // y: its source)
+          operation.size = opcode[4] ? full_size : group_size;
+          operation.destination = opcode[4] ? gpr(3'd0, operation.size) : gpr(rm, operation.size);
+          operation.source_a = merge_base(operation.destination, operation.size);
+          operation.source_b = opcode[4] ? gpr(opcode[2:0], operation.size) : gpr(reg_field, operation.size);
           pre.kind = KIND_MOVE;
-          pre.size = size;
+          pre.size = operation.size;
           pre.destination = TEMPORARY_REGISTER;
-          pre.source_b = x;
-          operation.kind = KIND_MOVE;
-          operation.size = size;
-          operation.destination = x;
-          operation.source_a = merge_base(x, size);
-          operation.source_b = y;
+          pre.source_b = operation.destination;
           post.kind = KIND_MOVE;
-          post.size = size;
-          post.destination = y;
-          post.source_a = merge_base(y, size);
+          post.size = operation.size;
+          post.destination = operation.source_b;
+          post.source_a = merge_base(post.destination, operation.size);
           post.source_b = TEMPORARY_REGISTER;
         end
         8'h88, 8'h89, 8'h8A, 8'h8B: begin // MOV r/m, r and MOV r, r/m
@@ -515,8 +602,12 @@ module decoder
       KIND_ALU:     begin operation.writes_flags = 1'b1; operation.reads_flags = operation.function_code[2:1] == 2'd1; end
       KIND_INC_DEC: begin operation.writes_flags = 1'b1; operation.reads_flags = 1'b1; end    // (CF kept)
       KIND_NEG:     operation.writes_flags = 1'b1;
-      KIND_SHIFT:   begin operation.writes_flags = 1'b1; operation.reads_flags = 1'b1; end   // (a count of 0 keeps
-                                                                                             // them; RCL, RCR read CF)
+      KIND_SHIFT:   begin                 // (a count of 0 keeps them, RCL, RCR read CF; a double shift's third
+                      operation.writes_flags = 1'b1;   // source is the destination: by CL, its pre has them)
+                      operation.reads_flags = !double_shift(operation);
+                    end
+      KIND_BIT:     begin operation.writes_flags = 1'b1; operation.reads_flags = !operation.function_code[2]; end
+      KIND_SELECT:  operation.reads_flags = 1'b1;
       KIND_FLAGS:                         // (CLD, STD: neither; LAHF, PUSHF read; POPF writes; the rest both)
         case (operation.function_code)
           4'(FLAGS_CLD), 4'(FLAGS_STD): ;

@@ -23,7 +23,8 @@ set just before), some across a dword: each a cycle at the head (tb/core's ports
 MOVZX/MOVSX, SETcc, BSWAP, LAHF/SAHF, TEST eAX, MOV moffs, XLAT, PUSH and POP of memory, LEAVE, CALL and
 RET (RET n), indirect CALL and JMP, JECXZ and the LOOPs, WAIT, CLD/STD, PUSHF/POPF (the arithmetic flags and DF);
 segment overrides and ignored REP prefixes; MUL, IMUL (every form), DIV and IDIV (M3b; each divide's operands
-set just before so its quotient fits: #DE is M6's).
+set just before so its quotient fits: #DE is M6's); BT, BTS, BTR, BTC (r, r; r/m, imm), BSF, BSR (sources of 0
+too), SHLD, SHRD (r/m, r, imm; r, r, CL), CMPXCHG and XADD r, r of every size (M3c).
 `mem` (bring-up step 2, the memory-shape mode): the data pointers move among
 regions 16 KB apart up to 1 MB (the same cache sets, other tags), so lines
 are evicted and filled again, and accesses cross lines.
@@ -51,7 +52,7 @@ REG = MODE == "reg"                                     # register and immediate
 MEMORY = MODE in ("memory", "cache", "io", "full")      # M1's and memory operands, PUSH and POP (M2a)
 CACHE = MODE in ("cache", "io", "full")                 # ... the data among regions in the same sets (M2b)
 IO = MODE in ("io", "full")                             # ... IN and OUT (M2c)
-FULL = MODE == "full"                                   # ... the decoders' direct instructions (M3a), MUL, DIV (M3b)
+FULL = MODE == "full"                                   # ... the decoders' direct instructions (M3a, M3b, M3c)
 X87 = "x87" in MODE                                     # x87 instructions among the integer ones
 r = random.Random(seed)
 REG32 = ["eax", "ecx", "edx", "ebx", "esi", "edi", "ebp"]           # (not esp: the stack must stay valid)
@@ -133,9 +134,14 @@ def label():
     return "L%d" % LABEL[0]
 
 def direct():
-    """one of M3a's direct instructions, or M3b's multiplies and divides (registers and memory)"""
+    """one of M3a's direct instructions, M3b's multiplies and divides, M3c's bit and double-shift instructions,
+    CMPXCHG and XADD (registers and memory)"""
     bits = r.choice([8, 16, 32, 32])
-    k = r.randrange(20)
+    k = r.randrange(23)
+    if k >= 21:
+        return bit_or_double_shift()
+    if k == 20:
+        return "%s %s, %s" % (r.choice(["cmpxchg", "xadd"]), reg(bits, True), reg(bits, True))
     if k == 18:
         return multiply(bits)
     if k == 19:
@@ -479,6 +485,23 @@ def multiply(bits):
         return "imul %s, %s" % (reg(bits, True), source)
     immediate = r.choice([r.randrange(-128, 128), r.getrandbits(bits) - (1 << (bits - 1))])
     return "imul %s, %s, %d" % (reg(bits, True), source, immediate)
+
+def bit_or_double_shift():
+    """BT* r, r or r/m, imm; BSF or BSR r, r/m (now and then of 0); SHLD or SHRD r/m, r, imm or r, r, CL"""
+    bits = r.choice([16, 32, 32])
+    operand = r.choice([reg(bits, True), reg(bits, True), "%s%s" % (size_ptr(bits), mem())])
+    k = r.randrange(5)
+    if k == 0:
+        return "%s %s, %s" % (r.choice(["bt", "bts", "btr", "btc"]), reg(bits, True), reg(bits))
+    if k == 1:
+        return "%s %s, %d" % (r.choice(["bt", "bts", "btr", "btc"]), operand, r.randrange(64))
+    if k == 2:
+        scan = "%s %s, %s" % (r.choice(["bsf", "bsr"]), reg(bits, True), operand)
+        return scan if r.randrange(3) or operand[0] == "w" else "mov %s, 0\n    %s" % (operand, scan)
+    if k == 3:
+        return "%s %s, %s, %d" % (r.choice(["shld", "shrd"]), operand, reg(bits), r.choice([0, r.randrange(32)]))
+    shift = "%s %s, %s, cl" % (r.choice(["shld", "shrd"]), reg(bits, True), reg(bits))
+    return shift if r.randrange(2) else "mov cl, %d\n    %s" % (r.choice([0, r.randrange(256)]), shift)
 
 def divide(bits):
     """DIV or IDIV of eDX:eAX (a byte's AX) by a divisor in a register or memory, set just before, with the

@@ -135,7 +135,7 @@ module integer_port
     x_one_clock = x_valid && !long_latency(x_uop);
     taking_remainder = x_valid && x_uop.kind == KIND_DIVIDE && x_uop.function_code[DIVIDE_REMAINDER];
   end
-  integer_unit #(.SHIFTER(SHIFTER)) u_unit (.uop(x_uop), .a, .b, .base, .shift_amount(shifter_amount), .shift_nothing(shifter_nothing),
+  integer_unit #(.SHIFTER(SHIFTER)) u_unit (.uop(x_uop), .a, .b, .base, .c, .shift_amount(shifter_amount), .shift_nothing(shifter_nothing),
                                            .flags_in(flags_operand), .value(result), .flags(result_flags), .redirect,
                                            .target);
 
@@ -144,13 +144,14 @@ module integer_port
   logic [INTEGER_PORTS:0]      nothings;
   logic [6:0]                  shifter_amount;
   logic                        shifter_nothing;
+  genvar                       from;             // (Quartus Lite: genvars declared apart)
   generate
     if (SHIFTER) begin : g_count
       shift_amount u_read (.count(x_count), .op(x_uop.function_code), .size(x_uop.size), .amount(amounts[0]),
                            .nothing(nothings[0]));
-      for (genvar f = 0; f < INTEGER_PORTS; f++) begin : g_bypassed
-        shift_amount u_bypassed (.count(all_w_result[f][4:0]), .op(x_uop.function_code), .size(x_uop.size),
-                                 .amount(amounts[f + 1]), .nothing(nothings[f + 1]));
+      for (from = 0; from < INTEGER_PORTS; from++) begin : g_bypassed
+        shift_amount u_bypassed (.count(all_w_result[from][4:0]), .op(x_uop.function_code), .size(x_uop.size),
+                                 .amount(amounts[from + 1]), .nothing(nothings[from + 1]));
       end
     end else begin : g_no_count
       assign {amounts, nothings} = '0;

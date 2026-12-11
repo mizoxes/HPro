@@ -1,7 +1,7 @@
 // hpro_pkg: the types the out-of-order core's blocks share (spec §4): the
 // ROB tag that names every in-flight result, and the micro-op as the
 // decoder makes it and the queues hold it, and an instruction's form: the
-// roles of the micro-ops it is split into (M3a's set, opcode_form.sv).
+// roles of the micro-ops it is split into (opcode_form.sv).
 package hpro_pkg;
 
   localparam int ROB_ENTRIES = 32;
@@ -33,12 +33,15 @@ package hpro_pkg;
     KIND_INC_DEC,   // INC (function 0) or DEC (1): the ALU's add or subtract of the immediate 1, CF kept
     KIND_NOT,       // NOT: no flags
     KIND_NEG,       // NEG: 0 - the operand, which is source b (and a, the merge base)
-    KIND_MOVE,      // the second operand, sized, into the destination
-    KIND_SHIFT,     // the shifter (function: ROL ROR RCL RCR SHL SHR SAL SAR)
+    KIND_MOVE,      // the second operand, sized, into the destination (MOVE_PAIRED)
+    KIND_SHIFT,     // the shifter (function: ROL ROR RCL RCR SHL SHR SAL SAR SHLD SHRD; a double shift's below)
     KIND_LEA,       // an address's offset: base + index << scale + displacement
     KIND_CONVERT,   // source b reshaped (convert_t)
     KIND_FLAGS,     // the flags (flags_function_t)
     KIND_SETCC,     // the condition (function: a Jcc's) as a byte
+    KIND_SELECT,    // operand b if the condition (function: a Jcc's) holds, else a (CMPXCHG's two writes)
+    KIND_BIT,       // the bit unit (bit_function_t): BT* on a at bit b (modulo the size); BSF, BSR of b, a kept
+                    // for a source of 0
     KIND_BRANCH,    // a relative jump: conditional (the condition in function) or not
     KIND_LOOP,      // a relative jump on ECX (source a) and ZF (loop_t)
     KIND_JUMP,      // an indirect jump: to source a
@@ -60,13 +63,18 @@ package hpro_pkg;
   // next instruction, so the decoders start again from the committed DF.)
   typedef enum logic [3:0] {FLAGS_CLC, FLAGS_STC, FLAGS_CMC, FLAGS_LAHF, FLAGS_SAHF, FLAGS_CLD, FLAGS_STD,
                             FLAGS_PUSHF,                          // the flags image (DF from the immediate)
-                            FLAGS_POPF_CLEAR, FLAGS_POPF_SET      // decoded with DF clear, set
-                           } flags_function_t;
+                            FLAGS_POPF_CLEAR, FLAGS_POPF_SET,     // decoded with DF clear, set
+                            FLAGS_WITH_COUNT                      // the flags at bits 13:8 above a's low byte
+                           } flags_function_t;                    // (SHLD, SHRD by CL: the shift's count, flags)
+  typedef enum logic [3:0] {BIT_TEST, BIT_SET, BIT_RESET, BIT_COMPLEMENT, BIT_SCAN_FORWARD, BIT_SCAN_REVERSE
+                           } bit_function_t;                      // (HSoC's bit unit's operations)
   localparam int DF = 10;                // DF's bit in the flags image
   localparam int MULTIPLY_SIGNED = 0;    // function bit 0: IMUL (else MUL)
   localparam int MULTIPLY_HIGH = 1;      // function bit 1: the product's high half (MUL and IMUL r16/r32's eDX)
   localparam int MULTIPLY_PAIRED = 2;    // function bit 2: the low half of such a pair: the high half, next, reads
                                          // what it read, not the eAX it writes (paired below)
+  localparam int MOVE_PAIRED = 0;        // function bit 0: XADD's move, paired as MUL's low half
+  localparam int SHIFT_SHLD = 8, SHIFT_SHRD = 9;   // the shifter's double shifts
   localparam int DIVIDE_SIGNED = 0;      // function bit 0: IDIV (else DIV)
   localparam int DIVIDE_REMAINDER = 1;   // function bit 1: the remainder of the divide before (DIV r16/r32's eDX)
   typedef enum logic [3:0] {LOOP_NE, LOOP_E, LOOP_ANY, LOOP_JECXZ} loop_t;   // (LOOPNE E0, LOOPE E1, LOOP E2, JECXZ E3)
@@ -90,7 +98,9 @@ package hpro_pkg;
     FORM_POP_STORE,          // POP m: ... then the store (its address after ESP moves)
     FORM_OPERATION_POST,     // MUL, DIV r16/r32: the operation into eAX, the second into eDX
     FORM_LOAD_OPERATION_POST,// ... their memory forms: the load into the temporary first
-    FORM_EXCHANGE,           // XCHG r, r: the temporary takes one, the one the other, the other the temporary
+    FORM_PRE_OPERATION,      // SHLD, SHRD r, r, CL: the count and flags first; XADD r, r: the move, paired
+    FORM_PRE_OPERATION_POST, // XCHG r, r: the temporary takes one, the one the other, the other the temporary;
+                             // CMPXCHG r, r: the compare, then each write; XADD r8, r8 in one register
     FORM_LEAVE,              // ESP from EBP, EBP loaded, ESP's adjustment
     FORM_TABLE,              // XLAT: the index from AL, the load into AL
     FORM_LOOP,               // ECX's decrement, the jump on it
@@ -131,7 +141,8 @@ package hpro_pkg;
       FORM_POP_STORE:         form_sequence = '{3'd4, '{ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_ADJUST, ROLE_LOAD}};
       FORM_OPERATION_POST:    form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_POST, ROLE_OPERATION}};
       FORM_LOAD_OPERATION_POST: form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_POST, ROLE_OPERATION, ROLE_LOAD}};
-      FORM_EXCHANGE:          form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_POST, ROLE_OPERATION, ROLE_PRE}};
+      FORM_PRE_OPERATION:     form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_OPERATION, ROLE_PRE}};
+      FORM_PRE_OPERATION_POST: form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_POST, ROLE_OPERATION, ROLE_PRE}};
       FORM_LEAVE:             form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_ADJUST, ROLE_LOAD, ROLE_PRE}};
       FORM_TABLE:             form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_PRE}};
       FORM_LOOP:              form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_BRANCH, ROLE_OPERATION}};
@@ -139,6 +150,12 @@ package hpro_pkg;
       FORM_RETURN:            form_sequence = '{3'd3, '{ROLE_LOAD, ROLE_BRANCH, ROLE_ADJUST, ROLE_LOAD}};
       default:                form_sequence = '{3'd2, '{ROLE_LOAD, ROLE_LOAD, ROLE_BRANCH, ROLE_LOAD}};   // FORM_LOAD_BRANCH
     endcase
+  endfunction
+
+  // XADD r8, r8 on the two bytes of one register (AL and AH, ...): the pair's add would merge into the
+  // register as it was before the move, so it goes through the temporary (three micro-ops)
+  function automatic logic byte_halves(input logic [7:0] opcode, input logic [7:0] modrm);
+    byte_halves = !opcode[0] && modrm[1:0] == modrm[4:3] && modrm[2] != modrm[5];
   endfunction
 
   // a load's function: a memory read, or an I/O cycle at the port its address names (IN, OUT: M2c)
@@ -184,15 +201,23 @@ package hpro_pkg;
   // flags' for every other micro-op: these read no flags): a narrow load and a narrow multiply merge their
   // result into it (so a narrow load writes its register in its own latency, as the Pentium Pro's does, D21,
   // without a merge micro-op; the decoder marks it: MOV r8, m merges, MOVZX r32, m8 zero-extends), and a
-  // divide's is the dividend's low half and the quotient's merge base.
+  // divide's is the dividend's low half and the quotient's merge base; a double shift's is the operand it
+  // shifts (a is the one the bits come from, b the count, as an immediate or, by CL, with the flags a count of
+  // 0 keeps: FLAGS_WITH_COUNT's).
+  function automatic logic double_shift(input uop_t uop);
+    double_shift = uop.kind == KIND_SHIFT && (uop.function_code == 4'(SHIFT_SHLD) || uop.function_code == 4'(SHIFT_SHRD));
+  endfunction
   function automatic logic reads_destination(input uop_t uop);
     reads_destination = uop.kind == KIND_LOAD && uop.function_code[LOAD_MERGES]
                      || uop.kind == KIND_MULTIPLY && uop.size != 2'd2
-                     || uop.kind == KIND_DIVIDE && !uop.function_code[DIVIDE_REMAINDER];
+                     || uop.kind == KIND_DIVIDE && !uop.function_code[DIVIDE_REMAINDER]
+                     || double_shift(uop);
   endfunction
-  // the first micro-op of a pair renamed in one clock, the second's sources found beside it (as it read them)
+  // the first micro-op of a pair renamed in one clock, the second's sources found beside it (as it read them):
+  // MUL's low half, XADD's move
   function automatic logic paired(input uop_t uop);
-    paired = uop.kind == KIND_MULTIPLY && uop.function_code[MULTIPLY_PAIRED];
+    paired = uop.kind == KIND_MULTIPLY && uop.function_code[MULTIPLY_PAIRED]
+          || uop.kind == KIND_MOVE && uop.function_code[MOVE_PAIRED];
   endfunction
   // a micro-op whose result takes more than a clock: a multiply's 4, a divide's 11 to 35 (its remainder is
   // one-clock: it takes what the divider holds)

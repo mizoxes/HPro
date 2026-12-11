@@ -1,7 +1,7 @@
 // opcode_form: an instruction's form (hpro_pkg's form_t: its micro-ops'
 // roles, in order) from its opcode and ModRM byte, given its map and
 // whether a 66h prefix comes first, and whether it is in the decoders' set
-// (M3a, step4_plan.md). The fetch queue works out every byte's form as its
+// (M3c, step4_plan.md). The fetch queue works out every byte's form as its
 // block arrives, at each byte for both maps and both operand sizes, and
 // chooses by the prefix and 0Fh last (the choice off the decode's path);
 // the decoder builds the micro-ops from it, so the count and the micro-ops
@@ -34,6 +34,19 @@ module opcode_form
           if (memory) form = !opcode[3] && !operand16 ? FORM_LOAD : FORM_LOAD_OPERATION;
         8'b11001???: known = !operand16;                               // BSWAP
         8'hAF: if (memory) form = FORM_LOAD_OPERATION;                 // IMUL r, r/m
+        // M3c's (their memory forms past four micro-ops, M3d: BT* m, r; SHLD, SHRD m, r, CL; CMPXCHG, XADD m)
+        8'hA3, 8'hAB, 8'hB3, 8'hBB: known = !memory;                   // BT, BTS, BTR, BTC r, r
+        8'hBA:                                                         // BT, BTS, BTR, BTC r/m, imm8
+          if (!reg_field[2]) known = 1'b0;
+          else if (memory) form = reg_field == 3'd4 ? FORM_LOAD_OPERATION : FORM_READ_MODIFY_WRITE;
+        8'hBC, 8'hBD: if (memory) form = FORM_LOAD_OPERATION;          // BSF, BSR r, r/m
+        8'hA4, 8'hAC: if (memory) form = FORM_READ_MODIFY_WRITE;       // SHLD, SHRD r/m, r, imm8
+        8'hA5, 8'hAD: begin form = FORM_PRE_OPERATION; known = !memory; end   // SHLD, SHRD r, r, CL
+        8'hB0, 8'hB1: begin form = FORM_PRE_OPERATION_POST; known = !memory; end   // CMPXCHG r, r
+        8'hC0, 8'hC1: begin                                            // XADD r, r (r8, r8 in one register: three)
+          form = byte_halves(opcode, modrm) ? FORM_PRE_OPERATION_POST : FORM_PRE_OPERATION;
+          known = !memory;
+        end
         default: known = 1'b0;
       endcase
     else
@@ -48,13 +61,13 @@ module opcode_form
         8'h80, 8'h81, 8'h83:                                           // the ALU group, r/m, imm
           if (memory) form = reg_field == 3'd7 ? FORM_LOAD_OPERATION : FORM_READ_MODIFY_WRITE;
         8'h84, 8'h85: if (memory) form = FORM_LOAD_OPERATION;          // TEST r/m, r
-        8'h86, 8'h87: begin form = FORM_EXCHANGE; known = !memory; end // XCHG r/m, r (memory: locked, M3d)
+        8'h86, 8'h87: begin form = FORM_PRE_OPERATION_POST; known = !memory; end   // XCHG r/m, r (memory: locked, M3d)
         8'h88, 8'h89: if (memory) form = FORM_STORE;                   // MOV r/m, r
         8'h8A, 8'h8B: if (memory) form = FORM_LOAD;                    // MOV r, r/m (a narrow load merges)
         8'h8D: known = memory && !operand16;                           // LEA
         8'h8F: begin form = FORM_POP_STORE; known = memory && reg_field == 3'd0 && !operand16; end   // POP m
         8'h90, 8'h98, 8'h99, 8'h9B, 8'h9E, 8'h9F, 8'hA8, 8'hA9: ;     // NOP, CBW.., WAIT, SAHF, LAHF, TEST eAX, imm
-        8'h91, 8'h92, 8'h93, 8'h94, 8'h95, 8'h96, 8'h97: form = FORM_EXCHANGE;   // XCHG eAX, r
+        8'h91, 8'h92, 8'h93, 8'h94, 8'h95, 8'h96, 8'h97: form = FORM_PRE_OPERATION_POST;   // XCHG eAX, r
         8'h9C: begin form = FORM_OPERATION_PUSH; known = !operand16; end   // PUSHF
         8'h9D: begin form = FORM_POP_OPERATION; known = !operand16; end    // POPF
         8'hA0, 8'hA1: form = FORM_LOAD;                                // MOV AL / eAX, moffs

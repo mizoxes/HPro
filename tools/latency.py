@@ -3,7 +3,8 @@
 slower). An instruction's latency is measured as a dependency chain of it, run on tb/core with the fastest
 bus: the clocks of a chain of 3N links less those of N, over 2N (what the program does around the chain
 cancels). The Pentium Pro's latencies are Agner Fog's (~/hcore/docs/ref/p6-timings-agner.txt, the load's
-from his manual) until Intel's Optimization Manual (242816) is found.
+from his manual); where his row is blank or missing, the chain of the instruction's micro-ops, by the counts in
+Intel's Optimization Manual (242816-003, Appendix C: XADD r, r 4, CMPXCHG r, r microcoded).
 
 usage: latency.py HASM VCORE WORKDIR   (exit 1 when an instruction is slower than on the Pentium Pro)
 Each milestone adds its instructions to CASES.
@@ -57,6 +58,18 @@ CASES = [
     ("idiv r32",         "mov ecx, 7\n    mov edx, 0",                    "idiv ecx",                   1, 39),
     ("div r16",          "mov ecx, 7\n    mov edx, 0",                    "div cx",                     1, 23),
     ("div r8",           "mov ecx, 7",                                    "div cl",                     1, 19),
+    # M3c (BSF, SHLD: two micro-ops on the Pentium Pro; XADD four; CMPXCHG microcoded: their chains)
+    ("bt r,r; adc",      "mov ecx, 5",                                    "bt eax, ecx\n    adc eax, 0", 2, 1),
+    ("bts r,r",          "mov ecx, 5",                                    "bts eax, ecx",               1, 1),
+    ("btc r,i",          "",                                              "btc eax, 7",                 1, 1),
+    ("bsf r,r",          "",                                              "bsf eax, eax",               1, 2),
+    ("bsr r,r",          "mov eax, 1",                                    "bsr eax, eax\n    inc eax",  2, 1.5),
+    ("shld r,r,i",       "",                                              "shld eax, ecx, 3",           1, 2),
+    ("shrd r,r,cl",      "mov ecx, 3",                                    "shrd eax, edx, cl",          1, 2),
+    ("shld cl->r",       "",                                              "shld eax, edx, cl\n    mov ecx, eax", 2, 1.5),
+    ("xadd r,r",         "mov ecx, 1",                                    "xadd eax, ecx",              1, 2),
+    ("xadd r8,r8 (ah)",  "",                                              "xadd al, ah",                1, 2),
+    ("cmpxchg r,r",      "mov edx, 1",                                    "cmpxchg ecx, edx",           1, 2),
 ]
 N = 64
 
@@ -82,7 +95,7 @@ for name, prologue, link, instructions, p6 in CASES:
     each = (clocks(name, prologue, link, 3 * N) - clocks(name, prologue, link, N)) / (2 * N * instructions)
     over = each > p6 + 0.05
     slower += over
-    print("%-18s %8.2f %12d%s" % (name, each, p6, "   SLOWER" if over else ""))
+    print("%-18s %8.2f %12g%s" % (name, each, p6, "   SLOWER" if over else ""))
 if slower:
     sys.exit("latency: %d instructions slower than on the Pentium Pro" % slower)
 print("latency: no instruction slower than on the Pentium Pro")
