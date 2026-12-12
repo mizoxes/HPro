@@ -80,8 +80,8 @@ load is a locked read and its store address the unlocking write (chapter 13).
 XCHG with memory is locked without the prefix.
 
 An instruction outside the decoders' set (today: the system instructions,
-and the x87 forms M5 has not reached yet) is one `unknown` micro-op. Rename stops at it, and the
-testbench reports it.
+M6's, and the x87's reserved forms) is one `unknown` micro-op. Rename stops
+at it, and the testbench reports it. The x87's own decode is chapter 17's.
 
 ## 8.4 The decoder's prediction
 

@@ -177,7 +177,7 @@ CORE_PACKAGES := rtl/core/hpro_pkg.sv rtl/core/line_pkg.sv
 CORE_LIBRARY := rtl/lib/block_ram.sv rtl/lib/multiplier.sv rtl/lib/multiport_ram.sv
 CORE_SOURCES := $(CORE_PACKAGES) $(filter-out $(CORE_PACKAGES),$(wildcard rtl/core/*.sv)) $(CORE_LIBRARY)
 CORE_SEEDS   ?= 200
-CORE_MODES   ?= reg memory cache io full fastx87
+CORE_MODES   ?= reg memory cache io full fastx87 x87
 $(BUILD)/core_tb/Vcore: $(CORE_SOURCES) rtl/core/predecode.svh rtl/core/x87_tables.svh tb/core/tb.cpp tb/core/bus_slave.h \
                         tb/core/x87_truth.h $(BUILD)/model/libmodel.a
 	verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
@@ -335,11 +335,12 @@ core_x87_exponent: rtl/core/x87_exponent.sv $(X87_ROUNDING) rtl/core/hpro_pkg.sv
 	  sed 's/^/core_x87_exponent: /' $(BUILD)/core_x87_exponent.out; exit $$status
 # core_directed: HSoC's directed programs in the integer set, each against the model to its end (`jmp $` or
 # HLT) on 4 buses: its tests/cpu ones and h86's (H86_REF's tests/programs, edited by HSoC's tests/h86/adapt.sed
-# as HSoC's cpu_h86 does; both trees read, never written). The rest need M5 (x87) or M6 (system: h86's stack,
-# its IOPL and IF; muldiv, ud: #DE, #UD with no handler; ucode: CLI).
+# as HSoC's cpu_h86 does; both trees read, never written), the x87's among them (M5d5). The rest need M6
+# (system: h86's stack, its IOPL and IF; muldiv, ud: #DE, #UD with no handler; ucode: CLI; and the x87 ones
+# that use it: cross_fill and fld_m64 LGDT and CR0.CD, ext_converted interrupts, x87_reserved #UD and #NM).
 HSOC ?= $(HOME)/HSoC
 H86_REF ?= $(HOME)/hcore/ref/h86
-DIRECTED_HSOC := fill_race flags_store io lock smc store_under_install
+DIRECTED_HSOC := fill_race flags_store io lock smc store_under_install x87 x87_images16 x87_pending x87_tininess
 DIRECTED_H86  := agi alu atomic bits branch loop mdtime mem memstress misc shifts string
 .PHONY: core_directed
 core_directed: $(BUILD)/core_tb/Vcore $(BUILD)/hasm

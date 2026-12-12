@@ -1,11 +1,11 @@
-# 17. Verification
+# 18. Verification
 
 The question at every step is the same: does HPro do what HSoC's model does,
 instruction by instruction, in every sequence, on every bus? Everything below
 serves that, and `make test` runs it all. A milestone is green only when all
 of it passes.
 
-## 17.1 The model
+## 18.1 The model
 
 HSoC's C model (`model/`, about 1,700 lines) runs one instruction, or
 delivers one event, at a time. It knows nothing of clocks. It is itself
@@ -13,7 +13,7 @@ checked against the host processor (`make host_check`) and against programs
 whose results are known (`make model_programs`, `make model_random_system`).
 The performance model's decoder is checked against its traces (chapter 2).
 
-## 17.2 The lockstep testbench
+## 18.2 The lockstep testbench
 
 `tb/core/tb.cpp` runs the core (Verilator) beside the model. After each
 clock that ends with a whole instruction retired, it compares:
@@ -37,7 +37,7 @@ fastest bus. Programs run on 4 or 8 seeds each.
 **RDTSC** is checked to be a sample of the core's counter taken since the
 previous one, and the model is given the same value.
 
-## 17.3 The programs
+## 18.3 The programs
 
 - **Random programs** (`tools/random_program.py`, `make core_random`). Each
   is run three times over, so the predictor meets trained branches with new
@@ -50,14 +50,16 @@ previous one, and the model is given the same value.
     from missing lines and used at once (speculative wakeups that fail);
   - `io`: IN and OUT;
   - `full`: every integer instruction the decoders know, with prefixes,
-    locked forms, strings with every prefix and direction.
+    locked forms, strings with every prefix and direction;
+  - `fastx87` and `x87`: a third of the body x87 instructions, the fast
+    path's or all of them (chapter 17.8).
 
   `make test` runs hundreds in every mode.
 - **Random system programs** (`tools/random_system.py`): HSoC's, staged
   A to E, for M6.
 - **Directed programs**:
   - HSoC's `tests/cpu` (fill races, flags through stores, I/O, locks,
-    self-modifying code, a store under an install);
+    self-modifying code, a store under an install, and its x87 programs);
   - h86's programs, judged by Intel's documents (ALU, bits, branches, loops,
     memory stress, shifts, strings, and more);
   - HPro's own `tb/core/*.asm`:
@@ -65,9 +67,10 @@ previous one, and the model is given the same value.
     - `string.asm`;
     - `lock.asm`;
     - `smc.asm`: self-modifying code in flight;
-    - `cpuid.asm`, `rdtsc_wrap.asm`.
+    - `cpuid.asm`, `rdtsc_wrap.asm`;
+    - `x87_*.asm`: the x87's (chapter 17.8).
 
-## 17.4 Mutants
+## 18.4 Mutants
 
 Passing tests prove little unless the tests can fail. Each new mechanism is
 checked by mutants, scripts that break it one way at a time and run the
@@ -81,13 +84,13 @@ A surviving mutant means either a test is missing, which is then written, or
 the mechanism costs only clocks. A mechanism that costs only clocks is
 measured instead, and the reason it stays is recorded.
 
-## 17.5 The latency check
+## 18.5 The latency check
 
 `make core_latency` (chapter 2) is part of the regression. Any instruction
 slower than the Pentium Pro fails it, as does a trained branch run that
 flushes more than allowed.
 
-## 17.6 The method around it
+## 18.6 The method around it
 
 - Every block is built in a small step, green before the next (D7).
 - A bug found is reproduced as a test before it is fixed, then the fix is

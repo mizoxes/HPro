@@ -39,7 +39,7 @@ already on the right path (a **steered** flush: `flush` without
 **Cost**: the branch's execution time plus the front end's depth, as on the
 Pentium Pro, instead of the time to retirement. M4c2 will restore rename at
 the branch as well, so the right path need not wait for the branch to retire
-(chapter 19).
+(chapter 20).
 
 ## 15.3 Flush
 

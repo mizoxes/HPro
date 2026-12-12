@@ -15,9 +15,10 @@ HPro is a Pentium Pro-shaped machine:
  ─────────────────────────────────────────  ────────────────────────────────────  ─────────────────
  fetch → ring → align → decode → µop queue → rename ─┬→ integer queue ─→ port 0 (ALU, shifter, LEA, ×)
  (16 B)   (4 blocks)  (2 insns)  (4 µops)    (3 µops) │                  port 1 (ALU, divider, ×)
-                                                       └→ memory queue ──→ load port
-   ▲  BTB, gshare,                                                         store-address port
-   │  return stack                                                         store-data port
+                                                       ├→ memory queue ──→ load port
+   ▲  BTB, gshare,                                     │                   store-address port
+   │  return stack                                     │                   store-data port
+                                                       └→ x87 queue ─────→ x87 port (chapter 17)
    │                                                       ROB (32) ← results ─┘
    └─── restarts: flush (retirement), resteer (a branch executing), decode redirect
                                                           ↓ retire 3, commit
@@ -108,6 +109,7 @@ locked accesses all wait for retirement (chapter 3).
 | ROB | 32 |
 | integer queue | 12 entries, 2 ports |
 | memory queue | 16 entries, 3 ports (load, store address, store data) |
+| x87 queue | 6 entries, 1 port |
 | load queue, store queue | 16 each |
 | data cache | 32 KB, 4 ways, 16-byte lines, write-back, two banks |
 | write buffer | 8 dwords |

@@ -119,6 +119,6 @@ On Quake (perf), 512 entries of eight ways with gshare as fetch reads it:
 
 Restoring rename at the branch too, in place of waiting for it to retire
 (M4c2), would save about 1.6% more. It is planned after the x87 and the
-system (chapter 19). Every branch kind meets the Pentium Pro's clocks when
+system (chapter 20). Every branch kind meets the Pentium Pro's clocks when
 trained: JMP, a taken Jcc, CALL with RET, CALL r with RET, and LOOP at 2
 clocks or under; JMP r at 1; a Jcc or JECXZ not taken at 0.5.

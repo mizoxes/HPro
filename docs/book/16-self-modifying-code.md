@@ -102,5 +102,5 @@ gone costs only a needless refetch, and a line may be listed twice.
   - code written by REP STOSB, REP STOSD and REP MOVSB;
   - a decode redirect in every iteration of a loop.
 
-Mutants of every mechanism (chapter 17) fail these tests, except the cuts,
+Mutants of every mechanism (chapter 18) fail these tests, except the cuts,
 whose cost is clocks, not correctness (above).

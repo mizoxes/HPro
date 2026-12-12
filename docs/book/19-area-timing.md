@@ -1,10 +1,10 @@
-# 18. Area and timing
+# 19. Area and timing
 
 An out-of-order x86 with the Pentium Pro's widths is large for an FPGA. This
 chapter tells where the area went, what brought it down, and what sets the
 clock.
 
-## 18.1 The first core and its growth
+## 19.1 The first core and its growth
 
 Quartus figures for the core alone, at each milestone:
 
@@ -26,7 +26,7 @@ shaped the design:
 - every "room" a flop chosen late by the grants;
 - rename comparing each source's own tag with the grants.
 
-## 18.2 The big arrays into block RAM
+## 19.2 The big arrays into block RAM
 
 At M4c1, 29,600 of the core's 75,129 ALUTs were four arrays held in flops
 and read through wide multiplexers: the ROB, the memory queue, the integer
@@ -42,7 +42,7 @@ and the word written at that edge is passed from the writes kept a clock
 (chapters 8, 10). The core went from 54,447 ALMs to 43,762. Half of it is
 now the front end.
 
-## 18.3 The board follows the design
+## 19.3 The board follows the design
 
 The DE10-Nano (41,910 ALMs) could not hold the core with the Pentium Pro's
 widths. The user's decisions:
@@ -54,7 +54,7 @@ widths. The user's decisions:
   UltraRAMs, 1,248 DSPs, four Cortex-A53s with 4 GB of DDR4), cheaper than
   any A9 board, and 16 nm.
 
-## 18.4 What sets the clock
+## 19.4 What sets the clock
 
 On the A9 the slowest paths were found and taken apart one at a time:
 - a string's elements a clock, computed with a divider and a multiplier:
@@ -70,7 +70,7 @@ The next figures are Vivado's, for the KV260. z86, an open out-of-order x86,
 reaches 105 to 115 MHz worst case on UltraScale+, which shows what the
 fabric allows.
 
-## 18.5 The FO4 flow
+## 19.5 The FO4 flow
 
 Yosys reads the whole core again (since 2026-12-12), after `sv2v`. Its block RAMs
 and DSP multipliers are black boxes timed as flops (`rtl/lib/fo4/`). Run on
@@ -79,7 +79,7 @@ so `tools/timing.sh` now caps its memory, and a run past the cap fails
 instead of freezing the machine. The FO4 figures are taken per block where a
 path asks for one; the device figures are Vivado's.
 
-## 18.6 Fps
+## 19.6 Fps
 
 Clocks a frame stay close to the Pentium Pro's whatever the room: 3.3 to
 3.7 M on the C build in the model's studies, and about 2.6 M on the assembly

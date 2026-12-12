@@ -20,7 +20,7 @@ HSoC's own decisions fix what Intel's manuals leave open, and HPro keeps them:
 - the undefined flags are as HSoC's model defines them.
 
 HSoC's C model (`model/`) is the reference. HPro is checked against it after
-every instruction it retires (chapter 17), and "the same as the model" is the
+every instruction it retires (chapter 18), and "the same as the model" is the
 definition of correct.
 
 **No instruction slower than on the Pentium Pro (D3, D21).** Every
@@ -48,7 +48,7 @@ The target has moved as the design's size became known:
   Vivado), the user's decision on 2026-12-12.
 
 The KV260 has room for the core with margin, a faster fabric, and an ARM
-processing system that can serve the disk image and the keyboard. Chapter 18
+processing system that can serve the disk image and the keyboard. Chapter 19
 follows the area story.
 
 ## 1.3 Why out of order
@@ -67,5 +67,5 @@ before HPro) were dropped. Their scope was too big, they were too complex to
 verify, and progress was too slow (D7). HPro answers each:
 - it is one CPU with one fixed ISA (HSoC's, already verified);
 - it is built in milestones, each green against the model before the next
-  starts (chapter 17);
-- the whole core is synthesized and timed from its first module (chapter 18).
+  starts (chapter 18);
+- the whole core is synthesized and timed from its first module (chapter 19).

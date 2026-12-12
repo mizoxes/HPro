@@ -33,19 +33,20 @@ brief.
 14. [The bus](14-bus.md)
 15. [Restarts](15-restarts.md): flushes, resteers, decode redirects, refetches
 16. [Self-modifying code](16-self-modifying-code.md)
+17. [The x87](17-x87.md): the stack at decode, the units, the transcendentals, the images
 
 **Part III: proof and measure**
-17. [Verification](17-verification.md)
-18. [Area and timing](18-area-timing.md)
+18. [Verification](18-verification.md)
+19. [Area and timing](19-area-timing.md)
 
 **Part IV: what comes next**
-19. [Still to come](19-still-to-come.md): the x87, the system, recovery at the branch, Quake on the board
+20. [Still to come](20-still-to-come.md): the system, recovery at the branch, Quake on the board
 
 ## Where the design stands
 
-As of 2026-12-12: milestones M1 to M4d are built. That covers the whole integer
-instruction set out of order, branch prediction with resteer at the branch,
-the write-back data cache on the i486 bus, the code cache and self-modifying
-code. Every instruction built is at or under the Pentium Pro's clocks. The
-x87 (M5) and the system (M6: protection, paging, interrupts) come next, then
-Quake on the Kria KV260 (M7).
+As of 2026-12-12: milestones M1 to M5 are built. That covers the whole integer
+instruction set and the whole x87 out of order, branch prediction with resteer
+at the branch, the write-back data cache on the i486 bus, the code cache and
+self-modifying code. Every instruction built is at or under the Pentium Pro's
+clocks. The system (M6: protection, paging, interrupts) comes next, then Quake
+on the Kria KV260 (M7).
