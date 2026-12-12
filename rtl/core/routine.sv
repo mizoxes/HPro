@@ -48,6 +48,17 @@
 //                          written, and the descriptor read as two dwords at
 //                          the selector's offset (into the second temporary),
 //                          its base made of them.
+//   LAR, LSL (6, 8; the    the selector (from its register, else loaded into
+//     i486's 10), VERR,    the temporary); its offset in the GDT, 0 when it
+//     VERW (5; 10)         names no descriptor there; the descriptor's high
+//                          dword (LSL: and low) at it; the level it must
+//                          allow (none at offset 0); LSL's limit; the probe,
+//                          ZF; LAR's and LSL's register written when ZF is
+//                          set (step4_plan.md M6b4);
+//   LTR (7; 20)            the descriptor's high dword read locked, its busy
+//                          bit set (staged too) and written, the low dword
+//                          read (staged), then TR's selector, whose commit
+//                          takes the staged descriptor (M6c: the checks).
 // Combinational.
 module routine
   import hpro_pkg::*;
@@ -285,6 +296,89 @@ module routine
     segment_count = 5'(n);
   end
 
+  // the protection instructions' (0F 00 /3 to /5, 0F 02, 0F 03), step4_plan.md M6b4
+  logic      probes, loads_task, lar, lsl, verifies;
+  register_t probed;                   // the selector's register
+  assign loads_task = two_byte && opcode == 8'h00 && reg_field == 3'd3;
+  assign verifies = two_byte && opcode == 8'h00 && (reg_field == 3'd4 || reg_field == 3'd5);
+  assign lar = two_byte && opcode == 8'h02;
+  assign lsl = two_byte && opcode == 8'h03;
+  assign probes = lar || lsl || verifies;
+  assign probed = memory ? TEMPORARY_REGISTER : gpr(rm);
+  function automatic uop_t protection(input protection_function_t which, input register_t destination,
+                                      input register_t a, input register_t b);
+    protection = '0;
+    protection.kind = KIND_PROTECTION;
+    protection.function_code = 4'(which);
+    protection.size = 2'd2;
+    protection.destination = destination;
+    protection.source_a = a;
+    protection.source_b = b;
+  endfunction
+  uop_t [15:0] protection_uops;
+  logic [4:0] protection_count;
+  always_comb begin
+    automatic int n = 0;
+    protection_uops = '0;
+    if (memory) begin                  // the selector, a word
+      protection_uops[n] = load_into(modrm_address, TEMPORARY_REGISTER, 1'b0);
+      protection_uops[n].kind = KIND_LOAD;
+      protection_uops[n++].size = 2'd1;
+    end
+    if (probes) begin
+      protection_uops[n++] = protection(PROTECTION_OFFSET, TEMPORARY3_REGISTER, probed,
+                                        full_register(GDT_LIMIT));
+      protection_uops[n++] = load_into(descriptor_access(KIND_LOAD, TEMPORARY3_REGISTER, 32'd4, 2'd2),
+                                       TEMPORARY2_REGISTER, 1'b0);
+      protection_uops[n++] = protection(PROTECTION_LEVEL, TEMPORARY_REGISTER, probed, CS_SELECTOR);
+      protection_uops[n++] = protection(PROTECTION_REACH, TEMPORARY_REGISTER, TEMPORARY_REGISTER,
+                                        TEMPORARY3_REGISTER);
+      if (lsl) begin
+        protection_uops[n++] = load_into(descriptor_access(KIND_LOAD, TEMPORARY3_REGISTER, 32'd0, 2'd2),
+                                         TEMPORARY3_REGISTER, 1'b0);
+        protection_uops[n++] = protection(PROTECTION_LIMIT, TEMPORARY3_REGISTER, TEMPORARY3_REGISTER,
+                                          TEMPORARY2_REGISTER);
+      end
+      protection_uops[n] = protection(lar ? PROTECTION_LAR : lsl ? PROTECTION_LSL
+                                      : reg_field[0] ? PROTECTION_VERW : PROTECTION_VERR,
+                                      lar ? TEMPORARY2_REGISTER : NO_REGISTER, TEMPORARY2_REGISTER,
+                                      TEMPORARY_REGISTER);
+      protection_uops[n].reads_flags = 1'b1;       // (ZF alone written: the rest kept)
+      protection_uops[n++].writes_flags = 1'b1;
+      if (lar || lsl) begin            // the register, with ZF set (JZ's condition)
+        protection_uops[n] = move(gpr(reg_field), lar ? TEMPORARY2_REGISTER : TEMPORARY3_REGISTER, 32'd0, size);
+        protection_uops[n].kind = KIND_SELECT;
+        protection_uops[n].function_code = 4'h4;
+        protection_uops[n].source_a = gpr(reg_field);
+        protection_uops[n++].reads_flags = 1'b1;
+      end
+    end else begin                     // LTR: the busy bit set by a locked read-modify-write
+      protection_uops[n++] = system(SYSTEM_DESCRIPTOR_OFFSET, TEMPORARY2_REGISTER, probed);
+      protection_uops[n] = load_into(descriptor_access(KIND_LOAD, TEMPORARY2_REGISTER, 32'd4, 2'd2),
+                                     TEMPORARY3_REGISTER, 1'b0);
+      protection_uops[n++].function_code[1:0] = 2'(LOAD_LOCKED);
+      protection_uops[n++] = staged(protection(PROTECTION_BUSY, TEMPORARY3_REGISTER, TEMPORARY3_REGISTER,
+                                               NO_REGISTER), COMMIT_DESCRIPTOR_HIGH);
+      protection_uops[n] = descriptor_access(KIND_STORE_ADDRESS, TEMPORARY2_REGISTER, 32'd4, 2'd2);
+      protection_uops[n++].function_code[STORE_UNLOCKS] = 1'b1;
+      protection_uops[n++] = data_of(descriptor_access(KIND_STORE_ADDRESS, TEMPORARY2_REGISTER, 32'd4, 2'd2),
+                                     TEMPORARY3_REGISTER);
+      protection_uops[n++] = staged(load_into(descriptor_access(KIND_LOAD, TEMPORARY2_REGISTER, 32'd0, 2'd2),
+                                              NO_REGISTER, 1'b0), COMMIT_DESCRIPTOR_LOW);
+      protection_uops[n] = move(full_register(TASK_SELECTOR), probed, 32'd0, 2'd1);
+      protection_uops[n++].commit_action = '{kind: COMMIT_TASK, segment: SEGMENT_LINEAR};
+    end
+    protection_count = 5'(n);
+  end
+
+  // a long sequence's clock: from its 4 * step-th micro-op, how many, and whether more follow
+  function automatic logic [2:0] count_at(input logic [4:0] total, input logic [4:0] at_step);
+    count_at = total - {at_step[2:0], 2'd0} > 5'd4 ? 3'd4 : 3'(total - {at_step[2:0], 2'd0});
+  endfunction
+  function automatic logic more_at(input logic [4:0] total, input logic [4:0] at_step);
+    more_at = total - {at_step[2:0], 2'd0} > 5'd4;
+  endfunction
+
   // PUSHA's register in a clock's k-th micro-op (two each: address, data); POPA's slot above ESP (ESP's, 3,
   // skipped)
   function automatic logic [2:0] pushed(input logic [4:0] at_step, input int k);
@@ -398,8 +492,12 @@ module routine
       end
     end else if (loads_segment) begin
       for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) uops[k] = segment_uops[4 * int'(step[2:0]) + k];
-      count = segment_count - {step[2:0], 2'd0} > 5'd4 ? 3'd4 : 3'(segment_count - {step[2:0], 2'd0});
-      more = segment_count - {step[2:0], 2'd0} > 5'd4;
+      count = count_at(segment_count, step);
+      more = more_at(segment_count, step);
+    end else if (probes || loads_task) begin
+      for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) uops[k] = protection_uops[4 * int'(step[1:0]) + k];
+      count = count_at(protection_count, step);
+      more = more_at(protection_count, step);
     end else begin                     // BT* m, r
       for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) uops[k] = bit_uops[4 * int'(step[0]) + k];
       count = step[0] ? 3'(1) + 3'(writes) * 3'd2 + 3'(operand16) : 3'd4;

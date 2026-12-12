@@ -36,6 +36,13 @@ module opcode_form
         8'hAF: if (memory) form = FORM_LOAD_OPERATION;                 // IMUL r, r/m
         8'hA3, 8'hAB, 8'hB3, 8'hBB: if (memory) form = FORM_ROUTINE;   // BT, BTS, BTR, BTC r/m, r
         8'h31, 8'hA2: form = FORM_ROUTINE;                             // RDTSC, CPUID
+        8'h00:                                                         // STR, LTR, VERR, VERW (M6c: SLDT, LLDT
+          case (reg_field)                                             // #UD)
+            3'd1: if (memory) form = FORM_STORE;
+            3'd3, 3'd4, 3'd5: form = FORM_ROUTINE;
+            default: known = 1'b0;
+          endcase
+        8'h02, 8'h03: form = FORM_ROUTINE;                             // LAR, LSL
         8'h01: if (!memory || reg_field[2]) known = 1'b0;              // SGDT, SIDT, LGDT, LIDT (M6c: LMSW,
                else form = FORM_ROUTINE;                               // SMSW, INVLPG, #UD in a register form)
         8'h06, 8'h08, 8'h09: ;                                         // CLTS, INVD, WBINVD
@@ -91,6 +98,7 @@ module opcode_form
         8'hA2, 8'hA3: form = FORM_STORE;                               // MOV moffs, eAX
         8'hC0, 8'hC1, 8'hD0, 8'hD1, 8'hD2, 8'hD3: if (memory) form = FORM_READ_MODIFY_WRITE;   // shifts, rotates
         8'hC2, 8'hC3: form = FORM_RETURN;                              // RET imm16, RET
+        8'h63: if (memory) form = FORM_READ_MODIFY_WRITE;              // ARPL
         8'hEA, 8'h9A, 8'hCA, 8'hCB: form = FORM_ROUTINE;               // far JMP, CALL ptr16:32; RETF imm16, RETF
         8'hC6, 8'hC7: if (memory) form = FORM_STORE;                   // MOV r/m, imm (any reg field: the model's)
         8'hC9: form = FORM_LEAVE;

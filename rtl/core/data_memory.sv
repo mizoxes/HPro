@@ -27,7 +27,9 @@
 // takes it only while nothing waits for the bus (no code miss, the fill
 // buffer free, no store asking for its line, no load missing): its
 // write-backs would keep the write buffer from emptying, which a line read
-// waits for.
+// waits for. No data read starts while the walk owns the flush: its line
+// leaves the cache before its dirty bytes reach the write buffer, and a
+// read of it then (a locked head access, LTR's) would pass their write.
 // Not yet: special cycles, INTA, HOLD, AHOLD and EADS# (M6).
 module data_memory (
   input  logic         clk,
@@ -224,7 +226,7 @@ module data_memory (
     .wbuf_second_valid(second_valid), .wbuf_second_dword(second_dword), .wbuf_second_be(second_be),
     .wbuf_second_data(second_data), .wbuf_second_unlock(second_unlock), .wbuf_second_pcd(second_pcd),
     .wbuf_second_pwt(second_pwt), .wbuf_pop(pop),
-    .dread_req(read_request), .dread_dword(read_request_dword), .dread_be(read_be), .dread_lock(read_lock),
+    .dread_req(read_request && !walk_owns), .dread_dword(read_request_dword), .dread_be(read_be), .dread_lock(read_lock),
     .dread_pair(1'b0), .dread_uncached(read_uncached), .dread_pcd(read_uncached), .dread_pwt(1'b0), .cache_disable(1'b0),
     .dread_accept(read_accepted), .dread_done(read_done),
     .io_req(io_request), .io_write, .io_dword(read_request_dword), .io_be(io_lanes), .io_data, .io_accept(io_accepted),

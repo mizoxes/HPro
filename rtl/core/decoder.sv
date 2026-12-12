@@ -452,6 +452,14 @@ module decoder
         end
         8'h08, 8'h09:                     // INVD, WBINVD: the data cache's walk as it commits (INVD's writes back
           operation.commit_action.kind = COMMIT_WRITE_BACK;   // too: step4_plan.md M6a)
+        8'h00: begin                      // STR r/m (0F 00 /1; a register: its operand's size, zero-extended;
+          operation.kind = KIND_MOVE;     // memory: a word); LTR, VERR, VERW: routines
+          operation.size = full_size;
+          operation.destination = gpr(rm, full_size);
+          operation.source_a = merge_base(operation.destination, full_size);
+          operation.source_b = full_register(TASK_SELECTOR);
+          access_size = 2'd1;
+        end
         8'h20: begin                      // MOV r32, CRn (any mod: a register form)
           operation.kind = KIND_MOVE;
           operation.size = 2'd2;
@@ -574,6 +582,17 @@ module decoder
           operation.destination = opcode[1] ? gpr(reg_field, group_size) : gpr(rm, group_size);
           operation.source_a = merge_base(operation.destination, group_size);
           operation.source_b = opcode[1] ? rm_operand(rm, group_size, memory) : gpr(reg_field, group_size);
+        end
+        8'h63: begin                      // ARPL r/m16, r16 (memory: the word written back, unchanged when ZF is
+          operation.kind = KIND_PROTECTION;   // clear: step4_plan.md M6b4)
+          operation.function_code = 4'(PROTECTION_ARPL);
+          operation.size = 2'd1;
+          operation.destination = rm_operand(rm, 2'd1, memory);
+          operation.source_a = operation.destination;
+          operation.source_b = gpr(reg_field, 2'd1);
+          operation.reads_flags = 1'b1;   // (ZF alone written: the rest kept)
+          operation.writes_flags = 1'b1;
+          access_size = 2'd1;
         end
         8'h8C: begin                      // MOV r/m, Sreg (a register: its operand's size, zero-extended; memory:
           operation.kind = KIND_MOVE;     // a word)
@@ -845,6 +864,7 @@ module decoder
       FORM_STORE:
         if (opcode[7:1] == 7'b1100011) begin store_source = NO_REGISTER; store_immediate = group_immediate; end
         else store_source = moffs ? gpr(3'd0, group_size) : opcode == 8'h8C ? selector_register(reg_field)
+                          : two_byte && opcode == 8'h00 ? full_register(TASK_SELECTOR)   // STR m
                           : gpr(reg_field, group_size);
       FORM_PUSH:
         if (opcode == 8'h68 || opcode == 8'h6A) begin

@@ -478,11 +478,12 @@ module core
   // the segment registers' hidden parts, as segment loads commit them (step4_plan.md M6b), and their bases
   // (the linear space's 0, past them). A load's descriptor is staged as its load commits (or its two dwords',
   // a long form's), and taken into the hidden part as the selector's move commits, after the check: a null
-  // selector's, zeros
+  // selector's, zeros. TR's the same, by LTR (M6b4: none at reset)
   descriptor_t [SEGMENTS-1:0] descriptors /* verilator public_flat_rd */, committed_descriptors;
+  descriptor_t                task_descriptor /* verilator public_flat_rd */, committed_task;
   descriptor_t                staged_descriptor, committed_staged;
   always_comb begin
-    {committed_descriptors, committed_staged} = {descriptors, staged_descriptor};
+    {committed_descriptors, committed_task, committed_staged} = {descriptors, task_descriptor, staged_descriptor};
     for (int k = 0; k < WIDTH; k++)
       if (committing[k])
         case (commit_action[k].kind)
@@ -491,6 +492,7 @@ module core
           COMMIT_DESCRIPTOR_HIGH: committed_staged.high = commit_value[k];
           COMMIT_SEGMENT:         committed_descriptors[commit_action[k].segment]
                                     = commit_value[k][15:2] == '0 ? '0 : committed_staged;
+          COMMIT_TASK:            committed_task = committed_staged;
           default: ;
         endcase
   end
@@ -958,8 +960,9 @@ module core
       architectural_rounded_up <= 1'b0;
       architectural_decoded_flags <= '0;
       descriptors <= {FLAT_DATA, FLAT_DATA, FLAT_DATA, FLAT_DATA, FLAT_CODE, FLAT_DATA};   // (GS ... ES)
+      task_descriptor <= '0;
     end else begin
-      {descriptors, staged_descriptor} <= {committed_descriptors, committed_staged};
+      {descriptors, task_descriptor, staged_descriptor} <= {committed_descriptors, committed_task, committed_staged};
       for (int k = 0; k < WIDTH; k++) begin
         if (committing[k] && !commit_kept[k] && is_x87_register(commit_destination[k]))
           architectural_x87[4'(commit_destination[k].number - register_number_t'(X87_NAME))] <= commit_x87_value[k];

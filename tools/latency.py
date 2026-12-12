@@ -36,10 +36,11 @@ import re, subprocess, sys
 hasm, vcore, work = sys.argv[1:4]
 
 # name, the prologue, one link of the chain, the instructions in a link, the Pentium Pro's clocks an instruction
-# a GDT at 3100h (its pointer over the null descriptor) with a flat data descriptor, 8, loaded into ES, and a flat
-# code one, 10h (accessed), loaded into CS (a far CALL pushes it); EBX at a word holding 8, after a far pointer's offset (0) and before LSS's (1F00h, 8)
+# a GDT at 3100h (its pointer over the null descriptor) with a flat data descriptor, 8, loaded into ES, a flat
+# code one, 10h (accessed), loaded into CS (a far CALL pushes it), and an available TSS, 18h; EBX at a word holding 8, after a far pointer's offset (0) and before LSS's (1F00h, 8)
 SEGMENTS = ("mov dword ptr [3108h], 0000FFFFh\n    mov dword ptr [310Ch], 00CF9300h\n"
-            "    mov dword ptr [3110h], 0000FFFFh\n    mov dword ptr [3114h], 00CF9B00h\n    mov word ptr [3100h], 17h\n"
+            "    mov dword ptr [3110h], 0000FFFFh\n    mov dword ptr [3114h], 00CF9B00h\n"
+            "    mov dword ptr [3118h], 67h\n    mov dword ptr [311Ch], 8900h\n    mov word ptr [3100h], 1Fh\n"
             "    mov dword ptr [3102h], 3100h\n    lgdt fword ptr [3100h]\n    mov ax, 8\n    mov es, ax\n"
             "    mov ebx, 3204h\n    mov dword ptr [ebx - 4], 0\n    mov dword ptr [ebx], 8\n"
             "    mov dword ptr [ebx + 8], 1F00h\n    mov dword ptr [ebx + 12], 8\n    jmp 10h:segments_set\nsegments_set:")
@@ -99,6 +100,15 @@ CASES = [
     ("push sreg; pop sreg", SEGMENTS,                                     "push ss\n    pop es",        2, (4 / 3 + 3) / 2),
     ("les r,m",          SEGMENTS,                                        "les ecx, fword ptr [ebx - 4]", 1, 11 / 3),
     ("lss esp,m",        SEGMENTS,                                        "lss esp, fword ptr [ebx + 8]", 1, 11 / 3),
+    # (no P6 figures: the i486 book's; but LTR's busy bit is a locked read-modify-write, whose P6 cost Agner gives
+    # as more than a hundred clocks, as XCHG m, r's: step4_plan.md M6b4. Its TSS made available again by a store)
+    ("lar r,r",          SEGMENTS + "\n    mov ecx, 8",                     "lar eax, ecx",               1, 10),
+    ("lsl r,r",          SEGMENTS + "\n    mov ecx, 8",                     "lsl eax, ecx",               1, 10),
+    ("verr r",           SEGMENTS + "\n    mov ecx, 8",                     "verr cx",                    1, 10),
+    ("verw r",           SEGMENTS + "\n    mov ecx, 8",                     "verw cx",                    1, 10),
+    ("arpl r,r",         "mov edx, 3",                                    "arpl ax, dx",                1, 9),
+    ("str r",            "",                                              "str eax",                    1, 2),
+    ("ltr r",            SEGMENTS + "\n    mov edx, 18h",                   "mov byte ptr [311Dh], 89h\n    ltr dx", 2, (1 + 100) / 2),
     ("xchg r,r",         "",                                              "xchg eax, ecx",              1, 2),
     ("xlat",             "mov ebx, 1100h\n    mov dword ptr [ebx], 0",   "xlat",                       1, 4),
     # M3b: the multiplies (each half of MUL's product: MUL EDX chains both), the divides (the remainder

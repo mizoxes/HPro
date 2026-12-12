@@ -53,19 +53,31 @@ And M6b's segment loads:
   a frame it doesn't know (chapter 6). JMP far takes 2 clocks and CALL far
   with RETF 3.3 an instruction, against the P6's 7.3 and 9.8.
 - **FCS and FDS** take the selectors as each x87 instruction commits.
+- **LAR, LSL, VERR and VERW** (M6b4) are 5 to 8 micro-ops: the selector's
+  offset in the GDT (0 for a null selector, an LDT one or one past the
+  limit, so no read leaves the table), the descriptor's high dword, the
+  level it must allow, then a micro-op of the new KIND_PROTECTION that sets
+  ZF (and gives LAR's value or LSL's limit), and a select that writes the
+  register only when ZF is set. 2 to 3 clocks, against the i486's 10.
+  ARPL is one micro-op.
+- **TR's selector is a renamed register** (25), so STR is one micro-op;
+  its descriptor is kept at commit as the segments' are. LTR sets the busy
+  bit with a locked read-modify-write, which is its whole cost: 12.5
+  clocks back to back, about 31 with the descriptor's line written back
+  between (the P6's locked cycle is over a hundred).
 
 Still to come:
 - **Events at retirement**: faults, interrupts, #DB, page misses. Precise by
   construction: an event is taken when its micro-op is the oldest.
-- **Protection**: the segment limits and checks; privilege levels; LTR,
-  STR, LAR, LSL, VERR, VERW and ARPL; HSoC's GDT-only rules. A fault
+- **Protection**: the segment limits and checks; privilege levels; LTR's
+  type and presence checks; HSoC's GDT-only rules. A fault
   inside an x87 image leaves none of its loaded words applied (M5d4).
 - **Paging** with HSoC's TLBs (a 32-entry 4-way TLB and a 4-entry code TLB)
   and walker. The code cache's tags become physical.
 - **The DR registers**, debug breakpoints, and the test registers.
 - **The write-back cache's system side**: a snoop of a dirty line (HITM#)
   and PWT. The data cache's flush operation (chapter 13) serves the snoop.
-- **Verification**: HSoC's random system programs (stages A to E), interrupt
+- **Verification**: HSoC's random system programs (stages C to E; A and B run), interrupt
   injection, h86's system programs.
 
 ## 20.3 M4c2: recovery at the branch

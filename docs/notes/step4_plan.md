@@ -684,11 +684,66 @@ programs in core_random, D21's rows, mutants.
       descriptor's high dword locked, sets the busy bit (PROTECTION_BUSY, whose value is also staged as the
       high dword: the hidden part's type is 11, the model's) and writes it back, then reads the low dword
       (M6c checks the type, presence and CPL 0).
+    - *LTR's bound* (measured 2026-12-12): its locked read-modify-write is its whole cost, about 31 clocks
+      on bus 0 (a LOCK ADD the same: the bus's locked read and write). The i486's 20 assumes a locked cycle
+      at its 1x bus; on the P6, LTR serializes and its busy bit is a locked cycle, which Agner gives as more
+      than a hundred clocks (the precedent of XCHG m, r and the LOCK forms, M3d(c)). So the bound is the
+      P6's lock figure, 100: HPro's LTR is faster than the P6's.
+  - **M6b4 built (2026-12-12): LAR, LSL, VERR, VERW, ARPL, LTR, STR**, as designed above. KIND_PROTECTION's ten
+    functions in integer_unit.sv (`protection`); the probes and LTR are routines (opcode_form: 0F 00 /3 /4 /5,
+    0F 02, 0F 03), STR and ARPL decoded (STR m a store of TASK_SELECTOR). TASK_SELECTOR is register 25 (the
+    x87's names moved up one). The probe micro-op and ARPL read the flags they don't write. *Found on the way*:
+    (1) a data read could start while the WBINVD walk held the cache's flush, after the flushed line had left
+    the cache but before its dirty bytes reached the write buffer, so a locked read (back-to-back LTRs after a
+    WBINVD) read stale bytes on the bus: data_memory.sv now holds the bus interface's data request while the
+    walk owns the flush (tb/core/write_back.asm's start: the walk and locked adds side by side over dirty lines;
+    the race shows on buses 0 and 4, at the timing that found it). (2) The bench's
+    memory was 1 MB, and stage B's segments reach 202000h: 16 MB now, HSoC's CPU bench's. Checks:
+    tb/core/protection.asm (core_system, 8 buses): the probes, register and memory, 16 and 32 bits, by
+    every selector 0 to 67h (null, TI set, every RPL, past the limit with a valid descriptor there) against
+    code, data, conforming, execute-only, read-only, not-present, ring-2, TSS and call-gate descriptors, each
+    probe's ZF and value kept in memory; ARPL; LTR, STR (register, 16-bit and memory), LAR of the busy TSS. HSoC's stage B in core_random_system (CORE_SYSTEM_STAGES A B;
+    60 seeds passed by hand). D21 (latency.py): LAR 2.5, LSL 3, VERR and VERW 2 (the i486's 10), ARPL 1 (9),
+    STR 0.5 (2), LTR 12.5 (bound 50.5: the P6's lock figure, above). Mutants (build/m6/mutants_m6b4.sh,
+    _again): 13 of 13 caught, after the tests closed three gaps (the probes' ZF was kept only in flags pushed
+    and overwritten, and a clock's last instruction alone is compared, so VERW's writable check needed each
+    result kept in memory and RPL 0 on the read-only descriptor; the limit check needed a valid descriptor
+    past the limit; the walk's race needed its timing, above). The level's RPL-alone mutant is equivalent
+    while CPL is 0; its CPL-alone twin is caught (M6c4 tests the other at CPL 3).
 - **M6c: faults** (stage C): a micro-op's fault marked where it is found and taken at retirement (the flush, then
   the event's flow from the decoder's sequencer: the IDT's gate, the frame, CS:EIP); #DE, #UD (the removed
   instructions, 67h, the x87's reserved forms), #GP, #SS, #NP, #TS, INT n, INT 3, INTO, IRET; ring changes
   through the TSS's stacks; #DF and shutdown; a fault inside a string, and inside an x87 image (M5d4's
   obligation).
+  - **M6c's design (decided 2026-12-12).** The model (HSoC's exec.c) runs an instruction whole: a fault restores
+    every register and drops its stores, but for D84's instructions (PUSHA, SGDT, SIDT, the x87's multi-store
+    forms and images), whose stores before the faulting one stay; an accessed bit's write stays too. Bounds
+    (the i486 book's; Agner has no P6 figure but INTO's): INT n, INT 3 and an event's delivery 44 (71 to an
+    inner level), INTO 46 taken and 5 not, IRET 20 (36 to an outer level).
+    - *Found where it is checked, taken at retirement, as the assist is* (rob.sv): a micro-op carries a fault
+      (its vector and error code) into the ROB from the port that finds it; the oldest such micro-op does not
+      retire, the core flushes, and the front end runs the delivery (below) for the instruction's EIP. The
+      micro-ops are ordered (D28's order, as M6b's are) so every check comes before the first write to the
+      machine: an instruction's store addresses (which check) before its store data (whose retirement
+      commits the store), its loads before its register writes. So a fault needs no undo, and D84's
+      instructions keep their earlier stores because their pushes are checked one by one.
+    - *Where each fault is found*: the address unit checks the access against the committed hidden part
+      (null, type, limit, expand-down: #GP(0), SS's #SS(0)); the integer unit, a segment load's descriptor
+      (#GP(selector), #NP, SS's #SS) and DIV's #DE; the decoder, #UD (the removed instructions, 67h, the x87's
+      reserved forms, LOCK where not allowed) and an instruction whose bytes pass CS's limit (#GP(0), with
+      the model's rule: the target's fetch faults, after the transfer). INT n, INT 3 and INTO (taken) are
+      the delivery with the instruction's end as the pushed EIP.
+    - *The delivery is a routine* (routine.sv, the sequencer's): the IDT's gate read as a descriptor load
+      (IDTR's base plus the vector's offset, checked against its limit), its type, DPL (INT n) and presence
+      checked, the target's code descriptor loaded as a far transfer's is, then EFLAGS, CS, EIP and the
+      error code pushed (store addresses first), TF, RF (and an interrupt gate's IF) cleared, and the far
+      jump. IRET is a routine too: EIP, CS and EFLAGS popped, the code descriptor loaded, EFLAGS by POPF's
+      rules. A fault in the delivery is #DF (a fault in #DF's, shutdown), as the model's deliver().
+    - *Steps*: **M6c1** the mechanism, INT n, INT 3, INTO, IRET, #DE, #UD; **M6c2** the segment checks of
+      every access and of the segment loads, far transfers and LTR, and CS's limit at fetch (stage C's
+      random programs); **M6c3** a fault inside a string, a D84 instruction and an x87 image; **M6c4** ring
+      changes (the TSS's stacks, #TS, IRET and RETF outward, the null-ing of DS to GS), #DF and shutdown;
+      with rings, protection.asm runs its probes at CPL 3 too (PROTECTION_LEVEL's CPL is always 0 until then).
 - **M6d: external interrupts** (stage D): INTR (two INTA cycles) and NMI taken between instructions, the STI and
   MOV SS shadows, HLT woken; the testbench's injection told to the model at the same instruction.
 - **M6e: paging** (stage E, docs/notes/paging.md): CR0.PG, the TLB and the walker (HSoC's), #PF with CR2, A and

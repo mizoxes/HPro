@@ -23,7 +23,8 @@ clock that ends with a whole instruction retired, it compares:
 The first difference stops the run with both sides printed.
 
 **Memory.** The core reads code and data through the i486 bus, behind which
-`bus_slave.h` keeps a copy of memory, and the model has its own. The data
+`bus_slave.h` keeps a copy of memory, and the model has its own: 16 MB each,
+as HSoC's own bench has (its random system programs reach 600000h). The data
 cache is write-back, so memory as the program sees it is the bus's plus the
 bytes stored into lines still in the cache. The cache's write pipeline shows
 the testbench what it stores and evicts (`cached`, `evicted`), so a dirty

@@ -14,7 +14,7 @@ package hpro_pkg;
                                          // clocks, the P6's 9)
   localparam int MEMORY_ENTRIES = 16;    // the memory queue (a load waits there for older stores' addresses: 8
                                          // held a load and a store a clock to one access a clock together)
-  localparam int REGISTERS = 34;         // renamed registers (register_t's numbers), in two domains: the integer
+  localparam int REGISTERS = 35;         // renamed registers (register_t's numbers), in two domains: the integer
                                          // one, 32-bit values (the GPRs, the temporaries, the x87 control word,
                                          // the system registers), and the x87 one above it, 80-bit values (its
                                          // value names and its temporary)
@@ -35,9 +35,11 @@ package hpro_pkg;
   // they commit (core.sv's descriptors)
   localparam int SELECTOR = 18;
   localparam int TEMPORARY3 = 24;        // a third, for a segment load's selector beside its descriptor's dwords
-  localparam int X87_NAME = 25;          // the x87's eight value names, 25 to 32 (the stack's slots hold names:
+  localparam int TASK_SELECTOR = 25;     // TR's selector (M6b4), renamed as the segments' are (STR reads it); its
+                                         // hidden part kept as it commits (core.sv's task_descriptor)
+  localparam int X87_NAME = 26;          // the x87's eight value names, 26 to 33 (the stack's slots hold names:
                                          // x87_stack_t)
-  localparam int X87_TEMPORARY = 33;     // a memory operand on its way to an x87 operation
+  localparam int X87_TEMPORARY = 34;     // a memory operand on its way to an x87 operation
   localparam int UOPS_PER_INSTRUCTION = 4;   // the most a decoder gives a clock (an instruction past four takes
                                              // more clocks, alone: the sequencer's)
   localparam int STORE_ENTRIES = 16;     // the store queue
@@ -78,6 +80,7 @@ package hpro_pkg;
                     // to a plus b (JUMP_FAR); the immediate: the target predicted
     KIND_NOP,
     KIND_MULTIPLY,  // a multiplier's product of a and b at the size (MULTIPLY_SIGNED, MULTIPLY_HIGH), 4 clocks
+    KIND_PROTECTION,  // a protection instruction's piece (protection_function_t: LAR, LSL, VERR, VERW, ARPL, LTR)
     KIND_SYSTEM,    // a value of the processor's (system_function_t): CPUID's for the leaf in a, the time-stamp counter
     KIND_DIVIDE,    // the divider's quotient of EDX:EAX (source a, the third source) by b, on port 1; or, with
                     // DIVIDE_REMAINDER, the remainder it holds (DIVIDE_SIGNED)
@@ -141,6 +144,22 @@ package hpro_pkg;
                             SYSTEM_CODE_SELECTOR                  // CS's selector after a far JMP or CALL: a's with
                                                                   // the RPL of b's (CS's: the CPL)
                            } system_function_t;
+  // KIND_PROTECTION's (step4_plan.md M6b4): a probe's (LAR, LSL, VERR, VERW) reads its descriptor at the offset
+  // PROTECTION_OFFSET gives (0 for a selector that names none), checks it against the level PROTECTION_LEVEL and
+  // PROTECTION_REACH give, and writes ZF (KIND_SELECT then writes LAR's and LSL's register only with ZF set)
+  typedef enum logic [3:0] {PROTECTION_OFFSET,  // a selector's (a) offset in the GDT, 0 when it names no descriptor
+                                                // there (null, TI set, past the limit: b, GDT_LIMIT)
+                            PROTECTION_LEVEL,   // the level a descriptor must allow: max(a's RPL, b's: CS's, the CPL)
+                            PROTECTION_REACH,   // ... or 4, none, when the offset (b) is 0
+                            PROTECTION_LAR,     // ZF: the descriptor (a: its high dword) is LAR's at the level (b);
+                                                // the value: its attributes (a & 00F0FF00h)
+                            PROTECTION_LSL,     // ZF: ... LSL's
+                            PROTECTION_VERR,    // ZF: ... readable at the level
+                            PROTECTION_VERW,    // ZF: ... writable at the level
+                            PROTECTION_LIMIT,   // a descriptor's limit from its low (a) and high (b) dwords, G applied
+                            PROTECTION_ARPL,    // a with b's RPL when a's is lower, and ZF so; else a, ZF clear
+                            PROTECTION_BUSY     // a TSS descriptor's high dword (a) with its busy bit set (LTR)
+                           } protection_function_t;
   localparam int MULTIPLY_SIGNED = 0;    // function bit 0: IMUL (else MUL)
   localparam int MULTIPLY_HIGH = 1;      // function bit 1: the product's high half (MUL and IMUL r16/r32's eDX)
   localparam int MULTIPLY_PAIRED = 2;    // function bit 2: the low half of such a pair: the high half, next, reads
@@ -628,8 +647,9 @@ package hpro_pkg;
                             COMMIT_DESCRIPTOR,       // a segment load's descriptor (X87_FORMAT_DESCRIPTOR's load),
                             COMMIT_DESCRIPTOR_LOW,   // or its low or high dword (a long form's loads), staged
                             COMMIT_DESCRIPTOR_HIGH,  // (core.sv)
-                            COMMIT_SEGMENT           // the selector's move: the staged descriptor into its
+                            COMMIT_SEGMENT,          // the selector's move: the staged descriptor into its
                                                      // segment's hidden part (a null selector's: zeros)
+                            COMMIT_TASK              // LTR's selector's move: the staged descriptor into TR's
                            } commit_kind_t;
   typedef struct packed {
     commit_kind_t kind;

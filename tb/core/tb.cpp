@@ -43,8 +43,8 @@ extern "C" {
 
 // hpro_pkg's register numbers the bench reads
 enum { CONTROL = 10, CR0 = 11, CR2 = 12, CR3 = 13, GDT_BASE = 14, GDT_LIMIT = 15, IDT_BASE = 16, IDT_LIMIT = 17,
-       SELECTOR = 18, X87_NAME = 25 };
-static const size_t MEMORY_BYTES = 1 << 20;   // HSoC's directed programs reach 42000h
+       SELECTOR = 18, TASK_SELECTOR = 25, X87_NAME = 26 };
+static const size_t MEMORY_BYTES = 1 << 24;   // (HSoC's CPU bench's: stage B's segments reach 202000h, E's window 600000h)
 static std::vector<uint8_t> core_memory(MEMORY_BYTES), model_memory(MEMORY_BYTES);
 static std::vector<int> cached(MEMORY_BYTES, -1);   // a byte stored into the data cache, its line there, not on the bus since
 static const size_t PORT_BYTES = 1 << 16;
@@ -113,6 +113,12 @@ static int loaded_segment(uint32_t address) {
     if (byte == 0x0F && (next == 0xB2 || next == 0xB4 || next == 0xB5)) return next & 7;
     return -1;
 }
+// LTR (0F 00 /3): it sets its TSS descriptor's busy bit with a locked read-modify-write
+static bool loads_task(uint32_t address) {
+    bool lock, repeat;
+    uint32_t at = past_prefixes(address, lock, repeat);
+    return read_bytes(model_memory, at, 2) == 0x000F && (read_bytes(model_memory, at + 2, 1) >> 3 & 7) == 3;
+}
 // a REP string instruction: the core retires it once, the model steps it an element at a time
 static bool is_repeated_string(uint32_t address) {
     bool lock, repeat;
@@ -176,8 +182,13 @@ static unsigned model_decoded_flags(uint32_t eflags) {
 }
 
 // a segment register's hidden part on the core (core.sv's descriptors: descriptor_t, ES first)
-static uint32_t descriptor_high(Vcore___024root *root, int s) { return root->core__DOT__descriptors[2 * s + 1]; }
-static uint32_t descriptor_low(Vcore___024root *root, int s) { return root->core__DOT__descriptors[2 * s]; }
+// a segment's hidden part as the core keeps it (6: TR's)
+static uint32_t descriptor_high(Vcore___024root *root, int s) {
+    return s == 6 ? root->core__DOT__task_descriptor >> 32 : root->core__DOT__descriptors[2 * s + 1];
+}
+static uint32_t descriptor_low(Vcore___024root *root, int s) {
+    return s == 6 ? (uint32_t)root->core__DOT__task_descriptor : root->core__DOT__descriptors[2 * s];
+}
 
 // the x87's state on the core, as FNSAVE would store it (the model's fpu_t): ST(0) to ST(7) from the stack's
 // names, the tag word from the empty slots and the values' classes, the status word as FNSTSW reads it
@@ -438,6 +449,7 @@ int main(int argc, char **argv) {
             unsigned set = accessed_descriptors(gdt_base, gdt_limit) - accessed;
             int segment = loaded_segment(eip);
             locked += set ? set : segment >= 0 && (gdt_base & 3) && (m.seg[segment].selector & 0xFFFC) != 0;
+            locked += loads_task(eip);
             instructions++;
             // a transcendental: its values within an ulp, the truth rounded by RC, copied into the model (in order:
             // FSINCOS's and FPTAN's pushed value first, so ST(0), then ST(1)); C1 the core's, and UE where a result
@@ -513,10 +525,10 @@ int main(int argc, char **argv) {
             }
             return 1;
         }
-        for (int s = 0; s < 6; s++) {                  // the selectors and the hidden parts (the type's accessed
+        for (int s = 0; s < 7; s++) {                  // the selectors and the hidden parts, TR's last (the type's accessed
             uint32_t high = descriptor_high(root, s), low = descriptor_low(root, s);   // bit aside: the model keeps
             segment_t c;                                                               // it as it read it)
-            c.selector = (uint16_t)file[SELECTOR + s];
+            c.selector = (uint16_t)file[s == 6 ? TASK_SELECTOR : SELECTOR + s];
             c.base = (high & 0xFF000000u) | (high & 0xFF) << 16 | low >> 16;
             c.limit = (high & 0xF0000u) | (low & 0xFFFF);
             if (high & 0x800000u) c.limit = c.limit << 12 | 0xFFF;
@@ -525,7 +537,7 @@ int main(int argc, char **argv) {
             c.dpl = high >> 13 & 3;
             c.present = high >> 15 & 1;
             c.big = high >> 22 & 1;
-            const segment_t &g = m.seg[s];
+            const segment_t &g = s == 6 ? m.tr : m.seg[s];
             if (c.selector != g.selector || c.base != g.base || c.limit != g.limit || (c.type ^ g.type) & 14
                 || c.s != g.s || c.dpl != g.dpl || c.present != g.present || c.big != g.big) {
                 fprintf(stderr, "%s: after instruction %lu at %08X, segment %d (selector base limit type S DPL P B):\n",

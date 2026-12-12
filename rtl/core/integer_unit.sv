@@ -157,6 +157,40 @@ module integer_unit
     endcase
   endfunction
 
+  // KIND_PROTECTION's value, and its ZF (the model's system.c: lar_lsl, verify, load_tr; exec.c: ARPL). A probe's
+  // level is 4 when its selector names no descriptor
+  function automatic logic [32:0] protection(input protection_function_t which, input logic [31:0] operand,
+                                             input logic [31:0] second);   // {ZF, the value}
+    logic [3:0]  type_bits;
+    logic        system, code, conforming, visible, reachable;
+    logic [16:0] last;                   // the descriptor's last byte's offset
+    logic [19:0] limit;
+    type_bits = operand[11:8];
+    system = !operand[12];
+    code = !system && type_bits[3];
+    conforming = code && type_bits[2];
+    reachable = second[2:0] != 3'd4;
+    visible = reachable && (conforming || {1'b0, operand[14:13]} >= second[2:0]);
+    last = {1'b0, operand[15:3], 3'd7};
+    limit = {second[19:16], operand[15:0]};
+    protection = '0;
+    case (which)
+      PROTECTION_OFFSET: protection[31:0] = operand[15:2] == '0 || operand[2] || last > {1'b0, second[15:0]}
+                                          ? 32'd0 : {16'd0, operand[15:3], 3'd0};
+      PROTECTION_LEVEL:  protection[31:0] = {30'd0, operand[1:0] > second[1:0] ? operand[1:0] : second[1:0]};
+      PROTECTION_REACH:  protection[31:0] = second == 32'd0 ? 32'd4 : operand;
+      PROTECTION_LAR, PROTECTION_LSL:    // (a code or data segment, or a TSS, available or busy)
+        protection = {visible && (!system || type_bits == 4'd9 || type_bits == 4'd11), operand & 32'h00F0FF00};
+      PROTECTION_VERR:   protection[32] = visible && !system && (!code || type_bits[1]);
+      PROTECTION_VERW:   protection[32] = visible && !system && !code && type_bits[1];
+      PROTECTION_LIMIT:  protection[31:0] = second[23] ? {limit, 12'hFFF} : {12'd0, limit};
+      PROTECTION_ARPL:   protection = operand[1:0] < second[1:0] ? {1'b1, operand[31:2], second[1:0]}
+                                                                 : {1'b0, operand};
+      PROTECTION_BUSY:   protection[31:0] = operand | 32'h200;
+      default: ;
+    endcase
+  endfunction
+
   // the result at the micro-op's size, then merged into the destination's old value (a's register; or the
   // third source: hpro_pkg's merges_into_third)
   logic [31:0] result, merged_into;
@@ -204,6 +238,9 @@ module integer_unit
       KIND_SYSTEM:  result = !string_setup ? system_value(system_function_t'(uop.function_code), a, b, tsc)
                            : string_mispredicted || !setup.moves_ecx ? c : c - 32'(string_batch.count);   // ECX
       KIND_SELECT:  result = condition ? b : a;
+      KIND_PROTECTION: begin
+                      {flags[ZF], result} = protection(protection_function_t'(uop.function_code), a, b);
+                    end
       KIND_BIT:     begin result = bit_writes ? bit_result : a; flags = bit_flags; end
       default: ;
     endcase
