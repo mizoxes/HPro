@@ -1,22 +1,26 @@
-// x87_transcendental (the transcendental unit) against the host's x87: FSIN, FCOS and FSINCOS's sine (its C1
-// never raised: the instruction's is the cosine's) of random operands (every
+// x87_transcendental (the transcendental unit) against the host's x87: FSIN, FCOS, FSINCOS's sine (its C1
+// never raised: the instruction's is the cosine's) and FPTAN's tangent of random operands (every
 // class: zeros, denormals and pseudo-denormals, the unsupported encodings, infinities, NaNs; tiny ones, ones below
-// pi/4 and around it, up to 2^63 and past it, and near multiples of pi/2), each RC; the result within an ulp of
+// pi/4 and around it, up to 2^63 and past it, and near multiples of pi/2), each RC, UM now and then unmasked (a
+// denormal's sine wrapped); the result within an ulp of
 // the host's (D78; a special's exact), the flags and C2 exact (C1 aside: it follows each one's rounding), out of
-// range `unchanged`; and its clocks: from the start to finishing 23, a special's 7, with the claim six clocks
+// range `unchanged`; and its clocks: from the start to finishing 23, a tangent's 41, a special's 7, with the claim six clocks
 // before finishing and the wakeup two. The host must be an x86 with an x87 (x86-64 has one): its FSIN, FCOS and
-// FNSTSW are the reference. A general result is checked against the truth too (x87_truth.h): it must be the truth
+// FNSTSW and FPTAN are the reference. A general result is checked against the truth too (x87_truth.h): it must be the truth
 // rounded by RC, and C1 whether that rounding raised the magnitude (where the truth's slack leaves it one way).
 #include "Vx87_transcendental.h"
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include "x87_truth.h"
-enum { SINE, COSINE, SINCOS_SINE };       // (x87_transcendental_operation_t)
-static reg80 host(reg80 x, int op, int rc, int &sw) {
-    reg80 r; uint16_t s, cw = 0x037F | rc << 10;
-    if (op != COSINE) __asm__ volatile("fninit; fldcw %3; fldt %2; fsin; fnstsw %1; fstpt %0" : "=m"(r), "=m"(s) : "m"(x), "m"(cw));
-    else __asm__ volatile("fninit; fldcw %3; fldt %2; fcos; fnstsw %1; fstpt %0" : "=m"(r), "=m"(s) : "m"(x), "m"(cw));
+enum { SINE, COSINE, SINCOS_SINE, TANGENT };   // (x87_transcendental_operation_t)
+// (UE unmasked: FNCLEX before the store, which would take the pending exception; FNINIT after, masking all)
+static reg80 host(reg80 x, int op, int rc, bool underflow_masked, int &sw) {
+    reg80 r; uint16_t s, cw = (0x036F | underflow_masked << 4) | rc << 10;
+    if (op == TANGENT)                    // (its tangent ST(1): out of range, nothing pushed, the store's not compared)
+        __asm__ volatile("fninit; fldcw %3; fldt %2; fptan; fnstsw %1; fnclex; fstp %%st(0); fstpt %0; fninit" : "=m"(r), "=m"(s) : "m"(x), "m"(cw));
+    else if (op != COSINE) __asm__ volatile("fninit; fldcw %3; fldt %2; fsin; fnstsw %1; fnclex; fstpt %0; fninit" : "=m"(r), "=m"(s) : "m"(x), "m"(cw));
+    else __asm__ volatile("fninit; fldcw %3; fldt %2; fcos; fnstsw %1; fnclex; fstpt %0; fninit" : "=m"(r), "=m"(s) : "m"(x), "m"(cw));
     sw = s;
     return r;
 }
@@ -55,10 +59,11 @@ int main(int argc, char **argv) {
     srand(7);
     c->reset = 1; tick(); c->reset = 0; c->flush = 0;
     for (long i = 0; i < n; i++) {
-        int op = rand() % 3, rc = rand() & 3, sw;
-        reg80 x = operand(), hr = host(x, op, rc, sw);
+        int op = rand() % 4, rc = rand() & 3, sw;
+        bool underflow_masked = rand() % 4 != 0;
+        reg80 x = operand(), hr = host(x, op, rc, underflow_masked, sw);
         c->a[0] = (uint32_t)x.m; c->a[1] = (uint32_t)(x.m >> 32); c->a[2] = x.se;
-        c->operation = op; c->rounding = rc;
+        c->operation = op; c->rounding = rc; c->underflow_masked = underflow_masked;
         c->start = 1; c->eval();
         int clocks = 1, claimed = -1, woken = -1;
         tick(); c->start = 0; c->eval();
@@ -77,16 +82,17 @@ int main(int argc, char **argv) {
         bool exact = special ? distance == 0 : distance <= 1;
         if (!special) {                                   // (the truth: the result its rounding, C1 its direction)
             bool up_known, up;
-            exact = exact && rounds_truth(cr, truth(x, op == COSINE ? TRUTH_COSINE : TRUTH_SINE), rc, up_known, up)
+            truth_function function = op == COSINE ? TRUTH_COSINE : op == TANGENT ? TRUTH_TANGENT : TRUTH_SINE;
+            exact = exact && rounds_truth(cr, truth(x, function), rc, up_known, up)
                           && (op == SINCOS_SINE ? (c->raised >> 6 & 1) == 0 : !up_known || (c->raised >> 6 & 1) == up);
         }
         if (distance == 1) off++;
         if (!exact || flags != (sw & 0x3F) || c2 != out || unchanged != out) {
             if (bad++ < 12)
                 printf("%s rc %d  %04X:%016llX  host %04X:%016llX %02X C2 %d  unit %04X:%016llX %02X C2 %d%s\n",
-                       op == SINE ? "fsin" : op == COSINE ? "fcos" : "fsincos's sine", rc, x.se, (unsigned long long)x.m, hr.se, (unsigned long long)hr.m,
+                       op == SINE ? "fsin" : op == COSINE ? "fcos" : op == TANGENT ? "fptan" : "fsincos's sine", rc, x.se, (unsigned long long)x.m, hr.se, (unsigned long long)hr.m,
                        sw & 0x3F, out, cr.se, (unsigned long long)cr.m, flags, c2, unchanged ? " unchanged" : "");
-        } else if (clocks != (special ? 7 : 23) || claimed != clocks - 6 || woken != clocks - 2) {
+        } else if (clocks != (special ? 7 : op == TANGENT ? 41 : 23) || claimed != clocks - 6 || woken != clocks - 2) {
             if (slow++ < 12)
                 printf("%04X:%016llX: finishing after %d clocks, claimed at %d, woken at %d\n", x.se,
                        (unsigned long long)x.m, clocks, claimed, woken);

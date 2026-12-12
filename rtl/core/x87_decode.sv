@@ -377,6 +377,19 @@ module x87_decode
                 after.empty[pushed] = 1'b0;
                 after.empty[slot(3'd0)] = 1'b0;
                 effect.condition_mask[1] = 1'b1;
+              end else if (i == 3'd2) begin               // FPTAN: 1.0 pushed (a special's value; none out of
+                in_set = 1'b1;                            // range: C2), then the tangent into ST(0)'s register
+                faults = st0_empty || push_full;
+                {written, overflow} = {new_top, push_full};
+                written_second = st0;
+                operation = arithmetic(X87_CONSTANT, new_top, '0, st0);
+                operation.immediate = 32'(CONSTANT_TANGENT_ONE);
+                second_operation = arithmetic(X87_TRANSCENDENTAL, st0, '0, st0);
+                second_operation.immediate = 32'(TRANSCENDENTAL_TANGENT);
+                after.top = pushed;
+                after.empty[pushed] = 1'b0;
+                after.empty[slot(3'd0)] = 1'b0;
+                effect.condition_mask = 4'b0110;
               end else begin                              // FDECSTP (F6), FINCSTP (F7)
                 in_set = i == 3'd6 || i == 3'd7;
                 after.top = i[0] ? stack_before.top + 3'd1 : pushed;

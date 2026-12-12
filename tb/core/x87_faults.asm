@@ -4,7 +4,8 @@
 ; every size onto a full stack, FST(P) and FIST(P) of every size and FST(P) ST(i) of an empty ST(0), FXCH of
 ; one and of two empty registers, an m64 not 4-aligned among them; first with IM masked (the indefinite
 ; written, IE, SF, C1), then unmasked (the destination kept, no push or pop, no store). Then the units'
-; unmasked responses: IE, ZE and DE keeping the destination (a load's DE not), OE and UE wrapping a
+; unmasked responses: IE, ZE and DE keeping the destination (a load's DE not; DE beside an inexact result
+; raising neither PE nor C1), OE and UE wrapping a
 ; register's result and keeping a store, PE changing nothing, FLDCW unmasking just before. The status word
 ; is stored after each case, and FNCLEX clears ES before any waiting instruction (#MF is M6's).
     mov edi, 2000h                         ; the status words
@@ -253,6 +254,10 @@ each_mask:
     mov dword ptr [1614h], 035Fh           ; PM
     mov dword ptr [1618h], 7F800001h       ; an SNaN (m32)
     mov dword ptr [161Ch], 1               ; a denormal (m32)
+    mov dword ptr [1670h], 5               ; a denormal (m80)
+    mov dword ptr [1674h], 0
+    mov dword ptr [1678h], 0
+    mov dword ptr [167Ch], 0B7Dh           ; DM, RC up
     mov dword ptr [1620h], 0               ; 2^16000 (m80)
     mov dword ptr [1624h], 80000000h
     mov dword ptr [1628h], 7E7Fh
@@ -331,6 +336,32 @@ each_mask:
     fnclex
     fcomp dword ptr [1618h]                ; an SNaN: the codes set, not popped
     fnstsw word ptr [edi+30]
+    fnclex
+    fldcw word ptr [1608h]                 ; DM: a denormal beside an inexact result: kept with DE alone (its
+    fninit                                 ; PE and C1 come after it, never raised)
+    fldcw word ptr [1608h]
+    fld tbyte ptr [1670h]                  ; a denormal (m80: its load raises none)
+    fld1
+    fadd st, st(1)
+    fnstsw word ptr [edi+36]
+    fnclex
+    fdiv st, st(1)
+    fnstsw word ptr [edi+38]
+    fnclex
+    fxch st(1)
+    fsqrt
+    fnstsw word ptr [edi+40]
+    fnclex
+    fldpi
+    fadd dword ptr [161Ch]                 ; (an m32 denormal)
+    fnstsw word ptr [edi+42]
+    fnclex
+    fninit
+    fldcw word ptr [167Ch]                 ; DM and RC up: the sum would round up (C1), but it is never made
+    fld tbyte ptr [1670h]
+    fld1
+    fadd st, st(1)
+    fnstsw word ptr [edi+44]
     fnclex
     fldcw word ptr [1100h]                 ; masked again; then FLDCW in the clock of the fault
     fninit

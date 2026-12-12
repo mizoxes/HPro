@@ -194,6 +194,9 @@ CASES = [
     ("fcos",             "fninit\n    fld1",                              "fcos",                       1, 82),
     ("fsincos 0 + fstp", "fninit\n    fldz",                              "fsincos\n    fstp st(0)",    1, 29),
     ("fsincos + fstp",   "fninit\n    fld1",                              "fsincos\n    fstp st(0)",    1, 82),
+    # FPTAN (M5d3b): zero 13, any other operand 82; its tangent chained through the pushed 1.0 popped
+    ("fptan 0 + fstp",   "fninit\n    fldz",                              "fptan\n    fstp st(0)",      1, 13),
+    ("fptan + fstp",     "fninit\n    fld1",                              "fptan\n    fstp st(0)",      1, 82),
     # FBLD and FBSTP (M5d2c): their micro-ops at three a clock (FBLD's 38, FBSTP's 165; FSTP ST(0)'s one), and
     # their chain through memory
     ("fbld + fstp",      "fninit\n    mov ebx, 1100h\n    fldpi\n    fbstp tbyte ptr [ebx]",

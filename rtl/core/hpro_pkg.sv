@@ -478,11 +478,14 @@ package hpro_pkg;
                            } x87_bcd_operation_t;
   typedef enum logic [2:0] {TRANSCENDENTAL_SINE,          // sin a (FSIN)
                             TRANSCENDENTAL_COSINE,        // cos a (FCOS, FSINCOS's first)
-                            TRANSCENDENTAL_SINCOS_SINE    // sin a, its round-up not raised (FSINCOS's second:
+                            TRANSCENDENTAL_SINCOS_SINE,   // sin a, its round-up not raised (FSINCOS's second:
                                                           // its C1 is the cosine's, the host's)
+                            TRANSCENDENTAL_TANGENT        // tan a (FPTAN's second)
                            } x87_transcendental_operation_t;
   typedef enum logic [2:0] {CONSTANT_ONE, CONSTANT_L2T, CONSTANT_L2E, CONSTANT_PI, CONSTANT_LG2, CONSTANT_LN2,
-                            CONSTANT_ZERO} x87_constant_t;   // (D9 E8 to EE, in order)
+                            CONSTANT_ZERO,         // (D9 E8 to EE, in order)
+                            CONSTANT_TANGENT_ONE   // FPTAN's pushed value, by ST(0), source b (x87_port.sv)
+                           } x87_constant_t;
   // the status word's bits: B, C3, TOP (13:11), C2, C1, C0, ES, SF, PE, UE, OE, ZE, DE, IE
   localparam int STATUS_C0 = 8, STATUS_C1 = 9, STATUS_C2 = 10, STATUS_C3 = 14;
   // what an x87 instruction does to the state at retirement, carried by its last micro-op (the ROB keeps it)

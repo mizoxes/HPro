@@ -105,8 +105,8 @@ module opcode_form
               default: known = 1'b0;
             endcase                                  // the x87's register forms (M5a1: the set
                                                                        // within them is x87_decode's)
-          else if (opcode == 8'hD9 && (modrm == 8'hF4 || modrm == 8'hFB)) form = FORM_OPERATION_POST;   // FXTRACT's,
-                                                                       // FSINCOS's two
+          else if (opcode == 8'hD9 && (modrm == 8'hF2 || modrm == 8'hF4 || modrm == 8'hFB))   // FPTAN's, FXTRACT's,
+            form = FORM_OPERATION_POST;                                // FSINCOS's two
         8'hF6, 8'hF7:                                                  // TEST r/m, imm; NOT; NEG; MUL, IMUL, DIV,
           case (reg_field)                                             // IDIV (r16, r32: into eAX and eDX)
             3'd0, 3'd1: if (memory) form = FORM_LOAD_OPERATION;        // (/1: TEST's alias, the model's)

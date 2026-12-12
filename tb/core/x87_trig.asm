@@ -1,10 +1,11 @@
-; x87_trig: M5d3a's FSIN, FCOS and FSINCOS (step4_plan.md M5d3) against the model at every retirement, the results
-; within an ulp (D78: the bench copies the core's into the model): each on values of every class under each RC
-; (zeros, denormals, a pseudo-denormal, tiny values, values below pi/4 and up to 2^62, near multiples of pi/2,
-; 2^63 and past it: C2, nothing changed; infinities, NaNs, an unnormal), the status word kept in memory beside
-; each; IE unmasked (kept: ST(0) as it was); back to back, and into adds and multiplies; one-clock operations
-; beside the unit at every clock (its claimed write); the stack faults (C3 and
-; C0 kept, FPREM's too): an empty ST(0), FSINCOS onto a full stack.
+; x87_trig: M5d3a's FSIN, FCOS and FSINCOS and M5d3b's FPTAN (step4_plan.md M5d3) against the model at every
+; retirement, the results within an ulp (D78: the bench copies the core's into the model) and the truth rounded by
+; RC: each on values of every class under each RC (zeros, denormals, a pseudo-denormal, tiny values, values below
+; pi/4 and up to 2^62, near multiples of pi/2, 2^63 and past it: C2, nothing changed; infinities, NaNs, an
+; unnormal), the status word kept in memory beside each; IE unmasked (kept: ST(0) as it was); a denormal with UM
+; unmasked (wrapped) and DM (kept); back to back, and into adds and multiplies; one-clock operations beside the
+; unit at every clock (its claimed write); the stack faults (C3 and C0 kept, FPREM's too): an empty ST(0), FSINCOS
+; and FPTAN onto a full stack.
     fninit
     mov ebp, 0                             ; RC in bits 11:10
 each_control:
@@ -16,8 +17,8 @@ each_control:
     mov esi, OFFSET values
     mov edi, ebp
     imul edi, edi, 600h
-    add edi, 2000h
-    mov ecx, 17
+    add edi, 4000h
+    mov ecx, 18
 each_value:
     fnclex
     fld tbyte ptr [esi]
@@ -34,8 +35,15 @@ each_value:
     fstp tbyte ptr [edi+26]
     fninit
     fldcw word ptr [1100h]
+    fld tbyte ptr [esi]
+    fptan                                  ; (out of range: x stored, then an empty ST(0)'s indefinite)
+    fnstsw word ptr [edi+36]
+    fstp tbyte ptr [edi+38]
+    fstp tbyte ptr [edi+48]
+    fninit
+    fldcw word ptr [1100h]
     add esi, 12
-    add edi, 36
+    add edi, 60
     dec ecx
     jnz each_value
     inc ebp
@@ -50,7 +58,57 @@ each_value:
     fsin
     fnstsw word ptr [2A00h]
     fnclex
+    fptan                                  ; (nothing pushed)
+    fnstsw word ptr [2A0Ch]
+    fnclex
     fstp tbyte ptr [2A02h]
+    fninit
+
+    ; a denormal with UM unmasked (its sine wrapped, FSINCOS's too) and with DM unmasked (kept: nothing written)
+    mov dword ptr [1108h], 036Fh
+    fldcw word ptr [1108h]
+    fld tbyte ptr [values+24]              ; a denormal
+    fld st(0)
+    fsin
+    fnstsw word ptr [2A60h]
+    fnclex
+    fstp tbyte ptr [2A62h]
+    fld st(0)
+    fcos
+    fnstsw word ptr [2A6Ch]
+    fnclex
+    fstp tbyte ptr [2A6Eh]
+    fld st(0)
+    fsincos
+    fnstsw word ptr [2A78h]
+    fnclex
+    fstp tbyte ptr [2A7Ah]
+    fstp tbyte ptr [2A84h]
+    fptan
+    fnstsw word ptr [2A98h]
+    fnclex
+    fstp tbyte ptr [2A9Ah]
+    fstp tbyte ptr [2AA4h]
+    fninit
+    fldpi                                  ; (pi in the register FSINCOS and FPTAN would push into)
+    fldpi
+    fninit
+    mov dword ptr [110Ch], 037Dh
+    fldcw word ptr [110Ch]
+    fld tbyte ptr [values+24]
+    fsin
+    fnstsw word ptr [2A90h]
+    fnclex
+    fcos
+    fnstsw word ptr [2A92h]
+    fnclex
+    fsincos
+    fnstsw word ptr [2A94h]
+    fnclex
+    fptan
+    fnstsw word ptr [2AB0h]
+    fnclex
+    fstp tbyte ptr [2A96h]
     fninit
 
     ; back to back, into adds and multiplies
@@ -67,6 +125,8 @@ chain:
     faddp st(1), st
     fstp st(1)
     fmul st, st(0)
+    fptan
+    faddp st(1), st
     dec ecx
     jnz chain
     fstp tbyte ptr [2A10h]
@@ -104,6 +164,25 @@ one_clock_again:
     fstp tbyte ptr [2A50h]
     fstp tbyte ptr [2A5Ah]
     fninit
+    fldpi
+    fld1
+    mov ecx, 4
+beside_tangent:
+    fptan                                  ; 1.0, the tangent, pi
+    fxch st(2)
+    mov edx, 24
+one_clock_tangent:
+    fchs
+    fabs
+    dec edx
+    jnz one_clock_tangent
+    fxch st(2)
+    fstp st(0)
+    dec ecx
+    jnz beside_tangent
+    fstp tbyte ptr [2AC0h]
+    fstp tbyte ptr [2ACAh]
+    fninit
 
     ; the stack faults (C3 and C0 kept: set first by an unordered compare, a QNaN's)
     fld tbyte ptr [values+180]
@@ -120,6 +199,24 @@ one_clock_again:
     fninit
     fsincos                                ; ST(0) empty: both the indefinite
     fnstsw word ptr [2A22h]
+    fninit
+    fld tbyte ptr [values+180]
+    fcomp st(0)
+    fptan                                  ; ST(0) empty: both the indefinite, C3 and C0 kept
+    fnstsw word ptr [2AE0h]
+    fninit
+    fld1
+    fld1
+    fld1
+    fld1
+    fld1
+    fld1
+    fld1
+    fldpi
+    fptan                                  ; onto a full stack
+    fnstsw word ptr [2AE2h]
+    fstp tbyte ptr [2AE4h]
+    fstp tbyte ptr [2AEEh]
     fninit
     fld1
     fld1
@@ -154,3 +251,4 @@ values:                                    ; m80s (the significand's dwords, the
     dd 0, 80000000h, 7FFFh                 ; +infinity: IE
     dd 1, 0C0000000h, 7FFFh                ; a QNaN
     dd 0, 0, 3FFFh                         ; an unnormal: IE
+    dd 1, 80000000h, 7FFFh                 ; an SNaN: IE, quieted

@@ -107,15 +107,19 @@ static uint32_t transcendental(uint32_t address) {
                                                           modrm == 0xFB || modrm == 0xFE || modrm == 0xFF);
     return is ? modrm : 0;
 }
-// the truth each of a transcendental's results must round, in the order its micro-ops commit them: FSIN's, FCOS's,
-// FSINCOS's cosine and sine; none for an operand not a normal number below 2^63 (C1 is the first's)
-static std::vector<truth_function> truths(uint32_t modrm, reg80 x) {
+// the truths a transcendental's results must round, in the order its micro-ops commit them (FSIN's, FCOS's,
+// FSINCOS's cosine and sine, FPTAN's 1.0, exact, and tangent), and the result whose rounding is C1; none for an
+// operand not a normal number below 2^63
+struct Truths { std::vector<int> functions; size_t c1_result; };   // (a truth_function, or EXACT)
+enum { EXACT = -1 };
+static Truths truths(uint32_t modrm, reg80 x) {
     int e = (x.se & 0x7FFF) - 16383;
-    if (!(x.m >> 63) || (x.se & 0x7FFF) == 0 || (x.se & 0x7FFF) == 0x7FFF || e >= 63) return {};
-    if (modrm == 0xFE) return {TRUTH_SINE};
-    if (modrm == 0xFF) return {TRUTH_COSINE};
-    if (modrm == 0xFB) return {TRUTH_COSINE, TRUTH_SINE};
-    return {};
+    if (!(x.m >> 63) || (x.se & 0x7FFF) == 0 || (x.se & 0x7FFF) == 0x7FFF || e >= 63) return {{}, 0};
+    if (modrm == 0xFE) return {{TRUTH_SINE}, 0};
+    if (modrm == 0xFF) return {{TRUTH_COSINE}, 0};
+    if (modrm == 0xFB) return {{TRUTH_COSINE, TRUTH_SINE}, 0};
+    if (modrm == 0xF2) return {{EXACT, TRUTH_TANGENT}, 1};
+    return {{}, 0};
 }
 // two x87 values' distance in ulps (the same sign; else past any tolerance)
 static uint64_t ulps(const uint8_t x[10], const uint8_t y[10]) {
@@ -378,14 +382,17 @@ int main(int argc, char **argv) {
             // a transcendental: its values within an ulp, the truth rounded by RC, copied into the model (in order:
             // FSINCOS's and FPTAN's pushed value first, so ST(0), then ST(1)); C1 the core's
             if (uint32_t modrm = transcendental(eip); modrm && !kept) {
-                std::vector<truth_function> functions = faulted ? std::vector<truth_function>() : truths(modrm, operand);
+                Truths expected = faulted ? Truths{{}, 0} : truths(modrm, operand);
                 for (size_t r = 0; r < results.size(); r++) {
                     uint8_t *st = m.fpu.st[r];
-                    bool up_known, up;
+                    bool up_known = false, up = false;
                     reg80 result;
                     memcpy(&result, results[r].data(), 10);
-                    if (r < functions.size() && (!rounds_truth(result, truth(operand, functions[r]), rc, up_known, up)
-                                                 || (r == 0 && up_known && c1 != up))) {
+                    bool checked = r < expected.functions.size(), exact = checked && expected.functions[r] == EXACT;
+                    if (exact ? memcmp(st, results[r].data(), 10) != 0
+                        : checked && (!rounds_truth(result, truth(operand, truth_function(expected.functions[r])), rc,
+                                                    up_known, up)
+                                      || (r == expected.c1_result && up_known && c1 != up))) {
                         fprintf(stderr, "%s: instruction %lu at %08X: its result ST(%zu) %04X:%016llX (C1 %d) is not the "
                                 "truth rounded by RC %d\n", argv[1], instructions, eip, r, result.se,
                                 (unsigned long long)result.m, c1, rc);

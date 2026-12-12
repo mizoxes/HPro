@@ -6,12 +6,12 @@
 #include <cstdint>
 #include <quadmath.h>
 struct reg80 { uint64_t m; uint16_t se; } __attribute__((packed));
-enum truth_function { TRUTH_SINE, TRUTH_COSINE };
+enum truth_function { TRUTH_SINE, TRUTH_COSINE, TRUTH_TANGENT };
 static __float128 value_of(reg80 v) {
     __float128 r = ldexpq((__float128)v.m, (v.se & 0x7FFF) - 16383 - 63);
     return v.se >> 15 ? -r : r;
 }
-// sin x or cos x by P (x normal, |x| < 2^63)
+// sin x, cos x or tan x by P (x normal, |x| < 2^63)
 static __float128 truth(reg80 x, truth_function function) {
     const unsigned __int128 P = (unsigned __int128)0x3 << 64 | 0x243F6A8885A308D3ull;   // (lsb 2^-65)
     int e = (x.se & 0x7FFF) - 16383;
@@ -25,10 +25,13 @@ static __float128 truth(reg80 x, truth_function function) {
         r = ldexpq((__float128)rest, -65);
     }
     __float128 sine = sinq(r), cosine = cosq(r), v;
-    if (function == TRUTH_SINE) v = q & 1 ? cosine : sine;
-    else v = q & 1 ? -sine : cosine;
-    if (q >> 1 & 1) v = -v;
-    return x.se >> 15 && function == TRUTH_SINE ? -v : v;
+    if (function == TRUTH_TANGENT) v = q & 1 ? -cosine / sine : sine / cosine;
+    else {
+        if (function == TRUTH_SINE) v = q & 1 ? cosine : sine;
+        else v = q & 1 ? -sine : cosine;
+        if (q >> 1 & 1) v = -v;
+    }
+    return x.se >> 15 && function != TRUTH_COSINE ? -v : v;
 }
 // v rounded to the register format by RC (a normal result)
 static reg80 rounded(__float128 v, int rc) {

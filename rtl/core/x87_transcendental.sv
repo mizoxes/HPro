@@ -19,16 +19,25 @@
 //                  t's place (S 0, C 1), sin a scaled by t's exponent.
 //                  |x| >= 2^63: `unchanged`, C2 (the instruction keeps its
 //                  registers).
+//   tangent        of x (FPTAN's), reduced as they are: N / D, N and D
+//                  sin a and cos a (q odd: cos a and sin a), each
+//                  normalized to [1, 2); 1/D's seed from the table
+//                  (RECIPROCAL_TABLE, by D's 11 bits after its top), then
+//                  Goldschmidt's steps, N and D times 2 - D (D to 1, N to
+//                  N / D), the seed's error 2^-11.4 squared three times.
 // Its specials: an unsupported encoding or an infinity raises IE (the
 // indefinite), an SNaN IE (quieted), a QNaN is the result; zero is its own
-// sine, its cosine 1; a denormal raises DE, its sine itself with UE and PE
-// (a pseudo-denormal at exponent 1, PE alone), its cosine 1 with PE.
+// sine and tangent, its cosine 1; a denormal raises DE, its sine and tangent
+// itself with UE and PE
+// (UE unmasked: normalized, its exponent moved by 24576, as the units'
+// wrapped results; a pseudo-denormal at exponent 1, PE alone), its cosine 1
+// with PE.
 // One micro-op at a time, as the divider (the x87 port's iterative slot):
 // started in the port's first execute stage, the result after a fixed 23
-// clocks (a special's after 7), its write claimed seven clocks ahead
+// clocks (a tangent's 41, a special's 7), its write claimed seven clocks ahead
 // (`claim`), its consumers woken three ahead (`waking`). Each multiply is
 // pipelined (MULTIPLY_STAGES registers after the product, for the DSPs);
-// one bank of six serves the series' three steps:
+// one bank of six serves the series' three steps and the tangent's four:
 //   0         unpack; the specials; x times 1/P begun
 //   M         q, x times 1/P truncated
 //   M+1       q P begun
@@ -40,8 +49,13 @@
 //   E2+M      q_s, q_c
 //   E3        X u q_s, Y u q_s, S u q_c, C u q_c          (E3 = E2+M+1)
 //   E3+M      the sums: sin a, cos a
-//   E3+M+1    the function's by the quadrant, normalized
-//   E3+M+2    rounded: finishing
+//   E3+M+1    the function's by the quadrant, normalized (the tangent's
+//             N and D)
+//   E3+M+2    rounded: finishing (the tangent's 1/D seeded)
+//   G0        N R, D R                                    (G0 = E3+M+3)
+//   G1 to G3  N F, D F, F = 2 - D (G3: N's alone)         (each M+1 on)
+//   G3+M+1    the quotient normalized
+//   G3+M+2    rounded: the tangent's finishing
 module x87_transcendental
   import hpro_pkg::*;
 #(
@@ -54,6 +68,7 @@ module x87_transcendental
   input  x87_value_t                    a,
   input  x87_transcendental_operation_t operation,
   input  logic [1:0]                    rounding,   // the control word's RC
+  input  logic                          underflow_masked,   // ... UM
   output logic                          busy,       // a micro-op started now would come before this one finished
   output logic                          claim,      // it writes seven clocks from now
   output logic                          waking,     // ... three
@@ -66,6 +81,8 @@ module x87_transcendental
   localparam int REDUCED = 2 * M + 1, ALIGNED = 2 * M + 2, POINTED = 2 * M + 3;
   localparam int E1 = 2 * M + 4, E2 = E1 + M + 1, E3 = E2 + M + 1;
   localparam int SUMMED = E3 + M, NORMALIZED = SUMMED + 1, FINISHING = NORMALIZED + 1;
+  localparam int SEEDED = NORMALIZED + 1, G0 = SEEDED + 1, G1 = G0 + M + 1, G2 = G1 + M + 1, G3 = G2 + M + 1;
+  localparam int QUOTIENT_NORMALIZED = G3 + M + 1, TANGENT_FINISHING = QUOTIENT_NORMALIZED + 1;
   localparam int LEAST = 7;                          // a special's clocks to finishing
   typedef logic signed [83:0] fixed_t;               // a fixed-point value, its lsb 2^-82
   localparam fixed_t ONE = fixed_t'(1) <<< 82;
@@ -82,12 +99,18 @@ module x87_transcendental
   assign unsupported = !integer_bit && a.exponent != '0;
   logic signed [17:0] exponent;                      // a's, unbiased
   assign exponent = 18'(a.exponent) - 18'sd16383;
-  logic        sine;                                 // the sine (else the cosine)
+  logic        sine, tangent;                        // the sine or the tangent (else the cosine); the tangent
   logic        special, out_of_range;
   x87_value_t  special_result;
   x87_raised_t special_raised;
-  assign sine = operation != TRANSCENDENTAL_COSINE;
+  assign sine = operation != TRANSCENDENTAL_COSINE;     // (its specials the tangent's too)
+  assign tangent = operation == TRANSCENDENTAL_TANGENT;
   assign out_of_range = !top && !denormal && !zero && exponent >= 18'sd63;
+  logic [5:0] zeros;                                 // a denormal's leading zeros
+  always_comb begin
+    zeros = '0;
+    for (int b = 0; b < 64; b++) if (a.significand[b]) zeros = 6'(63 - b);
+  end
   always_comb begin
     special = 1'b1;
     special_raised = '0;
@@ -105,7 +128,10 @@ module x87_transcendental
       special_raised.exceptions[X87_PE] = 1'b1;
       if (!sine) special_result = '{1'b0, 15'h3FFF, 64'h8000_0000_0000_0000};
       else if (integer_bit) special_result.exponent = 15'd1;
-      else special_raised.exceptions[X87_UE] = 1'b1;
+      else begin
+        special_raised.exceptions[X87_UE] = 1'b1;
+        if (!underflow_masked) special_result = '{a.sign, 15'd24577 - 15'(zeros), a.significand << zeros};
+      end
     end else if (out_of_range) begin
       special_raised.unchanged = 1'b1;
       special_raised.condition[2] = 1'b1;                       // C2 ({C3, C2, C1, C0})
@@ -121,7 +147,7 @@ module x87_transcendental
   assign waking = running && to_write == 6'd3;
   assign finishing = running && to_write == 6'd1;
   typedef struct packed {
-    logic        sine, sign, special;
+    logic        sine, tangent, sign, special;
     logic        reports;                            // its round-up raised (C1)
     x87_value_t  special_result;
     x87_raised_t special_raised;
@@ -135,9 +161,9 @@ module x87_transcendental
     else if (start) begin
       running <= 1'b1;
       elapsed <= 6'd1;
-      to_write <= special ? 6'(LEAST) : 6'(FINISHING);
-      s <= '{sine, a.sign, special, operation != TRANSCENDENTAL_SINCOS_SINE, special_result, special_raised, rounding,
-             a.significand, exponent};
+      to_write <= special ? 6'(LEAST) : tangent ? 6'(TANGENT_FINISHING) : 6'(FINISHING);
+      s <= '{sine, tangent, a.sign, special, operation != TRANSCENDENTAL_SINCOS_SINE, special_result, special_raised,
+             rounding, a.significand, exponent};
     end else if (running) begin
       elapsed <= elapsed + 6'd1;
       to_write <= to_write - 6'd1;
@@ -236,11 +262,17 @@ module x87_transcendental
       {factor_a[3], factor_b[3]} = {table_cosine, u};
       {factor_a[4], factor_b[4]} = {u, fixed_t'(ONE_120TH)};
       {factor_a[5], factor_b[5]} = {u, fixed_t'(ONE_24TH)};
-    end else begin                                   // (E3)
+    end else if (elapsed == 6'(E3)) begin
       {factor_a[0], factor_b[0]} = {xu, q_sine};
       {factor_a[1], factor_b[1]} = {yu, q_sine};
       {factor_a[2], factor_b[2]} = {su, q_cosine};
       {factor_a[3], factor_b[3]} = {cu, q_cosine};
+    end else if (elapsed == 6'(G0)) begin
+      {factor_a[0], factor_b[0]} = {numerator, seed};
+      {factor_a[1], factor_b[1]} = {denominator, seed};
+    end else begin                                   // (G1, G2, G3)
+      {factor_a[0], factor_b[0]} = {n_step, ONE - d_step + ONE};
+      {factor_a[1], factor_b[1]} = {d_step, ONE - d_step + ONE};
     end
   end
   for (genvar i = 0; i < 6; i++) begin : g_bank
@@ -262,25 +294,54 @@ module x87_transcendental
     end
   end
 
-  // ---- the function by the quadrant (|x|'s; r's sign), normalized: sine's quadrants 0 to 3 are sin r, cos r,
-  // -sin r, -cos r, cosine's cos r, -sin r, -cos r, sin r; sin(-x) = -sin x ----
+  // ---- the function by the quadrant (|x|'s; r's sign): sine's quadrants 0 to 3 are sin r, cos r, -sin r,
+  // -cos r, cosine's cos r, -sin r, -cos r, sin r, the tangent's tan r, -cot r; sin(-x) = -sin x, tan(-x) = -tan x
   logic               uses_cosine, negative;
-  fixed_t             magnitude;                     // in (0, 2)
+  fixed_t             magnitude, tangent_numerator, tangent_denominator;   // in (0, 2)
   logic signed [17:0] magnitude_scale;
   assign uses_cosine = s.sine ? quadrant[0] : !quadrant[0];
   assign magnitude = uses_cosine ? cosine_value : sine_value;
   assign magnitude_scale = uses_cosine ? '0 : scale;
-  assign negative = s.sine ? s.sign ^ quadrant[1] ^ (!quadrant[0] && r_negative)
-                           : quadrant[1] ^ quadrant[0] ^ (quadrant[0] && r_negative);
-  logic [64:0]        normalized;                    // 64 bits and the guard bit below
+  assign {tangent_numerator, tangent_denominator} = quadrant[0] ? {cosine_value, sine_value}
+                                                                : {sine_value, cosine_value};
+  assign negative = s.tangent ? s.sign ^ quadrant[0] ^ r_negative
+                  : s.sine ? s.sign ^ quadrant[1] ^ (!quadrant[0] && r_negative)
+                  : quadrant[1] ^ quadrant[0] ^ (quadrant[0] && r_negative);
+  // v's top bit (v > 0): 2^(top - 82)
+  function automatic logic [6:0] top_of(input fixed_t v);
+    top_of = '0;
+    for (int i = 0; i < 84; i++) if (v[i]) top_of = 7'(i);
+  endfunction
+
+  // ---- the tangent: N and D normalized to [1, 2) (the quotient's exponent their difference), 1/D seeded, then
+  // N and D times F = 2 - D: D goes to 1, N to N / D ----
+  fixed_t             numerator, denominator, seed, n_step, d_step, quotient;
+  logic signed [17:0] quotient_scale;
+  always_ff @(posedge clk) begin
+    if (elapsed == 6'(NORMALIZED)) begin
+      automatic logic [6:0] n_top = top_of(tangent_numerator), d_top = top_of(tangent_denominator);
+      numerator <= tangent_numerator <<< (7'd82 - n_top);
+      denominator <= tangent_denominator <<< (7'd82 - d_top);
+      quotient_scale <= 18'(n_top) - 18'(d_top) + (quadrant[0] ? -scale : scale);   // (the sine's scale)
+    end
+    if (elapsed == 6'(SEEDED)) seed <= fixed_t'(RECIPROCAL_TABLE[denominator[81:71]]) <<< 70;
+    if (elapsed == 6'(G0 + M) || elapsed == 6'(G1 + M) || elapsed == 6'(G2 + M)) {n_step, d_step} <= {product[0], product[1]};
+    if (elapsed == 6'(G3 + M)) quotient <= product[0];
+  end
+
+  // ---- normalized: the top 64 bits and the guard bit below ----
+  fixed_t             value;
+  logic signed [17:0] value_scale;
+  assign value = s.tangent ? quotient : magnitude;
+  assign value_scale = s.tangent ? quotient_scale : magnitude_scale;
+  logic [64:0]        normalized;
   logic signed [17:0] normalized_exponent;
   logic               normalized_sign;
   always_ff @(posedge clk)
-    if (elapsed == 6'(NORMALIZED)) begin
-      automatic int point = 0;
-      for (int i = 0; i < 84; i++) if (magnitude[i]) point = i;   // the top bit, 2^(point - 82)
-      normalized <= 65'((84'(magnitude) << (83 - point)) >> 19);
-      normalized_exponent <= 18'(point) - 18'sd82 + magnitude_scale;
+    if (elapsed == (s.tangent ? 6'(QUOTIENT_NORMALIZED) : 6'(NORMALIZED))) begin
+      automatic logic [6:0] point = top_of(value);
+      normalized <= 65'((84'(value) << (7'd83 - point)) >> 19);
+      normalized_exponent <= 18'(point) - 18'sd82 + value_scale;
       normalized_sign <= negative;
     end
 

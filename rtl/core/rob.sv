@@ -36,6 +36,9 @@
 // destination (step4_plan.md M5d1; the control word's masks as retirement
 // leaves them, `retired_masks`, from the micro-ops writing CONTROL): IE, DE
 // or ZE, a load's IE alone (its DE loads), a store's data's IE, OE or UE.
+// An operation's IE, DE or ZE comes before its result (the x87's order), so
+// it retires without the result's OE, UE, PE and round-up (C1), as the host
+// raises none of them then.
 // It and the rest of its instruction retire `retire_kept` (commit writes
 // none of their values, nor the stack's change, nor their stores), and the
 // instruction refetches the next, as a code write's does; so does one that
@@ -316,6 +319,7 @@ module rob
   always_comb begin
     logic       going, written, keeps;
     logic [5:0] masks, unmasked;
+    logic       before_result;                       // an operation's unmasked IE, DE or ZE
     going = !hold;
     written = code_written;
     code_written_next = code_written;
@@ -340,10 +344,17 @@ module rob
       written = written || writes_code[oldest[k]];
       retire_raised[k] = allocated_read[k].raises ? raised_read[k] : '0;
       unmasked = retire_raised[k].exceptions & ~masks;
-      keeps = keeps || retire_raised[k].unchanged
+      before_result = !allocated_read[k].store && !allocated_read[k].load
+                   && (unmasked[X87_IE] || unmasked[X87_DE] || unmasked[X87_ZE]);
+      keeps = keeps || retire_raised[k].unchanged || before_result
                     || (allocated_read[k].store ? unmasked[X87_IE] || unmasked[X87_OE] || unmasked[X87_UE]
-                    : allocated_read[k].load ? unmasked[X87_IE]
-                    : unmasked[X87_IE] || unmasked[X87_DE] || unmasked[X87_ZE]);
+                    : allocated_read[k].load && unmasked[X87_IE]);
+      if (before_result) begin
+        retire_raised[k].exceptions[X87_OE] = 1'b0;
+        retire_raised[k].exceptions[X87_UE] = 1'b0;
+        retire_raised[k].exceptions[X87_PE] = 1'b0;
+        retire_raised[k].round_up = 1'b0;
+      end
       retire_kept[k] = keeps;
       retire_refetch[k] = (written || keeps) && retire_last[k];   // (its flush clears both)
       if (going) {code_written_next, keeping_next} = {written, keeps};

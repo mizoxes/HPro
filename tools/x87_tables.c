@@ -4,7 +4,9 @@
  *   SINE_TABLE[k], COSINE_TABLE[k]   sin and cos of k/512, k = 0 to 402 (k/512 up to pi/4, rounded)
  *   ONE_SIXTH, ONE_HALF, ONE_24TH, ONE_120TH   the series' coefficients
  *   HALF_PI                          the x87's pi/2: truncated to 66 bits, as a 66-bit integer (lsb 2^-65)
- *   HALF_PI_RECIPROCAL               1 / HALF_PI to 72 bits, truncated, as an integer (lsb 2^-72) */
+ *   HALF_PI_RECIPROCAL               1 / HALF_PI to 72 bits, truncated, as an integer (lsb 2^-72)
+ *   RECIPROCAL_TABLE[i]              the seed of 1/D for D in [1 + i/2048, 1 + (i + 1)/2048): 1 over the middle,
+ *                                    rounded to 12 bits after the point (13 bits: within 2^-11.4 of 1/D) */
 #include <stdio.h>
 #include <stdint.h>
 #include <quadmath.h>
@@ -44,5 +46,10 @@ int main(void) {
     printf("  localparam logic [71:0] HALF_PI_RECIPROCAL = 72'h%02llX_%016llX;\n",
            (unsigned long long)floorq(ldexpq(reciprocal, -64)),
            (unsigned long long)(reciprocal - ldexpq(floorq(ldexpq(reciprocal, -64)), 64)));
+    printf("  localparam logic [12:0] RECIPROCAL_TABLE [0:2047] = '{");
+    for (int i = 0; i < 2048; i++)
+        printf("%s13'h%04X", i % 8 ? ", " : i ? ",\n    " : "\n    ",
+               (unsigned)rintq(ldexpq(1 / (1 + ((__float128)i + 0.5Q) / 2048), 12)));
+    printf("};\n");
     return 0;
 }

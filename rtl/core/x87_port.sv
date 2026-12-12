@@ -145,12 +145,37 @@ module x87_port
   assign rounding = control[11:10];
   assign rounds_up = constant.inexact && (rounding == 2'd2 || rounding == 2'd0 && constant.nearest_up);
 
+  // FPTAN's pushed value (CONSTANT_TANGENT_ONE, by ST(0)): 1.0; a NaN its quiet form (an SNaN's IE), an infinity
+  // or an unsupported value the indefinite (IE); and it raises what keeps the instruction as its tangent does, a
+  // denormal's DE, |x| >= 2^63 `unchanged` and C2 (the ROB keeps a raising micro-op and those after it, not those
+  // before: the register is written only as the host writes it)
+  logic        pushes_one;
+  x87_value_t  tangent_one;
+  x87_raised_t tangent_one_raised;
+  assign pushes_one = e_uop.function_code == 4'(X87_CONSTANT) && e_uop.immediate[2:0] == 3'(CONSTANT_TANGENT_ONE);
+  always_comb begin
+    tangent_one = '{1'b0, 15'h3FFF, 64'h8000_0000_0000_0000};
+    tangent_one_raised = '0;
+    if (operand[1].exponent == 15'h7FFF && operand[1].significand[63] && operand[1].significand[62:0] != '0) begin
+      tangent_one = operand[1];
+      tangent_one.significand[62] = 1'b1;
+      tangent_one_raised.exceptions[X87_IE] = !operand[1].significand[62];
+    end else if (operand[1].exponent == 15'h7FFF || operand[1].exponent != '0 && !operand[1].significand[63]) begin
+      tangent_one = X87_INDEFINITE;
+      tangent_one_raised.exceptions[X87_IE] = 1'b1;
+    end else if (operand[1].exponent == '0) tangent_one_raised.exceptions[X87_DE] = operand[1].significand != '0;
+    else if (operand[1].exponent >= 15'd16446) begin   // (2^63)
+      tangent_one_raised.unchanged = 1'b1;
+      tangent_one_raised.condition[2] = 1'b1;          // C2 ({C3, C2, C1, C0})
+    end
+  end
+
   x87_value_t result;
   always_comb begin
     result = operand[1];
     case (e_uop.function_code)
       4'(X87_SIGN):        result.sign = !e_uop.immediate[0] && !operand[1].sign;
-      4'(X87_CONSTANT):    result = '{1'b0, constant.exponent, constant.truncated + 64'(rounds_up)};
+      4'(X87_CONSTANT):    result = pushes_one ? tangent_one : '{1'b0, constant.exponent, constant.truncated + 64'(rounds_up)};
       4'(X87_JOIN):        result.significand = operand[0].significand;
       4'(X87_STACK_FAULT): result = X87_INDEFINITE;
       default: ;                             // X87_MOVE; the compares (no value)
@@ -237,6 +262,7 @@ module x87_port
                  .waking(bcd_waking), .finishing(converted_finishing), .result(converted), .raised(converted_raised));
   x87_transcendental u_transcendental (.clk, .reset, .flush, .start(e_valid && e_iterative && e_evaluates),
     .a(operand[1]), .operation(x87_transcendental_operation_t'(e_uop.immediate[2:0])), .rounding,
+    .underflow_masked(control[4]),
     .busy(function_busy), .claim(function_claim), .waking(function_waking), .finishing(evaluated_finishing),
     .result(evaluated), .raised(evaluated_raised));
   always_ff @(posedge clk) if (e_valid && e_iterative) iterative_tag <= e_tag;
@@ -267,6 +293,6 @@ module x87_port
     w_raised <= sum_finishing ? sum_raised : adjusted_finishing ? adjusted_raised : product_finishing ? product_raised
               : quotient_finishing ? quotient_raised : converted_finishing ? converted_raised
               : evaluated_finishing ? evaluated_raised : compares ? compared
-              : e_uop.function_code == 4'(X87_STACK_FAULT) ? faulted : '0;
+              : e_uop.function_code == 4'(X87_STACK_FAULT) ? faulted : pushes_one ? tangent_one_raised : '0;
   end
 endmodule

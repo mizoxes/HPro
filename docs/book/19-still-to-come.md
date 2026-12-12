@@ -61,6 +61,11 @@ step4_plan.md's "M5 in steps". Built so far:
   more). FSINCOS is two micro-ops, the cosine pushed and then the sine.
   An operand at or past 2^63 sets C2 and changes nothing, retired as an
   unmasked exception's instruction is.
+- M5d3b: FPTAN, the tangent divided in the unit by Goldschmidt's steps
+  from a table's seed (41 clocks; the Pentium Pro's 82 and more), its
+  pushed 1.0 a one-clock constant read from ST(0), so a special pushes
+  what the host pushes. Retirement now drops a result's flags (OE, UE,
+  PE, C1) when an unmasked IE, DE or ZE comes before it, as the x87 does.
 
 The plan:
 - **The stack resolved at decode.** The decoders keep TOP, the value name
