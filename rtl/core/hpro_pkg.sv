@@ -299,6 +299,17 @@ package hpro_pkg;
   function automatic logic copies(input logic [1:0] size, input x87_format_t format);
     copies = size == 2'd3 && format == X87_FORMAT_NONE;
   endfunction
+  // whether a value rounded by RC goes up, from its sign, its last bit kept, the next bit (half) and whether any
+  // below that is one (more)
+  function automatic logic x87_round_up(input logic [1:0] rc, input logic sign, input logic last, input logic half,
+                                        input logic more);
+    case (rc)
+      2'd0:    x87_round_up = half && (more || last);   // to nearest, ties to even
+      2'd1:    x87_round_up = (half || more) && sign;   // down
+      2'd2:    x87_round_up = (half || more) && !sign;  // up
+      default: x87_round_up = 1'b0;                     // toward zero
+    endcase
+  endfunction
   // the flags an x87 micro-op's execution raises, ORed into the status word as it commits: the exceptions
   // (the status word's bits 5:0: PE UE OE ZE DE IE) and C1's round-up (an instruction that rounds sets C1 to it)
   typedef struct packed {

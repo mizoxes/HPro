@@ -52,15 +52,6 @@ module x87_store_convert
   end
 
   // rounded at the format's last bit: its bits truncated there, the half below and the rest
-  function automatic logic rounds_up(input logic [1:0] rc, input logic s, input logic last, input logic half,
-                                     input logic more);
-    case (rc)
-      2'd0:    rounds_up = half && (more || last);   // to nearest, ties to even
-      2'd1:    rounds_up = (half || more) && s;      // down
-      2'd2:    rounds_up = (half || more) && !s;     // up
-      default: rounds_up = 1'b0;                     // toward zero
-    endcase
-  endfunction
   logic [53:0] truncated, rounded;            // (bits wide, and the carry)
   logic        half, more, inexact, up;
   always_comb begin
@@ -74,7 +65,7 @@ module x87_store_convert
       more = aligned[38:0] != '0 || sticky;
     end
     inexact = half || more;
-    up = rounds_up(rounding, sign, truncated[0], half, more);
+    up = x87_round_up(rounding, sign, truncated[0], half, more);
     rounded = truncated + 54'(up);
   end
 
@@ -83,9 +74,9 @@ module x87_store_convert
   logic carries;
   always_comb begin
     if (m64) carries = &value.significand[63:11]
-                          && rounds_up(rounding, sign, 1'b1, value.significand[10], value.significand[9:0] != '0);
+                          && x87_round_up(rounding, sign, 1'b1, value.significand[10], value.significand[9:0] != '0);
     else        carries = &value.significand[63:40]
-                          && rounds_up(rounding, sign, 1'b1, value.significand[39], value.significand[38:0] != '0);
+                          && x87_round_up(rounding, sign, 1'b1, value.significand[39], value.significand[38:0] != '0);
   end
 
   // the result: a normal's exponent (one more when rounding carries out), beyond the largest an overflow
