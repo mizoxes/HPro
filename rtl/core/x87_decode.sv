@@ -93,6 +93,14 @@ module x87_decode
       default: {operand_size, operand_format} = {escape[0] && reg_field[2] ? 2'd3 : 2'd1, X87_FORMAT_INTEGER};
     endcase
   end
+  // an operation's memory operand's format (its load raises no DE: the operation does)
+  function automatic x87_format_t as_operand(input x87_format_t format);
+    case (format)
+      X87_FORMAT_SINGLE: as_operand = X87_FORMAT_SINGLE_OPERAND;
+      X87_FORMAT_DOUBLE: as_operand = X87_FORMAT_DOUBLE_OPERAND;
+      default:           as_operand = format;
+    endcase
+  endfunction
   // the arithmetic forms by ModRM's reg: /0 FADD, /1 FMUL, /4 FSUB, /5 FSUBR (FSUB, its operands swapped)
   logic          arithmetic_form, fsubr;
   x87_function_t arithmetic_function;
@@ -154,7 +162,8 @@ module x87_decode
                             : arithmetic(arithmetic_function, st0, st0, X87_TEMPORARY_REGISTER);
           memory_size = operand_size;
           memory_register = X87_TEMPORARY_REGISTER;
-          memory_format = operand_format;
+          memory_format = as_operand(operand_format);
+          operation.x87_format = memory_format;
           effect.condition_mask[1] = 1'b1;
         end
         {3'd0, 3'd2}, {3'd0, 3'd3}, {3'd4, 3'd2}, {3'd4, 3'd3},          // FCOM, FCOMP
@@ -164,7 +173,8 @@ module x87_decode
           operation = compare(X87_COMPARE, X87_TEMPORARY_REGISTER);
           memory_size = operand_size;
           memory_register = X87_TEMPORARY_REGISTER;
-          memory_format = operand_format;
+          memory_format = as_operand(operand_format);
+          operation.x87_format = memory_format;
           if (reg_field[0]) begin
             after.empty[slot(3'd0)] = 1'b1;
             after.top = stack_before.top + 3'd1;
@@ -240,7 +250,7 @@ module x87_decode
     else if (register_compare) begin
       in_set = 1'b1;
       faults = st0_empty || sti_empty;
-      operation = compare(escape == 3'd0 || escape == 3'd4 ? X87_COMPARE : X87_COMPARE_UNORDERED, sti);
+      operation = compare(escape == 3'd2 || escape == 3'd5 ? X87_COMPARE_UNORDERED : X87_COMPARE, sti);
       if (compare_pops != 2'd0) begin
         after.empty[slot(3'd0)] = 1'b1;
         after.empty[slot(3'd1)] = compare_pops == 2'd2 || stack_before.empty[slot(3'd1)];
@@ -338,9 +348,10 @@ module x87_decode
           end
         3'd5:
           case (reg_field)
-            3'd0: begin                                   // FFREE ST(i)
+            3'd0: begin                                   // FFREE ST(i) (C1 cleared: the host's x87)
               in_set = 1'b1;
               after.empty[slot(i)] = 1'b1;
+              effect.condition_mask[1] = 1'b1;
             end
             3'd2, 3'd3: begin                             // FST ST(i), FSTP ST(i)
               in_set = 1'b1;

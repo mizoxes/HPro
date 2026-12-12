@@ -2,7 +2,7 @@
 ; condition codes, IE and DE): each of fourteen values of every class (zeros of either sign, denormals and a
 ; pseudo-denormal, normals, infinities, QNaNs, an SNaN, the unsupported encodings) against each, by FCOM ST(1),
 ; DC's alias, FUCOM ST(1), FCOM m32 and m64 (FCOMP's, FUCOMP's and the double pops between); FTST and FXAM of
-; each, and FXAM of an empty ST(0); FNSTSW AX after a compare.
+; each, and FXAM of an empty ST(0); FNSTSW AX after a compare; FCOMPP and FUCOMPP each first after FNCLEX.
     fninit
     mov esi, OFFSET values
     mov ecx, 14
@@ -60,6 +60,28 @@ each_b:
     fstp st(0)
     fxam
     fnstsw ax
+
+    ; FCOMPP and FUCOMPP of each value against the next, each first after FNCLEX (FCOMPP's IE on a QNaN), the
+    ; status word kept in memory (the testbench compares once a clock: the next FNCLEX may retire with it)
+    fninit
+    mov esi, OFFSET values
+    mov edi, 1600h
+    mov ecx, 13
+each_double_pop:
+    fnclex
+    fld tbyte ptr [esi+12]
+    fld tbyte ptr [esi]
+    fcompp
+    fnstsw word ptr [edi]
+    fnclex
+    fld tbyte ptr [esi+12]
+    fld tbyte ptr [esi]
+    fucompp
+    fnstsw word ptr [edi+2]
+    add edi, 4
+    add esi, 12
+    dec ecx
+    jnz each_double_pop
     hlt
 
     ALIGN 4

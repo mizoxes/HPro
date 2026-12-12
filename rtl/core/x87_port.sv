@@ -144,9 +144,18 @@ module x87_port
       default: ;                             // X87_MOVE; the compares (no value)
     endcase
   end
+  // a memory operand (FADD m32 and the like: the x87 temporary) a denormal in its format, a single's or a
+  // double's (converted, it is normal: its exponent says): the unit raises DE (its load did not)
+  x87_value_t memory_operand;
+  logic       denormal_operand;
+  assign memory_operand = e_uop.source_a.number == 5'(X87_TEMPORARY) ? operand[0] : operand[1];
+  assign denormal_operand = memory_operand.exponent != '0
+                         && (e_uop.x87_format == X87_FORMAT_SINGLE_OPERAND && memory_operand.exponent < 15'h3F81
+                          || e_uop.x87_format == X87_FORMAT_DOUBLE_OPERAND && memory_operand.exponent < 15'h3C01);
+
   // the compares and FXAM: their condition codes and flags
   x87_raised_t compared;
-  x87_compare u_compare (.a(operand[0]), .b(e_uop.function_code == 4'(X87_TEST) ? '0 : operand[1]),
+  x87_compare u_compare (.a(operand[0]), .b(e_uop.function_code == 4'(X87_TEST) ? '0 : operand[1]), .denormal_operand,
                          .unordered_quiet(e_uop.function_code == 4'(X87_COMPARE_UNORDERED)),
                          .examine(e_uop.function_code == 4'(X87_EXAMINE)), .empty(e_uop.immediate[0]),
                          .raised(compared));
@@ -163,9 +172,11 @@ module x87_port
   x87_raised_t sum_raised, product_raised;
   assign e_long = x87_long(e_uop);
   assign e_multiplies = e_uop.function_code == 4'(X87_MULTIPLY);
-  x87_adder u_adder (.clk, .a(operand[0]), .b(operand[1]), .subtract(e_uop.function_code == 4'(X87_SUBTRACT)),
+  x87_adder u_adder (.clk, .a(operand[0]), .b(operand[1]), .denormal_operand,
+                     .subtract(e_uop.function_code == 4'(X87_SUBTRACT)),
                      .precision(control[9:8]), .rounding, .result(sum), .raised(sum_raised));
-  x87_multiplier u_multiplier (.clk, .a(operand[0]), .b(operand[1]), .precision(control[9:8]), .rounding,
+  x87_multiplier u_multiplier (.clk, .a(operand[0]), .b(operand[1]), .denormal_operand, .precision(control[9:8]),
+                               .rounding,
                                .result(product), .raised(product_raised));
   always_ff @(posedge clk) begin
     stage_valid[2] <= !reset && !flush && e_valid && e_long;

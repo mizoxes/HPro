@@ -30,6 +30,7 @@ module x87_adder
   input  logic        clk,                 // (PIPELINED: the stages' flops)
   input  x87_value_t  a,
   input  x87_value_t  b,
+  input  logic        denormal_operand,    // a memory operand was a denormal in its format (DE, as a denormal's)
   input  logic        subtract,            // a - b (FSUBR: the decoder swaps the operands)
   input  logic [1:0]  precision,           // the control word's PC: 0 24 bits, 2 53, 3 64 (1 reserved: 64)
   input  logic [1:0]  rounding,            // ... and RC
@@ -90,7 +91,7 @@ module x87_adder
     y_significand = a_larger ? b.significand : a.significand;
     shifted = {y_significand, 3'd0, WIDE'(0)} >> (difference > 15'(WIDE) ? WIDE + 1 : int'(difference));
     aligned.y_wide = shifted[2*WIDE-1:WIDE] | WIDE'(shifted[WIDE-1:0] != '0);
-    aligned.denormal = a_class.denormal || b_class.denormal;
+    aligned.denormal = a_class.denormal || b_class.denormal || denormal_operand;
     aligned.precision = precision;
     aligned.rounding = rounding;
     // the special operands: no rounding, no flags but IE and DE

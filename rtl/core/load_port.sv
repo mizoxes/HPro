@@ -334,7 +334,7 @@ module load_port
   logic [63:0] x87_loaded;               // (an assist's high dword: its low dword the merged temporary)
   assign x87_loaded = w_merged.valid ? {loaded[31:0], w_merge_base} : loaded;
   assign w_assists = w_size == 2'd3 && w_address[1:0] != 2'd0;
-  assign double = w_format == X87_FORMAT_DOUBLE;
+  assign double = w_format == X87_FORMAT_DOUBLE || w_format == X87_FORMAT_DOUBLE_OPERAND;
   assign sign = double ? x87_loaded[63] : x87_loaded[31];
   assign exponent = double ? x87_loaded[62:52] : {3'd0, x87_loaded[30:23]};
   assign fraction = double ? {x87_loaded[51:0], 12'd0} : {x87_loaded[22:0], 41'd0};
@@ -380,6 +380,8 @@ module load_port
       X87_FORMAT_SIGN_EXPONENT: w_x87_value = '{loaded[15], loaded[14:0], 64'd0};
       default: ;
     endcase
-    if (w_format != X87_FORMAT_SINGLE && w_format != X87_FORMAT_DOUBLE) w_raised = '0;
+    if (w_format == X87_FORMAT_SINGLE_OPERAND || w_format == X87_FORMAT_DOUBLE_OPERAND)
+      w_raised.exceptions[X87_DE] = 1'b0;                 // (the operation's to raise)
+    else if (w_format != X87_FORMAT_SINGLE && w_format != X87_FORMAT_DOUBLE) w_raised = '0;
   end
 endmodule

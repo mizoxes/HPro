@@ -4,7 +4,7 @@
 ; of either sign, infinities, NaNs, near overflow and underflow); chains of dependent additions; one-clock
 ; micro-ops beside them (the write stage the adder's take); FST of a sum (from the adder's last stage); FADD
 ; straight after FLDCW; FADD m32 straight after the store of its operand; an m64 operand not 4-aligned (the
-; assist).
+; assist); m32 and m64 denormal operands beside each class (DE but beside a NaN).
     fninit
     mov ebp, 0                             ; the control word: PC in bits 9:8, RC in 11:10
 each_control:
@@ -97,7 +97,48 @@ chain:
     fadd qword ptr [1409h]
     fsubr qword ptr [1409h]
     fstp tbyte ptr [1420h]
+
+    ; a memory operand a denormal in its format: DE beside a normal, an infinity or zero, none beside a NaN
+    ; (the operation's to raise: its load's would not know)
+    ; each status word kept in memory (the testbench compares once a clock: the next FNCLEX may retire with it)
+    mov dword ptr [1500h], 1               ; the smallest single denormal
+    mov dword ptr [1504h], 007FFFFFh       ; ... the largest
+    mov dword ptr [1508h], 1               ; the smallest double denormal
+    mov dword ptr [150Ch], 0
+    mov dword ptr [1510h], 00800000h       ; the smallest single normal
+    mov esi, OFFSET beside
+    mov edi, 1600h
+    mov ecx, 4
+each_beside:
+    fninit
+    fld tbyte ptr [esi]
+    fadd dword ptr [1500h]
+    fnstsw word ptr [edi]
+    fnclex
+    fsub qword ptr [1508h]
+    fnstsw word ptr [edi+2]
+    fnclex
+    fmul dword ptr [1504h]
+    fnstsw word ptr [edi+4]
+    fnclex
+    fcom qword ptr [1508h]
+    fnstsw word ptr [edi+6]
+    fnclex
+    fsubr dword ptr [1500h]
+    fnstsw word ptr [edi+8]
+    fnclex
+    fadd dword ptr [1510h]
+    fnstsw word ptr [edi+10]
+    add edi, 12
+    add esi, 12
+    dec ecx
+    jnz each_beside
     hlt
+beside:                                    ; m80s: 1.5, infinity, zero, a QNaN
+    dd 0, 0C0000000h, 3FFFh
+    dd 0, 80000000h, 7FFFh
+    dd 0, 0, 0
+    dd 0, 0C0000000h, 0FFFFh
 
     ALIGN 4
 pairs:                                     ; a, b: m80s (the significand's dwords, the sign and exponent)

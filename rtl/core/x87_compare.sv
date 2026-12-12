@@ -14,6 +14,7 @@ module x87_compare
 (
   input  x87_value_t  a,
   input  x87_value_t  b,
+  input  logic        denormal_operand,    // a memory operand was a denormal in its format (DE, as a denormal's)
   input  logic        unordered_quiet,     // FUCOM: only an SNaN or an unsupported encoding raises IE
   input  logic        examine,             // FXAM: a's class
   input  logic        empty,               // ... a is empty
@@ -66,7 +67,7 @@ module x87_compare
     end else begin
       codes = unordered ? 3'b111 : equal ? 3'b100 : less ? 3'b001 : 3'b000;
       raised.exceptions[X87_IE] = invalid;
-      raised.exceptions[X87_DE] = !unordered && (denormal(a) || denormal(b));
+      raised.exceptions[X87_DE] = !unordered && (denormal(a) || denormal(b) || denormal_operand);
     end
     raised.condition[3] = codes[2];
     raised.condition[2] = codes[1];

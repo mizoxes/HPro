@@ -2,7 +2,7 @@
 """random_program.py: a random integer program for the CPU-against-model
 testbench (tb/cpu), in MASM syntax (HASM).
 
-usage: random_program.py SEED COUNT [reg|memory|cache|io|full|wide|mem|widemem][x87] > program.asm
+usage: random_program.py SEED COUNT [reg|memory|cache|io|full|wide|mem|widemem][x87|fastx87] > program.asm
 
 Code at 0 (below 4 KB), data and the stack at 0x1000-0x1FFF, all inside the
 8 KB the testbench preloads into both caches. The prologue sets every
@@ -47,6 +47,9 @@ their last bit, HSoC D78).
 The prologue initializes the FPU and puts some real values under the data
 pointers; the end stores the whole state (FNSAVE) into the data, so what the
 FPU holds reaches the testbench's memory compare.
+`fastx87` (HPro M5b5, tb/core: `make core_random`): the same third of x87 instructions, but only the fast
+path's (no divide, square root, transcendental, image or BCD), the stack followed so none faults, each pass
+from FNINIT; no FNSAVE at the end (tb/core compares the x87's state at every retirement).
 The assembler encodes everything, so the encodings come from neither the
 CPU nor the model.
 Brought over from HSoC (D1), with the `reg` mode added: tb/cpu and HSOC_IRQ name HSoC's CPU testbench,
@@ -64,6 +67,7 @@ CACHE = MODE in ("cache", "io", "full")                 # ... the data among reg
 IO = MODE in ("io", "full")                             # ... IN and OUT (M2c)
 FULL = MODE == "full"                                   # ... the decoders' direct instructions (M3a, M3b, M3c)
 X87 = "x87" in MODE                                     # x87 instructions among the integer ones
+FAST_X87 = "fastx87" in MODE                            # ... only the fast path's (HPro M5b5)
 r = random.Random(seed)
 REG32 = ["eax", "ecx", "edx", "ebx", "esi", "edi", "ebp"]           # (not esp: the stack must stay valid)
 DATA = ["eax", "ecx", "edx"]                                          # (free to take any value)
@@ -448,6 +452,99 @@ def x87():
     image = r.choice(["fnstenv %s", "fnstenv %s", "fnsave %s"]) % ("[%s%+d]" % (r.choice(["ebx", "esi", "edi", "ebp"]), r.randrange(-8, 8) * 4))
     return image.replace(" ", "w ", 1) if r.randrange(4) == 0 else image     # (FNSTENVW, FNSAVEW)
 
+# The fast path's x87 (HPro M5b5, `fastx87`): the instructions built so far, none that takes the long path
+# (M5c's divides and square root, M5d's: the rest, the images, BCD, and any stack fault). Each pass starts
+# from FNINIT, and the stack is followed here (which slots are empty), so no instruction overflows the
+# stack or reads an empty register.
+FAST_MEMORY_ARITH = ["fadd", "fmul", "fcom", "fcomp", "fsub", "fsubr"]
+FAST_REGISTER_ARITH = ["fadd", "fmul", "fsub", "fsubr"]
+FAST_LOADS = ["fld dword ptr %s", "fld qword ptr %s", "fld tbyte ptr %s", "fild word ptr %s", "fild dword ptr %s",
+              "fild qword ptr %s"]
+FAST_STORES = ["fst dword ptr %s", "fst qword ptr %s", "fstp dword ptr %s", "fstp qword ptr %s",
+               "fstp tbyte ptr %s", "fist word ptr %s", "fist dword ptr %s", "fistp word ptr %s",
+               "fistp dword ptr %s", "fistp qword ptr %s"]
+fast_top, fast_empty = 0, [True] * 8                  # the stack: TOP, and each physical slot's emptiness
+
+def fast_x87():
+    """one x87 instruction of the fast path's, valid on the stack as it stands (and the stack after it)"""
+    global fast_top, fast_empty
+    def full(i):
+        return not fast_empty[(fast_top + i) % 8]
+    def push():
+        global fast_top
+        fast_top = (fast_top - 1) % 8
+        fast_empty[fast_top] = False
+    def pop():
+        global fast_top
+        fast_empty[fast_top] = True
+        fast_top = (fast_top + 1) % 8
+    room = not full(7)
+    while True:
+        k = r.randrange(16)
+        i = r.randrange(8)
+        if k < 3 and room:                                   # a load
+            text = r.choice(FAST_LOADS) % mem() if k < 2 else \
+                   r.choice(["fld1", "fldl2t", "fldl2e", "fldpi", "fldlg2", "fldln2", "fldz"])
+            push()
+            return text
+        if k == 3 and room and full(i):
+            push()
+            return "fld st(%d)" % i
+        if k == 4 and full(0):                               # memory operands
+            op = r.choice(FAST_MEMORY_ARITH)
+            if r.randrange(2):                               # m32 or m64; else FIADD ... m16 or m32
+                text = "%s %s ptr %s" % (op, r.choice(["dword", "qword"]), mem())
+            else:
+                text = "fi%s %s ptr %s" % (op[1:], r.choice(["word", "dword"]), mem())
+            if op == "fcomp":
+                pop()
+            return text
+        if k in (5, 6) and full(0) and full(i):              # register operands
+            op = r.choice(FAST_REGISTER_ARITH)
+            form = r.randrange(3)                            # ST, ST(i); ST(i), ST; and pop
+            if form == 2:
+                pop()
+            return ["%s st, st(%d)", "%s st(%d), st", "%sp st(%d), st"][form] % (op, i)
+        if k == 7 and full(0) and full(i):                   # compares
+            op = r.choice(["fcom", "fcomp", "fucom", "fucomp", "fxch"])
+            if op.endswith("p"):
+                pop()
+            return "%s st(%d)" % (op, i)                     # (FXCH: both full, the names swap, both stay full)
+        if k == 8 and full(0) and full(1):
+            pop()
+            pop()
+            return r.choice(["fcompp", "fucompp"])
+        if k == 9 and full(0):
+            return r.choice(["fchs", "fabs", "ftst"])
+        if k == 10:
+            text = r.choice(["fxam", "fnop", "fdecstp", "fincstp", "ffree st(%d)" % i])
+            if text == "fdecstp":
+                fast_top = (fast_top - 1) % 8
+            elif text == "fincstp":
+                fast_top = (fast_top + 1) % 8
+            elif text.startswith("ffree"):
+                fast_empty[(fast_top + i) % 8] = True
+            return text
+        if k == 11 and full(0):                              # stores
+            text = r.choice(FAST_STORES) % mem()
+            if " " in text and text.split()[0].endswith("p"):
+                pop()
+            return text
+        if k == 12 and full(0):                              # to a register
+            if r.randrange(2):
+                fast_empty[(fast_top + i) % 8] = False
+                return "fst st(%d)" % i
+            fast_empty[(fast_top + i) % 8] = False
+            pop()
+            return "fstp st(%d)" % i
+        if k == 13:
+            return r.choice(["fnstsw ax", "fnstsw word ptr %s" % mem(), "fnstcw word ptr %s" % mem(), "fnclex"])
+        if k == 14:                                          # the control word: by way of the stack's top
+            return "push 0%Xh\n    fldcw word ptr [esp]\n    pop %s" % (r.choice(X87_CONTROL), r.choice(DATA))
+        if k == 15 and r.randrange(8) == 0:
+            fast_top, fast_empty = 0, [True] * 8
+            return "fninit"
+
 def register_only():
     """one instruction of M1's subset: registers and immediates, a forward Jcc"""
     bits = r.choice([8, 16, 32, 32, 32])
@@ -777,7 +874,7 @@ def one():
     if MEMORY:
         return register_only() if r.randrange(2) else memory_operand()
     if X87 and r.randrange(3) == 0:
-        return x87()
+        return fast_x87() if FAST_X87 else x87()
     if MEM and r.randrange(12) == 0:                # a data pointer moves to another region
         return "mov %s, 0%Xh" % (r.choice(["ebx", "ebp"]), region())
     k = r.randrange(34 if WIDE else 20)
@@ -857,9 +954,11 @@ if X87:
 print("    mov dword ptr [0%Xh], %d\npass:" % (PASS_COUNT, PASSES))
 for name, value in POINTERS:
     print("    mov %s, 0%Xh" % (name, value))
+if FAST_X87:
+    print("    fninit")                                     # (each pass the stack the generator followed)
 for _ in range(count):
     print("    " + one())
 print("    dec dword ptr [0%Xh]\n    jnz pass" % PASS_COUNT)
-if X87:
+if X87 and not FAST_X87:
     print("    fnsave [1900h]")                             # the whole state into the data (compared at the end)
 print("    jmp $")

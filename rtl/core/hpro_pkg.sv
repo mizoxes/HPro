@@ -285,6 +285,8 @@ package hpro_pkg;
   localparam int LOAD_MERGES = 2;        // function bit 2: the load merges into its register (reads_destination)
   // an x87 load's or store data's format: none (an ordinary access); a single (m32) or a double (m64), converted
   // to or from the register format (a store's rounded by the control word, its source b; its value is source a);
+  // the same as an operation's operand (_OPERAND: FADD m32 and the like), whose load raises no DE: the operation
+  // does, its micro-op carrying the format (beside a NaN it raises none, as the x87);
   // an integer (the access's size: m16, m32 or m64), the same (FILD, FIST); FLDCW's control word (m16, its
   // defined bits kept); m80's pieces, as they are: the significand (eight bytes) and the sign and exponent (a
   // word); a load's piece is the register value's, its other bits zero. An eight-byte access not 4-aligned takes
@@ -295,7 +297,8 @@ package hpro_pkg;
   typedef enum logic [3:0] {X87_FORMAT_NONE, X87_FORMAT_SINGLE, X87_FORMAT_DOUBLE, X87_FORMAT_CONTROL_WORD,
                             X87_FORMAT_SIGNIFICAND, X87_FORMAT_SIGN_EXPONENT, X87_FORMAT_DOUBLE_LOW,
                             X87_FORMAT_DOUBLE_HIGH, X87_FORMAT_SIGNIFICAND_LOW, X87_FORMAT_SIGNIFICAND_HIGH,
-                            X87_FORMAT_INTEGER, X87_FORMAT_INTEGER_LOW, X87_FORMAT_INTEGER_HIGH
+                            X87_FORMAT_INTEGER, X87_FORMAT_INTEGER_LOW, X87_FORMAT_INTEGER_HIGH,
+                            X87_FORMAT_SINGLE_OPERAND, X87_FORMAT_DOUBLE_OPERAND
                            } x87_format_t;
   // an eight-byte store's format's dword (the assist's long form)
   function automatic x87_format_t x87_dword(input x87_format_t format, input logic high);

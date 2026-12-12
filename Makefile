@@ -177,7 +177,7 @@ CORE_PACKAGES := rtl/core/hpro_pkg.sv rtl/core/line_pkg.sv
 CORE_LIBRARY := rtl/lib/block_ram.sv rtl/lib/multiplier.sv rtl/lib/multiport_ram.sv
 CORE_SOURCES := $(CORE_PACKAGES) $(filter-out $(CORE_PACKAGES),$(wildcard rtl/core/*.sv)) $(CORE_LIBRARY)
 CORE_SEEDS   ?= 200
-CORE_MODES   ?= reg memory cache io full
+CORE_MODES   ?= reg memory cache io full fastx87
 $(BUILD)/core_tb/Vcore: $(CORE_SOURCES) rtl/core/predecode.svh tb/core/tb.cpp tb/core/bus_slave.h $(BUILD)/model/libmodel.a
 	verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
 	  -Irtl/core --top-module core -Mdir $(BUILD)/core_tb $(CORE_SOURCES) tb/core/tb.cpp $(abspath $(BUILD)/model/libmodel.a)

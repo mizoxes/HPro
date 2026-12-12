@@ -24,6 +24,8 @@ step4_plan.md's "M5 in steps". Built so far:
   every form and FIMUL; the x87 queue reserves the port's write stage for
   each latency, and each micro-op wakes its consumers three clocks before
   it writes.
+- M5b5: random programs with x87 instructions of the fast path (the
+  generator follows the stack, so none faults), in core_random.
 
 The plan:
 - **The stack resolved at decode.** The decoders keep TOP, the value name

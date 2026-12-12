@@ -27,6 +27,7 @@ module x87_multiplier
   input  logic        clk,                 // (PIPELINED: the stages' flops)
   input  x87_value_t  a,
   input  x87_value_t  b,
+  input  logic        denormal_operand,    // a memory operand was a denormal in its format (DE, as a denormal's)
   input  logic [1:0]  precision,           // the control word's PC: 0 24 bits, 2 53, 3 64 (1 reserved: 64)
   input  logic [1:0]  rounding,            // ... and RC
   output x87_value_t  result,              // (PIPELINED: four clocks after its operands)
@@ -73,7 +74,7 @@ module x87_multiplier
                           - 18'sd16382;
     unpacked.x = a.significand;
     unpacked.y = b.significand;
-    unpacked.denormal = a_class.denormal || b_class.denormal;
+    unpacked.denormal = a_class.denormal || b_class.denormal || denormal_operand;
     unpacked.precision = precision;
     unpacked.rounding = rounding;
     unpacked.special = 1'b1;
