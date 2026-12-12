@@ -1,6 +1,6 @@
 // x87_arctangent: FPATAN's arctangent (step4_plan.md M5d3c) for the
-// transcendental unit (x87_transcendental.sv, which takes the specials and
-// rounds): of y and x (a denormal normalized here), atan(y / x) of the
+// transcendental unit (x87_transcendental.sv runs it, its bank multiplies,
+// and rounds): of y and x (a denormal normalized here), atan(y / x) of the
 // quadrant as a magnitude in fixed point (its lsb 2^-82) times 2^scale, and
 // its sign, registered at DONE. p and q are the smaller and the larger of
 // |y| and |x| (z = p / q in [0, 1]); c = k/4096 near z, k from p's top bits
@@ -13,14 +13,15 @@
 // pi - A_k (x negative), pi/2 + A_k (both), w (1 + v P) added to it or
 // taken from it; the sign y's. Infinities and zeros take the same path: z =
 // 1 (both infinite: pi/4 or 3pi/4) or z = 0 (p 0, so w 0: the base alone,
-// pi/2 or pi; the unit takes y 0 over x +0 or above, and y finite over
-// +infinity, as 0). At k = 0 with the base 0 (z below 2^-12: atan z = w (1
+// pi/2 or pi). Its specials: an unsupported encoding raises IE (the
+// indefinite), a NaN is the arithmetic's; y 0 over x +0 or above, or y
+// finite over +infinity, is 0 (y's sign; DE beside a denormal), as the
+// host's. At k = 0 with the base 0 (z below 2^-12: atan z = w (1
 // + v P) alone), w's significand leads and its exponent is the scale, so a
 // tiny result keeps its relative accuracy (the unit's rounding may make it
-// denormal). Its multiplies are pipelined as the unit's
-// (x87_fixed_multiply.sv, MULTIPLY_STAGES); two serve its seven steps, by
-// the unit's clock count since the start (`elapsed`; the operands taken at
-// the start):
+// denormal). Two of the bank's multiplies serve its seven steps, by the
+// unit's clock count since the start (`elapsed`; the operands taken at the
+// start):
 //   1         p and q normalized and ordered; d = p's exponent - q's
 //   2         q's seed; p 2^d (0 below 2^-18: k is 0 then)
 //   3         k: p 2^d's top bits times the seed, truncated to 2^-12
@@ -43,8 +44,14 @@ module x87_arctangent
   input  logic               clk,
   input  logic               start,        // the operands now
   input  logic [5:0]         elapsed,      // the unit's clocks since the start
-  input  x87_value_t         y, x,         // (not a NaN, nor unsupported)
-  output logic [83:0]        magnitude,    // at DONE: atan(y / x)'s, fixed point (its lsb 2^-82) ...
+  input  x87_value_t         y, x,
+  output logic               special,      // at the start: special operands, their result and flags
+  output x87_value_t         special_result,
+  output x87_raised_t        special_raised,
+  output logic [5:0]         done,         // ... the clock its value is ready by
+  input  x87_fixed_t [5:0]   product,      // the bank's products, M clocks after its factors
+  output x87_fixed_t [5:0]   factor_a, factor_b,
+  output logic [83:0]        magnitude,    // from DONE on: atan(y / x)'s, fixed point (its lsb 2^-82) ...
   output logic signed [17:0] scale,        // ... times 2^scale
   output logic               negative
 );
@@ -54,7 +61,7 @@ module x87_arctangent
   localparam int SPLIT = C1 + M, NORMED = SPLIT + 1, DENOMINATOR_SEEDED = NORMED + 1;
   localparam int G0 = DENOMINATOR_SEEDED + 1, G1 = G0 + M + 1, G2 = G1 + M + 1, G3 = G2 + M + 1;
   localparam int L1 = G3 + M + 1, L2 = L1 + M + 1, DONE = L2 + M;
-  typedef logic signed [83:0] fixed_t;           // a fixed-point value, its lsb 2^-82 (to +-2: the products')
+  typedef x87_fixed_t fixed_t;                   // a fixed-point value, its lsb 2^-82 (to +-2: the products')
   typedef logic signed [85:0] wide_t;            // ... to +-8 (den, the bases and the sum)
   localparam fixed_t ONE = fixed_t'(1) <<< 82;
 
@@ -75,6 +82,25 @@ module x87_arctangent
     top_of = '0;
     for (int i = 0; i < 86; i++) if (v[i]) top_of = 7'(i);
   endfunction
+
+  // ---- the start: the specials (the others take the general path: w 0, the octant's base alone) ----
+  x87_class_t x_class, y_class;
+  assign x_class = x87_class_of(x);
+  assign y_class = x87_class_of(y);
+  assign done = 6'(DONE);
+  always_comb begin
+    special = 1'b1;
+    special_raised = '0;
+    special_result = X87_INDEFINITE;
+    if (x_class.unsupported || y_class.unsupported) special_raised.exceptions[X87_IE] = 1'b1;
+    else if (x_class.nan || y_class.nan) begin
+      special_raised.exceptions[X87_IE] = x_class.signaling || y_class.signaling;
+      special_result = x87_nan_result(y, x);
+    end else if (y_class.zero && !x.sign || x_class.infinity && !x.sign && !y_class.infinity) begin
+      special_result = '{y.sign, 15'd0, 64'd0};      // y 0 over x +0 or above; y finite over +infinity
+      special_raised.exceptions[X87_DE] = x_class.denormal || y_class.denormal;
+    end else special = 1'b0;
+  end
 
   // ---- p and q ordered; k ----
   x87_value_t         y_q, x_q;
@@ -112,8 +138,7 @@ module x87_arctangent
     if (elapsed == 6'(POINTED)) k <= estimate[30:18] > 13'd4096 ? 13'd4096 : estimate[30:18];   // (z's estimate past 1)
   end
 
-  // ---- the multiplies: two, their inputs by the step ----
-  fixed_t [1:0] factor_a, factor_b, product;
+  // ---- the multiplies: two of the bank's, their inputs by the step ----
   fixed_t       numerator, denominator, denominator_seed, n_step, d_step, n3, v, polynomial, wv;
   always_comb begin
     factor_a = '0;
@@ -136,12 +161,6 @@ module x87_arctangent
       {factor_a[0], factor_b[0]} = {n_step, ONE - d_step + ONE};
       {factor_a[1], factor_b[1]} = {d_step, ONE - d_step + ONE};
     end
-  end
-  for (genvar i = 0; i < 2; i++) begin : g_multiply
-    logic signed [167:0] full;
-    x87_fixed_multiply #(.A_BITS(84), .B_BITS(84), .STAGES(M), .SIGNED(1)) u_multiply (.clk, .a(factor_a[i]),
-      .b(factor_b[i]), .product(full));
-    assign product[i] = fixed_t'(full >>> 82);
   end
 
   // ---- the base; num and den; w (1 + v P); the sum ----

@@ -423,6 +423,7 @@ package hpro_pkg;
     logic [14:0] exponent;
     logic [63:0] significand;
   } x87_value_t;
+  typedef logic signed [83:0] x87_fixed_t;   // the transcendental unit's fixed point: its lsb 2^-82 (to +-2^1)
   localparam x87_value_t X87_INDEFINITE = '{1'b1, 15'h7FFF, 64'hC000_0000_0000_0000};   // the QNaN an invalid operation gives
   // an x87 value's class (an operand's, for the specials)
   typedef struct packed {

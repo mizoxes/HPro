@@ -66,8 +66,8 @@ step4_plan.md's "M5 in steps". Built so far:
   pushed 1.0 a one-clock constant read from ST(0), so a special pushes
   what the host pushes. Retirement now drops a result's flags (OE, UE,
   PE, C1) when an unmasked IE, DE or ZE comes before it, as the x87 does.
-- M5d3c: FPATAN, in a part of the unit with two multipliers of its own
-  (x87_arctangent.sv). It takes z, the smaller of |y| and |x| over the
+- M5d3c: FPATAN, in a module of the unit's own (x87_arctangent.sv). It
+  takes z, the smaller of |y| and |x| over the
   larger, finds the nearest point k/4096 from a reciprocal table, divides
   w = (p - c q) / (q + c p) by Goldschmidt's steps, and adds a table's
   atan(k/4096) to w's short series; the octant comes from a base (pi/2 or
@@ -77,6 +77,11 @@ step4_plan.md's "M5 in steps". Built so far:
   rounds through the multiplier's normalize and round, so a tiny
   arctangent is a denormal with UE, or wrapped with UE unmasked, and
   below 2^-68 the sine and tangent are x itself, as the host's.
+- M5d3d1: the unit as a frame. Each function is a module of one method
+  (x87_trigonometric.sv, x87_arctangent.sv) that sees the unit's clock
+  count and the products of one shared bank of six multipliers, and gives
+  the bank its factors; the unit holds the specials' choice, the timing,
+  the bank and the one rounding.
 
 The plan:
 - **The stack resolved at decode.** The decoders keep TOP, the value name

@@ -285,7 +285,8 @@ x87_tables:
 	@gcc -O1 -Wall -o $(BUILD)/x87_tables tools/x87_tables.c -lquadmath
 	@$(BUILD)/x87_tables | cmp -s - rtl/core/x87_tables.svh \
 	  || { echo "x87_tables: rtl/core/x87_tables.svh is not what tools/x87_tables.c writes"; exit 1; }
-X87_TRANSCENDENTAL := rtl/core/x87_transcendental.sv rtl/core/x87_arctangent.sv rtl/core/x87_fixed_multiply.sv \
+X87_TRANSCENDENTAL := rtl/core/x87_transcendental.sv rtl/core/x87_trigonometric.sv rtl/core/x87_arctangent.sv \
+                      rtl/core/x87_fixed_multiply.sv \
                       $(X87_ROUNDING)
 core_x87_transcendental: x87_tables $(X87_TRANSCENDENTAL) rtl/core/hpro_pkg.sv tb/core/x87_transcendental.cpp \
                          tb/core/x87_truth.h
