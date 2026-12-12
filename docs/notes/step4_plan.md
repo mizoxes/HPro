@@ -577,25 +577,71 @@ programs in core_random, D21's rows, mutants.
     - *The selectors are renamed registers* (CS, SS, DS, ES, FS, GS), so MOV r, Sreg, PUSH Sreg and a far
       CALL's pushed CS read them from their writer in order (Agner's MOV Sreg, r latency 5 is a MOV Sreg, r;
       MOV r, Sreg chain: a wait for the write's commit would run past it). They take the integer domain's
-      18 to 23, so register numbers widen to 6 bits (hpro_pkg's register_number_t, REGISTERS 33).
-    - *The hidden parts (base, limit, attributes) are kept at commit*, not renamed: a segment load's two
-      descriptor dwords reach them by two micro-ops whose `commit_action` writes the segment's low or high
-      dword as they commit (the micro-op's `segment` names it). The address unit adds the committed base.
+      18 to 23 (a third temporary, 24, beside them), so register numbers widen to 6 bits (hpro_pkg's
+      register_number_t, REGISTERS 34; Verilator 5.032 faults on one package function calling another in a
+      struct's ternary, so merged_register spells its register out).
+    - *The hidden parts (base, limit, attributes) are kept at commit*, not renamed, as the descriptor's two
+      dwords (hpro_pkg's descriptor_t: the base and the attributes are wires from them). The address unit adds
+      the committed base (SEGMENT_LINEAR's 0 for a descriptor's own load).
     - *A memory micro-op whose segment has an older write in flight waits at allocation* (rename holds it,
       and those after it, until that write commits: the P6's rule above). Quake loads no segments; a run of
-      segment loads never waits on itself (the descriptor loads are linear, through GDTR, no segment).
-    - *CS:* the front end fetches with the committed CS base. A far JMP or CALL is a branch to its offset
-      the front end follows as it follows a near one (a far CALL pushes the return stack, a RETF pops it), so
-      it needs no refetch; if the new CS's base differs from the old (never in a flat system) it refetches as
-      it commits. CS's limit is checked at retirement (M6c), on each instruction's last byte.
-    - *The accessed bit:* the descriptor's high dword is read without a lock; when its accessed bit is
-      already set (every load after a descriptor's first) nothing is written, as on the i486. When it is
-      clear, the instruction is done again from its start (the first piece of M6c's machinery: an event at
-      retirement that flushes from the micro-op that found it), now decoded with a locked OR of the bit into
-      the descriptor first (core_lock's locked read-modify-write), then the load as before.
+      segment loads never waits on itself (the descriptor loads are linear, through GDTR).
+    - *CS (M6b3, decided 2026-12-12): the front end and the ROB work in linear addresses.* Fetch, the
+      ring, the BTB, gshare, the return stack and the micro-ops' addresses are linear, in the frame of one
+      base, `fetch_base`: CS's committed base, taken at every flush (and reset) and at no other time. EIP is a linear address minus that base, worked
+      out only where the architecture shows it: the return address a CALL pushes (the decoder), a register's
+      target (the branch unit adds the base: an indirect jump, RET), an event's pushed EIP (M6c), FIP, and
+      the bench's compare. Why: the self-modifying-code checks (the code lines in flight, the store queue's
+      turn-away, the code cache's invalidation: chapter 16) and the code TLB of M6e all compare linear
+      addresses, and stay exact by construction; fetching by EIP instead would need each rebased, and a
+      byte rotation on the fetch path for a base not 16-aligned. A far JMP, CALL or RETF is predicted as a
+      near one is, in the old base (a far CALL pushes the return stack, a RETF pops it). Its descriptor's
+      load also writes the new base into a temporary, and its jump's target is that base plus the offset:
+      the same as predicted in a flat system, which never refetches. A far jump that differs redirects at
+      retirement only, never by a resteer as it executes (the instructions after it must not be fetched in
+      a frame `fetch_base` doesn't name), and the flush takes the new base. CS's limit is checked at
+      retirement (M6c), on each instruction's last byte.
+    - *The micro-ops* (routine.sv): MOV Sreg, r 2 (Agner's 8), MOV Sreg, m 3 (8), POP Sreg 4 (9), LDS ... LSS 5
+      (11). The selector (its register, else loaded into a third temporary, TEMPORARY3); *one load of the
+      whole descriptor*, eight bytes linear at GDTR's base plus the selector masked to its offset (FFF8h) in
+      the load port (X87_FORMAT_DESCRIPTOR: the eight bytes travel in the ROB's x87 value), staged as it
+      commits (COMMIT_DESCRIPTOR); a far pointer's offset, read before the selector's move (so through the
+      segment as it was); the selector's move, whose commit (COMMIT_SEGMENT) puts the staged descriptor in the
+      hidden part (zeros for a null selector, the model's null segment); then POP's ESP or the far pointer's
+      register. Nothing writes the machine before the descriptor's load, which checks (M6c's faults will be
+      there too): HSoC's D28 order, so M6c's faults need no undo. *First built* with two dword loads, the
+      offset's AND and a check micro-op (7 to 10 micro-ops): the one load port made MOV Sreg, m and LES 4 clocks
+      (Agner's 2.7 and 3.7), and the chain load, offset, load, check filled the ROB at 2.5 clocks a load even
+      where the ports had room; the eight-byte load and the load port's own offset and check cut it to 2.0
+      and 3.0.
+    - *The accessed bit:* the descriptor is read without a lock; when its accessed bit is already set (every
+      load after a descriptor's first) nothing is written. When it is clear, the descriptor's load takes the
+      assist (M5a3c's: not retired, its instruction fetched again in its long form), whose long form sets the
+      bit with a locked read-modify-write of the high dword (core_lock's, the dword whole as the model
+      writes it) and reads the descriptor as two dwords. A GDT not 4-aligned (the eight-byte load would span
+      three dwords) takes the same long form: there the bit is written locked even when it was set, the
+      value unchanged (HSoC's own design reads every descriptor locked; the bench counts these sequences).
+    - *A null selector's* descriptor load reads a dword only and never assists (its size, which a retried
+      load keeps, is the one bit that says so); the hidden part's zeros come as the selector commits.
+    - *The hidden part's type is compared without its accessed bit* (the model keeps the bit as it read it;
+      no instruction reads it from the hidden part).
     - *The checks:* M6b computes the i486's limit and type checks but takes no fault (stage B's accesses keep
       to their limits); M6c takes them. LAR, LSL, VERR and VERW read the descriptor and set ZF in M6b (they
       never fault on a selector past the GDT).
+  - **M6b2 built (2026-12-12): the segment loads** (MOV Sreg, POP Sreg, LDS ... LSS, MOV r/m, Sreg, PUSH
+    Sreg), as designed above. Checks: tb/core/segments.asm (core_system, 8 buses): a GDT whose descriptors
+    start with their accessed bits clear; each form; loads, stores and REP STOSD through a segment with a
+    base right after its load; MOV r/m, Sreg and PUSH Sreg read back at once; a null selector; SS changed
+    under the stack; runs of loads of one register, one base and two (the second load slow: its selector
+    from a line read over the bus); a selector with RPL 3; a GDT not 4-aligned. Stage A's random programs
+    pass with the bench's locked-sequence count taking the accessed bits set and the long form's writes.
+    D21 (latency.py): MOV Sreg, r 1 (the P6's 2.7), MOV Sreg, r; MOV r, Sreg 1 (3), MOV Sreg, m 2 (2.7),
+    PUSH SS; POP ES 1.55 (2.2), LES 3 (3.7), LSS 3 (3.7). Mutants (build/m6/mutants_m6b.sh,
+    mutants_m6b_again.sh): 9 of 10 caught, after the two-base run and the slow selector closed the gaps
+    (no wait, a wait ended by any load of the segment, a null selector's hidden part, no accessed-bit assist,
+    a null selector read whole, the bit not set, LES loading DS, MOV Sreg, r reading the temporary, MOV m,
+    Sreg storing another); the survivor, the selector unmasked as the descriptor's index, is equivalent: any
+    RPL makes the eight-byte load unaligned, whose long form masks it (only slower).
 - **M6c: faults** (stage C): a micro-op's fault marked where it is found and taken at retirement (the flush, then
   the event's flow from the decoder's sequencer: the IDT's gate, the frame, CS:EIP); #DE, #UD (the removed
   instructions, 67h, the x87's reserved forms), #GP, #SS, #NP, #TS, INT n, INT 3, INTO, IRET; ring changes

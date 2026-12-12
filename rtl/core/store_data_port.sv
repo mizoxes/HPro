@@ -79,7 +79,7 @@ module store_data_port
   logic       d_x87_bypass;
   always_comb begin
     x87_read = issue_in_rob[0] && x87_read_hit ? x87_read_value
-             : x87_file[4'(issue_uop.source_a.number - 5'(X87_NAME))];
+             : x87_file[4'(issue_uop.source_a.number - register_number_t'(X87_NAME))];
     if (issue_in_rob[0] && x87_w_valid && x87_w_tag == issue_source[0]) x87_read = x87_w_result;
     if (issue_in_rob[0] && load_valid && load_tag == issue_source[0]) x87_read = load_x87_value;
   end

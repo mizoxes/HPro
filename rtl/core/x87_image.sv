@@ -37,12 +37,12 @@ module x87_image
   output logic        more
 );
   localparam register_t NO_REGISTER = '0;
-  localparam register_t TEMPORARY_REGISTER = '{valid: 1'b1, number: 5'(TEMPORARY), high_byte: 1'b0};
-  localparam register_t TEMPORARY2_REGISTER = '{valid: 1'b1, number: 5'(TEMPORARY2), high_byte: 1'b0};
-  localparam register_t X87_TEMPORARY_REGISTER = '{valid: 1'b1, number: 5'(X87_TEMPORARY), high_byte: 1'b0};
-  localparam register_t CONTROL_REGISTER = '{valid: 1'b1, number: 5'(CONTROL), high_byte: 1'b0};
+  localparam register_t TEMPORARY_REGISTER = full_register(TEMPORARY);
+  localparam register_t TEMPORARY2_REGISTER = full_register(TEMPORARY2);
+  localparam register_t X87_TEMPORARY_REGISTER = full_register(X87_TEMPORARY);
+  localparam register_t CONTROL_REGISTER = full_register(CONTROL);
   function automatic register_t name_register(input logic [2:0] name);
-    name_register = '{valid: 1'b1, number: 5'(X87_NAME) + 5'(name), high_byte: 1'b0};
+    name_register = full_register(X87_NAME + int'(name));
   endfunction
 
   // the image's layout: header word w's offset and size; register r's, its pieces 0 to 2 (the significand's

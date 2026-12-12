@@ -67,13 +67,13 @@ module string_sequencer
   output logic          more          // another clock follows (the instruction stays)
 );
   localparam register_t NO_REGISTER = '0;
-  localparam register_t TEMPORARY_REGISTER = '{valid: 1'b1, number: 5'(TEMPORARY), high_byte: 1'b0};
-  localparam register_t TEMPORARY2_REGISTER = '{valid: 1'b1, number: 5'(TEMPORARY2), high_byte: 1'b0};
-  localparam register_t ECX = '{valid: 1'b1, number: 5'd1, high_byte: 1'b0};
-  localparam register_t EDX = '{valid: 1'b1, number: 5'd2, high_byte: 1'b0};
-  localparam register_t ESI = '{valid: 1'b1, number: 5'd6, high_byte: 1'b0};
-  localparam register_t EDI = '{valid: 1'b1, number: 5'd7, high_byte: 1'b0};
-  localparam register_t ACCUMULATOR = '{valid: 1'b1, number: 5'd0, high_byte: 1'b0};   // AL, AX or EAX
+  localparam register_t TEMPORARY_REGISTER = full_register(TEMPORARY);
+  localparam register_t TEMPORARY2_REGISTER = full_register(TEMPORARY2);
+  localparam register_t ECX = full_register(1);
+  localparam register_t EDX = full_register(2);
+  localparam register_t ESI = full_register(6);
+  localparam register_t EDI = full_register(7);
+  localparam register_t ACCUMULATOR = full_register(0);   // AL, AX or EAX
   localparam logic [3:0] ALU_ADD = 4'd0, ALU_CMP = 4'd7;
   localparam int KNOWN_ECX = 0, KNOWN_ESI = 1, KNOWN_EDI = 2;
 
@@ -152,7 +152,7 @@ module string_sequencer
     load.source_a = base;
     load.immediate = offset;
     load.segment = segment;
-    load.function_code[LOAD_MERGES] = destination.number == 5'd0 && s.size != 2'd2;   // LODS's narrow eAX
+    load.function_code[LOAD_MERGES] = destination.number == '0 && s.size != 2'd2;   // LODS's narrow eAX
   endfunction
   function automatic uop_t port(input load_function_t which, input register_t destination);   // IN, OUT at DX
     port = '0;

@@ -26,11 +26,33 @@ steps"). Built so far, M6a, stage A's:
   taking the cache's flush only while nothing waits for the bus. INVD
   writes back too: the model keeps every store.
 
+And M6b's segment loads:
+- **The selectors are renamed registers** (18 to 23), so MOV r, Sreg and
+  PUSH Sreg read their writer's value at once. The hidden parts (base,
+  limit, attributes) are kept at commit as the descriptor's two dwords,
+  and the address unit adds the committed base.
+- **A segment load is one load of its whole descriptor**: eight bytes at
+  GDTR's base plus the selector's offset, which the load port masks out.
+  It is staged as it commits, and moved into the hidden part as the
+  selector's move commits. MOV Sreg, r is 2 micro-ops, POP Sreg 4 and LES
+  5, against the P6's 8, 9 and 11. A memory micro-op whose segment has an
+  older load in flight waits at rename until it commits: the P6's own
+  rule. A first design with two dword loads and separate offset and check
+  micro-ops ran MOV Sreg, m and LES at 4 clocks, where the P6 takes 2.7
+  and 3.7, because the chain filled the ROB. The single load runs them at
+  2 and 3.
+- **The accessed bit**: a descriptor whose bit is clear, or a GDT that is
+  not 4-aligned, makes the descriptor's load take the assist. The long
+  form sets the bit with a locked read-modify-write and reads the
+  descriptor as two dwords. Every later load of that descriptor writes
+  nothing.
+
 Still to come:
 - **Events at retirement**: faults, interrupts, #DB, page misses. Precise by
   construction: an event is taken when its micro-op is the oldest.
-- **Protection**: segment registers with their descriptors, limits and
-  checks; privilege levels; far transfers; HSoC's GDT-only rules. The x87's
+- **Protection**: the segment limits and checks; privilege levels; far
+  transfers (CS: fetch by its committed base); LTR, STR, LAR, LSL, VERR,
+  VERW and ARPL; HSoC's GDT-only rules. The x87's
   FCS and FDS take the selectors, and a fault inside an image leaves none
   of its loaded words applied (M5d4).
 - **Paging** with HSoC's TLBs (a 32-entry 4-way TLB and a 4-entry code TLB)

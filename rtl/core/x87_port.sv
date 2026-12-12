@@ -79,7 +79,7 @@ module x87_port
   // ---- read ----
   function automatic x87_value_t x87_operand(input register_t r, input logic in_rob, input logic hit,
                                              input x87_value_t rob_value, input tag_t source);
-    x87_operand = in_rob && hit ? rob_value : x87_file[4'(r.number - 5'(X87_NAME))];
+    x87_operand = in_rob && hit ? rob_value : x87_file[4'(r.number - register_number_t'(X87_NAME))];
     if (in_rob && w_valid && w_tag == source) x87_operand = w_result;
     if (in_rob && load_valid && load_tag == source) x87_operand = load_x87_value;
   endfunction
@@ -101,7 +101,7 @@ module x87_port
                                 issue_source[1]);
     e_in_rob <= issue_in_rob[1:0];
     e_source <= issue_source[1:0];
-    e_control <= register_value('{valid: 1'b1, number: 5'(CONTROL), high_byte: 1'b0}, issue_in_rob[2], read_hit,
+    e_control <= register_value(full_register(CONTROL), issue_in_rob[2], read_hit,
                                 read_value, architectural[CONTROL],
                                 producer_in(issue_in_rob[2], issue_source[2], all_w_valid, all_w_tag), all_w_result,
                                 load_producer(issue_in_rob[2], issue_source[2], load_valid, load_tag), load_value);
@@ -188,7 +188,7 @@ module x87_port
   // double's (converted, it is normal: its exponent says): the unit raises DE (its load did not)
   x87_value_t memory_operand;
   logic       denormal_operand;
-  assign memory_operand = e_uop.source_a.number == 5'(X87_TEMPORARY) ? operand[0] : operand[1];
+  assign memory_operand = e_uop.source_a.number == register_number_t'(X87_TEMPORARY) ? operand[0] : operand[1];
   assign denormal_operand = memory_operand.exponent != '0
                          && (e_uop.x87_format == X87_FORMAT_SINGLE_OPERAND && memory_operand.exponent < 15'h3F81
                           || e_uop.x87_format == X87_FORMAT_DOUBLE_OPERAND && memory_operand.exponent < 15'h3C01);

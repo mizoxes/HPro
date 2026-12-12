@@ -77,7 +77,7 @@ module x87_decode
     slot = stack_before.top + k;
   endfunction
   function automatic register_t name_register(input logic [2:0] name);
-    name_register = '{valid: 1'b1, number: 5'(X87_NAME) + 5'(name), high_byte: 1'b0};
+    name_register = full_register(X87_NAME + int'(name));
   endfunction
   logic [2:0] pushed;
   assign pushed = stack_before.top - 3'd1;
@@ -92,10 +92,10 @@ module x87_decode
   assign sti_empty = stack_before.empty[slot(i)];
   assign push_full = !stack_before.empty[pushed];
 
-  localparam register_t AX = '{valid: 1'b1, number: 5'd0, high_byte: 1'b0};
-  localparam register_t CONTROL_REGISTER = '{valid: 1'b1, number: 5'(CONTROL), high_byte: 1'b0};
-  localparam register_t TEMPORARY_REGISTER = '{valid: 1'b1, number: 5'(TEMPORARY), high_byte: 1'b0};
-  localparam register_t X87_TEMPORARY_REGISTER = '{valid: 1'b1, number: 5'(X87_TEMPORARY), high_byte: 1'b0};
+  localparam register_t AX = full_register(0);
+  localparam register_t CONTROL_REGISTER = full_register(CONTROL);
+  localparam register_t TEMPORARY_REGISTER = full_register(TEMPORARY);
+  localparam register_t X87_TEMPORARY_REGISTER = full_register(X87_TEMPORARY);
 
   // an operation of the adder's: destination = first + second, or first - second
   function automatic uop_t arithmetic(input x87_function_t which, input register_t destination, input register_t first,

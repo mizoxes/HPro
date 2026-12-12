@@ -185,23 +185,26 @@ module decoder
   // a GPR operand at a size: byte registers 4-7 are AH CH DH BH, the high bytes of 0-3
   function automatic register_t gpr(input logic [2:0] number, input logic [1:0] size);
     gpr.valid = 1'b1;
-    gpr.number = size == 2'd0 ? {3'b0, number[1:0]} : {2'b0, number};
+    gpr.number = size == 2'd0 ? register_number_t'(number[1:0]) : register_number_t'(number);
     gpr.high_byte = size == 2'd0 && number[2];
   endfunction
   localparam register_t NO_REGISTER = '0;
-  localparam register_t TEMPORARY_REGISTER = '{valid: 1'b1, number: 5'(TEMPORARY), high_byte: 1'b0};
-  localparam register_t TEMPORARY2_REGISTER = '{valid: 1'b1, number: 5'(TEMPORARY2), high_byte: 1'b0};
-  localparam register_t CONTROL_REGISTER = '{valid: 1'b1, number: 5'(CONTROL), high_byte: 1'b0};
-  localparam register_t CR0_REGISTER = '{valid: 1'b1, number: 5'(CR0), high_byte: 1'b0};
+  localparam register_t TEMPORARY_REGISTER = full_register(TEMPORARY);
+  localparam register_t TEMPORARY2_REGISTER = full_register(TEMPORARY2);
+  localparam register_t CONTROL_REGISTER = full_register(CONTROL);
+  localparam register_t CR0_REGISTER = full_register(CR0);
   function automatic register_t control_register(input logic [2:0] n);   // CR0, CR2, CR3 (opcode_form's set)
-    control_register = '{valid: 1'b1, number: n == 3'd0 ? 5'(CR0) : n == 3'd2 ? 5'(CR2) : 5'(CR3), high_byte: 1'b0};
+    control_register = full_register(n == 3'd0 ? CR0 : n == 3'd2 ? CR2 : CR3);
   endfunction
-  localparam register_t EAX = '{valid: 1'b1, number: 5'd0, high_byte: 1'b0};
-  localparam register_t ECX = '{valid: 1'b1, number: 5'd1, high_byte: 1'b0};
-  localparam register_t EDX = '{valid: 1'b1, number: 5'd2, high_byte: 1'b0};
-  localparam register_t EBX = '{valid: 1'b1, number: 5'd3, high_byte: 1'b0};
-  localparam register_t ESP = '{valid: 1'b1, number: 5'd4, high_byte: 1'b0};
-  localparam register_t EBP = '{valid: 1'b1, number: 5'd5, high_byte: 1'b0};
+  function automatic register_t selector_register(input logic [2:0] segment);   // ES ... GS (segment_t's)
+    selector_register = full_register(SELECTOR + int'(segment));
+  endfunction
+  localparam register_t EAX = full_register(0);
+  localparam register_t ECX = full_register(1);
+  localparam register_t EDX = full_register(2);
+  localparam register_t EBX = full_register(3);
+  localparam register_t ESP = full_register(4);
+  localparam register_t EBP = full_register(5);
 
   // the base a result written whole into a register merges into: the register itself when narrow; none for
   // a dword or the temporary (whose bits above the size no one reads), so no false dependency
@@ -277,7 +280,7 @@ module decoder
         address.source_b = index;
         address.scale = sib[7:6] & {2{has_sib}};
         address.immediate = displacement;
-        if (!overridden && base.valid && (base.number == 5'd4 || base.number == 5'd5)) address.segment = SEGMENT_SS;
+        if (!overridden && base.valid && (base.number == ESP.number || base.number == EBP.number)) address.segment = SEGMENT_SS;
       end
       ADDRESS_STACK: begin
         address.source_a = ESP;
@@ -439,7 +442,7 @@ module decoder
           operation.source_a = CR0_REGISTER;
         end
         8'h08, 8'h09:                     // INVD, WBINVD: the data cache's walk as it commits (INVD's writes back
-          operation.commit_action = COMMIT_WRITE_BACK;   // too: step4_plan.md M6a)
+          operation.commit_action.kind = COMMIT_WRITE_BACK;   // too: step4_plan.md M6a)
         8'h20: begin                      // MOV r32, CRn (any mod: a register form)
           operation.kind = KIND_MOVE;
           operation.size = 2'd2;
@@ -562,6 +565,14 @@ module decoder
           operation.destination = opcode[1] ? gpr(reg_field, group_size) : gpr(rm, group_size);
           operation.source_a = merge_base(operation.destination, group_size);
           operation.source_b = opcode[1] ? rm_operand(rm, group_size, memory) : gpr(reg_field, group_size);
+        end
+        8'h8C: begin                      // MOV r/m, Sreg (a register: its operand's size, zero-extended; memory:
+          operation.kind = KIND_MOVE;     // a word)
+          operation.size = full_size;
+          operation.destination = gpr(rm, full_size);
+          operation.source_a = merge_base(operation.destination, full_size);
+          operation.source_b = selector_register(reg_field);
+          access_size = 2'd1;
         end
         8'h8D: begin                      // LEA r, m (r16: merged into its old value, the third source)
           operation.kind = KIND_LEA;
@@ -785,11 +796,13 @@ module decoder
   address_t    load_address, store_address;
   register_t   load_destination, store_source;
   logic [31:0] store_immediate, adjustment, stack_step;
-  logic        moffs, port, pop_esp, load_merges;
+  logic        moffs, port, pop_esp, pushes_segment, load_merges;
   logic        calls;                    // CALL's forms: the return address pushed
   assign calls = form == FORM_CALL || form == FORM_LOAD_CALL || form == FORM_PRE_CALL;
   assign moffs = one_byte_map && opcode[7:2] == 6'b101000;
   assign pop_esp = one_byte_map && (opcode == 8'h5C || opcode == 8'h8F && !memory && rm == 3'd4);
+  assign pushes_segment = one_byte_map && (opcode == 8'h06 || opcode == 8'h0E || opcode == 8'h16 || opcode == 8'h1E)
+                       || two_byte && (opcode == 8'hA0 || opcode == 8'hA8);   // PUSH Sreg (opcode bits 5:3)
   assign stack_step = operand16 ? 32'd2 : 32'd4;   // (the stack's accesses are the operand's size: SS is 32-bit)
   assign port = one_byte_map && opcode[7:4] == 4'hE && opcode[2];
   always_comb begin
@@ -822,12 +835,14 @@ module decoder
     case (form)
       FORM_STORE:
         if (opcode[7:1] == 7'b1100011) begin store_source = NO_REGISTER; store_immediate = group_immediate; end
-        else store_source = moffs ? gpr(3'd0, group_size) : gpr(reg_field, group_size);
+        else store_source = moffs ? gpr(3'd0, group_size) : opcode == 8'h8C ? selector_register(reg_field)
+                          : gpr(reg_field, group_size);
       FORM_PUSH:
         if (opcode == 8'h68 || opcode == 8'h6A) begin
           store_source = NO_REGISTER;
           store_immediate = opcode == 8'h6A ? immediate8_signed : operand16 ? immediate16 : immediate32;
-        end else store_source = opcode == 8'hFF ? gpr(rm, 2'd2) : gpr(opcode[2:0], 2'd2);
+        end else store_source = pushes_segment ? selector_register(opcode[5:3])
+                              : opcode == 8'hFF ? gpr(rm, 2'd2) : gpr(opcode[2:0], 2'd2);
       FORM_EXCHANGE: store_source = gpr(reg_field, group_size);
       default: if (calls) begin store_source = NO_REGISTER; store_immediate = next_eip; end
     endcase
@@ -1031,7 +1046,8 @@ module decoder
     uop_t [UOPS_PER_INSTRUCTION-1:0] integer_uops;
     logic [2:0]  integer_count;
     logic        integer_more;
-    routine u_routine (.step, .two_byte, .opcode, .reg_field, .operand16, .modrm_address(address(ADDRESS_MODRM, 32'd0)),
+    routine u_routine (.step, .two_byte, .opcode, .reg_field, .rm, .memory, .long_form, .operand16,
+                       .modrm_address(address(ADDRESS_MODRM, 32'd0)),
                        .operation, .bit_offset(gpr(reg_field, full_size)),
                        .frame_size({window[at + 4'd2], window[at + 4'd1]}), .level(window[at + 4'd3][4:0]),
                        .uops(integer_uops), .count(integer_count), .more(integer_more));

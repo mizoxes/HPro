@@ -14,7 +14,7 @@ package hpro_pkg;
                                          // clocks, the P6's 9)
   localparam int MEMORY_ENTRIES = 16;    // the memory queue (a load waits there for older stores' addresses: 8
                                          // held a load and a store a clock to one access a clock together)
-  localparam int REGISTERS = 27;         // renamed registers (register_t's numbers), in two domains: the integer
+  localparam int REGISTERS = 34;         // renamed registers (register_t's numbers), in two domains: the integer
                                          // one, 32-bit values (the GPRs, the temporaries, the x87 control word,
                                          // the system registers), and the x87 one above it, 80-bit values (its
                                          // value names and its temporary)
@@ -30,9 +30,14 @@ package hpro_pkg;
   localparam int CR0 = 11, CR2 = 12, CR3 = 13;
   localparam int GDT_BASE = 14, GDT_LIMIT = 15;   // GDTR (the limit a word, zero-extended)
   localparam int IDT_BASE = 16, IDT_LIMIT = 17;   // IDTR
-  localparam int X87_NAME = 18;          // the x87's eight value names, 18 to 25 (the stack's slots hold names:
+  // the segment registers' selectors (M6b), 18 to 23 in segment_t's order: renamed, so MOV r, Sreg and PUSH
+  // Sreg read them from their writer in order. Their hidden parts (base, limit, attributes) are kept as
+  // they commit (core.sv's descriptors)
+  localparam int SELECTOR = 18;
+  localparam int TEMPORARY3 = 24;        // a third, for a segment load's selector beside its descriptor's dwords
+  localparam int X87_NAME = 25;          // the x87's eight value names, 25 to 32 (the stack's slots hold names:
                                          // x87_stack_t)
-  localparam int X87_TEMPORARY = 26;     // a memory operand on its way to an x87 operation
+  localparam int X87_TEMPORARY = 33;     // a memory operand on its way to an x87 operation
   localparam int UOPS_PER_INSTRUCTION = 4;   // the most a decoder gives a clock (an instruction past four takes
                                              // more clocks, alone: the sequencer's)
   localparam int STORE_ENTRIES = 16;     // the store queue
@@ -127,7 +132,9 @@ package hpro_pkg;
                             SYSTEM_CR0,                           // CR0 as MOV CR0, r writes it: a's bits it has
                                                                   // (PG, CD, NW, WP, TS, EM, MP), PE, ET, NE set
                             SYSTEM_CR3,                           // CR3 as MOV CR3, r writes it (PCD, PWT, the base)
-                            SYSTEM_CLTS                           // CR0 (a) with TS clear
+                            SYSTEM_CLTS,                          // CR0 (a) with TS clear
+                            SYSTEM_DESCRIPTOR_OFFSET,             // a selector's (a) offset in the GDT (FFF8h)
+                            SYSTEM_DESCRIPTOR_ACCESSED            // a high dword (a) with its accessed bit set
                            } system_function_t;
   localparam int MULTIPLY_SIGNED = 0;    // function bit 0: IMUL (else MUL)
   localparam int MULTIPLY_HIGH = 1;      // function bit 1: the product's high half (MUL and IMUL r16/r32's eDX)
@@ -333,7 +340,10 @@ package hpro_pkg;
                             X87_FORMAT_SIGNIFICAND, X87_FORMAT_SIGN_EXPONENT, X87_FORMAT_DOUBLE_LOW,
                             X87_FORMAT_DOUBLE_HIGH, X87_FORMAT_SIGNIFICAND_LOW, X87_FORMAT_SIGNIFICAND_HIGH,
                             X87_FORMAT_INTEGER, X87_FORMAT_INTEGER_LOW, X87_FORMAT_INTEGER_HIGH,
-                            X87_FORMAT_SINGLE_OPERAND, X87_FORMAT_DOUBLE_OPERAND
+                            X87_FORMAT_SINGLE_OPERAND, X87_FORMAT_DOUBLE_OPERAND,
+                            X87_FORMAT_DESCRIPTOR  // (no x87 value: a segment load's descriptor, eight bytes at the
+                                                   // selector's offset, the whole in the x87 value's significand:
+                                                   // load_port.sv)
                            } x87_format_t;
   // an eight-byte store's format's dword (the assist's long form)
   function automatic x87_format_t x87_dword(input x87_format_t format, input logic high);
@@ -383,8 +393,21 @@ package hpro_pkg;
     is_memory = kind == KIND_LOAD || kind == KIND_STORE_ADDRESS || kind == KIND_STORE_DATA;
   endfunction
 
-  // the segment registers, in the encoding's order
-  typedef enum logic [2:0] {SEGMENT_ES, SEGMENT_CS, SEGMENT_SS, SEGMENT_DS, SEGMENT_FS, SEGMENT_GS} segment_t;
+  // the segment registers, in the encoding's order; and the linear address space, no segment's (a
+  // descriptor's load, through GDTR)
+  typedef enum logic [2:0] {SEGMENT_ES, SEGMENT_CS, SEGMENT_SS, SEGMENT_DS, SEGMENT_FS, SEGMENT_GS, SEGMENT_LINEAR
+                           } segment_t;
+  localparam int SEGMENTS = 6;
+  // a segment register's hidden part: its descriptor's two dwords, as a segment load commits them (a null
+  // selector's zeros); the base and the attributes are wires from them
+  typedef struct packed {
+    logic [31:0] high, low;
+  } descriptor_t;
+  function automatic logic [31:0] base_of(input descriptor_t d);
+    base_of = {d.high[31:24], d.high[7:0], d.low[31:16]};
+  endfunction
+  localparam descriptor_t FLAT_CODE = '{high: 32'h00CF_9B00, low: 32'h0000_FFFF};   // reset's CS (spec §2)
+  localparam descriptor_t FLAT_DATA = '{high: 32'h00CF_9300, low: 32'h0000_FFFF};   // ... and the others
 
   // the prefixes an instruction's earlier ones (FORM_PREFIX) leave for it, passed from decoder to decoder
   typedef enum logic [1:0] {REPEAT_NONE, REPEAT_NE, REPEAT_E} repeat_t;   // (none, F2h REPNE, F3h REP/REPE)
@@ -436,13 +459,18 @@ package hpro_pkg;
   endfunction
 
   // a register operand: a renamed register and, for a byte operand, whether it is bits 15:8 (AH CH DH BH)
+  typedef logic [$clog2(REGISTERS)-1:0] register_number_t;   // EAX ECX EDX EBX ESP EBP ESI EDI, the
+                                                             // temporaries, ... (REGISTERS)
   typedef struct packed {
-    logic       valid;
-    logic [4:0] number;                  // EAX ECX EDX EBX ESP EBP ESI EDI, the temporaries, ... (REGISTERS)
-    logic       high_byte;
+    logic             valid;
+    register_number_t number;
+    logic             high_byte;
   } register_t;
+  function automatic register_t full_register(input int n);   // register n's whole value
+    full_register = '{valid: 1'b1, number: register_number_t'(n), high_byte: 1'b0};
+  endfunction
   function automatic logic is_x87_register(input register_t r);   // the x87 domain's (an 80-bit value)
-    is_x87_register = r.valid && r.number >= 5'(X87_NAME);
+    is_x87_register = r.valid && r.number >= register_number_t'(X87_NAME);
   endfunction
 
   // ---- the x87 (step4_plan.md M5) ----
@@ -588,9 +616,18 @@ package hpro_pkg;
   } x87_effect_t;
 
   // what a micro-op does to the machine as it commits, beyond its value (M6)
-  typedef enum logic [0:0] {COMMIT_NOTHING,
-                            COMMIT_WRITE_BACK      // WBINVD, INVD: the data cache's walk (data_memory.sv)
-                           } commit_action_t;
+  typedef enum logic [2:0] {COMMIT_NOTHING,
+                            COMMIT_WRITE_BACK,       // WBINVD, INVD: the data cache's walk (data_memory.sv)
+                            COMMIT_DESCRIPTOR,       // a segment load's descriptor (X87_FORMAT_DESCRIPTOR's load),
+                            COMMIT_DESCRIPTOR_LOW,   // or its low or high dword (a long form's loads), staged
+                            COMMIT_DESCRIPTOR_HIGH,  // (core.sv)
+                            COMMIT_SEGMENT           // the selector's move: the staged descriptor into its
+                                                     // segment's hidden part (a null selector's: zeros)
+                           } commit_kind_t;
+  typedef struct packed {
+    commit_kind_t kind;
+    segment_t     segment;               // (COMMIT_SEGMENT's)
+  } commit_action_t;
   typedef struct packed {
     kind_t        kind;
     logic [3:0]   function_code;         // the operation within the kind (above)
@@ -690,9 +727,10 @@ package hpro_pkg;
     merges_into_third = double_shift(uop) || uop.kind == KIND_LEA && uop.size != 2'd2;
   endfunction
   // the register a micro-op that reads_destination reads: its destination, but an x87 load's low dword's (the
-  // temporary: x87_format_t)
+  // temporary: x87_format_t). (Spelled out: Verilator 5.032 faults on full_register in this ternary.)
   function automatic register_t merged_register(input uop_t uop);
-    merged_register = uop.x87_format != X87_FORMAT_NONE ? '{valid: 1'b1, number: 5'(TEMPORARY), high_byte: 1'b0}
+    merged_register = uop.x87_format != X87_FORMAT_NONE ? '{valid: 1'b1,
+                                                        number: register_number_t'(TEMPORARY), high_byte: 1'b0}
                                                       : uop.destination;
   endfunction
   function automatic logic reads_destination(input uop_t uop);

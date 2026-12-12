@@ -27,7 +27,22 @@
 //   SGDT, SIDT (4; the     GDTR's or IDTR's limit stored as a word at the
 //     i486's 10 clocks)    ModRM's address, its base as a dword after it;
 //   LGDT, LIDT (2; 12)     ... loaded into them (step4_plan.md M6a: renamed
-//                          registers).
+//                          registers);
+//   MOV Sreg, r (2; 8),    the selector (from its register, else loaded into
+//     m (3; 8), POP Sreg   the third temporary); its descriptor, eight bytes
+//     (4; 9), LDS, LES,    linear at GDTR's base plus the selector's offset
+//     LFS, LGS, LSS (5;    (load_port.sv: it checks the descriptor; staged
+//     11)                  as it commits); a far pointer's offset into the
+//                          temporary; the selector's register, whose commit
+//                          puts the staged descriptor in the hidden part;
+//                          then POP's ESP, or the far pointer's offset into
+//                          its register (step4_plan.md M6b: nothing that
+//                          writes the machine before the check). In the long
+//                          form of an assist (the accessed bit clear, or a
+//                          GDT not 4-aligned), the descriptor's high dword is
+//                          first read locked, its bit set and written, and
+//                          the descriptor read as two dwords at the
+//                          selector's offset (into the second temporary).
 // Combinational.
 module routine
   import hpro_pkg::*;
@@ -35,7 +50,10 @@ module routine
   input  logic [4:0]  step,
   input  logic        two_byte,
   input  logic [7:0]  opcode,
-  input  logic [2:0]  reg_field,      // the ModRM's (0F 01's: SGDT, SIDT, LGDT, LIDT)
+  input  logic [2:0]  reg_field,      // the ModRM's (0F 01's: SGDT, SIDT, LGDT, LIDT; a segment load's)
+  input  logic [2:0]  rm,             // ... and its r/m (MOV Sreg, r's register)
+  input  logic        memory,         // ... a memory form
+  input  logic        long_form,      // an assist's (a segment load's accessed bit)
   input  logic        operand16,
   input  uop_t        modrm_address,  // the ModRM's address: its segment, base, index, scale and displacement
   input  uop_t        operation,      // BT*'s, on the temporary (the decoder's)
@@ -47,10 +65,12 @@ module routine
   output logic        more
 );
   localparam register_t NO_REGISTER = '0;
-  localparam register_t TEMPORARY_REGISTER = '{valid: 1'b1, number: 5'(TEMPORARY), high_byte: 1'b0};
-  localparam register_t TEMPORARY2_REGISTER = '{valid: 1'b1, number: 5'(TEMPORARY2), high_byte: 1'b0};
-  localparam register_t ESP = '{valid: 1'b1, number: 5'd4, high_byte: 1'b0};
-  localparam register_t EBP = '{valid: 1'b1, number: 5'd5, high_byte: 1'b0};
+  localparam register_t TEMPORARY_REGISTER = full_register(TEMPORARY);
+  localparam register_t TEMPORARY2_REGISTER = full_register(TEMPORARY2);
+  localparam register_t TEMPORARY3_REGISTER = full_register(TEMPORARY3);
+  localparam register_t ESP = full_register(4);
+  localparam register_t EBP = full_register(5);
+  localparam register_t GDT_BASE_REGISTER = full_register(GDT_BASE);
 
   logic [1:0]  size;                   // the operand's: a word with 66h, else a dword
   logic [31:0] bytes;                  // ... in bytes: the stack's step
@@ -62,7 +82,7 @@ module routine
   endfunction
   function automatic register_t gpr(input logic [2:0] number);
     gpr.valid = 1'b1;
-    gpr.number = {2'b0, number};
+    gpr.number = register_number_t'(number);
     gpr.high_byte = 1'b0;
   endfunction
 
@@ -122,8 +142,8 @@ module routine
   register_t table_limit, table_base;
   uop_t      limit_at, base_at;
   always_comb begin
-    table_limit = '{valid: 1'b1, number: reg_field[0] ? 5'(IDT_LIMIT) : 5'(GDT_LIMIT), high_byte: 1'b0};
-    table_base = '{valid: 1'b1, number: reg_field[0] ? 5'(IDT_BASE) : 5'(GDT_BASE), high_byte: 1'b0};
+    table_limit = full_register(reg_field[0] ? IDT_LIMIT : GDT_LIMIT);
+    table_base = full_register(reg_field[0] ? IDT_BASE : GDT_BASE);
     limit_at = modrm_address;
     limit_at.kind = reg_field[1] ? KIND_LOAD : KIND_STORE_ADDRESS;
     limit_at.size = 2'd1;
@@ -131,6 +151,86 @@ module routine
     base_at.size = 2'd2;
     base_at.immediate = modrm_address.immediate + 32'd2;
   end
+  // a segment load's: which, and its selector's register
+  logic      moves_segment, pops_segment, far_pointer, loads_segment;
+  segment_t  loaded;
+  register_t selector;
+  assign moves_segment = !two_byte && opcode == 8'h8E;
+  assign pops_segment = !two_byte && (opcode == 8'h07 || opcode == 8'h17 || opcode == 8'h1F)
+                     || two_byte && (opcode == 8'hA1 || opcode == 8'hA9);
+  assign far_pointer = !two_byte && (opcode == 8'hC4 || opcode == 8'hC5)
+                    || two_byte && (opcode == 8'hB2 || opcode == 8'hB4 || opcode == 8'hB5);
+  assign loads_segment = moves_segment || pops_segment || far_pointer;
+  assign loaded = moves_segment ? segment_t'(reg_field) : pops_segment ? segment_t'(opcode[5:3])
+                : two_byte ? segment_t'(opcode[2:0]) : opcode[0] ? SEGMENT_DS : SEGMENT_ES;
+  assign selector = moves_segment && !memory ? gpr(rm) : TEMPORARY3_REGISTER;
+  // a descriptor's access at GDTR's base plus an index (the selector, or its offset) and `offset`
+  function automatic uop_t descriptor_access(input kind_t kind, input register_t index, input logic [31:0] offset,
+                                             input logic [1:0] at_size);
+    descriptor_access = lea(NO_REGISTER, GDT_BASE_REGISTER, index, 2'd0, offset, at_size);
+    descriptor_access.kind = kind;
+    descriptor_access.segment = SEGMENT_LINEAR;
+  endfunction
+  function automatic uop_t staged(input uop_t load, input commit_kind_t action);   // a descriptor's load, staged
+    staged = load;
+    staged.commit_action.kind = action;
+  endfunction
+  uop_t [15:0] segment_uops;
+  logic [4:0]  segment_count;
+  always_comb begin
+    automatic int n = 0;
+    segment_uops = '0;
+    if (pops_segment) segment_uops[n++] = load_into(stack_access(KIND_LOAD, ESP, 32'd0), TEMPORARY3_REGISTER, 1'b0);
+    if (moves_segment && memory || far_pointer) begin
+      segment_uops[n] = load_into(modrm_address, TEMPORARY3_REGISTER, 1'b0);
+      segment_uops[n].kind = KIND_LOAD;
+      segment_uops[n].size = 2'd1;
+      if (far_pointer) segment_uops[n].immediate = modrm_address.immediate + bytes;
+      n++;
+    end
+    if (!long_form) begin
+      segment_uops[n] = staged(load_into(descriptor_access(KIND_LOAD, selector, 32'd0, 2'd3), NO_REGISTER, 1'b0),
+                               COMMIT_DESCRIPTOR);
+      segment_uops[n++].x87_format = X87_FORMAT_DESCRIPTOR;
+    end else begin                   // the accessed bit set by a locked read-modify-write, then two dwords
+      segment_uops[n++] = system(SYSTEM_DESCRIPTOR_OFFSET, TEMPORARY2_REGISTER, selector);
+      segment_uops[n] = load_into(descriptor_access(KIND_LOAD, TEMPORARY2_REGISTER, 32'd4, 2'd2), TEMPORARY_REGISTER,
+                                  1'b0);
+      segment_uops[n++].function_code[1:0] = 2'(LOAD_LOCKED);
+      segment_uops[n++] = system(SYSTEM_DESCRIPTOR_ACCESSED, TEMPORARY_REGISTER, TEMPORARY_REGISTER);
+      segment_uops[n] = descriptor_access(KIND_STORE_ADDRESS, TEMPORARY2_REGISTER, 32'd4, 2'd2);
+      segment_uops[n++].function_code[STORE_UNLOCKS] = 1'b1;
+      segment_uops[n++] = data_of(descriptor_access(KIND_STORE_ADDRESS, TEMPORARY2_REGISTER, 32'd4, 2'd2),
+                                  TEMPORARY_REGISTER);
+      segment_uops[n++] = staged(load_into(descriptor_access(KIND_LOAD, TEMPORARY2_REGISTER, 32'd0, 2'd2), NO_REGISTER,
+                                           1'b0), COMMIT_DESCRIPTOR_LOW);
+      segment_uops[n++] = staged(load_into(descriptor_access(KIND_LOAD, TEMPORARY2_REGISTER, 32'd4, 2'd2), NO_REGISTER,
+                                           1'b0), COMMIT_DESCRIPTOR_HIGH);
+    end
+    if (far_pointer) begin           // the offset (before the selector's move: through the segment as it was)
+      segment_uops[n] = load_into(modrm_address, TEMPORARY_REGISTER, 1'b0);
+      segment_uops[n].kind = KIND_LOAD;
+      segment_uops[n++].size = size;
+    end
+    segment_uops[n] = '0;            // the selector's register (a word, merged: its upper half stays 0)
+    segment_uops[n].kind = KIND_MOVE;
+    segment_uops[n].size = 2'd1;
+    segment_uops[n].destination = full_register(SELECTOR + int'(loaded));
+    segment_uops[n].source_a = segment_uops[n].destination;
+    segment_uops[n].source_b = selector;
+    segment_uops[n++].commit_action = '{kind: COMMIT_SEGMENT, segment: loaded};
+    if (pops_segment) segment_uops[n++] = lea(ESP, ESP, NO_REGISTER, 2'd0, bytes, 2'd2);
+    if (far_pointer) begin
+      segment_uops[n] = '0;
+      segment_uops[n].kind = KIND_MOVE;
+      segment_uops[n].size = size;
+      segment_uops[n].destination = gpr(reg_field);
+      segment_uops[n].source_a = segment_uops[n].destination;
+      segment_uops[n++].source_b = TEMPORARY_REGISTER;
+    end
+    segment_count = 5'(n);
+  end
+
   // PUSHA's register in a clock's k-th micro-op (two each: address, data); POPA's slot above ESP (ESP's, 3,
   // skipped)
   function automatic logic [2:0] pushed(input logic [4:0] at_step, input int k);
@@ -242,6 +342,10 @@ module routine
         uops[2] = base_at;
         uops[3] = data_of(base_at, table_base);
       end
+    end else if (loads_segment) begin
+      for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) uops[k] = segment_uops[4 * int'(step[1:0]) + k];
+      count = segment_count - {step[2:0], 2'd0} > 5'd4 ? 3'd4 : 3'(segment_count - {step[2:0], 2'd0});
+      more = segment_count - {step[2:0], 2'd0} > 5'd4;
     end else begin                     // BT* m, r
       for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) uops[k] = bit_uops[4 * int'(step[0]) + k];
       count = step[0] ? 3'(1) + 3'(writes) * 3'd2 + 3'(operand16) : 3'd4;

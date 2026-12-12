@@ -64,8 +64,8 @@ module rename
   function automatic logic third_is_register(input uop_t u);
     third_is_register = reads_destination(u) || reads_control(u);
   endfunction
-  function automatic logic [4:0] third_register(input uop_t u);
-    third_register = reads_control(u) ? 5'(CONTROL) : merged_register(u).number;
+  function automatic register_number_t third_register(input uop_t u);
+    third_register = reads_control(u) ? register_number_t'(CONTROL) : merged_register(u).number;
   endfunction
   // whether micro-op i writes what source k of micro-op j reads
   function automatic logic produces(input uop_t i, input uop_t j, input int k);
@@ -111,7 +111,7 @@ module rename
   always_comb
     for (int j = 0; j < WIDTH; j++) begin
       automatic logic       third = third_is_register(uop[j]);
-      automatic logic [4:0] merged = third_register(uop[j]);   // (the third source when it is a register)
+      automatic register_number_t merged = third_register(uop[j]);   // (the third source when it is a register)
       in_rob[j][0] = uop[j].source_a.valid && register_stays[uop[j].source_a.number];
       in_rob[j][1] = uop[j].source_b.valid && register_stays[uop[j].source_b.number];
       in_rob[j][2] = third ? register_stays[merged] : uop[j].reads_flags && flags_stay;

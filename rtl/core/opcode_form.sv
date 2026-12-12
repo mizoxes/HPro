@@ -39,6 +39,9 @@ module opcode_form
         8'h01: if (!memory || reg_field[2]) known = 1'b0;              // SGDT, SIDT, LGDT, LIDT (M6c: LMSW,
                else form = FORM_ROUTINE;                               // SMSW, INVLPG, #UD in a register form)
         8'h06, 8'h08, 8'h09: ;                                         // CLTS, INVD, WBINVD
+        8'hA0, 8'hA8: form = FORM_PUSH;                                // PUSH FS, PUSH GS
+        8'hA1, 8'hA9: form = FORM_ROUTINE;                             // POP FS, POP GS (routine.sv)
+        8'hB2, 8'hB4, 8'hB5: if (memory) form = FORM_ROUTINE; else known = 1'b0;   // LSS, LFS, LGS
         8'h20, 8'h22: known = reg_field == 3'd0 || reg_field == 3'd2 || reg_field == 3'd3;   // MOV r, CRn and
                                                                        // MOV CRn, r (a register form at any mod)
         8'hBA:                                                         // BT, BTS, BTR, BTC r/m, imm8
@@ -70,6 +73,12 @@ module opcode_form
         8'h84, 8'h85: if (memory) form = FORM_LOAD_OPERATION;          // TEST r/m, r
         8'h86, 8'h87: form = memory ? FORM_EXCHANGE : FORM_PRE_OPERATION_POST;      // XCHG r/m, r (memory: locked)
         8'h88, 8'h89: if (memory) form = FORM_STORE;                   // MOV r/m, r
+        8'h8C: begin if (memory) form = FORM_STORE; known = reg_field < 3'd6; end   // MOV r/m, Sreg
+        8'h8E: begin form = FORM_ROUTINE; known = reg_field < 3'd6 && reg_field != 3'd1; end   // MOV Sreg, r/m
+                                                                       // (not CS: #UD)
+        8'h06, 8'h0E, 8'h16, 8'h1E: form = FORM_PUSH;                  // PUSH ES, CS, SS, DS
+        8'h07, 8'h17, 8'h1F: form = FORM_ROUTINE;                      // POP ES, SS, DS
+        8'hC4, 8'hC5: if (memory) form = FORM_ROUTINE; else known = 1'b0;   // LES, LDS
         8'h8A, 8'h8B: if (memory) form = FORM_LOAD;                    // MOV r, r/m (a narrow load merges)
         8'h8D: known = memory;                                         // LEA
         8'h8F:                                                         // POP r/m (any reg field: the model's)

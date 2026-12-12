@@ -40,7 +40,7 @@ module store_address_port
   input  tag_t                           load_tag,
   input  logic [31:0]                         load_value,
   input  logic                           load_failed,
-  input  logic [5:0][31:0]               segment_base,
+  input  logic [SEGMENTS:0][31:0]        segment_base,   // (SEGMENT_LINEAR's 0)
   // the address stage: the store queue's write, and the ROB's completion
   output logic                           a_valid,
   output tag_t                           a_tag,

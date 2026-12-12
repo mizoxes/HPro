@@ -36,6 +36,12 @@ import re, subprocess, sys
 hasm, vcore, work = sys.argv[1:4]
 
 # name, the prologue, one link of the chain, the instructions in a link, the Pentium Pro's clocks an instruction
+# a GDT at 3100h (its pointer over the null descriptor) with a flat data descriptor, 8, loaded into ES; EBX at a
+# word holding 8, after a far pointer's offset (0) and before LSS's (1F00h, 8)
+SEGMENTS = ("mov dword ptr [3108h], 0000FFFFh\n    mov dword ptr [310Ch], 00CF9300h\n    mov word ptr [3100h], 0Fh\n"
+            "    mov dword ptr [3102h], 3100h\n    lgdt fword ptr [3100h]\n    mov ax, 8\n    mov es, ax\n"
+            "    mov ebx, 3204h\n    mov dword ptr [ebx - 4], 0\n    mov dword ptr [ebx], 8\n"
+            "    mov dword ptr [ebx + 8], 1F00h\n    mov dword ptr [ebx + 12], 8")
 CASES = [
     ("add r,r",          "mov ecx, 1",                                    "add eax, ecx",               1, 1),
     ("inc r",            "",                                              "inc eax",                    1, 1),
@@ -82,6 +88,16 @@ CASES = [
     ("lgdt; sgdt m",     "mov ebx, 3000h\n    sgdt fword ptr [ebx]",      "lgdt fword ptr [ebx]\n    sgdt fword ptr [ebx]", 2, 11),
     ("wbinvd",           "",                                              "wbinvd",                     1, 5),
     ("invd",             "",                                              "invd",                       1, 4),
+    # M6b: the segment loads (a GDT with a flat data descriptor, 8, loaded once, its accessed bit set), Agner's
+    # micro-op counts at three a clock and his MOV Sreg, r latency of 5; ES, so nothing in the body waits for it
+    # (PUSH SS's selector, not ES's: a chain of POP ES's selector through the store queue into the next PUSH ES
+    # would time the store's forwarding, the P6's too, not the instructions)
+    ("mov sreg,r",       SEGMENTS,                                        "mov es, ax",                 1, 8 / 3),
+    ("mov sreg,r; r,sreg", SEGMENTS,                                      "mov es, ax\n    mov ax, es", 2, (5 + 1) / 2),
+    ("mov sreg,m",       SEGMENTS,                                        "mov es, word ptr [ebx]",     1, 8 / 3),
+    ("push sreg; pop sreg", SEGMENTS,                                     "push ss\n    pop es",        2, (4 / 3 + 3) / 2),
+    ("les r,m",          SEGMENTS,                                        "les ecx, fword ptr [ebx - 4]", 1, 11 / 3),
+    ("lss esp,m",        SEGMENTS,                                        "lss esp, fword ptr [ebx + 8]", 1, 11 / 3),
     ("xchg r,r",         "",                                              "xchg eax, ecx",              1, 2),
     ("xlat",             "mov ebx, 1100h\n    mov dword ptr [ebx], 0",   "xlat",                       1, 4),
     # M3b: the multiplies (each half of MUL's product: MUL EDX chains both), the divides (the remainder

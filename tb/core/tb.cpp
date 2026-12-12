@@ -43,7 +43,7 @@ extern "C" {
 
 // hpro_pkg's register numbers the bench reads
 enum { CONTROL = 10, CR0 = 11, CR2 = 12, CR3 = 13, GDT_BASE = 14, GDT_LIMIT = 15, IDT_BASE = 16, IDT_LIMIT = 17,
-       X87_NAME = 18 };
+       SELECTOR = 18, X87_NAME = 25 };
 static const size_t MEMORY_BYTES = 1 << 20;   // HSoC's directed programs reach 42000h
 static std::vector<uint8_t> core_memory(MEMORY_BYTES), model_memory(MEMORY_BYTES);
 static std::vector<int> cached(MEMORY_BYTES, -1);   // a byte stored into the data cache, its line there, not on the bus since
@@ -92,6 +92,26 @@ static bool is_locked(uint32_t address) {
     uint32_t at = past_prefixes(address, lock, repeat);
     uint8_t byte = (uint8_t)read_bytes(model_memory, at, 1);
     return lock || ((byte == 0x86 || byte == 0x87) && read_bytes(model_memory, at + 1, 1) >> 6 != 3);
+}
+// a GDT's descriptors with their accessed bit set, in the model's memory: a segment load that sets one does so
+// with a locked read-modify-write (spec §2), a locked sequence on the bus
+static unsigned accessed_descriptors(uint32_t gdt_base, uint16_t gdt_limit) {
+    unsigned count = 0;
+    for (uint32_t offset = 8; offset + 7 <= gdt_limit; offset += 8)
+        count += read_bytes(model_memory, gdt_base + offset + 4, 4) >> 8 & 1;
+    return count;
+}
+// the segment register an instruction loads from the GDT (MOV Sreg, POP Sreg, LDS, LES, LFS, LGS, LSS), else -1
+static int loaded_segment(uint32_t address) {
+    bool lock, repeat;
+    uint32_t at = past_prefixes(address, lock, repeat);
+    uint8_t byte = (uint8_t)read_bytes(model_memory, at, 1), next = (uint8_t)read_bytes(model_memory, at + 1, 1);
+    if (byte == 0x8E) return next >> 3 & 7;
+    if (byte == 0x07 || byte == 0x17 || byte == 0x1F) return byte >> 3;
+    if (byte == 0xC4 || byte == 0xC5) return byte == 0xC4 ? 0 : 3;
+    if (byte == 0x0F && (next == 0xA1 || next == 0xA9)) return next >> 3 & 7;
+    if (byte == 0x0F && (next == 0xB2 || next == 0xB4 || next == 0xB5)) return next & 7;
+    return -1;
 }
 // a REP string instruction: the core retires it once, the model steps it an element at a time
 static bool is_repeated_string(uint32_t address) {
@@ -154,6 +174,10 @@ static unsigned model_flags(uint32_t eflags) {
 static unsigned model_decoded_flags(uint32_t eflags) {
     return ((eflags >> 21 & 1) << 4) | ((eflags >> 12 & 3) << 2) | ((eflags >> 9 & 1) << 1) | (eflags >> 10 & 1);
 }
+
+// a segment register's hidden part on the core (core.sv's descriptors: descriptor_t, ES first)
+static uint32_t descriptor_high(Vcore___024root *root, int s) { return root->core__DOT__descriptors[2 * s + 1]; }
+static uint32_t descriptor_low(Vcore___024root *root, int s) { return root->core__DOT__descriptors[2 * s]; }
 
 // the x87's state on the core, as FNSAVE would store it (the model's fpu_t): ST(0) to ST(7) from the stack's
 // names, the tag word from the empty slots and the values' classes, the status word as FNSTSW reads it
@@ -248,7 +272,8 @@ int main(int argc, char **argv) {
     core.reset = 0;
     if (argc == 4) core.rootp->core__DOT__tsc = strtoull(argv[3], nullptr, 0);
 
-    unsigned long clocks = 0, instructions = 0, since_retirement = 0, locked = 0;   // (locked: locked instructions run)
+    unsigned long clocks = 0, instructions = 0, since_retirement = 0, locked = 0;   // (locked: locked instructions
+                                                                                     // run, accessed bits set)
     unsigned long flushes = 0;                     // redirects at retirement (mispredicts)
     unsigned long refetches = 0;                   // ... that start fetch again (not resteered when they executed)
     std::vector<size_t> stored;                    // the bytes stored since the model's last step
@@ -301,7 +326,7 @@ int main(int argc, char **argv) {
         uint32_t eips[3] = {core.retired_eip[0], core.retired_eip[1], core.retired_eip[2]};
         uint32_t values[3] = {root->core__DOT__commit_value[0], root->core__DOT__commit_value[1],
                               root->core__DOT__commit_value[2]};
-        uint32_t destinations = root->core__DOT__commit_destination;   // three register_t: {valid, number[4:0], high_byte}
+        uint32_t destinations = root->core__DOT__commit_destination;   // three register_t: {valid, number[5:0], high_byte}
         uint32_t x87_values[8];                                         // three x87_value_t, 80 bits each
         memcpy(x87_values, root->core__DOT__commit_x87_value.data(), sizeof x87_values);
         uint64_t raised = root->core__DOT__commit_raised;              // three x87_raised_t, 14 bits each
@@ -357,13 +382,13 @@ int main(int argc, char **argv) {
         bool whole = false;                        // the clock's last micro-op ends its instruction
         for (int k = 0; k < 3 && (retired >> k & 1); k++) {
             if (is_rdtsc(eips[k])) {                   // an RDTSC's half: EAX's micro-op, then EDX's
-                unsigned number = destinations >> (7 * k + 1) & 31;
+                unsigned number = destinations >> (8 * k + 1) & 63;
                 if (number == 0) rdtsc_value = (rdtsc_value & ~0xFFFFFFFFull) | values[k];
                 if (number == 2) rdtsc_value = (rdtsc_value & 0xFFFFFFFFull) | (uint64_t)values[k] << 32;
             }
-            unsigned destination = destinations >> (7 * k) & 0x7F;
-            unsigned number = destination >> 1 & 31;
-            if (destination >> 6 && number >= X87_NAME && number < X87_NAME + 8) {   // a value name's
+            unsigned destination = destinations >> (8 * k) & 0xFF;
+            unsigned number = destination >> 1 & 63;
+            if (destination >> 7 && number >= X87_NAME && number < X87_NAME + 8) {   // a value name's
                 std::vector<uint8_t> value(10);
                 for (int b = 0; b < 80; b++) value[b / 8] |= (uint8_t)((x87_values[(80 * k + b) / 32] >> ((80 * k + b) % 32) & 1) << (b % 8));
                 results.push_back(value);
@@ -399,12 +424,20 @@ int main(int argc, char **argv) {
             memcpy(&dividend, m.fpu.st[1], 10);
             int rc = m.fpu.control >> 10 & 3;
             bool underflow_masked = m.fpu.control >> 4 & 1;
+            uint32_t gdt_base = m.gdt_base;                // (the table as the instruction starts: LGDT's old one)
+            uint16_t gdt_limit = m.gdt_limit;
+            unsigned accessed = accessed_descriptors(gdt_base, gdt_limit);
             do
                 if (model_step(&m) != STEP_OK) {
                     fprintf(stderr, "%s: the model faulted at %08X\n", argv[1], eip);
                     return 1;
                 }
             while (repeated && m.eip == eip);
+            // a locked sequence for each accessed bit set; and for a segment load through a GDT not 4-aligned
+            // (its descriptor read in the assist's long form, which sets the bit locked whether it was set or not)
+            unsigned set = accessed_descriptors(gdt_base, gdt_limit) - accessed;
+            int segment = loaded_segment(eip);
+            locked += set ? set : segment >= 0 && (gdt_base & 3) && (m.seg[segment].selector & 0xFFFC) != 0;
             instructions++;
             // a transcendental: its values within an ulp, the truth rounded by RC, copied into the model (in order:
             // FSINCOS's and FPTAN's pushed value first, so ST(0), then ST(1)); C1 the core's, and UE where a result
@@ -479,6 +512,29 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "\n");
             }
             return 1;
+        }
+        for (int s = 0; s < 6; s++) {                  // the selectors and the hidden parts (the type's accessed
+            uint32_t high = descriptor_high(root, s), low = descriptor_low(root, s);   // bit aside: the model keeps
+            segment_t c;                                                               // it as it read it)
+            c.selector = (uint16_t)file[SELECTOR + s];
+            c.base = (high & 0xFF000000u) | (high & 0xFF) << 16 | low >> 16;
+            c.limit = (high & 0xF0000u) | (low & 0xFFFF);
+            if (high & 0x800000u) c.limit = c.limit << 12 | 0xFFF;
+            c.type = high >> 8 & 15;
+            c.s = high >> 12 & 1;
+            c.dpl = high >> 13 & 3;
+            c.present = high >> 15 & 1;
+            c.big = high >> 22 & 1;
+            const segment_t &g = m.seg[s];
+            if (c.selector != g.selector || c.base != g.base || c.limit != g.limit || (c.type ^ g.type) & 14
+                || c.s != g.s || c.dpl != g.dpl || c.present != g.present || c.big != g.big) {
+                fprintf(stderr, "%s: after instruction %lu at %08X, segment %d (selector base limit type S DPL P B):\n",
+                        argv[1], instructions, eip, s);
+                for (const segment_t *v : {(const segment_t *)&c, &g})
+                    fprintf(stderr, "  %s %04X %08X %08X %X %d %d %d %d\n", v == &c ? "core " : "model", v->selector,
+                            v->base, v->limit, v->type, v->s, v->dpl, v->present, v->big);
+                return 1;
+            }
         }
         if (!same) {
             fprintf(stderr, "%s: after instruction %lu at %08X:\n  core ", argv[1], instructions, eip);

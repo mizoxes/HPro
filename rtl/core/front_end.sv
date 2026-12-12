@@ -336,7 +336,8 @@ module front_end
   // ECX, ESI and EDI as the instructions decoded leave them, while the last to write each is MOV r, imm32 (a
   // REP's batch is predicted from them: the sequencer's check catches a wrong one, as on a path a restart
   // discards)
-  localparam logic [2:0][4:0] KNOWN = {5'd7, 5'd6, 5'd1};   // (string_sequencer's order)
+  localparam register_number_t [2:0] KNOWN = {register_number_t'(7), register_number_t'(6),
+                                              register_number_t'(1)};   // (string_sequencer's order)
   logic [2:0]       known;
   logic [2:0][31:0] known_value;
   always_ff @(posedge clk)

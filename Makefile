@@ -205,8 +205,8 @@ core_random_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	    { echo "core_random_system: stage $$t seed $$s failed"; exit 1; }; \
 	done; done; echo "core_random_system: $(CORE_SEEDS) programs passed in each stage ($(CORE_SYSTEM_STAGES))"
 # core_system: tb/core/cpuid.asm (every leaf), tb/core/rdtsc_wrap.asm with the counter started at each of
-# the 40 values below a wrap of its low half; tb/core/system_flags.asm, tb/core/system_registers.asm and
-# tb/core/write_back.asm (M6a) on 8 buses
+# the 40 values below a wrap of its low half; tb/core/system_flags.asm, tb/core/system_registers.asm,
+# tb/core/write_back.asm (M6a) and tb/core/segments.asm (M6b) on 8 buses
 .PHONY: core_system
 core_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@mkdir -p $(BUILD)/core_system
@@ -217,11 +217,11 @@ core_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	  $(BUILD)/core_tb/Vcore $(BUILD)/core_system/rdtsc_wrap.bin 0 $$((0x100000000 - d)) > /dev/null || \
 	    { echo "core_system: RDTSC with the counter at 2^32 - $$d failed"; exit 1; }; \
 	done
-	@for p in system_flags system_registers write_back; do $(BUILD)/hasm tb/core/$$p.asm -o $(BUILD)/core_system/$$p.bin && \
+	@for p in system_flags system_registers write_back segments; do $(BUILD)/hasm tb/core/$$p.asm -o $(BUILD)/core_system/$$p.bin && \
 	  for s in 0 1 2 3 4 5 6 7; do $(BUILD)/core_tb/Vcore $(BUILD)/core_system/$$p.bin $$s > /dev/null || \
 	    { echo "core_system: $$p failed on bus seed $$s"; exit 1; }; \
 	done; done; echo "core_system: CPUID passed; RDTSC passed at the 40 counters below a wrap; system_flags, \
-	system_registers and write_back on 8 buses"
+	system_registers, write_back and segments on 8 buses"
 # core_lock: tb/core/lock.asm (the locked forms on lines held and not, crossing, uncached) on 16 buses
 .PHONY: core_lock
 core_lock: $(BUILD)/core_tb/Vcore $(BUILD)/hasm

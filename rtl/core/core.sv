@@ -52,9 +52,11 @@
 // Until a store is written, fetch's blocks of its lines are turned away
 // (the store queue), and its write invalidates them in the code cache.
 // An assist (M5a3c: an x87 instruction's eight-byte access not 4-aligned;
-// M5d1: a stack fault) flushes before its micro-op (its instruction's first
-// but FBSTP's), and the instruction is fetched again and decoded in its long
-// form (rob.sv, align.sv, decoder.sv). An x87
+// M5d1: a stack fault; M6b: a segment load's descriptor whose accessed bit
+// is clear, or not 4-aligned) flushes before its micro-op (an x87
+// instruction's first but FBSTP's; a segment load's descriptor load, before
+// any micro-op that writes the machine), and the instruction is fetched
+// again and decoded in its long form (rob.sv, align.sv, decoder.sv). An x87
 // instruction whose unmasked exception keeps its destination (rob.sv)
 // commits its flags and condition codes alone: no value, no change of the
 // stack, no store; and the next is fetched again.
@@ -176,7 +178,7 @@ module core
       STATE_OPCODE:        state_made = {5'd0, architectural_fop, architectural_fcs};
       STATE_DATA:          state_made = architectural_fdp;
       STATE_DATA_SELECTOR: state_made = {16'hFFFF, architectural_fds};
-      default:             state_made = {destination.number == 5'(TEMPORARY) ? 16'hFFFF
+      default:             state_made = {destination.number == register_number_t'(TEMPORARY) ? 16'hFFFF
                                          : architectural[destination.number][31:16], status_word};
     endcase
   endfunction
@@ -350,13 +352,22 @@ module core
   tag_t [WIDTH-1:0]         new_tag;
   logic [WIDTH-1:0][2:0]    in_rob, woken, woken_now, waiting;
   tag_t [WIDTH-1:0][2:0]    source_tag;
+  logic [SEGMENTS-1:0]      segment_loading;   // a segment load is in flight: its selector's move (COMMIT_SEGMENT,
+  tag_t [SEGMENTS-1:0]      loading_tag;       // the youngest's) has not committed
+  // a memory micro-op whose segment a load in flight writes, or one older in its clock, waits (the P6's rule)
+  function automatic logic segment_waits(input uop_t u, input logic [SEGMENTS-1:0] loading);
+    segment_waits = is_memory(u.kind) && u.segment != SEGMENT_LINEAR && loading[u.segment];
+  endfunction
   always_comb begin
     logic going;
+    logic [SEGMENTS-1:0] loading;
     going = rob_room && integer_room && memory_room && x87_room && load_room && store_room && !flush && !steering;
+    loading = segment_loading;
     dispatched = '0;
     for (int k = 0; k < WIDTH; k++) begin
-      going = going && uop_valid[k] && !renamed[k].unknown
+      going = going && uop_valid[k] && !renamed[k].unknown && !segment_waits(renamed[k], loading)
            && !(paired(renamed[k]) && (k == WIDTH - 1 || !uop_valid[k + 1 < WIDTH ? k + 1 : k]));
+      if (renamed[k].commit_action.kind == COMMIT_SEGMENT) loading[renamed[k].commit_action.segment] = 1'b1;
       dispatch[k] = going;
       dispatched = dispatched + 2'(going);
       memory_uop[k] = is_memory(renamed[k].kind);
@@ -365,6 +376,19 @@ module core
     end
   end
   assign waiting = in_rob & ~woken;
+  always_ff @(posedge clk)
+    if (reset || flush) segment_loading <= '0;
+    else begin
+      for (int k = 0; k < WIDTH; k++)
+        if (committing[k] && commit_action[k].kind == COMMIT_SEGMENT
+            && commit_tag[k] == loading_tag[commit_action[k].segment])
+          segment_loading[commit_action[k].segment] <= 1'b0;
+      for (int k = 0; k < WIDTH; k++)
+        if (dispatch[k] && renamed[k].commit_action.kind == COMMIT_SEGMENT) begin
+          segment_loading[renamed[k].commit_action.segment] <= 1'b1;
+          loading_tag[renamed[k].commit_action.segment] <= new_tag[k];
+        end
+    end
 
   // the load and store queue entries: a load's own and the first store younger than it; a store's own
   // (its address micro-op allocates it, its data micro-op, the next, takes the same)
@@ -444,8 +468,30 @@ module core
   logic [READS-1:0]           read_hit;
   logic [READS-1:0][31:0]     read_value;
   flags_t [READS-1:0]         read_flags;
-  logic [5:0][31:0]           segment_base;      // (the segment registers come with M6: until then every base is 0)
-  assign segment_base = '0;
+  // the segment registers' hidden parts, as segment loads commit them (step4_plan.md M6b), and their bases
+  // (the linear space's 0, past them). A load's descriptor is staged as its load commits (or its two dwords',
+  // a long form's), and taken into the hidden part as the selector's move commits, after the check: a null
+  // selector's, zeros
+  descriptor_t [SEGMENTS-1:0] descriptors /* verilator public_flat_rd */, committed_descriptors;
+  descriptor_t                staged_descriptor, committed_staged;
+  always_comb begin
+    {committed_descriptors, committed_staged} = {descriptors, staged_descriptor};
+    for (int k = 0; k < WIDTH; k++)
+      if (committing[k])
+        case (commit_action[k].kind)
+          COMMIT_DESCRIPTOR:      committed_staged = commit_x87_value[k].significand;
+          COMMIT_DESCRIPTOR_LOW:  committed_staged.low = commit_value[k];
+          COMMIT_DESCRIPTOR_HIGH: committed_staged.high = commit_value[k];
+          COMMIT_SEGMENT:         committed_descriptors[commit_action[k].segment]
+                                    = commit_value[k][15:2] == '0 ? '0 : committed_staged;
+          default: ;
+        endcase
+  end
+  logic [SEGMENTS:0][31:0]    segment_base;
+  always_comb begin
+    segment_base = '0;
+    for (int s = 0; s < SEGMENTS; s++) segment_base[s] = base_of(descriptors[s]);
+  end
 
   // the load port's write stage (declared here: every port reads a load's value from it)
   tag_t             load_w_tag;
@@ -707,7 +753,7 @@ module core
   logic write_back;                         // a WBINVD or INVD commits
   always_comb begin
     write_back = 1'b0;
-    for (int k = 0; k < WIDTH; k++) write_back |= committing[k] && commit_action[k] == COMMIT_WRITE_BACK;
+    for (int k = 0; k < WIDTH; k++) write_back |= committing[k] && commit_action[k].kind == COMMIT_WRITE_BACK;
   end
   data_memory u_data_memory (
     .clk, .reset, .read_dword(data_read_dword), .read_next_dword(data_read_next_dword),
@@ -895,10 +941,12 @@ module core
       {architectural_fcs, architectural_fds} <= '0;
       architectural_rounded_up <= 1'b0;
       architectural_decoded_flags <= '0;
+      descriptors <= {FLAT_DATA, FLAT_DATA, FLAT_DATA, FLAT_DATA, FLAT_CODE, FLAT_DATA};   // (GS ... ES)
     end else begin
+      {descriptors, staged_descriptor} <= {committed_descriptors, committed_staged};
       for (int k = 0; k < WIDTH; k++) begin
         if (committing[k] && !commit_kept[k] && is_x87_register(commit_destination[k]))
-          architectural_x87[4'(commit_destination[k].number - 5'(X87_NAME))] <= commit_x87_value[k];
+          architectural_x87[4'(commit_destination[k].number - register_number_t'(X87_NAME))] <= commit_x87_value[k];
         else if (committing[k] && !commit_kept[k] && commit_destination[k].valid)   // (a state word's: made now)
           architectural[commit_destination[k].number] <= commit_state_made[k]
             ? state_made(commit_x87_state[k], commit_destination[k]) : commit_value[k];

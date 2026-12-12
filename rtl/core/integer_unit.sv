@@ -124,10 +124,11 @@ module integer_unit
 
   // KIND_SYSTEM's value: CPUID's register for the leaf (leaf 0: the highest leaf, 1, and "HSoC-486-CPU" in EBX,
   // EDX, ECX; leaf 1: family 4 model 8, an FPU and the TSC; others 0), a half of the counter, or CR0 or CR3 as
-  // a write leaves it (the model's)
+  // a write leaves it (the model's), or a segment load's piece (step4_plan.md M6b)
   function automatic logic [31:0] system_value(input system_function_t which,
                                                input logic [31:0] operand,   // a: CPUID's leaf, TSC_HIGH's low
-                                                                             // half, a control register's value
+                                                                             // half, a control register's value,
+                                                                             // a selector, a descriptor's dword
                                                input logic [63:0] counter);
     system_value = 32'd0;
     case (which)
@@ -140,6 +141,8 @@ module integer_unit
       SYSTEM_CR0:       system_value = operand & 32'hE001000E | 32'h31;   // (M6c: NW without CD, #GP)
       SYSTEM_CR3:       system_value = operand & 32'hFFFFF018;
       SYSTEM_CLTS:      system_value = operand & ~32'h8;
+      SYSTEM_DESCRIPTOR_OFFSET: system_value = operand & 32'hFFF8;
+      SYSTEM_DESCRIPTOR_ACCESSED: system_value = operand | 32'h100;
       default: ;
     endcase
   endfunction

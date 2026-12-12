@@ -29,7 +29,8 @@
 // fetch starts again at the next instruction (core.sv). A micro-op done
 // with `assists` (an eight-byte x87 access not 4-aligned: its instruction's
 // first, or FBSTP's after its conversion, which runs again; or one allocated
-// so: a stack fault's, x87_decode.sv) is not retired: retirement stops
+// so: a stack fault's, x87_decode.sv; or a segment load's descriptor load
+// whose accessed bit is clear, load_port.sv) is not retired: retirement stops
 // before it (`assist`), and fetch starts again at its instruction, which is
 // decoded in its long form.
 // An x87 micro-op whose unmasked exception keeps its instruction's
@@ -371,7 +372,7 @@ module rob
       retire_kept[k] = keeps;
       retire_refetch[k] = (written || keeps) && retire_last[k];   // (its flush clears both)
       if (going) {code_written_next, keeping_next} = {written, keeps};
-      if (going && allocated_read[k].destination.valid && allocated_read[k].destination.number == 5'(CONTROL))
+      if (going && allocated_read[k].destination.valid && allocated_read[k].destination.number == register_number_t'(CONTROL))
         masks = result.value[5:0];
       going = going && !redirect[oldest[k]] && !retire_refetch[k];
       retire_destination[k] = allocated_read[k].destination;

@@ -33,9 +33,15 @@
 // instruction's load (LOAD_LOCKED: its read with LOCK#, D69), never hit and
 // never take a store's bytes: they are blocked at once, to wait for the
 // head. (At the head every older store is written: the search finds none.)
-// An eight-byte load not 4-aligned (an x87 one: a fast string's are
-// aligned) is done with its instruction to take the assist (`w_assists`):
-// it is fetched again in its long form, of dwords (decoder.sv).
+// An eight-byte load not 4-aligned (an x87 one, or a descriptor's: a fast
+// string's are aligned) is done with its instruction to take the assist
+// (`w_assists`): it is fetched again in its long form, of dwords
+// (decoder.sv, routine.sv). A segment load's descriptor load
+// (X87_FORMAT_DESCRIPTOR, step4_plan.md M6b) takes the selector as its
+// index, at its offset in the GDT (FFF8h); it takes the assist too when the
+// descriptor's accessed bit is clear (its long form sets it, locked); a null
+// selector's reads a dword (its value unused: the hidden part's zeros come
+// as the selector commits) and never assists.
 module load_port
   import hpro_pkg::*;
 (
@@ -74,7 +80,7 @@ module load_port
   input  logic [INTEGER_PORTS-1:0]       all_w_valid,
   input  tag_t [INTEGER_PORTS-1:0]       all_w_tag,
   input  logic [INTEGER_PORTS-1:0][31:0] all_w_result,
-  input  logic [5:0][31:0]               segment_base,
+  input  logic [SEGMENTS:0][31:0]        segment_base,   // (SEGMENT_LINEAR's 0)
   // the address stage: the early wakeup
   output logic                           a_valid,
   output tag_t                           a_tag,
@@ -224,7 +230,12 @@ module load_port
   // address
   logic [31:0] base, index, linear, linear_next, linear_previous, address;
   assign base = bypassed(a_base, a_bypass[0], 1'b0, all_w_result);
-  assign index = bypassed(a_index, a_bypass[1], 1'b0, all_w_result);
+  logic [31:0] index_read;               // (a descriptor's: the selector)
+  logic        descriptor, null_selector;
+  assign index_read = bypassed(a_index, a_bypass[1], 1'b0, all_w_result);
+  assign descriptor = a_format == X87_FORMAT_DESCRIPTOR && !a_retry;
+  assign null_selector = descriptor && index_read[15:2] == '0;
+  assign index = descriptor ? index_read & 32'hFFF8 : index_read;
   address_unit u_address (.segment_base(a_segment_base), .base, .index, .scale(a_uop.scale),
                           .displacement(a_uop.immediate), .linear);
   address_unit u_next (.segment_base(a_segment_base), .base, .index, .scale(a_uop.scale),
@@ -249,7 +260,7 @@ module load_port
     m_address <= address;
     m_next_dword <= data_read_next_dword;
     m_previous_dword <= a_retry ? a_previous[31:2] : linear_previous[31:2];
-    m_size <= a_size;
+    m_size <= null_selector ? 2'd2 : a_size;
     m_store <= a_store;
     m_load <= a_load;
     m_at_head <= a_at_head;
@@ -317,7 +328,7 @@ module load_port
                                             : {w_merge_base[31:8], loaded[7:0]};
       2'd1:    w_value = w_format == X87_FORMAT_CONTROL_WORD ? {16'd0, loaded[15:0] & 16'h1F3F | 16'h0040}
                                     : {w_merge_base[31:16], loaded[15:0]};
-      default: w_value = loaded[31:0];
+      default: w_value = w_format == X87_FORMAT_DESCRIPTOR ? loaded[63:32] : loaded[31:0];
     endcase
   assign w_offset_write = w_data_pointer;
   assign w_offset = w_address - w_segment_base;
@@ -334,7 +345,7 @@ module load_port
   logic [14:0] bias;                     // the register format's exponent for the format's exponent field of 0
   logic [63:0] x87_loaded;               // (an assist's high dword: its low dword the merged temporary)
   assign x87_loaded = w_merged.valid ? {loaded[31:0], w_merge_base} : loaded;
-  assign w_assists = w_size == 2'd3 && w_address[1:0] != 2'd0;
+  assign w_assists = w_size == 2'd3 && (w_address[1:0] != 2'd0 || w_format == X87_FORMAT_DESCRIPTOR && !loaded[40]);
   assign double = w_format == X87_FORMAT_DOUBLE || w_format == X87_FORMAT_DOUBLE_OPERAND;
   assign operand = w_format == X87_FORMAT_SINGLE_OPERAND || w_format == X87_FORMAT_DOUBLE_OPERAND;
   assign sign = double ? x87_loaded[63] : x87_loaded[31];
@@ -378,7 +389,7 @@ module load_port
     case (w_format)
       X87_FORMAT_INTEGER:       w_x87_value = integer_zero ? '0
                                             : '{integer_negative, 15'd16446 - 15'(integer_zeros), magnitude << integer_zeros};
-      X87_FORMAT_SIGNIFICAND:   w_x87_value = '{1'b0, 15'd0, x87_loaded};
+      X87_FORMAT_SIGNIFICAND, X87_FORMAT_DESCRIPTOR: w_x87_value = '{1'b0, 15'd0, x87_loaded};
       X87_FORMAT_SIGN_EXPONENT: w_x87_value = '{loaded[15], loaded[14:0], 64'd0};
       default: ;
     endcase
