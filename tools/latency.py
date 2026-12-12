@@ -121,6 +121,11 @@ CASES = [
     ("rep lodsd 8",      "", "mov esi, 3000h\n    mov ecx, 8\n    rep lodsd",                       1, (2 + 10 + 48) / 3),
     ("repne scasd 8",    "mov eax, 1", "mov edi, 5000h\n    mov ecx, 8\n    repne scasd",           1, (2 + 12 + 56) / 3),
     ("repe cmpsd 8",     "", "mov esi, 3000h\n    mov edi, 5000h\n    mov ecx, 8\n    repe cmpsd",  1, (3 + 12 + 72) / 3),
+    # M5a1: the x87's moves (FXCH 0 on the P6: a micro-op at no port; FLD ST(i) and FSTP ST(i) 1 each)
+    ("fchs",             "fninit\n    fld1",                             "fchs",                       1, 2),
+    ("fabs; fchs",       "fninit\n    fld1",                             "fabs\n    fchs",             2, 1.5),
+    ("fld st; fstp st(1)", "fninit\n    fld1",                           "fld st(0)\n    fstp st(1)",  2, 1),
+    ("fchs; 2 fxch",     "fninit\n    fld1\n    fld1",                  "fchs\n    fxch st(1)\n    fxch st(1)", 3, 2 / 3),
 ]
 N = 64
 

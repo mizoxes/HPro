@@ -75,7 +75,7 @@ static void memory_form(insn_t *insn, int escape, const modrm_t *rm, fp_stack_t 
         emit(insn, UOP_FP_MOVE, REG_TEMP0, N, N, REG_FP_CONTROL, N, N);
         return;
     case 1*8+7: emit_store(insn, rm, REG_FP_CONTROL); return;   /* FNSTCW */
-    case 5*8+7: emit_store(insn, rm, REG_FP_STATUS); return;    /* FNSTSW m16 */
+    case 5*8+7: insn->reads_x87_status = 1; emit_store(insn, rm, REG_FP_STATUS); return;   /* FNSTSW m16 */
     }
     emit_microcode(insn, 40, 1);       /* FLDENV FNSTENV FRSTOR FNSAVE FBLD FBSTP: whole-state images */
 }
@@ -149,6 +149,7 @@ static void register_form(insn_t *insn, int escape, int reg, int i, fp_stack_t *
         break;
     case 7:
         if (reg == 4 && i == 0) {                               /* FNSTSW AX */
+            insn->reads_x87_status = 1;
             emit(insn, UOP_ALU, REG_FP_STATUS, REG_EAX, N, REG_EAX, N, N); return;
         }
         break;

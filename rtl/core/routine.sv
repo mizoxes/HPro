@@ -42,10 +42,10 @@ module routine
   output logic        more
 );
   localparam register_t NO_REGISTER = '0;
-  localparam register_t TEMPORARY_REGISTER = '{valid: 1'b1, number: 4'(TEMPORARY), high_byte: 1'b0};
-  localparam register_t TEMPORARY2_REGISTER = '{valid: 1'b1, number: 4'(TEMPORARY2), high_byte: 1'b0};
-  localparam register_t ESP = '{valid: 1'b1, number: 4'd4, high_byte: 1'b0};
-  localparam register_t EBP = '{valid: 1'b1, number: 4'd5, high_byte: 1'b0};
+  localparam register_t TEMPORARY_REGISTER = '{valid: 1'b1, number: 5'(TEMPORARY), high_byte: 1'b0};
+  localparam register_t TEMPORARY2_REGISTER = '{valid: 1'b1, number: 5'(TEMPORARY2), high_byte: 1'b0};
+  localparam register_t ESP = '{valid: 1'b1, number: 5'd4, high_byte: 1'b0};
+  localparam register_t EBP = '{valid: 1'b1, number: 5'd5, high_byte: 1'b0};
 
   logic [1:0]  size;                   // the operand's: a word with 66h, else a dword
   logic [31:0] bytes;                  // ... in bytes: the stack's step
@@ -57,7 +57,7 @@ module routine
   endfunction
   function automatic register_t gpr(input logic [2:0] number);
     gpr.valid = 1'b1;
-    gpr.number = {1'b0, number};
+    gpr.number = {2'b0, number};
     gpr.high_byte = 1'b0;
   endfunction
 

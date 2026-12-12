@@ -1,6 +1,6 @@
 // tb/core: the core alone (rtl/core/core.sv) against HSoC's model (D1),
 // compared at every retired instruction: its address, then the eight
-// registers, the status flags, DF and ID after each clock that ends with a whole
+// registers, the status flags, DF and ID, and the x87's state (but FCS and FDS) after each clock that ends with a whole
 // instruction retired (an instruction's micro-ops may retire over two
 // clocks). The program is a flat binary at address 0 that ends at `jmp $`
 // (tools/random_program.py) or HLT (h86's programs; HLT itself is M6's: the
@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 extern "C" {
 #include "../../model/model.h"
@@ -93,6 +94,56 @@ static bool is_repeated_string(uint32_t address) {
 static unsigned model_flags(uint32_t eflags) {
     return ((eflags >> 11 & 1) << 5) | ((eflags >> 7 & 1) << 4) | ((eflags >> 6 & 1) << 3) |
            ((eflags >> 4 & 1) << 2) | ((eflags >> 2 & 1) << 1) | (eflags & 1);
+}
+
+// the x87's state on the core, as FNSAVE would store it (the model's fpu_t): ST(0) to ST(7) from the stack's
+// names, the tag word from the empty slots and the values' classes, the status word with TOP; FCS and FDS are
+// M6's (the segment registers), so they aren't compared
+struct X87State { uint16_t control, status, tag, fop; uint32_t fip, fdp; uint8_t st[8][10]; };
+static uint64_t bits(const uint32_t *words, int low, int count) {   // a field of a wide value (count <= 64)
+    uint64_t value = 0;
+    for (int b = 0; b < count; b++) value |= (uint64_t)(words[(low + b) / 32] >> ((low + b) % 32) & 1) << b;
+    return value;
+}
+static X87State core_x87(Vcore___024root *root) {
+    X87State x;
+    uint64_t stack = root->core__DOT__architectural_stack;   // {top, names[7:0], empty[7:0]}
+    unsigned top = (unsigned)(stack >> 32 & 7), empty = (unsigned)(stack & 0xFF);
+    const uint32_t *file = root->core__DOT__architectural_x87.data();   // x87_value_t [8:0]: element n at 80n
+    x.control = (uint16_t)root->core__DOT__architectural[10];        // CONTROL
+    x.status = (uint16_t)((root->core__DOT__architectural_status & ~0x3800) | top << 11);
+    x.fip = root->core__DOT__architectural_fip;
+    x.fdp = root->core__DOT__architectural_fdp;
+    x.fop = root->core__DOT__architectural_fop;
+    x.tag = 0;
+    for (unsigned slot = 0; slot < 8; slot++) {
+        unsigned name = (unsigned)(stack >> (8 + 3 * slot) & 7);
+        uint64_t significand = bits(file, 80 * (int)name, 64);
+        unsigned exponent = (unsigned)bits(file, 80 * (int)name + 64, 15);
+        unsigned tag = empty >> slot & 1 ? 3 : exponent == 0 && significand == 0 ? 1
+                     : exponent == 0 || exponent == 0x7FFF || !(significand >> 63) ? 2 : 0;
+        x.tag |= (uint16_t)(tag << (2 * slot));
+        uint8_t *st = x.st[(slot - top) & 7];
+        for (int k = 0; k < 8; k++) st[k] = (uint8_t)(significand >> (8 * k));
+        uint64_t high = bits(file, 80 * (int)name + 64, 16);
+        st[8] = (uint8_t)high;
+        st[9] = (uint8_t)(high >> 8);
+    }
+    return x;
+}
+static bool x87_agrees(const X87State &x, const fpu_t &f) {
+    return x.control == f.control && x.status == f.status && x.tag == f.tag && x.fip == f.fip && x.fdp == f.fdp
+        && x.fop == f.fop && memcmp(x.st, f.st, sizeof x.st) == 0;
+}
+static void print_x87(const char *who, uint16_t control, uint16_t status, uint16_t tag, uint32_t fip, uint16_t fop,
+                      uint32_t fdp, const uint8_t st[8][10]) {
+    fprintf(stderr, "  %s CW %04X SW %04X TW %04X FIP %08X FOP %03X FDP %08X\n       ", who, control, status, tag,
+            fip, fop, fdp);
+    for (int i = 0; i < 8; i++) {
+        fprintf(stderr, " %02X%02X:", st[i][9], st[i][8]);
+        for (int k = 7; k >= 0; k--) fprintf(stderr, "%02X", st[i][k]);
+    }
+    fprintf(stderr, "\n");
 }
 
 // memory as the program on the core sees it: the bus's, with the bytes the data cache holds dirty
@@ -182,7 +233,7 @@ int main(int argc, char **argv) {
         uint32_t eips[3] = {core.retired_eip[0], core.retired_eip[1], core.retired_eip[2]};
         uint32_t values[3] = {root->core__DOT__commit_value[0], root->core__DOT__commit_value[1],
                               root->core__DOT__commit_value[2]};
-        uint32_t destinations = root->core__DOT__commit_destination;   // three register_t: {valid, number, high_byte}
+        uint32_t destinations = root->core__DOT__commit_destination;   // three register_t: {valid, number[4:0], high_byte}
         bool unknown = core.decode_unknown;
         flushes += root->core__DOT__flush;
         refetches += root->core__DOT__flush_fetch;
@@ -234,7 +285,7 @@ int main(int argc, char **argv) {
         bool whole = false;                        // the clock's last micro-op ends its instruction
         for (int k = 0; k < 3 && (retired >> k & 1); k++) {
             if (is_rdtsc(eips[k])) {                   // an RDTSC's half: EAX's micro-op, then EDX's
-                unsigned number = destinations >> (6 * k + 1) & 15;
+                unsigned number = destinations >> (7 * k + 1) & 31;
                 if (number == 0) rdtsc_value = (rdtsc_value & ~0xFFFFFFFFull) | values[k];
                 if (number == 2) rdtsc_value = (rdtsc_value & 0xFFFFFFFFull) | (uint64_t)values[k] << 32;
             }
@@ -271,6 +322,13 @@ int main(int argc, char **argv) {
         bool same = model_flags(m.eflags) == core.flags && (m.eflags >> 10 & 1) == core.direction
                  && (m.eflags >> 21 & 1) == core.identification;
         for (int r = 0; r < 8; r++) same = same && core.registers[r] == m.reg[r];
+        X87State x87 = core_x87(root);
+        if (!x87_agrees(x87, m.fpu)) {
+            fprintf(stderr, "%s: after instruction %lu at %08X, the x87:\n", argv[1], instructions, eip);
+            print_x87("core ", x87.control, x87.status, x87.tag, x87.fip, x87.fop, x87.fdp, x87.st);
+            print_x87("model", m.fpu.control, m.fpu.status, m.fpu.tag, m.fpu.fip, m.fpu.fop, m.fpu.fdp, m.fpu.st);
+            return 1;
+        }
         if (!same) {
             fprintf(stderr, "%s: after instruction %lu at %08X:\n  core ", argv[1], instructions, eip);
             for (int r = 0; r < 8; r++) fprintf(stderr, " %08X", core.registers[r]);

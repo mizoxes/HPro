@@ -14,10 +14,17 @@ package hpro_pkg;
                                          // clocks, the P6's 9)
   localparam int MEMORY_ENTRIES = 16;    // the memory queue (a load waits there for older stores' addresses: 8
                                          // held a load and a store a clock to one access a clock together)
-  localparam int REGISTERS = 10;         // renamed registers: the eight GPRs and the two temporaries
+  localparam int REGISTERS = 20;         // renamed registers (register_t's numbers), in two domains: the integer
+                                         // one, 32-bit values (the GPRs, the temporaries, the x87 control word),
+                                         // and the x87 one, 80-bit values (its value names and its temporary)
   localparam int TEMPORARY = 8;          // the register a value passes through between an instruction's micro-ops
   localparam int TEMPORARY2 = 9;         // a second, where two values pass at once (BT* m, r's address beside the
                                          // value, SHLD m, r, CL's count)
+  localparam int CONTROL = 10;           // the x87 control word (FLDCW's load writes it; x87 operations that round
+                                         // read it as their third source)
+  localparam int X87_NAME = 11;          // the x87's eight value names, 11 to 18 (the stack's slots hold names:
+                                         // x87_stack_t)
+  localparam int X87_TEMPORARY = 19;     // a memory operand on its way to an x87 operation
   localparam int UOPS_PER_INSTRUCTION = 4;   // the most a decoder gives a clock (an instruction past four takes
                                              // more clocks, alone: the sequencer's)
   localparam int STORE_ENTRIES = 16;     // the store queue
@@ -64,7 +71,10 @@ package hpro_pkg;
                           // register narrower than a dword, merged into its old value (reads_destination); function
                           // (load_function_t, with LOAD_MERGES): or a port's (IN), or EAX to a port (OUT)
     KIND_STORE_ADDRESS,   // a store's address and size into its store queue entry
-    KIND_STORE_DATA       // a store's data (source b, else the immediate) into its store queue entry
+    KIND_STORE_DATA,      // a store's data (source b, else the immediate) into its store queue entry
+    KIND_X87,             // the x87 port's (function: x87_function_t)
+    KIND_STATUS_WORD      // the x87 status word into the destination (FNSTSW), made as it commits: done at
+                          // allocation, it retires first in its clock and wakes its consumers as it commits
   } kind_t;
   typedef enum logic [3:0] {CONVERT_CBW, CONVERT_CWDE, CONVERT_CWD, CONVERT_CDQ, CONVERT_ZERO8, CONVERT_ZERO16,
                             CONVERT_SIGN8, CONVERT_SIGN16, CONVERT_BSWAP} convert_t;
@@ -332,9 +342,55 @@ package hpro_pkg;
   // a register operand: a renamed register and, for a byte operand, whether it is bits 15:8 (AH CH DH BH)
   typedef struct packed {
     logic       valid;
-    logic [3:0] number;                  // EAX ECX EDX EBX ESP EBP ESI EDI, then the temporary
+    logic [4:0] number;                  // EAX ECX EDX EBX ESP EBP ESI EDI, the temporaries, ... (REGISTERS)
     logic       high_byte;
   } register_t;
+  function automatic logic is_x87_register(input register_t r);   // the x87 domain's (an 80-bit value)
+    is_x87_register = r.valid && r.number >= 5'(X87_NAME);
+  endfunction
+
+  // ---- the x87 (step4_plan.md M5) ----
+  // An 80-bit value, the register format: sign, the exponent biased by 16383, the significand with its
+  // integer bit (bit 63) explicit.
+  typedef struct packed {
+    logic        sign;
+    logic [14:0] exponent;
+    logic [63:0] significand;
+  } x87_value_t;
+  // The stack in program order, as the decoders keep it: TOP, the value name each slot (physical register)
+  // holds, and which slots are empty (their tag 11). ST(i) is slot TOP + i. FXCH swaps two slots' names, so no
+  // value moves.
+  typedef struct packed {
+    logic [2:0]      top;
+    logic [7:0][2:0] names;              // [slot]: a name (its register X87_NAME + name)
+    logic [7:0]      empty;              // [slot]
+  } x87_stack_t;
+  localparam x87_stack_t X87_STACK_RESET = '{top: 3'd0, names: {3'd7, 3'd6, 3'd5, 3'd4, 3'd3, 3'd2, 3'd1, 3'd0},
+                                             empty: 8'hFF};
+  // the x87 port's operations (function_code)
+  typedef enum logic [3:0] {X87_MOVE,              // b as it is (FLD ST(i), FST(P) ST(i))
+                            X87_CHANGE_SIGN,       // b, its sign flipped (FCHS)
+                            X87_ABSOLUTE,          // b, its sign cleared (FABS)
+                            X87_CONSTANT           // the constant the immediate names (x87_constant_t), rounded
+                           } x87_function_t;       // by the control word's RC
+  typedef enum logic [2:0] {CONSTANT_ONE, CONSTANT_L2T, CONSTANT_L2E, CONSTANT_PI, CONSTANT_LG2, CONSTANT_LN2,
+                            CONSTANT_ZERO} x87_constant_t;   // (D9 E8 to EE, in order)
+  // the status word's bits: B, C3, TOP (13:11), C2, C1, C0, ES, SF, PE, UE, OE, ZE, DE, IE
+  localparam int STATUS_C0 = 8, STATUS_C1 = 9, STATUS_C2 = 10, STATUS_C3 = 14;
+  // what an x87 instruction does to the state at retirement, carried by its last micro-op (the ROB keeps it)
+  typedef enum logic [1:0] {STATUS_KEEP,
+                            STATUS_CLEAR,          // FNCLEX: the exception flags, SF, ES and B cleared
+                            STATUS_INITIALIZE      // FNINIT: the status word and the pointers cleared
+                           } status_action_t;
+  typedef struct packed {
+    logic           valid;               // an x87 instruction's last micro-op: the rest applies
+    x87_stack_t     after;               // the stack after the instruction
+    logic [3:0]     condition_mask;      // the condition codes it sets, {C3, C2, C1, C0} ...
+    logic [3:0]     condition;           // ... to these
+    logic           pointers;            // FIP and FOP take the instruction's (any but a control instruction)
+    logic [10:0]    opcode;              // ... FOP: the escape's low bits and the ModRM byte
+    status_action_t action;
+  } x87_effect_t;
 
   typedef struct packed {
     kind_t        kind;
@@ -362,7 +418,18 @@ package hpro_pkg;
     logic         last;                  // the instruction's last micro-op
     logic         exits;                 // ... or, when it redirects, its last (a REPE's or REPNE's exit)
     logic         unknown;               // outside the decoder's subset: rename stops at it
+    x87_effect_t  x87;                   // an x87 instruction's effect at retirement (its last micro-op's)
   } uop_t;
+
+  // a micro-op with no work for a port (NOP, FXCH, FINCSTP ...; FNSTSW's value comes at commit): done as it is
+  // allocated
+  function automatic logic done_at_allocation(input uop_t uop);
+    done_at_allocation = uop.kind == KIND_NOP || uop.kind == KIND_STATUS_WORD;
+  endfunction
+  // an x87 micro-op that reads the control word (its third source): one that rounds
+  function automatic logic reads_control(input uop_t uop);
+    reads_control = uop.kind == KIND_X87 && uop.function_code == 4'(X87_CONSTANT);
+  endfunction
 
   // the front end's state after a micro-op from the state before it: a branch's, taken or not (a conditional fetch
   // knows moves the history, a call pushes, a return pops)
@@ -417,7 +484,9 @@ package hpro_pkg;
   // clocks since that load's wakeup, 1 or 2 (one load wakes a clock). At age 2 the load's outcome is known:
   // a failure clears the bit (the load port's w_failed), else it is confirmed. The integer queue's grants come as
   // its entries granted, with every entry's tag: a consumer compares its source with the entries' tags
-  // (flops, ahead of the grant), so a grant only selects among the compares.
+  // (flops, ahead of the grant), so a grant only selects among the compares. The x87 port wakes its consumers
+  // so they execute as its result is written (x87_port.sv), never speculatively; FNSTSW's micro-op wakes its
+  // as it commits.
   typedef logic [1:0] spec_t;                    // a ready bit's age: [0] 1, [1] 2; none when confirmed
   typedef struct packed {
     logic [INTEGER_ENTRIES-1:0] granted;         // the integer queue's entries granted this clock (not those
@@ -429,6 +498,10 @@ package hpro_pkg;
     tag_t                       load_tag;
     logic [INTEGER_PORTS-1:0]   long_wake;       // each integer port's long micro-op three clocks from its write
     tag_t [INTEGER_PORTS-1:0]   long_tag;        // stage
+    logic                       x87;             // the x87 port's micro-op, so its consumers execute as it writes
+    tag_t                       x87_tag;         // (x87_port.sv)
+    logic                       committed;       // FNSTSW's micro-op as it commits (its value is the file's then)
+    tag_t                       committed_tag;
   } wakeup_t;
   typedef struct packed {
     logic  woken;                                // a source woken this clock
@@ -438,6 +511,7 @@ package hpro_pkg;
     wakes.woken = w.load && w.load_tag == source;
     wakes.spec = {1'b0, wakes.woken};
     for (int p = 0; p < INTEGER_PORTS; p++) if (w.long_wake[p] && w.long_tag[p] == source) wakes.woken = 1'b1;
+    if (w.x87 && w.x87_tag == source || w.committed && w.committed_tag == source) wakes.woken = 1'b1;
     for (int j = 0; j < INTEGER_ENTRIES; j++)
       if (w.granted[j] && w.entry_one_clock[j] && w.entry_tag[j] == source) begin
         wakes.woken = 1'b1;

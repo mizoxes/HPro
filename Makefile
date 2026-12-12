@@ -7,7 +7,7 @@ BUILD := build
 
 .PHONY: all test clean
 all: test
-test: host_check model_programs model_random_system hasm_check perf_test core_random core_system core_lock core_string core_predict core_smc core_directed
+test: host_check model_programs model_random_system hasm_check perf_test core_random core_system core_lock core_string core_predict core_smc core_x87 core_directed
 clean:
 	rm -rf $(BUILD)
 
@@ -235,6 +235,16 @@ core_smc: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@for s in $$(seq 0 7); do \
 	  $(BUILD)/core_tb/Vcore $(BUILD)/core_smc/smc.bin $$s > /dev/null || { echo "core_smc: bus seed $$s failed"; exit 1; }; \
 	done; echo "core_smc: stores into code in flight passed on 8 buses"
+# core_x87: tb/core/x87_*.asm (M5, the x87: each step's instructions against the model) on 8 buses
+.PHONY: core_x87
+core_x87: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
+	@mkdir -p $(BUILD)/core_x87
+	@for p in tb/core/x87_*.asm; do \
+	  $(BUILD)/hasm $$p -o $(BUILD)/core_x87/p.bin && \
+	  for s in $$(seq 0 7); do \
+	    $(BUILD)/core_tb/Vcore $(BUILD)/core_x87/p.bin $$s > /dev/null || { echo "core_x87: $$p bus seed $$s failed"; exit 1; }; \
+	  done; \
+	done; echo "core_x87: the x87 programs passed on 8 buses"
 # core_directed: HSoC's directed programs in the integer set, each against the model to its end (`jmp $` or
 # HLT) on 4 buses: its tests/cpu ones and h86's (H86_REF's tests/programs, edited by HSoC's tests/h86/adapt.sed
 # as HSoC's cpu_h86 does; both trees read, never written). The rest need M5 (x87) or M6 (system: h86's stack,

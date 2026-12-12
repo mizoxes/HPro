@@ -197,3 +197,107 @@ Latencies (`tools/latency.py`): every multiply 4 (IMUL r,r; r,r,i; r,m; MUL r32;
    - **M4a1 and M4a2 built (2026-12-11).** The branch micro-op carries its prediction (`predicted_taken`; an indirect jump's target in its immediate), its instruction's length (the fall-through, eip + length: one adder on the redirect's target, so a conditional's immediate stays its target, which the BTB needs) and its kind (hpro_pkg's branch_t, the model's kinds; a REPE's exit is none). The decoder predicts as the model's and turns fetch (front_end's `decode_redirect`, registered: the next clock empties fetch, the ring, the aligned instructions and the sequencer's place, the decoded pair is dropped if decode moved, and DF, the prefixes and the known registers keep what the turning instruction left). The return stack (8, circular) is the front end's, a flush restoring the copy commit keeps (core.sv). JMP 5.3, CALL and RET 5.2 each (the decode redirect's clocks); the forward Jcc, JMP r and LOOP wait for the BTB. 60 programs a mode, the directed programs, the strings pass.
    - **M4a3's design (decided 2026-12-11).** *The BTB* (btb.sv): 128 sets of 4 ways in block RAM (a way two words: valid, kind, a two-bit counter, the offset of the branch's last byte, the tag, bits 31:11; and the target), set by the block's bits 10:4, read with the block asked for. An entry belongs to the block holding the branch's last byte. A way is replaced round robin in its set (a two-bit pointer a set, in flops). *Fetch*: as a block arrives, the ways that hit at or after its start (the stream's first byte), and of those the first predicted taken (any kind but a conditional; a conditional by its counter), turn fetch: the target (a return's: the return stack's top) is asked for the clock after (the decision registered, as spec §3 rule 2 asks), the block asked for meanwhile dropped. Each quarter keeps its jump (the offset after the branch, the target, the way, the kind), its start offset, and its ways' hits (the offsets and counters), for the aligner and the decoder. *The return stack at fetch*: a call fetch predicts pushes there (its return address: the block and the offset after it), a return pops; the decoder pushes and pops for the others; each quarter keeps the stack's top from before its block, and a decode redirect restores the top of the turning instruction's quarter (contents above the top are free, so only a wrong path's pop then push can spoil an entry: a prediction, and a flush restores commit's copy). *The aligner* follows a jump: an instruction ending at a quarter's jump goes on at the next quarter's start, once that block is there (a compare of the tail with the next quarter's first byte), with no second after it; an instruction crossing from a quarter with a jump into the next (its bytes would be the target's: a stale or aliased entry) is not given: the front end fetches again from it and clears the entry. *The decoder* takes, for each instruction, whether fetch turned at its end and the entry at its last byte: an instruction with an entry and no turn is predicted not taken (the model predicts by the counter when there is an entry, statically only without), one that turned is predicted taken to the jump's target (an indirect jump's immediate: that target); one that turned but is no branch of the entry's kind and target is a decode redirect to its static prediction, and the entry is cleared. *Training at retirement*, in program order, from the ROB (the branch's kind, length and target: taken is a target other than the fall-through, the model's own test) and what the branch micro-op carried from fetch (hit, way, counter): a taken branch without an entry makes one (a conditional's counter 2: the model's 1, then this taken); a conditional's counter moves; an indirect jump's new target is written; one write a clock (the oldest committing branch that changes something; a clear from decode first): a dropped write only delays training.
    - **M4a3 built (2026-12-11), and what building it changed.** *64 sets of 8 ways, not 128 of 4*: a block's branches share its set (fetch reads one set with the block), and a block of eight two-byte CALL r (the latency loop) thrashed four ways: CALL r; RET stayed at 9.7 clocks. The same 512 entries as the model's, its tag bits 31:10. *An entry is the block of the branch's first byte, not its last*: a branch crossing into the next block cost an extra fetch (its block, then the next, before the turn), CALL; RET 2.29 a clock over the P6's 2. The entry says it crosses, and fetch carries the turn (`carry`): the next block is asked for regardless (it holds the branch's end), the target right after, and the jump is that block's quarter's (`jump_crosses`: its entry is the block before's, for a clear). A carried turn asked for late (the ring full) is asked for when the block is. *`valid` dropped*: an empty way is kind BRANCH_NONE, which frees the bit for `crosses` in the 32-bit head word. *A dropped block in flight holds no room*: fetch's request counted it, and a turn's two blocks then stalled the third. With these every branch row meets the P6 (JMP, Jcc taken, CALL; RET, CALL r; RET, LOOP 2.00 or less; JMP r 1.00, Jcc and JECXZ not taken 0.50), in steady state: `tools/latency.py` now differences 2R iterations from R as well as 3K copies from K, so the first iteration's training cancels, and spaces a taken branch's copies 8 bytes apart (two a block, as code is). Also fixed: M4a2's edit had split the front end's step counter from its `if`, so a multi-clock instruction's step never advanced. *Verification*: `tb/core/predict.asm` (`make core_predict`, 8 buses, in `make test`) trains each wrong turn then takes it: jumps hidden in a MOV's bytes (its end past the jump's, at it, and crossing into the next block, at it and past it), carried CALL and Jcc and a RET ending a block, a conditional that turns, indirect targets that change, a return stack overflowed by recursion and a return address changed on the stack; it reaches the stale clear, the crossing refetch and the carried turn. The random programs now run their body three times (each pass from the prologue's pointers and stack, the data registers, flags and memory carried), so the predictor meets trained branches with other data (a late carry 107 times in 30 programs); CALL ESP runs in the last pass only, as its push writes over its own bytes: code written and run again is M4d's (fetch does not yet see the data cache's dirty lines, and the first attempt failed that way). core_random 60 a mode, core_directed, core_string, core_lock, core_system pass. *Mutants* (build/m3d/mutants_predict.sh): 14, all caught: the aligner's crossing check, a second after a jump, a jump before its target's block; a turn at no branch trusted, an indirect target not carried, an indirect jump that never redirects; a jump a byte late, a carried block dropped, a late carry not turned, a carried call's return address, a dropped block holding room; a decode turn that keeps the return stack, an entry made weakly not taken, training into the wrong set. The last but one and the return stack's first survived the steady-state timings (they cost a flush in a branch's second run, or after a decode turn, which steady state cancels), so the testbench now counts flushes (redirects at retirement, in its summary) and `tools/latency.py` checks trained runs by them (TRAINED: a copy may cost no flush in a taken Jcc's second run, nor in a RET after a decode turn whose wrong path turned at a trained CALL; each copy's CALL committed before the first turn, or its entry isn't there yet). The return stack's mutant first only disabled the turn's restore, and the crossing's (the head's quarter) then restored the same top; it now removes both.
+
+## M5 in steps (planned 2026-12-12)
+
+**Where M5 starts.** The core decodes no x87 instruction: an escape (D8h to DFh) is unknown and stops rename. HSoC's x87 (`~/HSoC/rtl/fpu`, its notes `docs/notes/x87.md`) is one microcoded datapath that runs one instruction at a time: FADD 7 clocks, FMUL 14, FDIV 39, FSQRT 69, FSIN 241 to 279. HPro keeps its ISA exactly, including every flag, the stack faults, the precision and rounding control, the images, and D78 (the eight transcendentals within an ulp). HPro takes HSoC's numerics (the rounding, the operand formats, the transcendentals' reductions and tables), but not its machine.
+
+**What has to be met (D21, Agner's P6 table, `~/hcore/docs/ref/p6-timings-agner.txt`).**
+- Simple operations:
+  - FADD, FSUB 3, pipelined (1 a clock);
+  - FMUL 5 (one every 2 clocks);
+  - FDIV 38 at 64-bit precision, 32 at 53-bit, 18 at 24-bit (a power of 2: 9);
+  - FSQRT 69, less at lower precision.
+- Loads, stores and moves:
+  - FLD r, FLD m32/m64, FST, FABS, FLDZ, FCOM, FTST 1;
+  - FCHS 2;
+  - FILD, FIST 5;
+  - FXCH 0 (one micro-op, no port);
+  - FNSTSW AX 7.
+- Long operations:
+  - FLDCW 10;
+  - FPREM 23, FPREM1 33, FRNDINT 30, FSCALE 56, FXTRACT 15;
+  - FSIN, FCOS 27 to 103, FSINCOS to 130, F2XM1 66, FYL2X 103, FYL2XP1 to 107, FPTAN and FPATAN to 143;
+  - FNINIT 13, FNSAVE 141, FRSTOR 72.
+- A range is met at its top, as HSoC's clock check meets the i486's.
+
+**Quake's mix** (`build/m5/x87_mix`, the asm trace's frames 5-80): 15.1% of the steps are x87 instructions, about 382K a frame.
+- FXCH 21%, FMUL m32 11.5%, FLD m32 11.2%, FADDP 9.4%, FLD ST(i) 6.2%, FMUL ST,ST(i) 5.9%, FILD m32 4.5%, FISTP m32 4.4%, FADD m32 4.2%, FSTP m32 2.7%, FNSTSW AX 2.7%, FSTP ST(i) 2.5%.
+- Then FCOM, FSUB, FIMUL m16, the divides (about 2.5% together), FLDCW 0.8% (3,018 a frame), FSIN and FCOS 139 a frame, FSQRT 4 a frame.
+- The register forms and m32 dominate, and FXCH most of all. The long operations are rare: they need to be exact, not fast.
+
+**Decided, with reasons:**
+- **The stack is resolved at decode** (perf's decode_x87.c, the model the clocks were sized on).
+  - The decoders keep the x87 stack's state in program order, as they keep DF:
+    - TOP;
+    - each slot's value name (eight names, a permutation);
+    - which names are empty.
+  - A micro-op names its operands by value name, which rename maps as it maps the GPRs.
+  - So these change only the decoders' state and a value never moves: FXCH (21% of Quake's x87), FSTP ST(i) (the slot takes ST(0)'s name and the popped one empties), FINCSTP, FDECSTP, FFREE, FNOP. Each gives one micro-op, done at allocation (the P6's FXCH: a ROB entry, no port).
+  - Every instruction's last micro-op carries the state after it to the ROB (35 bits). Retirement takes the youngest committing one, as it takes the code lines' head (M4d2), and a flush gives it back to the decoders.
+  - Emptiness is known at decode, so a stack fault (overflow or underflow) is known at decode too. Such an instruction takes the long path (below), and no unit checks for it.
+  - Two x87 instructions decode in a clock: the second decoder starts from the first's state, as prefixes pass on.
+- **A resteer holds the x87 decode, not the state.** A resteer (M4c1) restarts the front end from the branch's state, which a micro-op carries (front_state_t). Adding 35 bits there would cost about 1,000 flops in the queues and ports.
+  - Instead, after a resteer the decoders stop at the first x87 instruction until the branch retires: rename waits for that flush anyway ("steering").
+  - At the flush they take retirement's state, which is the branch's own.
+  - The cost is only on x87 code just past a mispredicted branch, and at most the clocks between the resteer and the branch's retirement.
+- **The values live beside the ROB.**
+  - An x87 result (80 bits, the register format) goes into an x87 result RAM, 32 entries by ROB tag, written by the x87 port and the load port.
+  - The architectural x87 file holds the eight names, written at retirement.
+  - An x87 micro-op reads its operands from the RAM by tag, or from the file by name, as an integer micro-op reads the ROB's 32-bit values.
+  - The 32-bit RAM stays as it is. An x87 memory micro-op's 32-bit value is its operand's offset, which retirement makes FDP. FIP is the instruction's EIP, and its last micro-op carries FOP.
+- **The control word is renamed; the status word is not.**
+  - FLDCW (3,018 a frame) is a load into the control word's register, an integer one. Every x87 arithmetic micro-op reads it as its third source, the slot the flags take for an integer micro-op (x87 micro-ops read no flags).
+  - The status word's exception flags are sticky: an operation ORs its flags into the old word, which would chain every x87 operation to the one before. So a micro-op's flags, C0 to C3 and its C1 go into its ROB entry, and retirement folds them into the architectural word.
+  - FNSTSW AX and FNSTSW m16 wait until every older instruction has retired, then read that word.
+  - Measured in perf (a new setting, `status_waits`, an upper bound on waiting for the older x87 instructions alone): 2,520,043 to 2,536,791 clocks a frame, +0.66%.
+  - Exact any other way, the flags would chain. FCOM plus FNSTSW AX stays inside the P6's 1 + 7.
+- **One x87 queue (6 entries) and one x87 port,** as the spec says. The port has:
+  - one-clock operations (moves, constants, FCHS, FABS);
+  - the adder (3 clocks: add, subtract, compare, conversions to and from integers, rounding a store's value to m32 or m64);
+  - the multiplier (5 clocks, on DSP blocks, pipelined, better than the P6's one in two);
+  - the divider and square root (radix-4, iterative, stopping early at lower precision).
+  - Two results finishing in the same clock are kept apart at grant by a short reservation of the port's write stage.
+  - x87 results wake their consumers (the x87 queue's, and a store's data in the memory queue) through the same wakeup_t.
+  - A load wakes x87 consumers early, as it wakes integer ones.
+- **The long path is micro-op flows.** The transcendentals, FPREM, FPREM1, FRNDINT, FSCALE, FXTRACT, FBLD, FBSTP and the images are sequences of x87 micro-ops from the sequencer, as the P6's microcode is.
+  - They use the pipelined adder and multiplier, plus a micro-op that reads a constant table (HSoC's tables and reductions, D78).
+  - HSoC's 241 clocks for FSIN do not meet the P6's 103. With a 5-clock multiply in pipelined Horner steps they can.
+  - The rare cases use the same path, as the P6's assists do: a stack fault, an unmasked exception (its #MF comes with M6's events), and later what the units leave out. The unit marks the micro-op; at retirement the instruction is refetched through its exact flow.
+
+**Four steps**, each green before the next (the regression, the directed programs, D21's rows in latency.py, mutants):
+1. **M5a: the stack and the moves**, in two parts:
+   - **M5a1**: the register forms, with no memory operand: the plumbing, checked by FLD constants moved, exchanged and popped.
+   - **M5a2**: the memory forms. The conversions go in the load and store data ports, where the P6 puts them: FST m32 is its store data micro-op, so a store and the load of it stay at 1 + 3. An m64 that is not 4-aligned takes the long path, as the cache gives a dword and the next.
+   - Register numbers widened (the eight value names, the x87 temporary, the control word), the stack state at decode, through the ROB and back at a flush, and the resteer hold.
+   - The x87 result RAM and file, the x87 queue and port with the one-clock operations, and the formats loaded and stored exactly (m32, m64, m80 into the register format, m80 out).
+   - FLD, FST(P) to a register and m80, FXCH, FINCSTP, FDECSTP, FFREE, FNOP, FLDZ and the constants, FCHS, FABS.
+   - FLDCW, FNSTCW, FNSTSW, FNINIT, FNCLEX, and FIP, FDP, FOP.
+   - The testbench compares the x87 state at every retirement: the registers, TOP, the tags, the control and status words, FIP, FDP, FOP.
+   - A stack fault stops rename (as unknown) until M5d.
+2. **M5b: the adder and the multiplier.**
+   - FADD, FSUB(R), FMUL with every form (register, m32, m64, the integer ones).
+   - FCOM, FUCOM, FTST, FXAM; FILD, FIST(P); FST(P) m32/m64 rounding.
+   - The precision and rounding control, and the masked exceptions' flags and results.
+   - x87 random programs without the long operations.
+3. **M5c: the divider and the square root.**
+4. **M5d: the long path.**
+   - The flows, the constant table, the rare cases refetched through them, and the images.
+   - The whole x87 random mode and HSoC's x87 directed programs.
+   - A book chapter.
+   - **M5a1 built (2026-12-12).** The changes:
+     - *Registers*: register_t's number widened to 5 bits. 0-7 the GPRs, 8-9 the temporaries, 10 the control word (an integer register, reset to 037Fh), 11-18 the x87's value names, 19 the x87 temporary (REGISTERS 20). Rename maps them all alike; its third source is the control word for an x87 micro-op that rounds (`reads_control`).
+     - *Decode* (x87_decode.sv, in each decoder, the second starting from the first's stack): the micro-op, the stack after it, and its effect at retirement (`x87_effect_t`, on the instruction's last micro-op: the stack, the condition codes set, FIP and FOP, FNCLEX's and FNINIT's actions). A stack fault is unknown (rename stops) until M5d.
+     - *No work at a port*: FXCH, FNOP, FINCSTP, FDECSTP, FFREE, FNCLEX and NOP itself are done at allocation (`done_at_allocation`; the ROB marks them done a clock later, so the fields given at allocation are in its RAM when they retire).
+     - *Decided: FSTP ST(i) is a move and a pop, not a swap of names.* A swap would leave the popped slot holding ST(i)'s old bits where the x87 leaves ST(0)'s, and FNSAVE stores the empty registers' bits too.
+     - *FNSTSW AX* (`KIND_STATUS_WORD`) is done at allocation. It retires only first in its clock; its value is the architectural status word (TOP from the committed stack) merged into EAX, made as it commits; it wakes its consumers then (wakeup_t's `committed`). Nothing has to wait for the head.
+     - *The ROB* keeps the x87 results (80 bits) in a RAM of their own: written by the x87 port, read by its two operands and by retirement. Commit writes the x87 file (the names and the temporary), the stack, the status word, FIP and FOP.
+     - *The x87 queue* (x87_queue.sv, 6 entries, the memory queue's age matrix) grants the oldest entry whose sources are ready and confirmed: a load's wakeup counts only past its age 2, so no x87 grant is speculative (looked at again in M5a2, when loads feed it).
+     - *The x87 port* (x87_port.sv): read, execute, write, with the write stage bypassed at read and at execute. It wakes its consumers as it is granted (one-clock operations), so dependent operations go back to back. Operations: move, FCHS, FABS, and the constants (HSoC's table, each truncated with whether it is inexact and whether it rounds up to nearest; rounded by RC).
+     - *The resteer hold* as decided above (`stack_stale`; the back end's flush is `stack_settles`).
+   - **M5a1's checks.**
+     - The core testbench now compares the x87 state at every whole instruction against the model's FNSAVE image: CW, SW, the tag word (from the core's empty slots and values' classes), FIP, FOP, FDP and ST(0)-ST(7) including the empty registers' bits. FCS and FDS wait for M6's selectors. A broken FCHS fails at its instruction.
+     - tb/core/x87_moves.asm covers the constants, every M5a1 form, FNSTSW AX used at once (also in a tight loop), a loop with a mispredicting branch among FXCH, FLD ST(i), FCHS and FSTP ST(i), and a mispredicted branch held from retiring by an older divide whose wrong path changes the stack (FINCSTP, FXCH, FDECSTP) just before the right path's x87 code. `make core_x87` runs tb/core/x87_*.asm on 8 buses, in `make test`.
+     - latency.py's x87 rows (clocks an instruction, against the P6): FCHS 1.01 (2), FABS; FCHS 1.01 (1.5), FLD ST; FSTP ST(1) 1.01 (1), FCHS with two FXCH 0.50 (0.67).
+     - Mutants (build/m5/mutants_m5a1.sh), each caught by the build, core_x87, random reg-mode programs or core_latency: FXCH moving one name; no hold after a resteer; the decoders' stack not settled by the back end's flush; FNSTSW retiring other than first; FNSTSW waking no one; the constants never rounding up to nearest; done at allocation at once (its fields not yet in the RAM); FSTP ST(i) not popping; FNINIT keeping the tags; no write-stage bypass at read; none at execute. The hold and the wakeup first survived; the test's last two parts were added for them.
+     - `make test` and `make core_latency` are green.

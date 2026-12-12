@@ -18,7 +18,9 @@
 // flush (a redirect at retirement) returns every register to the
 // architectural file. The third source is the flags, or the destination
 // register's old value for a micro-op that reads it (hpro_pkg's
-// reads_destination: a merge's base, a divide's dividend).
+// reads_destination: a merge's base, a divide's dividend), or the x87
+// control word for an x87 micro-op that rounds (reads_control). The x87's
+// value names and temporary are renamed as the GPRs are.
 module rename
   import hpro_pkg::*;
 #(
@@ -57,12 +59,19 @@ module rename
   spec_t                flags_spec;
 
 
+  // the third source's register, when it is one (else it is the flags)
+  function automatic logic third_is_register(input uop_t u);
+    third_is_register = reads_destination(u) || reads_control(u);
+  endfunction
+  function automatic logic [4:0] third_register(input uop_t u);
+    third_register = reads_control(u) ? 5'(CONTROL) : u.destination.number;
+  endfunction
   // whether micro-op i writes what source k of micro-op j reads
   function automatic logic produces(input uop_t i, input uop_t j, input int k);
     case (k)
       0:       produces = i.destination.valid && j.source_a.valid && i.destination.number == j.source_a.number;
       1:       produces = i.destination.valid && j.source_b.valid && i.destination.number == j.source_b.number;
-      default: produces = reads_destination(j) ? i.destination.valid && i.destination.number == j.destination.number
+      default: produces = third_is_register(j) ? i.destination.valid && i.destination.number == third_register(j)
                                                : i.writes_flags && j.reads_flags;
     endcase
   endfunction
@@ -100,25 +109,26 @@ module rename
   wake_t [2:0] source_wake;
   always_comb
     for (int j = 0; j < WIDTH; j++) begin
-      automatic logic [3:0] merged = uop[j].destination.number;   // (the third source when it is a register)
+      automatic logic       third = third_is_register(uop[j]);
+      automatic logic [4:0] merged = third_register(uop[j]);   // (the third source when it is a register)
       in_rob[j][0] = uop[j].source_a.valid && register_stays[uop[j].source_a.number];
       in_rob[j][1] = uop[j].source_b.valid && register_stays[uop[j].source_b.number];
-      in_rob[j][2] = reads_destination(uop[j]) ? register_stays[merged] : uop[j].reads_flags && flags_stay;
+      in_rob[j][2] = third ? register_stays[merged] : uop[j].reads_flags && flags_stay;
       source_tag[j][0] = register_tag[uop[j].source_a.number];
       source_tag[j][1] = register_tag[uop[j].source_b.number];
-      source_tag[j][2] = reads_destination(uop[j]) ? register_tag[merged] : flags_tag;
+      source_tag[j][2] = third ? register_tag[merged] : flags_tag;
       woken[j][0] = register_kept[uop[j].source_a.number];
       woken[j][1] = register_kept[uop[j].source_b.number];
-      woken[j][2] = reads_destination(uop[j]) ? register_kept[merged] : flags_kept;
+      woken[j][2] = third ? register_kept[merged] : flags_kept;
       // (this clock's wakeup compared with each source's own tag, so a grant, late, comes last)
       source_wake[0] = register_woken[uop[j].source_a.number] ? '0 : wakes(source_tag[j][0], wakeup);
       source_wake[1] = register_woken[uop[j].source_b.number] ? '0 : wakes(source_tag[j][1], wakeup);
-      source_wake[2] = !reads_destination(uop[j]) ? flags_wake
+      source_wake[2] = !third ? flags_wake
                      : register_woken[merged] ? '0 : wakes(source_tag[j][2], wakeup);
       for (int k = 0; k < 3; k++) woken_now[j][k] = source_wake[k].woken;
       woken_spec[j][0] = next_spec(source_wake[0], register_spec[uop[j].source_a.number]);
       woken_spec[j][1] = next_spec(source_wake[1], register_spec[uop[j].source_b.number]);
-      woken_spec[j][2] = next_spec(source_wake[2], reads_destination(uop[j]) ? register_spec[merged] : flags_spec);
+      woken_spec[j][2] = next_spec(source_wake[2], third ? register_spec[merged] : flags_spec);
       for (int k = 0; k < 3; k++) if (!in_rob[j][k]) woken_spec[j][k] = '0;   // (a value in the file is confirmed)
       // an older micro-op of this clock is the producer (the youngest such; not the first of a pair for the
       // second, which reads what the first read)

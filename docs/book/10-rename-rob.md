@@ -18,6 +18,9 @@ retired reads the architectural file.
 The map has one entry for each renamed register:
 - the eight GPRs;
 - the two temporaries;
+- the x87 control word (an integer register: FLDCW's load writes it);
+- the x87's eight value names and its temporary (80-bit values, kept in an
+  x87 result RAM beside the ROB's);
 - the status flags, as one register.
 
 Each entry says where the register's newest value is: the architectural

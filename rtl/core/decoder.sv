@@ -56,6 +56,7 @@ module decoder
   input  shape_t           shape,        // its form and count
   input  logic             direction,    // DF before it
   input  logic             identification,   // ID (POPF changes it only by a redirect)
+  input  x87_stack_t       x87_stack,    // the x87 stack before it (x87_decode.sv)
   input  prefixes_t        prefixes,     // the prefixes before its own
   input  logic [4:0]       step,         // the sequencer's clock within the instruction (0: its first)
   input  logic [31:0]      return_address,   // the return stack's top
@@ -64,6 +65,8 @@ module decoder
   output logic [2:0]       count,
   output logic             more,         // another clock follows (the instruction stays)
   output logic             direction_after,
+  output x87_stack_t       x87_stack_after,
+  output logic             x87,          // an x87 instruction (D8h to DFh)
   output prefixes_t        prefixes_after,
   output branch_t          branch,       // the instruction's branch (none: no branch)
   output logic             turns,        // fetch must go on elsewhere than it does: at turn_target
@@ -132,7 +135,15 @@ module decoder
               || opcode[7:1] == 7'b1111011 && reg_field[2:1] == 2'b01
               || opcode[7:1] == 7'b1111111 && reg_field[2:1] == 2'b00
               || opcode[7:1] == 7'b1000011;
-  assign known = shape.opcode.known && !(own.lock && form != FORM_PREFIX && !lockable);
+  // an x87 instruction: x87_decode's (its set within the escapes, and no stack fault)
+  logic        x87_known;
+  uop_t        x87_operation;
+  x87_effect_t x87_effect;
+  assign x87 = !two_byte && opcode[7:3] == 5'b11011;
+  x87_decode u_x87_decode (.escape(opcode[2:0]), .modrm, .stack_before(x87_stack), .known(x87_known), .operation(x87_operation),
+                           .effect(x87_effect));
+  assign known = shape.opcode.known && !(own.lock && form != FORM_PREFIX && !lockable) && !(x87 && !x87_known);
+  assign x87_stack_after = x87 && known ? x87_effect.after : x87_stack;
   assign locked = known && (own.lock || form == FORM_EXCHANGE);
   logic one_byte_map;                    // (an opcode compare below is the one-byte map's unless it says)
   assign one_byte_map = !two_byte;
@@ -151,18 +162,18 @@ module decoder
   // a GPR operand at a size: byte registers 4-7 are AH CH DH BH, the high bytes of 0-3
   function automatic register_t gpr(input logic [2:0] number, input logic [1:0] size);
     gpr.valid = 1'b1;
-    gpr.number = size == 2'd0 ? {2'b0, number[1:0]} : {1'b0, number};
+    gpr.number = size == 2'd0 ? {3'b0, number[1:0]} : {2'b0, number};
     gpr.high_byte = size == 2'd0 && number[2];
   endfunction
   localparam register_t NO_REGISTER = '0;
-  localparam register_t TEMPORARY_REGISTER = '{valid: 1'b1, number: 4'(TEMPORARY), high_byte: 1'b0};
-  localparam register_t TEMPORARY2_REGISTER = '{valid: 1'b1, number: 4'(TEMPORARY2), high_byte: 1'b0};
-  localparam register_t EAX = '{valid: 1'b1, number: 4'd0, high_byte: 1'b0};
-  localparam register_t ECX = '{valid: 1'b1, number: 4'd1, high_byte: 1'b0};
-  localparam register_t EDX = '{valid: 1'b1, number: 4'd2, high_byte: 1'b0};
-  localparam register_t EBX = '{valid: 1'b1, number: 4'd3, high_byte: 1'b0};
-  localparam register_t ESP = '{valid: 1'b1, number: 4'd4, high_byte: 1'b0};
-  localparam register_t EBP = '{valid: 1'b1, number: 4'd5, high_byte: 1'b0};
+  localparam register_t TEMPORARY_REGISTER = '{valid: 1'b1, number: 5'(TEMPORARY), high_byte: 1'b0};
+  localparam register_t TEMPORARY2_REGISTER = '{valid: 1'b1, number: 5'(TEMPORARY2), high_byte: 1'b0};
+  localparam register_t EAX = '{valid: 1'b1, number: 5'd0, high_byte: 1'b0};
+  localparam register_t ECX = '{valid: 1'b1, number: 5'd1, high_byte: 1'b0};
+  localparam register_t EDX = '{valid: 1'b1, number: 5'd2, high_byte: 1'b0};
+  localparam register_t EBX = '{valid: 1'b1, number: 5'd3, high_byte: 1'b0};
+  localparam register_t ESP = '{valid: 1'b1, number: 5'd4, high_byte: 1'b0};
+  localparam register_t EBP = '{valid: 1'b1, number: 5'd5, high_byte: 1'b0};
 
   // the base a result written whole into a register merges into: the register itself when narrow; none for
   // a dword or the temporary (whose bits above the size no one reads), so no false dependency
@@ -238,7 +249,7 @@ module decoder
         address.source_b = index;
         address.scale = sib[7:6] & {2{has_sib}};
         address.immediate = displacement;
-        if (!overridden && base.valid && (base.number == 4'd4 || base.number == 4'd5)) address.segment = SEGMENT_SS;
+        if (!overridden && base.valid && (base.number == 5'd4 || base.number == 5'd5)) address.segment = SEGMENT_SS;
       end
       ADDRESS_STACK: begin
         address.source_a = ESP;
@@ -404,6 +415,7 @@ module decoder
     else
       casez (opcode)
         8'h90, 8'h9B: ;                   // NOP, WAIT
+        8'b11011???: operation = x87_operation;   // the x87's escapes
         8'b00???0??: begin                // the ALU group: r/m, r (d = 0) or r, r/m (d = 1)
           operation.kind = KIND_ALU;
           operation.function_code = {1'b0, opcode[5:3]};
@@ -879,6 +891,7 @@ module decoder
       placed[k].eip = own.eip;
       placed[k].length = 4'(next_eip - own.eip);
       placed[k].last = !more && 3'(k) == count - 3'd1;
+      if (x87 && placed[k].last) placed[k].x87 = x87_effect;
       if (placed[k].kind == KIND_BRANCH || placed[k].kind == KIND_LOOP || placed[k].kind == KIND_JUMP) begin
         placed[k].branch = placed[k].kind == KIND_JUMP ? (calls ? BRANCH_INDIRECT_CALL
                                                           : form == FORM_RETURN ? BRANCH_RETURN : BRANCH_INDIRECT)

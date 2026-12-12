@@ -5,11 +5,15 @@ to run at all, come before the speed-up of recovering rename at the branch.
 
 ## 19.1 M5: the x87
 
-Quake's renderer, math and sound mixing are floating point. The spec's plan
-(§4) is:
-- **The stack renamed.** Eight value names in the map, with the status and
-  control words. FXCH costs no micro-op: it swaps two names, as the Pentium
-  Pro's does.
+Quake's renderer, math and sound mixing are floating point. The plan
+(step4_plan.md, "M5 in steps"; M5a1, the register forms that move values,
+is built) is:
+- **The stack resolved at decode.** The decoders keep TOP, the value name
+  each slot holds, and which slots are empty, in program order. Eight value
+  names are renamed with the control word; the status word's flags are
+  folded in at retirement, and FNSTSW takes the architectural word as it
+  commits. FXCH swaps two slots' names: a micro-op done at allocation, as
+  the Pentium Pro's goes to no port.
 - **An x87 queue** of 6 entries and one issue port.
 - **Units**: a pipelined adder (3 clocks) and a pipelined multiplier on DSP
   blocks (5 clocks), at the Pentium Pro's latencies (D21); an iterative

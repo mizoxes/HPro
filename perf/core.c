@@ -321,7 +321,8 @@ void core_step(core_t *core, const trace_record_t *record, uint32_t next_eip) {
         for (int s = 0; s < UOP_SOURCES; s++)
             if (uop->source[s] != REG_NONE) earliest = max64(earliest, core->ready[uop->source[s]]);
         if (uop->cls == UOP_LOAD && !config->memory_disambiguation) earliest = max64(earliest, core->store_addresses_known);
-        if (uop->cls == UOP_SERIAL) earliest = max64(earliest, core->last_retire + 1);
+        if (uop->cls == UOP_SERIAL || (insn.reads_x87_status && config->status_waits))
+            earliest = max64(earliest, core->last_retire + 1);
         if (config->issue_width)
             earliest = max64(earliest, core->issue.clock + (core->issue.used == config->issue_width));
         uint64_t issued = issue(core, uop->cls, earliest);

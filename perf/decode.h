@@ -76,6 +76,8 @@ typedef struct {
     int           has_load, has_store;   /* the decoder's expectation, checked against the trace
                                             (-1: not checked, a microcoded instruction) */
     int           known;            /* 0: an opcode the decoder doesn't know (one ALU micro-op) */
+    int           reads_x87_status; /* FNSTSW: reads the status word, whose exception flags older x87
+                                       instructions set as they retire (config's status_waits) */
 } insn_t;
 
 /* the x87 stack's renaming state, carried from instruction to instruction */

@@ -75,6 +75,9 @@ typedef struct {
     int memory_banks;
     int uncached_access;            /* a single uncached read or write (video memory, I/O) */
     int write_bus;                  /* clocks a dword write holds the bus */
+    int status_waits;               /* 1: FNSTSW waits for every older instruction to retire (the exception
+                                       flags read in program order; an upper bound on waiting for the older
+                                       x87 instructions alone) */
 } config_t;
 
 void config_defaults(config_t *config);

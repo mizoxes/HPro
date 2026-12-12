@@ -1,0 +1,160 @@
+// x87_decode: an x87 instruction (D8h to DFh) for the decoder (step4_plan.md
+// M5): its operation micro-op, its operands named by the value names the
+// stack's slots hold (hpro_pkg's x87_stack_t, the decoders' state in program
+// order), the stack after it, and its effect at retirement (x87_effect_t).
+// A push takes the name of the slot below TOP; FXCH swaps two slots' names,
+// so it moves no value and its micro-op has no work (done at allocation, as
+// FNOP, FINCSTP, FDECSTP and FFREE). M5a1's set: the register forms that
+// move values, the constants, FCHS, FABS, FXCH, FNOP, FINCSTP, FDECSTP,
+// FFREE, FST(P) ST(i), FNCLEX, FNINIT, FNSTSW AX, and DB E0, E1, E4 (the
+// i487's no-ops). A stack fault (a read of an empty register, a push onto a
+// full one) is known here, from the state, and is outside the set until the
+// long path (M5d). Combinational.
+module x87_decode
+  import hpro_pkg::*;
+(
+  input  logic [2:0]  escape,            // the opcode less D8h
+  input  logic [7:0]  modrm,
+  input  x87_stack_t  stack_before,           // the stack before it
+  output logic        known,             // in the set, and no stack fault
+  output uop_t        operation,
+  output x87_effect_t effect             // (`after`: the stack after it)
+);
+  logic [2:0] reg_field, i;
+  assign reg_field = modrm[5:3];
+  assign i = modrm[2:0];
+
+  // ST(k)'s slot, name and emptiness; the slot a push fills
+  function automatic logic [2:0] slot(input logic [2:0] k);
+    slot = stack_before.top + k;
+  endfunction
+  function automatic register_t name_register(input logic [2:0] name);
+    name_register = '{valid: 1'b1, number: 5'(X87_NAME) + 5'(name), high_byte: 1'b0};
+  endfunction
+  logic [2:0] pushed;
+  assign pushed = stack_before.top - 3'd1;
+  register_t st0, sti, new_top;
+  assign st0 = name_register(stack_before.names[slot(3'd0)]);
+  assign sti = name_register(stack_before.names[slot(i)]);
+  assign new_top = name_register(stack_before.names[pushed]);
+  logic st0_empty, sti_empty, push_full;
+  assign st0_empty = stack_before.empty[slot(3'd0)];
+  assign sti_empty = stack_before.empty[slot(i)];
+  assign push_full = !stack_before.empty[pushed];
+
+  localparam register_t AX = '{valid: 1'b1, number: 5'd0, high_byte: 1'b0};
+  localparam register_t CONTROL_REGISTER = '{valid: 1'b1, number: 5'(CONTROL), high_byte: 1'b0};
+
+  logic in_set, faults, control;         // control: FIP and FOP stay (the model's control instructions)
+  x87_stack_t after;
+  always_comb begin
+    operation = '0;
+    operation.kind = KIND_NOP;
+    operation.size = 2'd2;
+    after = stack_before;
+    in_set = 1'b0;
+    faults = 1'b0;
+    control = 1'b0;
+    effect = '0;
+    if (modrm[7:6] == 2'd3)
+      case (escape)
+        3'd1:
+          case (reg_field)
+            3'd0: begin                                   // FLD ST(i)
+              in_set = 1'b1;
+              faults = sti_empty || push_full;
+              operation.kind = KIND_X87;
+              operation.function_code = 4'(X87_MOVE);
+              operation.destination = new_top;
+              operation.source_b = sti;
+              after.top = pushed;
+              after.empty[pushed] = 1'b0;
+              effect.condition_mask[1] = 1'b1;
+            end
+            3'd1: begin                                   // FXCH ST(i): the names swapped
+              in_set = 1'b1;
+              faults = st0_empty || sti_empty;
+              after.names[slot(3'd0)] = stack_before.names[slot(i)];
+              after.names[slot(i)] = stack_before.names[slot(3'd0)];
+              effect.condition_mask[1] = 1'b1;
+            end
+            3'd2: in_set = i == 3'd0;                     // FNOP
+            3'd4: begin                                   // FCHS, FABS
+              in_set = i == 3'd0 || i == 3'd1;
+              faults = st0_empty;
+              operation.kind = KIND_X87;
+              operation.function_code = i[0] ? 4'(X87_ABSOLUTE) : 4'(X87_CHANGE_SIGN);
+              operation.destination = st0;
+              operation.source_b = st0;
+              effect.condition_mask[1] = 1'b1;
+            end
+            3'd5: begin                                   // FLD1 FLDL2T FLDL2E FLDPI FLDLG2 FLDLN2 FLDZ
+              in_set = i != 3'd7;
+              faults = push_full;
+              operation.kind = KIND_X87;
+              operation.function_code = 4'(X87_CONSTANT);
+              operation.immediate = 32'(i);
+              operation.destination = new_top;
+              after.top = pushed;
+              after.empty[pushed] = 1'b0;
+              effect.condition_mask[1] = 1'b1;
+            end
+            3'd6: begin                                   // FDECSTP (F6), FINCSTP (F7)
+              in_set = i == 3'd6 || i == 3'd7;
+              after.top = i[0] ? stack_before.top + 3'd1 : pushed;
+              effect.condition_mask[1] = 1'b1;
+            end
+            default: ;
+          endcase
+        3'd3: begin                                       // DB E0-E4: FENI, FDISI (no-ops), FNCLEX, FNINIT,
+          in_set = reg_field == 3'd4 && i <= 3'd4;        // FSETPM (a no-op)
+          control = 1'b1;
+          if (i == 3'd2) effect.action = STATUS_CLEAR;
+          if (i == 3'd3) begin                            // FNINIT: the control word 037Fh, the stack empty
+            effect.action = STATUS_INITIALIZE;
+            operation.kind = KIND_MOVE;
+            operation.destination = CONTROL_REGISTER;
+            operation.use_immediate = 1'b1;
+            operation.immediate = 32'h037F;
+            after.top = 3'd0;
+            after.empty = 8'hFF;
+          end
+        end
+        3'd5:
+          case (reg_field)
+            3'd0: begin                                   // FFREE ST(i)
+              in_set = 1'b1;
+              after.empty[slot(i)] = 1'b1;
+            end
+            3'd2, 3'd3: begin                             // FST ST(i), FSTP ST(i)
+              in_set = 1'b1;
+              faults = st0_empty;
+              operation.kind = KIND_X87;
+              operation.function_code = 4'(X87_MOVE);
+              operation.destination = sti;
+              operation.source_b = st0;
+              after.empty[slot(i)] = 1'b0;
+              if (reg_field[0]) begin
+                after.empty[slot(3'd0)] = 1'b1;
+                after.top = stack_before.top + 3'd1;
+              end
+              effect.condition_mask[1] = 1'b1;
+            end
+            default: ;
+          endcase
+        3'd7: begin                                       // FNSTSW AX
+          in_set = modrm == 8'hE0;
+          control = 1'b1;
+          operation.kind = KIND_STATUS_WORD;
+          operation.size = 2'd1;
+          operation.destination = AX;
+        end
+        default: ;
+      endcase
+    effect.valid = 1'b1;
+    effect.after = after;
+    effect.pointers = !control;
+    effect.opcode = {escape, modrm};
+  end
+  assign known = in_set && !faults;
+endmodule

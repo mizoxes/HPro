@@ -33,8 +33,11 @@
 //                   (data_memory.sv);
 //     store address address, into the store queue;
 //     store data    the data, into the store queue;
+//     x87           execute (M5a1's one-clock operations: x87_port.sv);
+//                   write the 80-bit result into the ROB's x87 results;
 //   retire up to three of the oldest, once done;
-//   commit their results into the architectural file (and DF); committed stores go
+//   commit their results into the architectural files (and DF, and the x87's
+//          stack, status word and pointers); committed stores go
 //          from the store queue into the data cache and the write buffer,
 //          one a clock, and from there out on the bus (data_memory.sv).
 // Fetch follows the predictor (front_end.sv). A redirect (a branch that went
@@ -79,10 +82,11 @@ module core
 );
   localparam int PORTS = INTEGER_PORTS;
   localparam int WIDTH = 3;                  // micro-ops renamed a clock, and retired
-  localparam int READS = PORTS * 3 + 6;      // ROB reads: three an integer port, the load's base, index and
+  localparam int READS = PORTS * 3 + 7;      // ROB reads: three an integer port, the load's base, index and
                                              // merged register, the store address's base and index, the store
-                                             // data
-  localparam int LOAD_READ = PORTS * 3, ADDRESS_READ = PORTS * 3 + 3, DATA_READ = PORTS * 3 + 5;
+                                             // data, the x87 port's control word
+  localparam int LOAD_READ = PORTS * 3, ADDRESS_READ = PORTS * 3 + 3, DATA_READ = PORTS * 3 + 5,
+                 CONTROL_READ = PORTS * 3 + 6;
 
   // ---- commit: the clock after retirement, its results go into the architectural file and the map ----
   logic [WIDTH-1:0]       committing, commit_writes_flags, commit_writes_decoded_flags, commit_last;
@@ -108,6 +112,36 @@ module core
   logic [WIDTH-1:0][3:0]  commit_length;
   code_position_t [WIDTH-1:0] commit_code_tail;
   btb_note_t [WIDTH-1:0]  commit_btb;
+  x87_value_t [WIDTH-1:0]  commit_x87_value;
+  x87_effect_t [WIDTH-1:0] commit_x87;
+  logic [WIDTH-1:0]        commit_status_word;
+  // the x87's architectural state (the testbench reads it): the values (the names', then the temporary's), the
+  // stack, the status word (its TOP field is the stack's), FIP, FOP and FDP; the control word is the integer
+  // file's (CONTROL). And as the committing micro-ops leave it (the decoders take the stack at a flush)
+  x87_value_t [8:0] architectural_x87 /* verilator public_flat_rd */;
+  x87_stack_t       architectural_stack /* verilator public_flat_rd */, committed_stack;
+  logic [15:0]      architectural_status /* verilator public_flat_rd */, committed_status;
+  logic [31:0]      architectural_fip /* verilator public_flat_rd */, committed_fip;
+  logic [31:0]      architectural_fdp /* verilator public_flat_rd */, committed_fdp;
+  logic [10:0]      architectural_fop /* verilator public_flat_rd */, committed_fop;
+  logic [15:0]      status_word;   // the architectural status word, TOP in it (FNSTSW's value as it commits)
+  assign status_word = {architectural_status[15:14], architectural_stack.top, architectural_status[10:0]};
+  always_comb begin
+    {committed_stack, committed_status} = {architectural_stack, architectural_status};
+    {committed_fip, committed_fdp, committed_fop} = {architectural_fip, architectural_fdp, architectural_fop};
+    for (int k = 0; k < WIDTH; k++)
+      if (committing[k] && commit_x87[k].valid) begin
+        committed_stack = commit_x87[k].after;
+        if (commit_x87[k].action == STATUS_CLEAR) {committed_status[15], committed_status[7:0]} = '0;
+        for (int c = 0; c < 4; c++)
+          if (commit_x87[k].condition_mask[c]) committed_status[c == 3 ? STATUS_C3 : STATUS_C0 + c] = commit_x87[k].condition[c];
+        if (commit_x87[k].pointers) {committed_fip, committed_fop} = {commit_eip[k], commit_x87[k].opcode};
+        if (commit_x87[k].action == STATUS_INITIALIZE) begin
+          committed_status = '0;
+          {committed_fip, committed_fdp, committed_fop} = '0;
+        end
+      end
+  end
   logic [RETURNS-1:0][31:0]   architectural_returns, committed_returns;
   logic [$clog2(RETURNS)-1:0] architectural_return_top, committed_return_top;
   history_t                   architectural_history, committed_history;   // gshare's: a bit a known conditional
@@ -213,7 +247,7 @@ module core
   front_end #(.READS(WIDTH)) u_front_end (
     .clk, .reset, .flush(flush_fetch), .flush_target, .flush_direction(committed_direction),
     .flush_identification(committed_identification), .flush_returns(committed_returns),
-    .flush_return_top(committed_return_top), .train, .train_set, .train_way, .train_entry, .train_install,
+    .flush_return_top(committed_return_top), .flush_stack(committed_stack), .stack_settles(flush), .train, .train_set, .train_way, .train_entry, .train_install,
     .victim_way, .flush_history(committed_history), .gshare_write, .gshare_write_row, .gshare_write_column,
     .gshare_write_counter, .resteer, .resteer_target, .resteer_state,
     .fetch_request, .fetch_block, .fetch_bytes, .fetch_hit, .fetch_miss, .fetch_miss_block,
@@ -227,14 +261,15 @@ module core
 
   // ---- rename and dispatch: in order, while there is room for three everywhere; a pair (hpro_pkg's paired)
   // together ----
-  logic                     rob_room, integer_room, memory_room, load_room, store_room;
-  logic [WIDTH-1:0]         memory_uop;      // to the memory queue (else the integer queue)
+  logic                     rob_room, integer_room, memory_room, x87_room, load_room, store_room;
+  logic [WIDTH-1:0]         memory_uop, x87_uop;   // to the memory queue, the x87 queue (else the integer queue)
+  logic [WIDTH-1:0]         born_done;       // to none: done as it is allocated (hpro_pkg's done_at_allocation)
   tag_t [WIDTH-1:0]         new_tag;
   logic [WIDTH-1:0][2:0]    in_rob, woken, woken_now, waiting;
   tag_t [WIDTH-1:0][2:0]    source_tag;
   always_comb begin
     logic going;
-    going = rob_room && integer_room && memory_room && load_room && store_room && !flush && !steering;
+    going = rob_room && integer_room && memory_room && x87_room && load_room && store_room && !flush && !steering;
     dispatched = '0;
     for (int k = 0; k < WIDTH; k++) begin
       going = going && uop_valid[k] && !renamed[k].unknown
@@ -242,6 +277,8 @@ module core
       dispatch[k] = going;
       dispatched = dispatched + 2'(going);
       memory_uop[k] = is_memory(renamed[k].kind);
+      x87_uop[k] = renamed[k].kind == KIND_X87;
+      born_done[k] = done_at_allocation(renamed[k]);
     end
   end
   assign waiting = in_rob & ~woken;
@@ -282,7 +319,8 @@ module core
   logic [PORTS-1:0][2:0] issue_in_rob;
   tag_t [PORTS-1:0][2:0] issue_source, grant_source;
   integer_queue #(.WIDTH(WIDTH)) u_integer_queue (
-    .clk, .reset, .flush, .write(dispatch & ~memory_uop), .write_uop(renamed), .write_tag(new_tag),
+    .clk, .reset, .flush, .write(dispatch & ~memory_uop & ~x87_uop & ~born_done), .write_uop(renamed),
+    .write_tag(new_tag),
     .write_in_rob(in_rob), .write_waiting(waiting), .write_woken_now(woken_now), .write_woken_spec(woken_spec),
     .write_source(source_tag), .room(integer_room),
     .granted_entries(integer_granted), .granted_speculative(integer_granted_speculative),
@@ -421,7 +459,8 @@ module core
   assign wakeup = '{granted: integer_granted, speculative: integer_granted_speculative, entry_tag: integer_entry_tag,
                     entry_one_clock: integer_entry_one_clock,
                     load: load_a_valid, load_tag: load_a_tag, long_wake: port_long_wake,
-                    long_tag: port_long_tag};
+                    long_tag: port_long_tag, x87: x87_granted, x87_tag: x87_granted_tag,
+                    committed: committing[0] && commit_status_word[0], committed_tag: commit_tag[0]};
 
   // the store-address port
   logic             address_valid;
@@ -478,6 +517,31 @@ module core
     .all_w_result(w_result),
     .load_valid(load_w_valid), .load_tag(load_w_tag), .load_value(load_w_value), .load_failed(load_w_failed),
     .d_valid(data_valid), .d_tag(data_tag), .d_store(data_store), .data(store_data));
+
+  // ---- the x87 queue and port ----
+  logic             x87_granted, x87_issue_valid, x87_w_valid;
+  tag_t             x87_granted_tag, x87_issue_tag, x87_w_tag;
+  tag_t [2:0]       x87_grant_source, x87_issue_source;
+  uop_t             x87_issue_uop;
+  logic [2:0]       x87_issue_in_rob;
+  logic [1:0]       x87_read_hit;
+  x87_value_t [1:0] x87_read_value;
+  x87_value_t       x87_w_result;
+  x87_queue #(.WIDTH(WIDTH)) u_x87_queue (
+    .clk, .reset, .flush, .write(dispatch & x87_uop), .write_uop(renamed), .write_tag(new_tag),
+    .write_in_rob(in_rob), .write_waiting(waiting), .write_woken_now(woken_now), .write_woken_spec(woken_spec),
+    .write_source(source_tag), .room(x87_room), .wakeup, .load_failed(load_w_failed),
+    .granted(x87_granted), .granted_tag(x87_granted_tag), .grant_source(x87_grant_source),
+    .issue_valid(x87_issue_valid), .issue_uop(x87_issue_uop), .issue_tag(x87_issue_tag),
+    .issue_in_rob(x87_issue_in_rob), .issue_source(x87_issue_source));
+  assign read_tag[CONTROL_READ] = x87_grant_source[2];
+  x87_port u_x87_port (
+    .clk, .reset, .flush, .issue_valid(x87_issue_valid), .issue_uop(x87_issue_uop), .issue_tag(x87_issue_tag),
+    .issue_in_rob(x87_issue_in_rob), .issue_source(x87_issue_source), .x87_read_hit, .x87_read_value,
+    .x87_file(architectural_x87), .read_hit(read_hit[CONTROL_READ]), .read_value(read_value[CONTROL_READ]),
+    .architectural, .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid),
+    .all_w_tag(w_tag), .all_w_result(w_result), .load_valid(load_w_valid), .load_tag(load_w_tag),
+    .load_value(load_w_value), .w_valid(x87_w_valid), .w_tag(x87_w_tag), .w_result(x87_w_result));
 
   // ---- the store queue and the load queue ----
   store_queue #(.WIDTH(WIDTH), .RETIRES(WIDTH)) u_store_queue (
@@ -551,6 +615,9 @@ module core
   logic [WIDTH-1:0][3:0]  allocate_length, retire_length;
   btb_note_t [WIDTH-1:0]  allocate_btb, retire_btb;
   code_position_t [WIDTH-1:0] allocate_code_tail, retire_code_tail;
+  logic [WIDTH-1:0]       allocate_status_word, retire_status_word;
+  x87_effect_t [WIDTH-1:0] allocate_x87, retire_x87;
+  x87_value_t [WIDTH-1:0] retire_x87_value;
   logic [WIDTH-1:0][31:0] allocate_eip, retire_value, retire_eip;
   flags_t [WIDTH-1:0]     retire_flags;
   always_comb
@@ -566,23 +633,28 @@ module core
       allocate_length[k] = renamed[k].length;
       allocate_btb[k] = renamed[k].btb;
       allocate_code_tail[k] = renamed[k].front.code_tail;
+      allocate_status_word[k] = renamed[k].kind == KIND_STATUS_WORD;
+      allocate_x87[k] = renamed[k].x87;
       allocate_store[k] = renamed[k].kind == KIND_STORE_DATA || renamed[k].kind == KIND_LOAD && renamed[k].size == 2'd3;
     end
-  rob #(.WIDTH(WIDTH), .RETIRES(WIDTH), .PORTS(PORTS), .DONES(2), .READS(READS)) u_rob (
+  rob #(.WIDTH(WIDTH), .RETIRES(WIDTH), .PORTS(PORTS), .DONES(2), .READS(READS), .X87_READS(2)) u_rob (
     .clk, .reset, .flush, .hold(flush),
     .allocate(dispatch), .allocate_destination, .allocate_writes_flags, .allocate_writes_decoded_flags, .allocate_eip,
     .allocate_last, .allocate_exits,
-    .allocate_load, .allocate_store, .allocate_branch, .allocate_length, .allocate_btb, .allocate_code_tail, .new_tag, .room(rob_room),
+    .allocate_load, .allocate_store, .allocate_branch, .allocate_length, .allocate_btb, .allocate_code_tail,
+    .allocate_done(born_done), .allocate_status_word, .allocate_x87, .new_tag, .room(rob_room),
     .complete(w_valid), .complete_tag(w_tag), .complete_value(w_result), .complete_flags(w_flags),
     .complete_redirect(w_redirect), .complete_target(w_target), .complete_fell_through(w_fell_through),
     .load_complete(load_w_valid), .load_complete_tag(load_w_tag), .load_complete_value(load_w_value),
     .done_complete({data_valid, address_done}), .done_complete_tag({data_tag, address_done_tag}),
     .done_writes_code({1'b0, store_writes_code}),
+    .x87_complete(x87_w_valid), .x87_complete_tag(x87_w_tag), .x87_complete_value(x87_w_result),
     .read_tag, .read_hit, .read_value, .read_flags,
+    .x87_read_tag(x87_grant_source[1:0]), .x87_read_hit, .x87_read_value,
     .retire, .retire_tag, .retire_destination, .retire_writes_flags, .retire_writes_decoded_flags, .retire_value,
     .retire_flags,
     .retire_eip, .retire_redirect, .retire_refetch, .retire_target, .retire_fell_through, .retire_last, .retire_load, .retire_store, .retire_branch,
-    .retire_length, .retire_btb, .retire_code_tail);
+    .retire_length, .retire_btb, .retire_code_tail, .retire_x87_value, .retire_x87, .retire_status_word);
 
   logic [1:0] loads_retiring, stores_retiring;
   always_comb begin
@@ -647,22 +719,35 @@ module core
     commit_length <= retire_length;
     commit_btb <= retire_btb;
     commit_code_tail <= retire_code_tail;
+    commit_x87_value <= retire_x87_value;
+    commit_x87 <= retire_x87;
+    commit_status_word <= retire_status_word;
     if (reset) begin
       architectural_return_top <= '0;
       architectural_history <= '0;
       architectural <= '0;
+      architectural[CONTROL] <= 32'h037F;
       architectural_flags <= '0;
+      architectural_x87 <= '0;
+      architectural_stack <= X87_STACK_RESET;
+      {architectural_status, architectural_fip, architectural_fdp, architectural_fop} <= '0;
       architectural_direction <= 1'b0;
       architectural_identification <= 1'b0;
     end else begin
       for (int k = 0; k < WIDTH; k++) begin
-        if (committing[k] && commit_destination[k].valid) architectural[commit_destination[k].number] <= commit_value[k];
+        if (committing[k] && is_x87_register(commit_destination[k]))
+          architectural_x87[4'(commit_destination[k].number - 5'(X87_NAME))] <= commit_x87_value[k];
+        else if (committing[k] && commit_destination[k].valid)   // (FNSTSW's: the status word, merged)
+          architectural[commit_destination[k].number] <= commit_status_word[k]
+            ? {architectural[commit_destination[k].number][31:16], status_word} : commit_value[k];
         if (committing[k] && commit_writes_flags[k]) architectural_flags <= commit_flags[k];
       end
       architectural_direction <= committed_direction;
       architectural_identification <= committed_identification;
       {architectural_returns, architectural_return_top} <= {committed_returns, committed_return_top};
       architectural_history <= committed_history;
+      {architectural_stack, architectural_status} <= {committed_stack, committed_status};
+      {architectural_fip, architectural_fdp, architectural_fop} <= {committed_fip, committed_fdp, committed_fop};
     end
   end
 

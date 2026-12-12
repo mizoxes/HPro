@@ -39,7 +39,8 @@
 // return address of the function the branch is in, most often). DF is decode's (hpro_pkg): the decoders pass
 // it from one instruction to the next as their instructions move on. ID too
 // (only a flush changes it). So are the prefixes alone (decoder.sv); a
-// restart drops them.
+// restart drops them. And the x87 stack (x87_decode.sv), which a flush sets
+// from commit's, and a resteer leaves stale: below.
 module front_end
   import hpro_pkg::*;
 #(
@@ -54,6 +55,8 @@ module front_end
   input  logic [RETURNS-1:0][31:0]       flush_returns,          // ... and the return stack
   input  logic [$clog2(RETURNS)-1:0]     flush_return_top,
   input  history_t                       flush_history,          // ... and gshare's history
+  input  x87_stack_t                     flush_stack,            // ... and the x87 stack (also at stack_settles)
+  input  logic                           stack_settles,          // the back end's flush, a resteered branch's
   input  logic                           resteer,
   input  logic [31:0]                    resteer_target,
   input  front_state_t                   resteer_state,
@@ -184,7 +187,10 @@ module front_end
   logic [1:0][5:0]       found_at, found_last;
   logic [1:0]            found_jumped;
   logic                  crossing;
-  assign advance = room && !restart;   // (a decode redirect's clock: the instructions decoded are dropped)
+  // (a decode redirect's clock: the instructions decoded are dropped; an x87 instruction waits while the stack is
+  // stale, below)
+  logic x87_waits;
+  assign advance = room && !restart && !x87_waits;
   assign moves = advance && !hold;
   // a 66h alone passed on to the next instruction (ahead66): kept by a prefix alone, dropped by any other
   logic             ahead66;
@@ -256,6 +262,9 @@ module front_end
   logic                  direction;         // DF before the aligned instructions
   logic                  identification;    // ID
   logic [1:0]            direction_after;   // ... after each
+  x87_stack_t            x87_stack;         // the x87 stack before them
+  x87_stack_t [1:0]      x87_stack_after;   // ... after each
+  logic [1:0]            x87;               // each is an x87 instruction
   prefixes_t             prefixes;          // the prefixes alone before the first (the aligner pairs no
                                             // instruction after a prefix alone: the second has its own)
   prefixes_t [1:0]       prefixes_after;    // ... after each
@@ -271,7 +280,9 @@ module front_end
   for (d = 0; d < 2; d++) begin : g_decoder
     decoder #(.SEQUENCER(d == 0)) u_decoder (
       .window(aligned_window[d]), .length(aligned_length[d]), .eip(aligned_eip[d]), .shape(aligned_shape[d]),
-      .direction(d == 0 ? direction : direction_after[0]), .identification, .prefixes(d == 0 ? prefixes : '0),
+      .direction(d == 0 ? direction : direction_after[0]), .identification,
+      .x87_stack(d == 0 ? x87_stack : x87_stack_after[0]), .x87_stack_after(x87_stack_after[d]), .x87(x87[d]),
+      .prefixes(d == 0 ? prefixes : '0),
       .step(d == 0 ? step : 5'd0), .return_address(returns[return_top]), .fetched(aligned_fetched[d]),
       .uops(decoder_uops[d]), .count(decoder_count[d]), .more(decoder_more[d]), .branch(branch[d]),
       .direction_after(direction_after[d]), .prefixes_after(prefixes_after[d]), .turns(turns[d]), .stale(stale[d]),
@@ -313,7 +324,7 @@ module front_end
   // ECX, ESI and EDI as the instructions decoded leave them, while the last to write each is MOV r, imm32 (a
   // REP's batch is predicted from them: the sequencer's check catches a wrong one, as on a path a restart
   // discards)
-  localparam logic [2:0][3:0] KNOWN = {4'd7, 4'd6, 4'd1};   // (string_sequencer's order)
+  localparam logic [2:0][4:0] KNOWN = {5'd7, 5'd6, 5'd1};   // (string_sequencer's order)
   logic [2:0]       known;
   logic [2:0][31:0] known_value;
   always_ff @(posedge clk)
@@ -376,6 +387,7 @@ module front_end
     else if (advance) begin
       decoded_valid <= giving;
       if (giving[0] && !hold) direction <= giving[1] ? direction_after[1] : direction_after[0];
+      if (giving[0] && !hold) x87_stack <= giving[1] ? x87_stack_after[1] : x87_stack_after[0];
       if (giving[0] && !hold) prefixes <= giving[1] ? prefixes_after[1] : prefixes_after[0];
       decoded <= decoding;
       for (int i = 0; i < 2; i++)
@@ -388,7 +400,17 @@ module front_end
     else if (flush) {identification, direction} <= {flush_identification, flush_direction};
     else if (resteer) direction <= resteer_state.direction;
     if (reset || refetch) prefixes <= '0;
+    if (reset) x87_stack <= X87_STACK_RESET;
+    else if (flush || stack_settles) x87_stack <= flush_stack;
   end
+  // The x87 stack after a resteer: a branch carries no stack (35 bits in every micro-op), so the decoders' is stale
+  // until the branch retires; meanwhile no x87 instruction is decoded (rename waits for that retirement anyway),
+  // and the back end's flush gives them commit's, the branch's own (step4_plan.md M5)
+  logic stack_stale;
+  always_ff @(posedge clk)
+    if (reset || flush || stack_settles) stack_stale <= 1'b0;
+    else if (resteer) stack_stale <= 1'b1;
+  assign x87_waits = stack_stale && |(aligned & x87);
   // a decode redirect decided this clock (turning, or an instruction crossing a turn, fetched again from it): the
   // return stack's top and the history become the program order's after the instructions given, and the arriving
   // block's turn is dropped

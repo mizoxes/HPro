@@ -1,0 +1,134 @@
+// x87_port: the x87 port after its grant (spec §4, step4_plan.md M5), a
+// clock each:
+//   read    the operands: a and b, x87 values, from the ROB by tag (its x87
+//           results), else the x87 file by name, or the write stage when
+//           their producer is there; c, the control word, as an integer
+//           port reads a register (the integer and load write stages
+//           among the bypasses);
+//   execute the operation (M5a1's, one clock: x87_function_t), its operands
+//           taken from the write stage when their producer was there at
+//           read (x87's, or an integer port's: the control word);
+//   write   the result into its ROB entry, and to its consumers' read and
+//           execute stages.
+// Its micro-ops wake their consumers as they are granted (the x87 queue's),
+// so a dependent one executes as its producer writes. No grant here is
+// speculative (x87_queue.sv).
+module x87_port
+  import hpro_pkg::*;
+(
+  input  logic                           clk,
+  input  logic                           reset,
+  input  logic                           flush,
+  // the micro-op granted last clock, and its sources {c, b, a}
+  input  logic                           issue_valid,
+  input  uop_t                           issue_uop,
+  input  tag_t                           issue_tag,
+  input  logic [2:0]                     issue_in_rob,
+  input  tag_t [2:0]                     issue_source,
+  // the ROB's answers for a and b (x87) and c (integer), the files
+  input  logic [1:0]                     x87_read_hit,
+  input  x87_value_t [1:0]               x87_read_value,
+  input  x87_value_t [8:0]               x87_file,         // the value names', then the temporary's
+  input  logic                           read_hit,
+  input  logic [31:0]                    read_value,
+  input  logic [REGISTERS-1:0][31:0]     architectural,
+  // the integer finishing and write stages, the load's write stage (the control word's producers)
+  input  logic [INTEGER_PORTS-1:0]       all_finishing_valid,
+  input  tag_t [INTEGER_PORTS-1:0]       all_finishing_tag,
+  input  logic [INTEGER_PORTS-1:0]       all_w_valid,
+  input  tag_t [INTEGER_PORTS-1:0]       all_w_tag,
+  input  logic [INTEGER_PORTS-1:0][31:0] all_w_result,
+  input  logic                           load_valid,
+  input  tag_t                           load_tag,
+  input  logic [31:0]                    load_value,
+  // the write stage
+  output logic                           w_valid,
+  output tag_t                           w_tag,
+  output x87_value_t                     w_result
+);
+  // ---- read ----
+  function automatic x87_value_t x87_operand(input register_t r, input logic in_rob, input logic hit,
+                                             input x87_value_t rob_value, input tag_t source);
+    x87_operand = in_rob && hit ? rob_value : x87_file[4'(r.number - 5'(X87_NAME))];
+    if (in_rob && w_valid && w_tag == source) x87_operand = w_result;
+  endfunction
+  logic                     e_valid;
+  uop_t                     e_uop;
+  tag_t                     e_tag;
+  x87_value_t [1:0]         e_operand;
+  logic [1:0]               e_in_rob;
+  tag_t [1:0]               e_source;
+  logic [31:0]              e_control;
+  logic [INTEGER_PORTS-1:0] e_control_bypass;
+  always_ff @(posedge clk) begin
+    e_valid <= !reset && !flush && issue_valid;
+    e_uop <= issue_uop;
+    e_tag <= issue_tag;
+    e_operand[0] <= x87_operand(issue_uop.source_a, issue_in_rob[0], x87_read_hit[0], x87_read_value[0],
+                                issue_source[0]);
+    e_operand[1] <= x87_operand(issue_uop.source_b, issue_in_rob[1], x87_read_hit[1], x87_read_value[1],
+                                issue_source[1]);
+    e_in_rob <= issue_in_rob[1:0];
+    e_source <= issue_source[1:0];
+    e_control <= register_value('{valid: 1'b1, number: 5'(CONTROL), high_byte: 1'b0}, issue_in_rob[2], read_hit,
+                                read_value, architectural[CONTROL],
+                                producer_in(issue_in_rob[2], issue_source[2], all_w_valid, all_w_tag), all_w_result,
+                                load_producer(issue_in_rob[2], issue_source[2], load_valid, load_tag), load_value);
+    e_control_bypass <= producer_in(issue_in_rob[2], issue_source[2], all_finishing_valid, all_finishing_tag);
+  end
+
+  // ---- execute ----
+  // (a producer granted the clock before its consumer writes as the consumer executes)
+  x87_value_t [1:0] operand;
+  logic [31:0]      control;
+  always_comb begin
+    for (int k = 0; k < 2; k++)
+      operand[k] = e_in_rob[k] && w_valid && w_tag == e_source[k] ? w_result : e_operand[k];
+    control = bypassed(e_control, e_control_bypass, 1'b0, all_w_result);
+  end
+
+  // the constants (D9 E8 to EE): each truncated to 64 bits, whether more bits follow, and whether to nearest
+  // it rounds up (HSoC's table, ucode/fpu.uc); a positive constant rounds up when RC is up and it is inexact,
+  // or to nearest and its next bits say so
+  typedef struct packed {
+    logic [14:0] exponent;
+    logic [63:0] truncated;
+    logic        inexact;
+    logic        nearest_up;
+  } constant_t;
+  function automatic constant_t constant_of(input logic [2:0] which);
+    case (which)
+      3'(CONSTANT_ONE): constant_of = '{15'h3FFF, 64'h8000000000000000, 1'b0, 1'b0};
+      3'(CONSTANT_L2T): constant_of = '{15'h4000, 64'hD49A784BCD1B8AFE, 1'b1, 1'b0};
+      3'(CONSTANT_L2E): constant_of = '{15'h3FFF, 64'hB8AA3B295C17F0BB, 1'b1, 1'b1};
+      3'(CONSTANT_PI):  constant_of = '{15'h4000, 64'hC90FDAA22168C234, 1'b1, 1'b1};
+      3'(CONSTANT_LG2): constant_of = '{15'h3FFD, 64'h9A209A84FBCFF798, 1'b1, 1'b1};
+      3'(CONSTANT_LN2): constant_of = '{15'h3FFE, 64'hB17217F7D1CF79AB, 1'b1, 1'b1};
+      default:          constant_of = '0;   // CONSTANT_ZERO
+    endcase
+  endfunction
+  constant_t  constant;
+  logic [1:0] rounding;                      // RC
+  logic       rounds_up;
+  assign constant = constant_of(e_uop.immediate[2:0]);
+  assign rounding = control[11:10];
+  assign rounds_up = constant.inexact && (rounding == 2'd2 || rounding == 2'd0 && constant.nearest_up);
+
+  x87_value_t result;
+  always_comb begin
+    result = operand[1];
+    case (e_uop.function_code)
+      4'(X87_CHANGE_SIGN): result.sign = !operand[1].sign;
+      4'(X87_ABSOLUTE):    result.sign = 1'b0;
+      4'(X87_CONSTANT):    result = '{1'b0, constant.exponent, constant.truncated + 64'(rounds_up)};
+      default: ;                             // X87_MOVE
+    endcase
+  end
+
+  // ---- write ----
+  always_ff @(posedge clk) begin
+    w_valid <= !reset && !flush && e_valid;
+    w_tag <= e_tag;
+    w_result <= result;
+  end
+endmodule
