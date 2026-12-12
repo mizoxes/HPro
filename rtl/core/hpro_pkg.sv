@@ -431,7 +431,8 @@ package hpro_pkg;
                             X87_COMPARE,           // a against b: the condition codes (x87_compare.sv: FCOM)
                             X87_COMPARE_UNORDERED, // ... FUCOM's (a QNaN raises no IE)
                             X87_TEST,              // a against zero (FTST)
-                            X87_EXAMINE            // a's class (FXAM; the immediate's bit 0: a is empty)
+                            X87_EXAMINE,           // a's class (FXAM; the immediate's bit 0: a is empty)
+                            X87_MULTIPLY           // a × b (x87_multiplier.sv: five clocks, rounded by PC and RC)
                            } x87_function_t;
 
   typedef enum logic [2:0] {CONSTANT_ONE, CONSTANT_L2T, CONSTANT_L2E, CONSTANT_PI, CONSTANT_LG2, CONSTANT_LN2,
@@ -496,8 +497,19 @@ package hpro_pkg;
     raises_x87 = uop.kind == KIND_X87 || uop.x87_format != X87_FORMAT_NONE;
   endfunction
   // an x87 micro-op of the adder's (three clocks: it wakes its consumers two clocks after its grant)
+  // an x87 micro-op's latency: the clocks from its grant to its consumer's (the adder's 3, the multiplier's 5,
+  // else 1); a long one's (more than 1) consumers are woken by the port, three clocks before it writes
+  function automatic logic [2:0] x87_latency(input uop_t uop);
+    if (uop.kind != KIND_X87) x87_latency = 3'd1;
+    else
+      case (uop.function_code)
+        4'(X87_ADD), 4'(X87_SUBTRACT): x87_latency = 3'd3;
+        4'(X87_MULTIPLY):              x87_latency = 3'd5;
+        default:                       x87_latency = 3'd1;
+      endcase
+  endfunction
   function automatic logic x87_long(input uop_t uop);
-    x87_long = uop.kind == KIND_X87 && (uop.function_code == 4'(X87_ADD) || uop.function_code == 4'(X87_SUBTRACT));
+    x87_long = x87_latency(uop) != 3'd1;
   endfunction
   // an x87 micro-op that reads the control word (its third source): one that rounds
   function automatic logic reads_control(input uop_t uop);
@@ -581,8 +593,8 @@ package hpro_pkg;
                                                  // execute as it writes
     tag_t                       x87_tag;         // (x87_port.sv) ...
     logic                       x87_speculative; // ... granted on a ready bit of age 1
-    logic                       x87_long;        // the x87 port's long micro-op (x87_long) in its first execute
-    tag_t                       x87_long_tag;    // stage, so its consumers execute as it writes
+    logic                       x87_long;        // the x87 port's long micro-op (x87_long) three clocks from
+    tag_t                       x87_long_tag;    // writing, so its consumers execute as it writes
     logic                       committed;       // FNSTSW's micro-op as it commits (its value is the file's then)
     tag_t                       committed_tag;
   } wakeup_t;

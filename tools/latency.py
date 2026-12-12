@@ -158,6 +158,15 @@ CASES = [
                                                                            "fisubr word ptr [ebx]",      1, 3),
     ("ficom m32",        "fninit\n    fld1\n    mov ebx, 1100h\n    mov dword ptr [ebx], 1",
                                                                            "ficom dword ptr [ebx]",      1, 2),
+    # M5b4: the multiplier (Agner's FMUL 5; FIMUL's chain through ST(0) the multiply's, its operand loaded
+    # beside), and the adder after it (5 + 3)
+    ("fmul st,st(1)",    "fninit\n    fld1\n    fld1",                  "fmul st, st(1)",             1, 5),
+    ("fmul m64",         "fninit\n    fld1\n    mov ebx, 1100h\n    mov dword ptr [ebx+4], 3FF00000h",
+                                                                           "fmul qword ptr [ebx]",       1, 5),
+    ("fimul m16",        "fninit\n    fld1\n    mov ebx, 1100h\n    mov dword ptr [ebx], 1",
+                                                                           "fimul word ptr [ebx]",       1, 5),
+    ("fmul; fadd",       "fninit\n    fld1\n    fld1",                  "fmul st, st(1)\n    fadd st, st(1)", 2, 4),
+    ("fmul; fchs",       "fninit\n    fld1\n    fld1",                  "fmul st, st(1)\n    fchs",   2, 3.5),
 ]
 N = 64
 

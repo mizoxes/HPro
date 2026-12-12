@@ -20,6 +20,10 @@ step4_plan.md's "M5 in steps". Built so far:
 - M5b3b: the integers: FILD and FIST(P) of words, dwords and qwords
   (converted in the load port and the store data port), and FIADD, FISUB,
   FISUBR, FICOM and FICOMP of words and dwords.
+- M5b4: the multiplier, five clocks as the Pentium Pro's, with FMUL in
+  every form and FIMUL; the x87 queue reserves the port's write stage for
+  each latency, and each micro-op wakes its consumers three clocks before
+  it writes.
 
 The plan:
 - **The stack resolved at decode.** The decoders keep TOP, the value name
