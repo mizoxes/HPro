@@ -1,8 +1,9 @@
 #!/bin/sh
-# quartus.sh: a design's ALMs and Fmax on the DE10-Nano's FPGA (D4: the
+# quartus.sh: a design's ALMs and Fmax on HPro's FPGA (D4: the
 # authority for area and frequency; tools/timing.sh's FO4 is the quick
 # relative check). Quartus Prime Lite builds the design alone in a project
-# of its own: the 5CSEBA6U23I7 (Cyclone V SE, speed grade 7, industrial),
+# of its own: the 5CEFA9F23C7 (Cyclone V E A9, 113,560 ALMs, speed grade 7;
+# the GX C9 and GT D9 are the same die, so any of their boards fits it alike),
 # every port but the clock a virtual pin (no I/O cells, no pin limits), one
 # clock at QUARTUS_CLOCK_NS. A block measured this way should register its
 # inputs and outputs, so its Fmax is its own register-to-register paths.
@@ -18,6 +19,8 @@
 #                     80.6 MHz on 1, 82.6 on 4; the fit 8.5 min, 4.3 min):
 #                     compare builds on the same count
 #   QUARTUS_PARAMETERS the top's parameters, "NAME=VALUE ..." (default none)
+#   QUARTUS_MODE      Quartus's optimization mode (default Quartus's own,
+#                     BALANCED; e.g. "AGGRESSIVE AREA", "HIGH PERFORMANCE EFFORT")
 #   QUARTUS_SYNTHESIS_ONLY  set: stop after synthesis (quartus_map: its report,
 #                     $top.map.rpt, gives each block's ALUTs and registers)
 work=$1; top=$2; shift 2
@@ -33,12 +36,13 @@ set_parameter -name ${parameter%%=*} ${parameter#*=}"; done
 cat > "$work/$top.tcl" <<EOF
 project_new -overwrite $top
 set_global_assignment -name FAMILY "Cyclone V"
-set_global_assignment -name DEVICE 5CSEBA6U23I7
+set_global_assignment -name DEVICE 5CEFA9F23C7
 set_global_assignment -name TOP_LEVEL_ENTITY $top
 set_global_assignment -name SEARCH_PATH $(realpath rtl)
 set_global_assignment -name SDC_FILE $top.sdc
 set_global_assignment -name SEED ${QUARTUS_SEED:-1}
 set_global_assignment -name NUM_PARALLEL_PROCESSORS ${QUARTUS_PROCESSORS:-4}
+${QUARTUS_MODE:+set_global_assignment -name OPTIMIZATION_MODE \"$QUARTUS_MODE\"}
 set_instance_assignment -name VIRTUAL_PIN ON -to *
 set_instance_assignment -name VIRTUAL_PIN OFF -to clk$files
 project_close
