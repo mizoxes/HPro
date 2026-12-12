@@ -91,13 +91,11 @@ module opcode_form
         8'hF5, 8'hF8, 8'hF9, 8'hFC, 8'hFD: ;                           // CMC, CLC, STC, CLD, STD
         8'b11011???:                                                   // the x87's escapes (x87_decode.sv)
           if (memory)
-            case ({opcode[2:0], reg_field})
-              {3'd1, 3'd0}, {3'd5, 3'd0}, {3'd1, 3'd5}: form = FORM_LOAD;   // FLD m32, FLD m64, FLDCW
-              {3'd0, 3'd0}, {3'd0, 3'd4}, {3'd0, 3'd5},                   // FADD, FSUB, FSUBR m32, m64
-              {3'd4, 3'd0}, {3'd4, 3'd4}, {3'd4, 3'd5},
-              {3'd0, 3'd2}, {3'd0, 3'd3},                                 // FCOM, FCOMP m32, m64
-              {3'd4, 3'd2}, {3'd4, 3'd3}: form = FORM_LOAD_OPERATION;
-              {3'd1, 3'd2}, {3'd1, 3'd3}, {3'd5, 3'd2}, {3'd5, 3'd3},     // FST(P) m32, FST(P) m64,
+            casez ({opcode[2:0], reg_field})       // (D8, DC, DA, DE: m32, m64, m32 and m16 integers; D9 ...)
+              {3'b??0, 3'd0}, {3'b??0, 3'd4}, {3'b??0, 3'd5},             // FADD, FSUB, FSUBR; FIADD ...
+              {3'b??0, 3'd2}, {3'b??0, 3'd3}: form = FORM_LOAD_OPERATION; // FCOM, FCOMP; FICOM, FICOMP
+              {3'b??1, 3'd0}, {3'd7, 3'd5}, {3'd1, 3'd5}: form = FORM_LOAD;   // FLD, FILD; FILD m64; FLDCW
+              {3'b??1, 3'd2}, {3'b??1, 3'd3}, {3'd7, 3'd7},               // FST(P), FIST(P); FISTP m64;
               {3'd1, 3'd7}: form = FORM_STORE;                             // FNSTCW
               {3'd5, 3'd7}: form = FORM_OPERATION_STORE;                   // FNSTSW m16
               {3'd3, 3'd5}: form = FORM_LOAD_PRE_OPERATION;                // FLD m80

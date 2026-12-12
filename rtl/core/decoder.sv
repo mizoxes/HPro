@@ -149,7 +149,7 @@ module decoder
   logic        x87_memory_stores;
   logic        x87_data_pointer;
   assign x87 = !two_byte && opcode[7:3] == 5'b11011;
-  logic escape_m80;                      // DB: m80's (FLD, FSTP), among the x87's memory forms
+  logic escape_m80;                      // DB: m80's (FLD, FSTP), its only eight-byte accesses (the assist's)
   assign escape_m80 = opcode[2:0] == 3'd3;
   x87_decode u_x87_decode (.escape(opcode[2:0]), .modrm, .stack_before(x87_stack), .known(x87_known),
                            .operation(x87_operation), .memory_size(x87_memory_size),
@@ -852,8 +852,9 @@ module decoder
     post_uop = form == FORM_TWO_STORES ? exponent_store_data : post;
     // an assist's long form, of dwords (step4_plan.md M5a3c): a load's low dword into the temporary, its high
     // one merged with it (hpro_pkg's x87_format_t), so the eight bytes arrive whole; a store's data a dword of
-    // its piece each. FLD m64 2 micro-ops; FADD m64 and the like 3 (the operation after); FST(P) m64 4; FLD
-    // m80 4 (the word and the join after); FSTP m80 6 (the word's store in a second clock)
+    // its piece each. FLD m64 and FILD m64 2 micro-ops; FADD m64 and the like 3 (the operation after); FST(P)
+    // m64 and FISTP m64 4; FLD m80 4 (the word and the join after); FSTP m80 6 (the word's store in a second
+    // clock)
     low_load = load_uop;
     low_load.size = 2'd2;
     low_load.destination = TEMPORARY_REGISTER;
@@ -871,8 +872,8 @@ module decoder
     low_store_data = store_data_uop;
     low_store_data.size = 2'd2;
     high_store_data = low_store_data;
-    low_store_data.x87_format = escape_m80 ? X87_FORMAT_SIGNIFICAND_LOW : X87_FORMAT_DOUBLE_LOW;
-    high_store_data.x87_format = escape_m80 ? X87_FORMAT_SIGNIFICAND_HIGH : X87_FORMAT_DOUBLE_HIGH;
+    low_store_data.x87_format = x87_dword(x87_memory_format, 1'b0);
+    high_store_data.x87_format = x87_dword(x87_memory_format, 1'b1);
     long_uops = '0;
     long_count = 3'd4;
     long_more = 1'b0;

@@ -9,10 +9,10 @@
 //           stage at read takes its result from the write stage, an x87
 //           value whose producer was in the x87 port's finishing stage takes
 //           it from that port's write stage; FST's value converted
-//           (x87_store_convert.sv) with the flags it raises, or FSTP m80's
-//           piece of it as it is (raising none), or a dword of either (an
-//           assist's long form); written into the
-//           store's queue entry; the micro-op is done.
+//           (x87_store_convert.sv) or FIST's (x87_store_integer.sv) with
+//           the flags it raises, or FSTP m80's piece of it as it is
+//           (raising none), or a dword of any (an assist's long form);
+//           written into the store's queue entry; the micro-op is done.
 module store_data_port
   import hpro_pkg::*;
 (
@@ -61,7 +61,9 @@ module store_data_port
 );
   logic [31:0]              register_read, d_data;    // the data as read
   logic                     d_high_byte;
+  logic [1:0]               d_size;
   logic                     d_wide;              // eight bytes
+  assign d_wide = d_size == 2'd3;
   logic [1:0]               d_element;           // ... of elements of this size
   x87_format_t              d_format;
   logic [INTEGER_PORTS-1:0] d_bypass;
@@ -88,7 +90,7 @@ module store_data_port
     d_data <= issue_uop.use_immediate ? issue_uop.immediate
             : issue_uop.source_b.high_byte ? {24'd0, register_read[15:8]} : register_read;
     d_high_byte <= issue_uop.source_b.high_byte;
-    d_wide <= issue_uop.size == 2'd3;
+    d_size <= issue_uop.size;
     d_element <= issue_uop.function_code[1:0];
     d_bypass <= producer_in(issue_in_rob[1], issue_source[1], all_finishing_valid, all_finishing_tag);
     d_format <= issue_uop.x87_format;
@@ -109,8 +111,16 @@ module store_data_port
   assign converts = double || d_format == X87_FORMAT_SINGLE;
   x87_store_convert u_convert (.value(x87_value), .m64(double), .rounding(value[11:10]),
                                .stored(converted), .raised(converted_raised));
+  // FIST's: the integer, its size the access's (a dword of a qword in the long form: _LOW, _HIGH)
+  logic        integer_store;
+  logic [63:0] integer_converted;
+  x87_raised_t integer_raised;
+  assign integer_store = d_format == X87_FORMAT_INTEGER || d_format == X87_FORMAT_INTEGER_LOW
+                      || d_format == X87_FORMAT_INTEGER_HIGH;
+  x87_store_integer u_integer (.value(x87_value), .size(d_format == X87_FORMAT_INTEGER ? d_size : 2'd3),
+                               .rounding(value[11:10]), .stored(integer_converted), .raised(integer_raised));
   assign d_x87_store = d_format != X87_FORMAT_NONE;
-  assign d_raised = converts ? converted_raised : '0;
+  assign d_raised = converts ? converted_raised : integer_store ? integer_raised : '0;
   always_comb
     case (d_format)
       X87_FORMAT_NONE:          data = d_wide ? {repeated, repeated} : {32'd0, value};
@@ -120,6 +130,9 @@ module store_data_port
       X87_FORMAT_DOUBLE_HIGH:   data = {32'd0, converted[63:32]};
       X87_FORMAT_SIGNIFICAND_LOW:  data = {32'd0, x87_value.significand[31:0]};
       X87_FORMAT_SIGNIFICAND_HIGH: data = {32'd0, x87_value.significand[63:32]};
+      X87_FORMAT_INTEGER:       data = integer_converted;
+      X87_FORMAT_INTEGER_LOW:   data = {32'd0, integer_converted[31:0]};
+      X87_FORMAT_INTEGER_HIGH:  data = {32'd0, integer_converted[63:32]};
       default:                  data = converted;
     endcase
 endmodule

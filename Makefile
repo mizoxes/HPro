@@ -7,7 +7,7 @@ BUILD := build
 
 .PHONY: all test clean
 all: test
-test: host_check model_programs model_random_system hasm_check perf_test core_random core_system core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_directed
+test: host_check model_programs model_random_system hasm_check perf_test core_random core_system core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_integer core_directed
 clean:
 	rm -rf $(BUILD)
 
@@ -254,6 +254,15 @@ core_x87_convert: rtl/core/x87_store_convert.sv rtl/core/hpro_pkg.sv tb/core/x87
 	  || { cat $(BUILD)/core_x87_convert.log; exit 1; }
 	@$(BUILD)/core_x87_convert/Vx87_store_convert 1000000 > $(BUILD)/core_x87_convert.out; status=$$?; \
 	  sed 's/^/core_x87_convert: /' $(BUILD)/core_x87_convert.out; exit $$status
+# core_x87_integer: x87_store_integer.sv against the host's x87 on a million values (tb/core/x87_store_integer.cpp)
+.PHONY: core_x87_integer
+core_x87_integer: rtl/core/x87_store_integer.sv rtl/core/hpro_pkg.sv tb/core/x87_store_integer.cpp
+	@verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
+	  --top-module x87_store_integer -Mdir $(BUILD)/core_x87_integer rtl/core/hpro_pkg.sv \
+	  rtl/core/x87_store_integer.sv tb/core/x87_store_integer.cpp > $(BUILD)/core_x87_integer.log 2>&1 \
+	  || { cat $(BUILD)/core_x87_integer.log; exit 1; }
+	@$(BUILD)/core_x87_integer/Vx87_store_integer 1000000 > $(BUILD)/core_x87_integer.out; status=$$?; \
+	  sed 's/^/core_x87_integer: /' $(BUILD)/core_x87_integer.out; exit $$status
 # core_x87_adder: x87_adder.sv (combinational) against the host's x87 on a million operand pairs (tb/core/x87_adder.cpp)
 .PHONY: core_x87_adder
 core_x87_adder: rtl/core/x87_adder.sv rtl/core/hpro_pkg.sv tb/core/x87_adder.cpp

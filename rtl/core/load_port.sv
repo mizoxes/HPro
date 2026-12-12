@@ -324,7 +324,8 @@ module load_port
 
   // an x87 load (a single, size 2, or a double, size 3) into the register format, exactly: a normal number's
   // exponent rebiased, its integer bit made explicit; a denormal normalized (DE), by its fraction's leading
-  // zeros; an infinity or NaN given the register's top exponent, an SNaN quieted (IE)
+  // zeros; an infinity or NaN given the register's top exponent, an SNaN quieted (IE). An integer's (a word,
+  // dword or qword, by the size; a merged one a qword) magnitude normalized by its leading zeros, raising none
   logic        double, sign, exponent_zero, exponent_ones;
   logic [10:0] exponent;
   logic [63:0] fraction;                 // the fraction's bits from the top
@@ -344,6 +345,18 @@ module load_port
     zeros = 6'd63;
     for (int b = 0; b < 64; b++) if (fraction[b]) zeros = 6'(63 - b);
   end
+  logic [63:0] integer_loaded, magnitude;   // (sign-extended)
+  logic        integer_negative, integer_zero;
+  logic [5:0]  integer_zeros;               // the magnitude's leading zeros (its top bit at 2^63: exponent 16446)
+  assign integer_loaded = w_size == 2'd1 && !w_merged.valid ? 64'(signed'(loaded[15:0]))
+                        : w_size == 2'd2 && !w_merged.valid ? 64'(signed'(loaded[31:0])) : x87_loaded;
+  assign integer_negative = integer_loaded[63];
+  assign integer_zero = integer_loaded == '0;
+  assign magnitude = integer_negative ? -integer_loaded : integer_loaded;
+  always_comb begin
+    integer_zeros = 6'd63;
+    for (int b = 0; b < 64; b++) if (magnitude[b]) integer_zeros = 6'(63 - b);
+  end
   always_comb begin
     w_raised = '0;
     if (exponent_ones) begin
@@ -361,6 +374,8 @@ module load_port
     end else w_x87_value = '{sign, bias + 15'(exponent), {1'b1, fraction[63:1]}};
     // m80's pieces as they are, raising none (the host's FLD m80); FLDCW's raises none
     case (w_format)
+      X87_FORMAT_INTEGER:       w_x87_value = integer_zero ? '0
+                                            : '{integer_negative, 15'd16446 - 15'(integer_zeros), magnitude << integer_zeros};
       X87_FORMAT_SIGNIFICAND:   w_x87_value = '{1'b0, 15'd0, x87_loaded};
       X87_FORMAT_SIGN_EXPONENT: w_x87_value = '{loaded[15], loaded[14:0], 64'd0};
       default: ;

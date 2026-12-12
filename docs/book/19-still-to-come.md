@@ -17,6 +17,9 @@ step4_plan.md's "M5 in steps". Built so far:
 - M5b3a: the compares (FCOM, FUCOM and their popping forms, FTST) and
   FXAM, one clock, their condition codes computed in the port and set at
   retirement.
+- M5b3b: the integers: FILD and FIST(P) of words, dwords and qwords
+  (converted in the load port and the store data port), and FIADD, FISUB,
+  FISUBR, FICOM and FICOMP of words and dwords.
 
 The plan:
 - **The stack resolved at decode.** The decoders keep TOP, the value name

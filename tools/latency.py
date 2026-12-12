@@ -147,6 +147,17 @@ CASES = [
     # the chain is through EAX (FNSTSW merges AX into it: Agner's 7; AND 1), FCOM beside it
     ("fcom st(1)",       "fninit\n    fld1\n    fldz",                  "fcom st(1)",                 1, 1),
     ("fcom; fnstsw ax",  "fninit\n    fld1\n    fldz",                  "fcom st(1)\n    fnstsw ax\n    and eax, 0", 3, 8 / 3),
+    # M5b3b: the integers (Agner's FIST 5 and FILD 5, the pair forwarded through memory; FIADD and the like
+    # through ST(0) the add's 3, the operand loaded beside; FICOM's 6 micro-ops retired at 3 a clock: 2)
+    ("fistp m16; fild m16", "fninit\n    fld1\n    mov ebx, 1100h",   "fistp word ptr [ebx]\n    fild word ptr [ebx]",   2, 5),
+    ("fistp m32; fild m32", "fninit\n    fld1\n    mov ebx, 1100h",   "fistp dword ptr [ebx]\n    fild dword ptr [ebx]", 2, 5),
+    ("fistp m64; fild m64", "fninit\n    fld1\n    mov ebx, 1100h",   "fistp qword ptr [ebx]\n    fild qword ptr [ebx]", 2, 5),
+    ("fiadd m32",        "fninit\n    fld1\n    mov ebx, 1100h\n    mov dword ptr [ebx], 1",
+                                                                           "fiadd dword ptr [ebx]",      1, 3),
+    ("fisubr m16",       "fninit\n    fld1\n    mov ebx, 1100h\n    mov dword ptr [ebx], 1",
+                                                                           "fisubr word ptr [ebx]",      1, 3),
+    ("ficom m32",        "fninit\n    fld1\n    mov ebx, 1100h\n    mov dword ptr [ebx], 1",
+                                                                           "ficom dword ptr [ebx]",      1, 2),
 ]
 N = 64
 

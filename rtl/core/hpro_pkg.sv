@@ -285,16 +285,26 @@ package hpro_pkg;
   localparam int LOAD_MERGES = 2;        // function bit 2: the load merges into its register (reads_destination)
   // an x87 load's or store data's format: none (an ordinary access); a single (m32) or a double (m64), converted
   // to or from the register format (a store's rounded by the control word, its source b; its value is source a);
-  // FLDCW's control word (m16, its defined bits kept); m80's pieces, as they are: the significand (eight bytes)
-  // and the sign and exponent (a word); a load's piece is the register value's, its other bits zero. An eight-
-  // byte access not 4-aligned takes the assist (its instruction fetched again, in its long form: decoder.sv),
-  // whose pieces are dwords: a load of a double or a significand that merges (a dword) takes its low dword
-  // from the temporary (merged_register), and a store data takes a dword of the converted double or of the
-  // significand (_LOW, _HIGH)
+  // an integer (the access's size: m16, m32 or m64), the same (FILD, FIST); FLDCW's control word (m16, its
+  // defined bits kept); m80's pieces, as they are: the significand (eight bytes) and the sign and exponent (a
+  // word); a load's piece is the register value's, its other bits zero. An eight-byte access not 4-aligned takes
+  // the assist (its instruction fetched again, in its long form: decoder.sv), whose pieces are dwords: a load of
+  // a double, an integer or a significand that merges (a dword) takes its low dword from the temporary
+  // (merged_register), and a store data takes a dword of the converted double or integer or of the significand
+  // (_LOW, _HIGH: x87_dword)
   typedef enum logic [3:0] {X87_FORMAT_NONE, X87_FORMAT_SINGLE, X87_FORMAT_DOUBLE, X87_FORMAT_CONTROL_WORD,
                             X87_FORMAT_SIGNIFICAND, X87_FORMAT_SIGN_EXPONENT, X87_FORMAT_DOUBLE_LOW,
-                            X87_FORMAT_DOUBLE_HIGH, X87_FORMAT_SIGNIFICAND_LOW, X87_FORMAT_SIGNIFICAND_HIGH
+                            X87_FORMAT_DOUBLE_HIGH, X87_FORMAT_SIGNIFICAND_LOW, X87_FORMAT_SIGNIFICAND_HIGH,
+                            X87_FORMAT_INTEGER, X87_FORMAT_INTEGER_LOW, X87_FORMAT_INTEGER_HIGH
                            } x87_format_t;
+  // an eight-byte store's format's dword (the assist's long form)
+  function automatic x87_format_t x87_dword(input x87_format_t format, input logic high);
+    case (format)
+      X87_FORMAT_SIGNIFICAND: x87_dword = high ? X87_FORMAT_SIGNIFICAND_HIGH : X87_FORMAT_SIGNIFICAND_LOW;
+      X87_FORMAT_INTEGER:     x87_dword = high ? X87_FORMAT_INTEGER_HIGH : X87_FORMAT_INTEGER_LOW;
+      default:                x87_dword = high ? X87_FORMAT_DOUBLE_HIGH : X87_FORMAT_DOUBLE_LOW;
+    endcase
+  endfunction
   // a fast string's copy load: eight bytes, not the x87's (its bytes go to the store after it)
   function automatic logic copies(input logic [1:0] size, input x87_format_t format);
     copies = size == 2'd3 && format == X87_FORMAT_NONE;
