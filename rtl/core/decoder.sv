@@ -143,7 +143,7 @@ module decoder
               || opcode[7:1] == 7'b1000011;
   // an x87 instruction: x87_decode's (its set within the escapes; a stack fault's response)
   logic        x87_known, x87_faults;
-  uop_t        x87_operation, x87_fault_operation, x87_fault_second;
+  uop_t        x87_operation, x87_second, x87_fault_operation, x87_fault_second;
   x87_effect_t x87_effect;
   logic [1:0]  x87_memory_size;
   register_t   x87_memory_register;
@@ -155,7 +155,7 @@ module decoder
   assign escape_m80 = opcode[2:0] == 3'd3;
   x87_decode u_x87_decode (.escape(opcode[2:0]), .modrm, .stack_before(x87_stack), .known(x87_known),
                            .faults(x87_faults), .fault_operation(x87_fault_operation),
-                           .fault_second(x87_fault_second), .operation(x87_operation), .memory_size(x87_memory_size),
+                           .fault_second(x87_fault_second), .operation(x87_operation), .second_operation(x87_second), .memory_size(x87_memory_size),
                            .memory_register(x87_memory_register), .memory_format(x87_memory_format), .memory_stores(x87_memory_stores),
                            .data_pointer(x87_data_pointer),
                            .effect(x87_effect));
@@ -433,7 +433,10 @@ module decoder
     else
       casez (opcode)
         8'h90, 8'h9B: ;                   // NOP, WAIT
-        8'b11011???: operation = x87_operation;   // the x87's escapes
+        8'b11011???: begin                        // the x87's escapes (FXTRACT's second: its post)
+          operation = x87_operation;
+          post = x87_second;
+        end
         8'b00???0??: begin                // the ALU group: r/m, r (d = 0) or r, r/m (d = 1)
           operation.kind = KIND_ALU;
           operation.function_code = {1'b0, opcode[5:3]};

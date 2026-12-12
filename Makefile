@@ -7,7 +7,7 @@ BUILD := build
 
 .PHONY: all test clean
 all: test
-test: host_check model_programs model_random_system hasm_check perf_test core_random core_system core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_integer core_x87_multiplier core_x87_divider core_directed
+test: host_check model_programs model_random_system hasm_check perf_test core_random core_system core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_integer core_x87_multiplier core_x87_divider core_x87_exponent core_directed
 clean:
 	rm -rf $(BUILD)
 
@@ -292,6 +292,16 @@ core_x87_adder: rtl/core/x87_adder.sv rtl/core/hpro_pkg.sv tb/core/x87_adder.cpp
 	  || { cat $(BUILD)/core_x87_adder.log; exit 1; }
 	@$(BUILD)/core_x87_adder/Vx87_adder 1000000 > $(BUILD)/core_x87_adder.out; status=$$?; \
 	  sed 's/^/core_x87_adder: /' $(BUILD)/core_x87_adder.out; exit $$status
+# core_x87_exponent: x87_exponent.sv (combinational) against the host's x87 on a million FRNDINT, FSCALE and
+# FXTRACT (tb/core/x87_exponent.cpp)
+.PHONY: core_x87_exponent
+core_x87_exponent: rtl/core/x87_exponent.sv $(X87_ROUNDING) rtl/core/hpro_pkg.sv tb/core/x87_exponent.cpp
+	@verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
+	  --top-module x87_exponent -GPIPELINED=0 -Mdir $(BUILD)/core_x87_exponent rtl/core/hpro_pkg.sv \
+	  rtl/core/x87_exponent.sv $(X87_ROUNDING) tb/core/x87_exponent.cpp > $(BUILD)/core_x87_exponent.log 2>&1 \
+	  || { cat $(BUILD)/core_x87_exponent.log; exit 1; }
+	@$(BUILD)/core_x87_exponent/Vx87_exponent 1000000 > $(BUILD)/core_x87_exponent.out; status=$$?; \
+	  sed 's/^/core_x87_exponent: /' $(BUILD)/core_x87_exponent.out; exit $$status
 # core_directed: HSoC's directed programs in the integer set, each against the model to its end (`jmp $` or
 # HLT) on 4 buses: its tests/cpu ones and h86's (H86_REF's tests/programs, edited by HSoC's tests/h86/adapt.sed
 # as HSoC's cpu_h86 does; both trees read, never written). The rest need M5 (x87) or M6 (system: h86's stack,

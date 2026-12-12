@@ -23,14 +23,17 @@
 // format), FIADD, FISUB, FISUBR, FICOM and FICOMP m16 and m32 (the m32 and
 // m64 forms' with the operand an integer); M5b4b's FMUL, FMULP and FIMUL,
 // in the arithmetic forms' places (/1); M5c2's FDIV, FDIVR, their popping
-// forms, FIDIV and FIDIVR (/6, /7), and FSQRT.
+// forms, FIDIV and FIDIVR (/6, /7), and FSQRT; M5d2's FPREM and FPREM1 (the
+// divider's), FRNDINT, FSCALE and FXTRACT (the exponent unit's: FXTRACT
+// two micro-ops, `second_operation` its exponent's).
 // The decoder puts a memory form's register, size and format in its
 // load or store micro-ops (m80's: the significand's; the decoder adds the
 // sign and exponent's word). A stack fault (a read of an empty register, a
 // push onto a full one) is known here, from the state (M5d1): the
 // instruction takes the assist, and its long form is its masked response,
 // X87_STACK_FAULT micro-ops (`fault_operation`, and `fault_second` for FXCH
-// of two empty registers) writing the indefinite where it writes a value:
+// of two empty registers and FXTRACT) writing the indefinite where it writes
+// a value:
 // its load, if any, a dword into the temporary (FDP's), its store, if any,
 // the x87 temporary's (the indefinite in its format). The slot it writes is
 // full after it. Combinational.
@@ -43,8 +46,9 @@ module x87_decode
   output logic        known,             // in the set
   output logic        faults,            // ... with a stack fault: the masked response (its long form):
   output uop_t        fault_operation,   // ... the indefinite where it writes, IE, SF
-  output uop_t        fault_second,      // ... and FXCH's other register when both are empty (else none)
+  output uop_t        fault_second,      // ... and a second register it writes (FXCH of two empty, FXTRACT)
   output uop_t        operation,
+  output uop_t        second_operation,  // a second operation (FXTRACT's exponent: its form's post)
   output logic [1:0]  memory_size,       // a memory form's operand: its size (hpro_pkg's)
   output register_t   memory_register,   // ... the register its load writes or its store stores
   output x87_format_t memory_format,     // ... its format
@@ -145,6 +149,7 @@ module x87_decode
 
   logic      in_set, control;            // control: FIP and FOP stay (the model's control instructions)
   register_t written;                    // the register a stack fault's response writes (none: a compare's)
+  register_t written_second;             // ... and a second one (none: '0)
   logic      overflow;                   // ... a push onto a full register (C1), else a read of an empty one
   x87_stack_t after;
   always_comb begin
@@ -155,6 +160,8 @@ module x87_decode
     in_set = 1'b0;
     faults = 1'b0;
     written = '0;
+    written_second = '0;
+    second_operation = '0;
     overflow = 1'b0;
     control = 1'b0;
     effect = '0;
@@ -304,7 +311,8 @@ module x87_decode
             3'd1: begin                                   // FXCH ST(i): the names swapped
               in_set = 1'b1;
               faults = st0_empty || sti_empty;
-              written = st0_empty ? st0 : sti;  // (both empty: ST(i) fault_second's)
+              written = st0_empty ? st0 : sti;
+              written_second = st0_empty && sti_empty ? sti : '0;
               after.names[slot(3'd0)] = stack_before.names[slot(i)];
               after.names[slot(i)] = stack_before.names[slot(3'd0)];
               after.empty[slot(3'd0)] = 1'b0;
@@ -351,6 +359,19 @@ module x87_decode
                 operation = arithmetic(X87_DIVIDER, st0, st0, st1);
                 operation.immediate = 32'(DIVIDER_REMAINDER_NEAREST);
                 effect.condition_mask = 4'b1111;
+              end else if (i == 3'd4) begin               // FXTRACT: the significand pushed, then the exponent
+                in_set = 1'b1;                            // into ST(0)'s register (read by both)
+                faults = st0_empty || push_full;
+                {written, overflow} = {new_top, push_full};
+                written_second = st0;
+                operation = arithmetic(X87_EXPONENT, new_top, st0, st0);
+                operation.immediate = 32'(EXPONENT_SIGNIFICAND);
+                second_operation = arithmetic(X87_EXPONENT, st0, st0, st0);
+                second_operation.immediate = 32'(EXPONENT_EXPONENT);
+                after.top = pushed;
+                after.empty[pushed] = 1'b0;
+                after.empty[slot(3'd0)] = 1'b0;
+                effect.condition_mask[1] = 1'b1;
               end else begin                              // FDECSTP (F6), FINCSTP (F7)
                 in_set = i == 3'd6 || i == 3'd7;
                 after.top = i[0] ? stack_before.top + 3'd1 : pushed;
@@ -373,6 +394,14 @@ module x87_decode
                 operation = arithmetic(X87_DIVIDER, st0, st0, st1);
                 operation.immediate = 32'(DIVIDER_REMAINDER);
                 effect.condition_mask = 4'b1111;
+              end else if (i == 3'd4 || i == 3'd5) begin  // FRNDINT, FSCALE (by ST(1))
+                in_set = 1'b1;
+                faults = st0_empty || i[0] && st1_empty;
+                written = st0;
+                after.empty[slot(3'd0)] = 1'b0;
+                operation = arithmetic(X87_EXPONENT, st0, st0, st1);
+                operation.immediate = i[0] ? 32'(EXPONENT_SCALE) : 32'(EXPONENT_ROUND);
+                effect.condition_mask[1] = 1'b1;
               end
             default: ;
           endcase
@@ -461,9 +490,9 @@ module x87_decode
                                    || operation.function_code == 4'(X87_COMPARE_UNORDERED)
                                    || operation.function_code == 4'(X87_TEST));   // (unordered)
     fault_second = '0;
-    if (escape == 3'd1 && modrm[7:3] == 5'b11001 && st0_empty && sti_empty) begin   // FXCH of two empty
+    if (written_second.valid) begin
       fault_second = fault_operation;
-      fault_second.destination = sti;
+      fault_second.destination = written_second;
     end
     if (faults && memory_format != X87_FORMAT_NONE)
       if (memory_stores) memory_register = X87_TEMPORARY_REGISTER;

@@ -444,6 +444,8 @@ package hpro_pkg;
                             X87_DIVIDER,           // x87_divider.sv's operation the immediate names
                                                    // (x87_divider_operation_t): one at a time, its clocks by its
                                                    // operands and PC
+                            X87_EXPONENT,          // x87_exponent.sv's operation the immediate names
+                                                   // (x87_exponent_operation_t): three clocks
                             X87_STACK_FAULT        // a stack fault's masked response: the indefinite, IE, SF, C1
                                                    // the immediate's bit 0 (an overflow: a push onto a full
                                                    // register), C3 C2 C0 its bit 1 (a compare's: unordered)
@@ -454,6 +456,11 @@ package hpro_pkg;
                             DIVIDER_REMAINDER,     // a's partial remainder by b, the quotient truncated (FPREM)
                             DIVIDER_REMAINDER_NEAREST   // ... the quotient rounded to nearest (FPREM1)
                            } x87_divider_operation_t;
+  typedef enum logic [1:0] {EXPONENT_ROUND,        // a rounded to an integer (FRNDINT)
+                            EXPONENT_SCALE,        // a × 2^(b truncated) (FSCALE)
+                            EXPONENT_SIGNIFICAND,  // a's significand (FXTRACT's pushed value)
+                            EXPONENT_EXPONENT      // a's exponent (FXTRACT's other)
+                           } x87_exponent_operation_t;
   typedef enum logic [2:0] {CONSTANT_ONE, CONSTANT_L2T, CONSTANT_L2E, CONSTANT_PI, CONSTANT_LG2, CONSTANT_LN2,
                             CONSTANT_ZERO} x87_constant_t;   // (D9 E8 to EE, in order)
   // the status word's bits: B, C3, TOP (13:11), C2, C1, C0, ES, SF, PE, UE, OE, ZE, DE, IE
@@ -525,7 +532,7 @@ package hpro_pkg;
     if (uop.kind != KIND_X87) x87_latency = 3'd1;
     else
       case (uop.function_code)
-        4'(X87_ADD), 4'(X87_SUBTRACT): x87_latency = 3'd3;
+        4'(X87_ADD), 4'(X87_SUBTRACT), 4'(X87_EXPONENT): x87_latency = 3'd3;
         4'(X87_MULTIPLY):              x87_latency = 3'd5;
         default:                       x87_latency = 3'd1;
       endcase

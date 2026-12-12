@@ -181,6 +181,10 @@ CASES = [
     # FPREM and FPREM1 (step4_plan.md M5d2): micro-ops at three a clock below D 0 (no quotient bits), else the
     # divide that makes their D + 1 bits (18, 32, 38 by the bits), and the add that keeps D
     ("fprem D < 0",      "fninit\n    fldpi\n    fld1",                  "fprem",                      1, 7.7),
+    # FRNDINT, FSCALE, FXTRACT (M5d2b): their micro-ops at three a clock (FXTRACT's chain with FSTP ST(0)'s one)
+    ("frndint",          "fninit\n    fldpi",                             "frndint",                    1, 10),
+    ("fscale",           "fninit\n    fldlg2\n    fldpi",                "fscale",                     1, 18.7),
+    ("fxtract + fstp",   "fninit\n    fldpi",                             "fxtract\n    fstp st(0)",   1, 5.33),
     ("fprem1 D < 0",     "fninit\n    fldpi\n    fld1",                  "fprem1",                     1, 11),
     ("fprem D 20 + fadd", "fninit\n    mov ebx, 1100h\n    mov dword ptr [ebx], 200000h\n    mov dword ptr [ebx+4], 0\n    fild qword ptr [ebx]\n    fldpi\n    fild qword ptr [ebx]",
                                                                            "fprem\n    fadd st, st(2)", 1, 21),

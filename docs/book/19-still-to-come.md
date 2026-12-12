@@ -44,6 +44,10 @@ step4_plan.md's "M5 in steps". Built so far:
   the exponents differ by 64 or more, as HSoC's), then rounds FPREM1's
   quotient to nearest. A remainder below the divisor's exponent writes 7
   clocks after its grant: it claims the port's write at its start.
+- M5d2b: FRNDINT, FSCALE and FXTRACT in the exponent unit
+  (x87_exponent.sv), three clocks in the adder's stages. FXTRACT is two
+  micro-ops: the significand into the pushed register, then the exponent
+  into ST(0)'s.
 
 The plan:
 - **The stack resolved at decode.** The decoders keep TOP, the value name

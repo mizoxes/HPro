@@ -453,7 +453,7 @@ def x87():
     return image.replace(" ", "w ", 1) if r.randrange(4) == 0 else image     # (FNSTENVW, FNSAVEW)
 
 # The fast path's x87 (HPro M5b5, `fastx87`): the instructions built so far (M5c's divides and square root,
-# M5d2a's remainders among them), none that takes the long path (M5d's: the rest, the images, BCD, and any stack
+# M5d2's remainders, FRNDINT, FSCALE and FXTRACT among them), none that takes the long path (M5d's: the rest, the images, BCD, and any stack
 # fault). Each pass starts
 # from FNINIT, and the stack is followed here (which slots are empty), so no instruction overflows the
 # stack or reads an empty register.
@@ -513,12 +513,15 @@ def fast_x87():
             return "%s st(%d)" % (op, i)                     # (FXCH: both full, the names swap, both stay full)
         if k == 8 and full(0) and full(1):
             if r.randrange(2):
-                return r.choice(["fprem", "fprem1"])
+                return r.choice(["fprem", "fprem1", "fscale"])
             pop()
             pop()
             return r.choice(["fcompp", "fucompp"])
         if k == 9 and full(0):
-            return r.choice(["fchs", "fabs", "ftst", "fsqrt"])
+            if room and r.randrange(4) == 0:
+                push()
+                return "fxtract"
+            return r.choice(["fchs", "fabs", "ftst", "fsqrt", "frndint"])
         if k == 10:
             text = r.choice(["fxam", "fnop", "fdecstp", "fincstp", "ffree st(%d)" % i])
             if text == "fdecstp":
