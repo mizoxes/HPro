@@ -1,7 +1,8 @@
 // load_queue: the loads between rename and retirement (spec §4), in
 // program order: allocated at rename, freed as they commit. A load that is
 // blocked as it reads memory waits in its entry with its address (and,
-// a narrow load, the register it merges into and that value's producer), then
+// a narrow load, the register it merges into and that value's producer; a
+// descriptor's, its selector, purpose and whether that is outside the GDT), then
 // retries through the load port: one blocked by an older store
 // (store_queue.sv) until the store's data is coming (its data micro-op
 // granted: the retry takes the port next clock, as if the load were granted
@@ -53,6 +54,9 @@ module load_queue
   input  register_t                      block_merged,    // the register it merges into (else none)
   input  logic                           block_merged_in_rob,
   input  tag_t                           block_merged_source,
+  input  descriptor_use_t                block_purpose,       // a descriptor's (load_port.sv)
+  input  logic [15:0]                    block_selector,
+  input  logic                           block_outside,
   // this clock's store events: a store's data micro-op granted, read, or arrived; the oldest store written
   input  logic                           data_coming,
   input  store_position_t                coming_store,
@@ -81,7 +85,10 @@ module load_queue
   output x87_format_t                    retry_format,
   output register_t                      retry_merged,
   output logic                           retry_merged_in_rob,
-  output tag_t                           retry_merged_source
+  output tag_t                           retry_merged_source,
+  output descriptor_use_t                retry_purpose,
+  output logic [15:0]                    retry_selector,
+  output logic                           retry_outside
 );
   localparam int COUNT = $clog2(LOAD_ENTRIES + 1);
   // last clock's events (the clock the blocked load searched the store queue)
@@ -106,6 +113,9 @@ module load_queue
   register_t               merged [LOAD_ENTRIES];
   logic [LOAD_ENTRIES-1:0] merged_in_rob;
   tag_t                    merged_source [LOAD_ENTRIES];
+  descriptor_use_t         purpose [LOAD_ENTRIES];
+  logic [15:0]             selector [LOAD_ENTRIES];
+  logic [LOAD_ENTRIES-1:0] outside;
   load_index_t             head, tail;
   logic [COUNT-1:0]        count;
 
@@ -139,6 +149,9 @@ module load_queue
   assign retry_merged = merged[chosen];
   assign retry_merged_in_rob = merged_in_rob[chosen];
   assign retry_merged_source = merged_source[chosen];
+  assign retry_purpose = purpose[chosen];
+  assign retry_selector = selector[chosen];
+  assign retry_outside = outside[chosen];
 
   // each waiting load's event: a fill's end (a miss: else, if the line came uncached, it goes to wait for the
   // head), the store's (a store), or being the oldest with every older store written
@@ -207,6 +220,9 @@ module load_queue
         merged[block_load] <= block_merged;
         merged_in_rob[block_load] <= block_merged_in_rob;
         merged_source[block_load] <= block_merged_source;
+        purpose[block_load] <= block_purpose;
+        selector[block_load] <= block_selector;
+        outside[block_load] <= block_outside;
         waits_for_head[block_load] <= block_to_head;
       end
       head <= after(head, int'(commit_count));

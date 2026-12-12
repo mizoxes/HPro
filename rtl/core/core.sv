@@ -24,7 +24,7 @@
 //                   cache's bytes or a store's, or the load is blocked (by
 //                   a store, or a miss);
 //                   write the value into the ROB, a consumer granted on the
-//                   early wakeup reading it from here (load-to-use 3); or,
+//                   early wakeup reading it from here (load-to-purpose 3); or,
 //                   blocked, the load into the load queue to wait and
 //                   retry, its consumers' wakeups undone, those already
 //                   granted cancelled at read (hpro_pkg's wakeup). An
@@ -584,7 +584,10 @@ module core
   x87_value_t       load_w_x87_value;
   x87_raised_t      load_w_raised;
   logic             load_w_assists;
-  logic             load_w_faults;
+  logic             load_w_faults, load_w_raises;
+  descriptor_use_t  retry_purpose, load_w_purpose;
+  logic [15:0]      retry_selector, load_w_selector;
+  logic             retry_outside, load_w_outside;
   logic [31:0]      load_w_offset;
   load_index_t      load_w_load;
   logic [31:2]      m_next_dword, m_previous_dword;
@@ -600,7 +603,8 @@ module core
     .issue_store(memory_issue_store[0]), .issue_load(memory_issue_load[0]),
     .issue_speculative(memory_issue_speculative[0]),
     .retry(retry_next), .retry_load, .retry_tag, .retry_address, .retry_size, .retry_store, .retry_at_head,
-    .retry_function, .retry_format, .retry_merged, .retry_merged_in_rob, .retry_merged_source,
+    .retry_function, .retry_format, .retry_merged, .retry_merged_in_rob, .retry_merged_source, .retry_purpose,
+    .retry_selector, .retry_outside,
     .read_hit(read_hit[LOAD_READ +: 3]), .read_value(read_value[LOAD_READ +: 3]), .architectural,
     .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid), .all_w_tag(w_tag),
     .all_w_result(w_result),
@@ -610,7 +614,8 @@ module core
     .forward_data, .blocked, .blocked_on, .blocked_until_written,
     .w_valid(load_w_valid), .w_tag(load_w_tag), .w_value(load_w_value), .w_bytes(load_w_bytes),
     .w_format(load_w_format), .w_x87_value(load_w_x87_value), .w_raised(load_w_raised), .w_assists(load_w_assists),
-    .w_faults(load_w_faults),
+    .w_faults(load_w_faults), .w_raises(load_w_raises), .w_purpose(load_w_purpose), .w_selector(load_w_selector),
+    .w_outside(load_w_outside),
     .w_offset_write(load_w_offset_write), .w_offset(load_w_offset), .w_blocked(load_w_blocked),
     .w_failed(load_w_failed),
     .w_address(load_w_address), .w_size(load_w_size), .w_store(load_w_store), .w_load(load_w_load),
@@ -766,13 +771,14 @@ module core
     .block_size(load_w_size), .block_store(load_w_store), .block_on(load_w_blocked_on),
     .block_until_written(load_w_until_written), .block_missed(load_w_missed), .block_at_head(load_w_at_head),
     .block_function(load_w_function), .block_format(load_w_format), .block_merged(load_w_merged), .block_merged_in_rob(load_w_merged_in_rob),
-    .block_merged_source(load_w_merged_source),
+    .block_merged_source(load_w_merged_source), .block_purpose(load_w_purpose), .block_selector(load_w_selector),
+    .block_outside(load_w_outside),
     .data_coming(data_granted), .coming_store(data_granted_store), .data_reading(memory_issue_valid[2]),
     .reading_store(memory_issue_store[2]), .data_arrived(data_valid),
     .data_store, .store_written(store_released), .written_store(store_head),
     .fill_ended, .fill_uncached, .oldest_tag(retire_tag[0]), .stores_quiet(data_quiet),
     .retry_next, .retry_load, .retry_tag, .retry_address, .retry_size, .retry_store, .retry_at_head, .retry_function, .retry_format,
-    .retry_merged, .retry_merged_in_rob, .retry_merged_source);
+    .retry_merged, .retry_merged_in_rob, .retry_merged_source, .retry_purpose, .retry_selector, .retry_outside);
 
   // ---- the data cache, the write buffer and the bus ----
   logic        store_write, store_write_unlocks, store_accepted, store_released, fill_ended, fill_uncached, data_quiet;
@@ -875,6 +881,7 @@ module core
     .complete_redirect(w_redirect), .complete_target(w_target), .complete_raises(w_raises), .complete_fell_through(w_fell_through),
     .load_complete(load_w_valid), .load_complete_tag(load_w_tag), .load_complete_value(load_w_value),
     .load_complete_assists(load_w_assists), .load_complete_faults(load_w_faults),
+    .load_complete_raises(load_w_raises),
     .done_complete({data_valid, address_done}), .done_complete_tag({data_tag, address_done_tag}),
     .done_writes_code({1'b0, store_writes_code}), .done_assists({1'b0, done_assists}),
     .done_faults({1'b0, done_faults}),
@@ -940,7 +947,7 @@ module core
     commit_event <= event_raised;
     commit_event_eip <= event_eip;
     commit_delivery <= '{vector_number: event_value.vector_number, has_code: event_value.has_code,
-                         code: event_value.code, fault: !event_value.trap,
+                         code: event_value.code, fault: !event_value.trap, software: event_value.software,
                          eip: event_eip + (event_value.trap ? 32'(event_length) : 32'd0) - fetch_base};
     commit_redirect <= retire & retire_redirect;
     commit_refetch <= retire & retire_refetch;

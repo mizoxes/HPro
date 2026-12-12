@@ -697,7 +697,7 @@ module decoder
           operation.kind = KIND_FLAGS;
           operation.function_code = opcode == 8'hF8 ? 4'(FLAGS_CLC) : opcode == 8'hF9 ? 4'(FLAGS_STC) : 4'(FLAGS_CMC);
         end
-        8'hFA, 8'hFB, 8'hFC, 8'hFD: begin   // CLI, STI, CLD, STD (M6c: CLI and STI's IOPL)
+        8'hFA, 8'hFB, 8'hFC, 8'hFD: begin   // CLI, STI, CLD, STD (M6c4: CLI and STI's IOPL)
           operation.kind = KIND_FLAGS;
           operation.function_code = 4'(FLAGS_DECODED);
           operation.size = 2'd2;
@@ -714,7 +714,7 @@ module decoder
           operation.size = 2'd2;
           operation.reads_flags = 1'b1;
           operation.use_immediate = 1'b1;
-          operation.immediate = event_t'{trap: 1'b1, vector_number: VECTOR_OF, default: '0};
+          operation.immediate = event_t'{software: 1'b1, trap: 1'b1, vector_number: VECTOR_OF, default: '0};
         end
         8'h9C: begin                      // PUSHF: the image into the temporary, the decoded flags the decoders'
           operation.kind = KIND_FLAGS;
@@ -1103,7 +1103,7 @@ module decoder
                        .far_offset, .last_word(immediate16[15:0]), .return_eip,
                        .delivers(delivers || !two_byte && (opcode == 8'hCC || opcode == 8'hCD)),
                        .delivery(delivers ? delivery : '{vector_number: opcode[0] ? immediate8[7:0] : VECTOR_BP,
-                                                         eip: return_eip, default: '0}),
+                                                         software: 1'b1, eip: return_eip, default: '0}),
                        .flags_image(image_of(flags)),
                        .uops(integer_uops), .count(integer_count), .more(integer_more));
     uop_t [UOPS_PER_INSTRUCTION-1:0] image_uops;

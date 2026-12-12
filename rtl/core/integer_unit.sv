@@ -25,6 +25,7 @@ module integer_unit
   input  logic         shift_nothing,
   input  flags_t       flags_in,
   input  logic [63:0]  tsc,              // the time-stamp counter (clocks since reset)
+  input  logic [1:0]   cpl,              // the committed CS selector's RPL (PROTECTION_GATE's)
   input  logic [31:0]  fetch_base,       // the frame of the linear addresses in flight (CS's base as of the last
                                          // flush)
   output logic [31:0]  value,            // the destination's whole register
@@ -93,7 +94,7 @@ module integer_unit
       default:      looping = ecx_zero;            // JECXZ
     endcase
   // a POPF whose decoded flags are not the ones it was decoded with (its immediate's): to the next instruction.
-  // POPFW pops no ID: it keeps the decoders' (M6c: IOPL changes only at CPL 0, IF only at CPL <= IOPL).
+  // POPFW pops no ID: it keeps the decoders' (M6c4: IOPL changes only at CPL 0, IF only at CPL <= IOPL).
   // FLAGS_LOAD (IRET's, a delivery's) is POPF's image without the redirect, IF cleared by an interrupt gate
   logic        popf, flags_load, popf_redirect;
   logic [31:0] popped;
@@ -133,7 +134,25 @@ module integer_unit
   assign target = uop.kind == KIND_JUMP ? jump_target : string_mispredicted ? uop.eip
                 : popf ? uop.eip + 32'(uop.length) : uop.immediate;
   assign fell_through = relative && !taken;
-  assign raises = uop.kind == KIND_EVENT && (!uop.function_code[EVENT_ON_OVERFLOW] || flags_in[OF]);
+  // PROTECTION_GATE's event (the model's interrupt(), in its order): the gate past the IDT's limit (b) or not a
+  // 32-bit interrupt or trap gate, #GP(vector * 8 + 2 + EXT); a software event's gate below CPL, the same
+  // without EXT; a gate not present, #NP
+  gate_check_t gate;
+  logic [15:0] gate_code;
+  logic        gate_faults;
+  event_t      gate_event;
+  assign gate = gate_check_t'(uop.immediate);
+  assign gate_code = {5'd0, gate.vector_number, 2'b01, gate.external};
+  always_comb begin
+    gate_faults = 1'b1;
+    gate_event = '{vector_number: VECTOR_GP, has_code: 1'b1, code: gate_code, default: '0};
+    if ({21'd0, gate.vector_number, 3'b111} > b || a[28:24] != 5'd14 && a[28:24] != 5'd15) ;
+    else if (gate.software && cpl > a[30:29]) ;
+    else if (!a[31]) gate_event.vector_number = VECTOR_NP;
+    else gate_faults = 1'b0;
+  end
+  assign raises = uop.kind == KIND_EVENT && (!uop.function_code[EVENT_ON_OVERFLOW] || flags_in[OF])
+               || uop.kind == KIND_PROTECTION && uop.function_code == 4'(PROTECTION_GATE) && gate_faults;
 
   // KIND_SYSTEM's value: CPUID's register for the leaf (leaf 0: the highest leaf, 1, and "HSoC-486-CPU" in EBX,
   // EDX, ECX; leaf 1: family 4 model 8, an FPU and the TSC; others 0), a half of the counter, or CR0 or CR3 as
@@ -153,7 +172,7 @@ module integer_unit
       SYSTEM_CPUID_EDX: system_value = operand == 32'd0 ? 32'h3638342D : operand == 32'd1 ? 32'h11 : 32'd0;
       SYSTEM_TSC_LOW:   system_value = counter[31:0];
       SYSTEM_TSC_HIGH:  system_value = counter[63:32] - 32'(counter[31:0] < operand);
-      SYSTEM_CR0:       system_value = operand & 32'hE001000E | 32'h31;   // (M6c: NW without CD, #GP)
+      SYSTEM_CR0:       system_value = operand & 32'hE001000E | 32'h31;   // (M6c4: NW without CD, #GP)
       SYSTEM_CR3:       system_value = operand & 32'hFFFFF018;
       SYSTEM_CLTS:      system_value = operand & ~32'h8;
       SYSTEM_DESCRIPTOR_OFFSET: system_value = operand & 32'hFFF8;
@@ -245,9 +264,8 @@ module integer_unit
       KIND_SYSTEM:  result = !string_setup ? system_value(system_function_t'(uop.function_code), a, b, tsc)
                            : string_mispredicted || !setup.moves_ecx ? c : c - 32'(string_batch.count);   // ECX
       KIND_SELECT:  result = condition ? b : a;
-      KIND_PROTECTION: begin
-                      {flags[ZF], result} = protection(protection_function_t'(uop.function_code), a, b);
-                    end
+      KIND_PROTECTION: if (uop.function_code == 4'(PROTECTION_GATE)) result = gate_event;
+                       else {flags[ZF], result} = protection(protection_function_t'(uop.function_code), a, b);
       KIND_BIT:     begin result = bit_writes ? bit_result : a; flags = bit_flags; end
       KIND_EVENT:   result = b;
       default: ;

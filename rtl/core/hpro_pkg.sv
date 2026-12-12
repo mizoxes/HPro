@@ -103,7 +103,7 @@ package hpro_pkg;
   // their value's image to the architectural flags at commit. POPF carries the decoders' in its immediate:
   // when the popped ones differ, it redirects to the next instruction, so the decoders start again from the
   // committed ones. (DF steps the strings; IF lets INTR in at retirement; IOPL and ID change nothing but
-  // PUSHF's image until M6c, ID being CPUID's detection, the i486's.)
+  // PUSHF's image until M6c4, ID being CPUID's detection, the i486's.)
   localparam int DF = 10, IF = 9, IOPL = 12, ID = 21;   // their bits in the flags image (IOPL two)
   typedef struct packed {
     logic       identification;          // ID
@@ -165,20 +165,31 @@ package hpro_pkg;
                             PROTECTION_VERW,    // ZF: ... writable at the level
                             PROTECTION_LIMIT,   // a descriptor's limit from its low (a) and high (b) dwords, G applied
                             PROTECTION_ARPL,    // a with b's RPL when a's is lower, and ZF so; else a, ZF clear
-                            PROTECTION_BUSY     // a TSS descriptor's high dword (a) with its busy bit set (LTR)
+                            PROTECTION_BUSY,    // a TSS descriptor's high dword (a) with its busy bit set (LTR)
+                            PROTECTION_GATE     // a delivery's gate checked (step4_plan.md M6c2b): its dword at
+                                                // byte 2 (a: the type, DPL and P above the selector) against the
+                                                // IDT's limit (b) and CPL, for the immediate's gate_check_t; it
+                                                // raises #GP or #NP (its value the event_t)
                            } protection_function_t;
+  typedef struct packed {
+    logic [21:0] unused;
+    logic        software;               // INT n's, INT 3's, INTO's: the gate's DPL checked against CPL
+    logic        external;               // an exception's or an interrupt's: EXT set in the error code
+    logic [7:0]  vector_number;
+  } gate_check_t;
   // an event, as a raising micro-op's value carries it to retirement (KIND_EVENT's immediate; #DE's: 0) and the
   // front end's delivery takes it: its vector and error code; a trap's pushed EIP is its instruction's next one
   typedef struct packed {
-    logic [5:0]  unused;
+    logic [4:0]  unused;
+    logic        software;               // INTO's (as INT n's: no EXT in its delivery's error codes)
     logic        trap;                   // (INTO's)
     logic        has_code;
     logic [7:0]  vector_number;
     logic [15:0] code;
   } event_t;
   localparam int EVENT_ON_OVERFLOW = 0;  // KIND_EVENT's function bit 0: only when OF is set (INTO)
-  localparam logic [7:0] VECTOR_DE = 8'd0, VECTOR_BP = 8'd3, VECTOR_OF = 8'd4, VECTOR_UD = 8'd6, VECTOR_SS = 8'd12,
-                         VECTOR_GP = 8'd13;
+  localparam logic [7:0] VECTOR_DE = 8'd0, VECTOR_BP = 8'd3, VECTOR_OF = 8'd4, VECTOR_UD = 8'd6, VECTOR_NP = 8'd11,
+                         VECTOR_SS = 8'd12, VECTOR_GP = 8'd13;
   // an event's delivery through the IDT (routine.sv): INT n's and INT 3's, or the front end's after an event's
   // flush (its pseudo instruction, at the event's instruction's EIP)
   typedef struct packed {
@@ -186,8 +197,19 @@ package hpro_pkg;
     logic        has_code;
     logic [15:0] code;
     logic        fault;                  // a fault's: the pushed EFLAGS has RF set (the model's)
+    logic        software;               // INT n's, INT 3's, INTO's (else an exception's: EXT set in its codes)
     logic [31:0] eip;                    // the EIP pushed
   } delivery_t;
+  // what a descriptor is loaded for, by which the load port checks it (descriptor_check.sv, step4_plan.md M6c2b)
+  typedef enum logic [2:0] {USE_NONE,              // LAR, LSL, VERR, VERW, a long form's re-reads: unchecked
+                            USE_DATA,              // DS, ES, FS, GS
+                            USE_STACK,             // SS
+                            USE_TRANSFER,          // CS by a far JMP or CALL
+                            USE_RETURN,            // CS by RETF or IRET
+                            USE_HANDLER,           // CS by INT n's, INT 3's or INTO's delivery
+                            USE_HANDLER_EXTERNAL,  // CS by an exception's or an interrupt's (EXT set)
+                            USE_TASK               // TR by LTR
+                           } descriptor_use_t;
   localparam int MULTIPLY_SIGNED = 0;    // function bit 0: IMUL (else MUL)
   localparam int MULTIPLY_HIGH = 1;      // function bit 1: the product's high half (MUL and IMUL r16/r32's eDX)
   localparam int MULTIPLY_PAIRED = 2;    // function bit 2: the low half of such a pair: the high half, next, reads
@@ -721,6 +743,7 @@ package hpro_pkg;
     logic         assists;               // its instruction takes the assist (its first micro-op: a stack
                                          // fault's, x87_decode.sv)
     x87_format_t  x87_format;            // an x87 load's or store data's format (x87_format_t)
+    descriptor_use_t descriptor_use;     // a descriptor's load: what for (its index the selector, masked)
     logic         data_pointer;          // an x87 instruction's memory micro-op (not a control one's): FDP
                                          // takes its operand's offset as it commits, FDS its segment's selector
     x87_state_t   x87_state;             // an x87 state micro-op's word, or an image's load's (x87_state_t)
@@ -762,6 +785,10 @@ package hpro_pkg;
   // an x87 micro-op that reads the control word (its third source): one that rounds
   function automatic logic reads_control(input uop_t uop);
     reads_control = uop.kind == KIND_X87 && uop.function_code == 4'(X87_CONSTANT) || x87_long(uop);
+  endfunction
+  // a checked descriptor's load, which reads the GDT's limit (its third source: step4_plan.md M6c2b)
+  function automatic logic reads_gdt_limit(input uop_t uop);
+    reads_gdt_limit = uop.kind == KIND_LOAD && uop.descriptor_use != USE_NONE;
   endfunction
 
   // the front end's state after a micro-op from the state before it: a branch's, taken or not (a conditional fetch

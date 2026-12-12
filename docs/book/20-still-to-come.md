@@ -68,15 +68,22 @@ And M6b's segment loads:
 
 - **Events** (M6c1) are taken as their micro-op becomes the oldest, through
   a pseudo instruction the front end puts into the first decoder (chapter
-  15): #DE, #UD, INT n, INT 3, INTO and IRET, and every access's segment
-  check (#GP(0), #SS(0), chapter 12) so far.
+  15): #DE, #UD, INT n, INT 3, INTO and IRET; every access's segment
+  check (#GP(0), #SS(0), chapter 12); and every descriptor's check
+  (M6c2b). The load port checks a descriptor as its bytes arrive, by what
+  it is loaded for: a data segment, SS, CS by a far transfer, a return or
+  a handler, or TR. The selector and that purpose travel with the load,
+  and the GDT's limit is its third source. A delivery checks its gate in
+  one more micro-op. A fault in a delivery is delivered in turn.
+  A long form, and LTR, check with a plain read of the descriptor's high
+  dword before their locked one: a locked read that faulted would leave
+  the bus locked.
 
 Still to come:
-- **The other events at retirement**: the segment loads' faults (#GP with
-  the selector, #NP), privilege faults, interrupts, #DB, page misses.
-- **Protection**: the segment loads', far transfers' and gates' checks; CS's
-  limit at fetch; privilege levels; LTR's type and presence checks; HSoC's
-  GDT-only rules. A fault
+- **The other events at retirement**: privilege changes, the double fault,
+  interrupts, #DB, page misses.
+- **Protection**: a far CALL's and a delivery's frame checked whole; CS's
+  limit at fetch; privilege levels. A fault
   inside an x87 image leaves none of its loaded words applied (M5d4).
 - **Paging** with HSoC's TLBs (a 32-entry 4-way TLB and a 4-entry code TLB)
   and walker. The code cache's tags become physical.

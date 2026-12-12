@@ -19,8 +19,9 @@
 // architectural file. The third source is the flags, or the destination
 // register's old value for a micro-op that reads it (hpro_pkg's
 // reads_destination: a merge's base, a divide's dividend; an x87 load's
-// low dword, the temporary's: merged_register), or the x87
-// control word for an x87 micro-op that rounds (reads_control). The x87's
+// low dword, the temporary's: merged_register), the x87 control word for
+// an x87 micro-op that rounds (reads_control), or the GDT's limit for a
+// checked descriptor's load (reads_gdt_limit). The x87's
 // value names and temporary are renamed as the GPRs are.
 module rename
   import hpro_pkg::*;
@@ -62,10 +63,11 @@ module rename
 
   // the third source's register, when it is one (else it is the flags)
   function automatic logic third_is_register(input uop_t u);
-    third_is_register = reads_destination(u) || reads_control(u);
+    third_is_register = reads_destination(u) || reads_control(u) || reads_gdt_limit(u);
   endfunction
   function automatic register_number_t third_register(input uop_t u);
-    third_register = reads_control(u) ? register_number_t'(CONTROL) : merged_register(u).number;
+    third_register = reads_control(u) ? register_number_t'(CONTROL) : reads_gdt_limit(u) ? register_number_t'(GDT_LIMIT)
+                   : merged_register(u).number;
   endfunction
   // whether micro-op i writes what source k of micro-op j reads
   function automatic logic produces(input uop_t i, input uop_t j, input int k);

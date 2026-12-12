@@ -830,6 +830,57 @@ programs in core_random, D21's rows, mutants.
     POP m's address); four survived the first run, each a gap in faults.asm (a null segment's zero limit
     faulting a dword anyway, only execute-only code written, no 16-bit expand-down, flags unchanged by the
     operation), closed.
+  - **M6c2b's design (decided 2026-12-12): the descriptors' checks.**
+    - *A descriptor's load checks it* (descriptor_check.sv, the model's load_segment, stack_segment,
+      code_segment and load_tr), in the load port's write stage, as the bytes arrive: the micro-op says what
+      the descriptor is for (uop_t's `descriptor_use`: a data segment's, SS's, a far JMP's or CALL's CS, a
+      return's (RETF, IRET), a handler's (an exception's or an interrupt's: EXT set in the error code; INT n's,
+      INT 3's, INTO's: clear), TR's, or none: LAR, LSL, VERR, VERW, which never fault). The selector (the
+      load's index, before its FFF8h mask) and the use go with the load, through the load queue for a retry.
+      The GDT's limit is the load's third source (rename's fixed third register, as reads_control's CONTROL),
+      so an LGDT just before needs no wait; whether the selector is outside the GDT (TI, or past the limit) is
+      found in the memory stage and kept with the load. CPL is the committed CS selector's RPL (CPL is 0 until
+      M6c4, which will make every change of CPL redirect at retirement, so the committed CPL is always the
+      instruction's).
+    - *A fault is the load's event* (its value the event_t, as KIND_EVENT's: #GP(selector), #GP(0) for a
+      null selector where one is refused, #NP, SS's #SS), raised only when the eight bytes are 4-aligned: a
+      GDT not 4-aligned takes the assist, whose long form checks with its own load of the high dword (the
+      locked read, the selector its index, masked; the use beside it), before the accessed bit's write. An
+      event comes before the assist (as a segment's check does), so a descriptor that faults never has its
+      accessed bit set: the model's order.
+    - *The gate's checks* are one more micro-op of the delivery (KIND_PROTECTION, PROTECTION_GATE): the gate's
+      loaded dword (its type, DPL and P above the selector) and the IDT's limit as operands, the vector,
+      whether the event is software (INT n, INT 3, INTO: the gate's DPL against CPL) and EXT in its immediate
+      (#GP(vector*8+2+EXT) for past the limit or the wrong type, #NP for not present). event_t and delivery_t
+      gain `software`.
+    - *A fault in a delivery* is an event like any other: the front end delivers it in turn, with EXT set
+      for an exception's (the model's deliver() loop). The double fault's rule (a contributory fault in a
+      contributory one's delivery is #DF) is M6c4's; until then the checks keep to a benign first event.
+  - **M6c2b built (2026-12-12): the descriptors' and gates' checks**, as designed above, and:
+    - *A long form's check is an unlocked read* of the high dword before the locked one (and LTR's): first
+      built checking the locked read itself, a faulting LTR left the bus locked (its unlocking store never
+      came) and the core hung. One more micro-op on paths that are slow anyway (LTR 15.5 clocks, its bound
+      50.5).
+    - *The model reads every operand before its descriptor's check*, so the short form reads a far pointer's
+      or a return's offset first (the long form after: it clobbers the temporary, and its short form read
+      the same first), and IRET checks its EFLAGS read there too (a load with no destination: the
+      temporaries are all in use).
+    - *The bench* counts a locked sequence for LTR and for a long form only when the model's step finished
+      (a faulting one never locks), and through a GDT not 4-aligned for a CS load (a far transfer, INT n,
+      IRET) and for each delivery's handler too.
+    - Checks: tb/core/descriptors.asm (core_system, 8 buses): each segment load's refusals (#NP, past the
+      GDT, TI, execute-only code, a system descriptor, RPL above DPL; by MOV, POP and LFS; LFS's offset
+      outside DOWN0 before its selector's #NP); SS's (null, read-only, RPL or DPL not CPL, code, #SS); CS's
+      by far JMP, CALL, RETF and IRET (null, data, 16-bit code, a gate, RPL above CPL; IRET's EFLAGS past
+      SS's limit first); LTR's (null, data, busy); the gates (not present, not a gate, past the IDT's limit,
+      the handler data, null or not present; #UD's delivery through such a gate, its fault delivered with
+      EXT); some again through a GDT not 4-aligned. D21 (latency.py): MOV Sreg 1 to 2 (the P6's 2.7), LES
+      and LSS 3 (3.7), far JMP 2 (7.3), far CALL with RETF 3.25 (9.8), INT n with IRET 22.2 (32), #UD with a
+      handler 18.8 (22.3), LTR 15.5 (50.5). Mutants (build/m6/mutants_m6c2b.sh, _again.sh): 19, all caught
+      (a data segment's privilege, execute-only code as data, SS's RPL and type, 16-bit code, a transfer's
+      RPL, a busy TSS (its first mutant was wrong: it still refused 0Bh), EXT, a null CS, SS or TR, outside
+      the GDT, SS's #SS, a retry's outside, a misaligned descriptor's bytes, the assist before the event,
+      the gate's type, the IDT's limit, a gate not present, the offset's and IRET's EFLAGS's order).
 - **M6d: external interrupts** (stage D): INTR (two INTA cycles) and NMI taken between instructions, the STI and
   MOV SS shadows, HLT woken; the testbench's injection told to the model at the same instruction.
 - **M6e: paging** (stage E, docs/notes/paging.md): CR0.PG, the TLB and the walker (HSoC's), #PF with CR2, A and

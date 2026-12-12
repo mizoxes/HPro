@@ -47,6 +47,14 @@
 // stage); one that faults is done at once, never blocked (it asks for no
 // line), with `w_faults` (#GP(0), SS's #SS(0): the ROB makes the event).
 // A retry is never checked: a load that waits passed its check.
+// A descriptor's load whose purpose is checked (hpro_pkg's descriptor_use_t,
+// step4_plan.md M6c2b) reads the GDT's limit as its third source; its
+// selector (the index before its FFF8h mask), its purpose, and whether the
+// selector is outside the GDT go with it (through the load queue for a
+// retry), and its write stage checks the descriptor as its bytes arrive
+// (descriptor_check.sv): a fault is its event (`w_raises`, its value the
+// event_t), but for eight bytes not 4-aligned, which assist instead (their
+// long form checks with a dword load of the high half).
 module load_port
   import hpro_pkg::*;
 (
@@ -75,6 +83,9 @@ module load_port
   input  register_t                      retry_merged,     // the register it merges into (else none)
   input  logic                           retry_merged_in_rob,
   input  tag_t                           retry_merged_source,
+  input  descriptor_use_t                retry_purpose,        // a descriptor's: what for, its selector, and whether
+  input  logic [15:0]                    retry_selector,   // that is outside the GDT
+  input  logic                           retry_outside,
   // the ROB's answers for its sources (c's tag: the grant's, or the retry's: core.sv reads the ROB with them
   // a clock ahead), the architectural file, the integer finishing and write stages
   input  logic [2:0]                     read_hit,
@@ -125,6 +136,7 @@ module load_port
   output x87_raised_t                    w_raised,         // ... and the flags it raises
   output logic                           w_assists,        // eight bytes not 4-aligned: the assist
   output logic                           w_faults,         // its segment's check failed (done at once)
+  output logic                           w_raises,         // its descriptor's check failed (w_value: the event_t)
   output logic                           w_offset_write,   // an x87 memory micro-op's first pass (blocked or
   output logic [31:0]                    w_offset,         // not): its operand's offset, for FDP
   output logic                           w_blocked,
@@ -142,7 +154,10 @@ module load_port
   output load_function_t                 w_function,       // a memory read, IN, OUT or a locked read
   output register_t                      w_merged,         // the register it merges into, its producer (for a
   output logic                           w_merged_in_rob,  // retry)
-  output tag_t                           w_merged_source
+  output tag_t                           w_merged_source,
+  output descriptor_use_t                w_purpose,            // (a descriptor's, for a retry)
+  output logic [15:0]                    w_selector,
+  output logic                           w_outside
 );
   // the retry, as the read stage holds it
   logic             r_retry;
@@ -157,6 +172,9 @@ module load_port
   register_t        r_retry_merged;
   logic             r_retry_merged_in_rob;
   tag_t             r_retry_merged_source;
+  descriptor_use_t  r_retry_purpose;
+  logic [15:0]      r_retry_selector;
+  logic             r_retry_outside;
   always_ff @(posedge clk) begin
     r_retry <= !reset && !flush && retry;
     r_retry_load <= retry_load;
@@ -170,13 +188,18 @@ module load_port
     r_retry_merged <= retry_merged;
     r_retry_merged_in_rob <= retry_merged_in_rob;
     r_retry_merged_source <= retry_merged_source;
+    r_retry_purpose <= retry_purpose;
+    r_retry_selector <= retry_selector;
+    r_retry_outside <= retry_outside;
   end
 
-  // the register a narrow load merges into: the grant's (its destination) or the retry's
-  register_t merged;
+  // the third source: the register a narrow load merges into, the grant's (its destination) or the retry's; or a
+  // checked descriptor's GDT limit
+  register_t merged, third;
   logic      merged_in_rob;
   tag_t      merged_source;
   assign merged = r_retry ? r_retry_merged : reads_destination(issue_uop) ? merged_register(issue_uop) : '0;
+  assign third = !r_retry && reads_gdt_limit(issue_uop) ? full_register(GDT_LIMIT) : merged;
   assign merged_in_rob = r_retry ? r_retry_merged_in_rob : issue_in_rob[2];
   assign merged_source = r_retry ? r_retry_merged_source : issue_source[2];
 
@@ -197,7 +220,10 @@ module load_port
   register_t        a_merged;
   logic             a_merged_in_rob;
   tag_t             a_merged_source;
-  logic [31:0]      a_merge_base;                  // the merged register's old value
+  logic [31:0]      a_merge_base;                  // the merged register's old value (a descriptor's: the GDT limit)
+  descriptor_use_t  a_purpose;
+  logic [15:0]      a_retry_selector;
+  logic             a_retry_outside;
   store_position_t  a_store;
   load_index_t      a_load;
   always_ff @(posedge clk) begin
@@ -234,9 +260,12 @@ module load_port
     a_merged <= merged;
     a_merged_in_rob <= merged_in_rob;
     a_merged_source <= merged_source;
-    a_merge_base <= register_value(merged, merged_in_rob, read_hit[2], read_value[2], architectural[merged.number],
+    a_merge_base <= register_value(third, merged_in_rob, read_hit[2], read_value[2], architectural[third.number],
                                    producer_in(merged_in_rob, merged_source, all_w_valid, all_w_tag), all_w_result,
                                    load_producer(merged_in_rob, merged_source, w_valid, w_tag), w_value);
+    a_purpose <= r_retry ? r_retry_purpose : issue_uop.descriptor_use;
+    a_retry_selector <= r_retry_selector;
+    a_retry_outside <= r_retry_outside;
   end
 
   // address
@@ -245,7 +274,7 @@ module load_port
   logic [31:0] index_read;               // (a descriptor's: the selector)
   logic        descriptor, null_selector;
   assign index_read = bypassed(a_index, a_bypass[1], 1'b0, all_w_result);
-  assign descriptor = a_format == X87_FORMAT_DESCRIPTOR && !a_retry;
+  assign descriptor = (a_format == X87_FORMAT_DESCRIPTOR || a_purpose != USE_NONE) && !a_retry;
   assign null_selector = descriptor && index_read[15:2] == '0;
   assign index = descriptor ? index_read & 32'hFFF8 : index_read;
   address_unit u_address (.segment_base(a_segment_base), .base, .index, .scale(a_uop.scale),
@@ -271,6 +300,11 @@ module load_port
   logic           m_merged_in_rob;
   tag_t           m_merged_source;
   logic [31:0]    m_merge_base;
+  descriptor_use_t m_purpose;
+  logic [15:0]    m_selector;
+  logic           m_outside;
+  logic [31:0]    third_value;
+  assign third_value = bypassed(a_merge_base, a_bypass[2], 1'b0, all_w_result);
   always_ff @(posedge clk) begin
     m_valid <= !reset && !flush && a_valid;
     m_tag <= a_tag;
@@ -291,7 +325,10 @@ module load_port
     m_merged <= a_merged;
     m_merged_in_rob <= a_merged_in_rob;
     m_merged_source <= a_merged_source;
-    m_merge_base <= bypassed(a_merge_base, a_bypass[2], 1'b0, all_w_result);
+    m_merge_base <= third_value;
+    m_purpose <= a_purpose;
+    m_selector <= a_retry ? a_retry_selector : index_read[15:0];
+    m_outside <= a_retry ? a_retry_outside : index_read[2] || {16'd0, index_read[15:3], 3'b111} > third_value;
   end
 
   // memory: the segment's check; a miss when a dword the load needs isn't in the cache and no store covers
@@ -340,6 +377,9 @@ module load_port
     w_merged_in_rob <= m_merged_in_rob;
     w_merged_source <= m_merged_source;
     w_merge_base <= m_merge_base;
+    w_purpose <= m_purpose;
+    w_selector <= m_selector;
+    w_outside <= m_outside;
   end
 
   // write: the value, merged into the old value of the register it goes into (none: zero-extended); a byte
@@ -353,8 +393,18 @@ module load_port
                                             : {w_merge_base[31:8], loaded[7:0]};
       2'd1:    w_value = w_format == X87_FORMAT_CONTROL_WORD ? {16'd0, loaded[15:0] & 16'h1F3F | 16'h0040}
                                     : {w_merge_base[31:16], loaded[15:0]};
-      default: w_value = w_format == X87_FORMAT_DESCRIPTOR ? base_of(loaded) : loaded[31:0];   // (a descriptor's: its base)
+      default: w_value = w_raises ? 32'(raised)
+                       : w_format == X87_FORMAT_DESCRIPTOR ? base_of(loaded) : loaded[31:0];   // (a descriptor's: its base)
     endcase
+  // a descriptor's check (its high dword: the eight bytes' upper half, or a long form's dword), but for eight
+  // bytes not 4-aligned (their bytes not all read: the assist's)
+  logic   descriptor_faults;
+  event_t raised;
+  descriptor_check u_descriptor (.purpose(w_purpose), .selector(w_selector), .outside(w_outside),
+                                 .high(w_format == X87_FORMAT_DESCRIPTOR ? loaded[63:32] : loaded[31:0]),
+                                 .cpl(architectural[SELECTOR + int'(SEGMENT_CS)][1:0]), .faults(descriptor_faults),
+                                 .raised);
+  assign w_raises = descriptor_faults && !(w_size == 2'd3 && w_address[1:0] != 2'd0);
   assign w_offset_write = w_data_pointer;
   assign w_offset = w_address - w_segment_base;
 

@@ -124,6 +124,14 @@ static int loaded_segment(uint32_t address) {
     if (byte == 0x0F && (next == 0xB2 || next == 0xB4 || next == 0xB5)) return next & 7;
     return -1;
 }
+// an instruction that loads CS's descriptor: a far JMP or CALL, RETF, IRET, INT n, INT 3, and INTO with OF set
+static bool loads_code_segment(uint32_t address, bool overflow) {
+    bool lock, repeat;
+    uint32_t at = past_prefixes(address, lock, repeat);
+    unsigned byte = read_bytes(model_memory, at, 1), reg = read_bytes(model_memory, at + 1, 1) >> 3 & 7;
+    return byte == 0xEA || byte == 0x9A || byte == 0xCA || byte == 0xCB || byte == 0xCF || byte == 0xCC
+        || byte == 0xCD || (byte == 0xCE && overflow) || (byte == 0xFF && (reg == 3 || reg == 5));
+}
 // LTR (0F 00 /3): it sets its TSS descriptor's busy bit with a locked read-modify-write
 static bool loads_task(uint32_t address) {
     bool lock, repeat;
@@ -462,6 +470,7 @@ int main(int argc, char **argv) {
             memcpy(&dividend, m.fpu.st[1], 10);
             int rc = m.fpu.control >> 10 & 3;
             bool underflow_masked = m.fpu.control >> 4 & 1;
+            bool overflow = m.eflags >> 11 & 1;            // (INTO's)
             uint32_t gdt_base = m.gdt_base;                // (the table as the instruction starts: LGDT's old one)
             uint16_t gdt_limit = m.gdt_limit;
             unsigned accessed = accessed_descriptors(gdt_base, gdt_limit);
@@ -473,12 +482,17 @@ int main(int argc, char **argv) {
                 }
             while (repeated && m.eip == eip);
             locked += locks && step == STEP_OK;
-            // a locked sequence for each accessed bit set; and for a segment load through a GDT not 4-aligned
-            // (its descriptor read in the assist's long form, which sets the bit locked whether it was set or not)
+            // a locked sequence for each accessed bit set; and through a GDT not 4-aligned (a descriptor read in
+            // the assist's long form, which sets the bit locked whether it was set or not), for a segment load, a
+            // CS load, unless it faulted (its check comes before its locked read), or an event's delivery (its
+            // handler's CS); and for LTR, unless it faulted
             unsigned set = accessed_descriptors(gdt_base, gdt_limit) - accessed;
             int segment = loaded_segment(eip);
-            locked += set ? set : segment >= 0 && (gdt_base & 3) && (m.seg[segment].selector & 0xFFFC) != 0;
-            locked += loads_task(eip);
+            locked += set ? set : (gdt_base & 3) && (step == STEP_EVENT
+                                                     || step == STEP_OK && (loads_code_segment(eip, overflow)
+                                                                            || segment >= 0 && (m.seg[segment].selector
+                                                                                                & 0xFFFC) != 0));
+            locked += step == STEP_OK && loads_task(eip);
             instructions++;
             // a transcendental: its values within an ulp, the truth rounded by RC, copied into the model (in order:
             // FSINCOS's and FPTAN's pushed value first, so ST(0), then ST(1)); C1 the core's, and UE where a result

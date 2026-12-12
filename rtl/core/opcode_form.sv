@@ -36,15 +36,15 @@ module opcode_form
         8'hAF: if (memory) form = FORM_LOAD_OPERATION;                 // IMUL r, r/m
         8'hA3, 8'hAB, 8'hB3, 8'hBB: if (memory) form = FORM_ROUTINE;   // BT, BTS, BTR, BTC r/m, r
         8'h31, 8'hA2: form = FORM_ROUTINE;                             // RDTSC, CPUID
-        8'h00:                                                         // STR, LTR, VERR, VERW (M6c: SLDT, LLDT
-          case (reg_field)                                             // #UD)
+        8'h00:                                                         // STR, LTR, VERR, VERW (SLDT, LLDT: #UD)
+          case (reg_field)
             3'd1: if (memory) form = FORM_STORE;
             3'd3, 3'd4, 3'd5: form = FORM_ROUTINE;
             default: known = 1'b0;
           endcase
         8'h02, 8'h03: form = FORM_ROUTINE;                             // LAR, LSL
-        8'h01: if (!memory || reg_field[2]) known = 1'b0;              // SGDT, SIDT, LGDT, LIDT (M6c: LMSW,
-               else form = FORM_ROUTINE;                               // SMSW, INVLPG, #UD in a register form)
+        8'h01: if (!memory || reg_field[2]) known = 1'b0;              // SGDT, SIDT, LGDT, LIDT (LMSW, SMSW, a
+               else form = FORM_ROUTINE;                               // register form: #UD; INVLPG: M6e)
         8'h06, 8'h08, 8'h09: ;                                         // CLTS, INVD, WBINVD
         8'hA0, 8'hA8: form = FORM_PUSH;                                // PUSH FS, PUSH GS
         8'hA1, 8'hA9: form = FORM_ROUTINE;                             // POP FS, POP GS (routine.sv)
@@ -149,8 +149,8 @@ module opcode_form
               known = opcode[0];
             end
             3'd4: begin if (memory) form = FORM_LOAD_BRANCH; known = opcode[0]; end   // JMP r/m
-            3'd3, 3'd5: begin form = FORM_ROUTINE; known = opcode[0] && memory; end   // CALL, JMP m16:32 (M6c: #UD
-                                                                                       // in a register form)
+            3'd3, 3'd5: begin form = FORM_ROUTINE; known = opcode[0] && memory; end   // CALL, JMP m16:32 (#UD in
+                                                                                       // a register form)
             3'd6: begin form = memory ? FORM_LOAD_PUSH : FORM_PUSH; known = opcode[0]; end   // PUSH r/m
             default: known = 1'b0;
           endcase

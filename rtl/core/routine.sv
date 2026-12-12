@@ -32,10 +32,13 @@
 //     m (3; 8), POP Sreg   moved into the third temporary); its descriptor,
 //     (4; 9), LDS, LES,    eight bytes linear at GDTR's base plus the
 //     LFS, LGS, LSS (5;    selector's offset (load_port.sv: it checks the
-//     11), far JMP (5;     descriptor; staged as it commits), its base into
-//     22), far CALL (10;   the second temporary; a far pointer's offset, or a
-//     33), RETF (6; 26)    far transfer's target, into the temporary; a far
-//                          CALL's pushes of CS and EIP; the selector's
+//     11), far JMP (5;     descriptor for its purpose, after a far pointer's
+//     22), far CALL (10;   or a return's offset is read: the model reads
+//     33), RETF (6; 26)    every operand first; staged as it commits), its
+//                          base into the second temporary; a far pointer's
+//                          offset, or a far transfer's target, into the
+//                          temporary; a far CALL's pushes of CS and EIP; the
+//                          selector's
 //                          register, whose commit puts the staged descriptor
 //                          in the hidden part; then POP's, a far CALL's or
 //                          RETF's ESP, the far pointer's offset into its
@@ -44,7 +47,9 @@
 //                          writes the machine before the check; M6b3). In
 //                          the long form of an assist (the accessed bit
 //                          clear, or a GDT not 4-aligned), the descriptor's
-//                          high dword is first read locked, its bit set and
+//                          high dword is read and checked (unlocked: a
+//                          locked read that faulted would leave the bus
+//                          locked), then read locked, its bit set and
 //                          written, and the descriptor read as two dwords at
 //                          the selector's offset (into the second temporary),
 //                          its base made of them.
@@ -55,22 +60,24 @@
 //                          allow (none at offset 0); LSL's limit; the probe,
 //                          ZF; LAR's and LSL's register written when ZF is
 //                          set (step4_plan.md M6b4);
-//   LTR (7; 20)            the descriptor's high dword read locked, its busy
-//                          bit set (staged too) and written, the low dword
-//                          read (staged), then TR's selector, whose commit
-//                          takes the staged descriptor (M6c: the checks);
+//   LTR (8; 20)            the descriptor's high dword read and checked, then
+//                          read locked, its busy bit set (staged too) and
+//                          written, the low dword read (staged), then TR's
+//                          selector, whose commit takes the staged descriptor;
 //   an event's delivery    the dword at the gate's byte 2 (its selector, the
-//     (17, 19 with an      gate's type above it), the handler's code
-//     error code; the      descriptor (as a far transfer's, or its long
+//     (18, 20 with an      gate's type above it), the gate checked
+//     error code; the      (PROTECTION_GATE), the handler's code
+//                          descriptor (as a far transfer's, or its long
 //     i486's 44): INT n,   form), the gate's offset as two words, the
 //     INT 3, the front     handler's linear address, EFLAGS (RF set by a
 //     end's pseudo         fault), CS, EIP and the error code pushed, the
 //     instruction          flags (IF cleared by an interrupt gate), CS's
 //                          selector, ESP, and a jump that always redirects
 //                          (step4_plan.md M6c1);
-//   IRET (9; 20)           CS's selector popped, its descriptor, EIP, the
-//                          linear address, EFLAGS popped (POPF's: FLAGS_LOAD),
-//                          CS, ESP, the same jump.
+//   IRET (10; 20)          CS's selector and EIP popped, EFLAGS's read
+//                          checked, CS's descriptor, the linear address,
+//                          EFLAGS popped (POPF's: FLAGS_LOAD), CS, ESP, the
+//                          same jump.
 // Combinational.
 module routine
   import hpro_pkg::*;
@@ -210,6 +217,22 @@ module routine
                 : pops_segment ? segment_t'(opcode[5:3])
                 : two_byte ? segment_t'(opcode[2:0]) : opcode[0] ? SEGMENT_DS : SEGMENT_ES;
   assign selector = moves_segment && !memory ? gpr(rm) : TEMPORARY3_REGISTER;
+  // what the descriptor is for: the load port checks it so (hpro_pkg's descriptor_use_t, step4_plan.md M6c2b)
+  descriptor_use_t purpose;
+  assign purpose = far_direct || far_indirect ? USE_TRANSFER : far_return || returns_from_interrupt ? USE_RETURN
+                 : delivers ? (delivery.software ? USE_HANDLER : USE_HANDLER_EXTERNAL)
+                 : loaded == SEGMENT_SS ? USE_STACK : USE_DATA;
+  // a long form's (and LTR's) check: the high dword read, unlocked (a locked read that faulted would leave the
+  // bus locked), the selector its index (masked), checked for `for_purpose`; its value unused
+  function automatic uop_t checked_high(input register_t index, input descriptor_use_t for_purpose);
+    checked_high = load_into(descriptor_access(KIND_LOAD, index, 32'd4, 2'd2), NO_REGISTER, 1'b0);
+    checked_high.descriptor_use = for_purpose;
+  endfunction
+  // ... then its read locked, at the offset (index) SYSTEM_DESCRIPTOR_OFFSET gives
+  function automatic uop_t locked_high(input register_t destination);
+    locked_high = load_into(descriptor_access(KIND_LOAD, TEMPORARY2_REGISTER, 32'd4, 2'd2), destination, 1'b0);
+    locked_high.function_code[1:0] = 2'(LOAD_LOCKED);
+  endfunction
   // a descriptor's access at GDTR's base plus an index (the selector, or its offset) and `offset`
   function automatic uop_t descriptor_access(input kind_t kind, input register_t index, input logic [31:0] offset,
                                              input logic [1:0] at_size);
@@ -253,6 +276,21 @@ module routine
   localparam register_t CS_SELECTOR = full_register(SELECTOR + int'(SEGMENT_CS));
   logic [31:0] frame;                  // a delivery's frame bytes: EFLAGS, CS, EIP, and an error code
   assign frame = delivery.has_code ? 32'd16 : 32'd12;
+  // the offset (through the segment as it was, before the selector's move): before the descriptor in the
+  // short form, as the model reads every operand before it checks; after it in the long form (which clobbers
+  // the temporary; its short form ran the same reads first)
+  logic loads_offset, offset_first;
+  uop_t offset_load;
+  assign offset_first = !long_form;
+  always_comb begin
+    loads_offset = pointer_in_memory || far_return || returns_from_interrupt;
+    offset_load = load_into(stack_access(KIND_LOAD, ESP, 32'd0), TEMPORARY_REGISTER, 1'b0);
+    if (pointer_in_memory) begin
+      offset_load = load_into(modrm_address, TEMPORARY_REGISTER, 1'b0);
+      offset_load.kind = KIND_LOAD;
+      offset_load.size = size;
+    end
+  end
   uop_t [27:0] segment_uops;
   logic [4:0]  segment_count;
   always_comb begin
@@ -272,22 +310,34 @@ module routine
       n++;
     end
     if (far_direct) segment_uops[n++] = move(TEMPORARY3_REGISTER, NO_REGISTER, 32'(last_word), 2'd2);
-    if (delivers)                    // (the dword at the gate's byte 2: the selector, the gate's type above it)
+    if (delivers) begin              // (the dword at the gate's byte 2: the selector, the gate's type above it)
       segment_uops[n++] = load_into(gate_access(32'd2, 2'd2), TEMPORARY3_REGISTER, 1'b0);
+      segment_uops[n] = '0;          // the gate checked
+      segment_uops[n].kind = KIND_PROTECTION;
+      segment_uops[n].function_code = 4'(PROTECTION_GATE);
+      segment_uops[n].size = 2'd2;
+      segment_uops[n].source_a = TEMPORARY3_REGISTER;
+      segment_uops[n].source_b = full_register(IDT_LIMIT);
+      segment_uops[n++].immediate = gate_check_t'{software: delivery.software, external: !delivery.software,
+                                                  vector_number: delivery.vector_number, default: '0};
+    end
     if (returns_from_interrupt) begin
       segment_uops[n] = load_into(stack_access(KIND_LOAD, ESP, bytes), TEMPORARY3_REGISTER, 1'b0);
       segment_uops[n++].size = 2'd1;
     end
-    // the descriptor, and its base into the second temporary
+    if (loads_offset && offset_first) segment_uops[n++] = offset_load;
+    if (returns_from_interrupt && offset_first)   // (EFLAGS's read checked too, before the descriptor)
+      segment_uops[n++] = load_into(stack_access(KIND_LOAD, ESP, stack_bytes(32'd2)), NO_REGISTER, 1'b0);
+    // the descriptor, checked, and its base into the second temporary
     if (!long_form) begin
       segment_uops[n] = staged(load_into(descriptor_access(KIND_LOAD, selector, 32'd0, 2'd3), TEMPORARY2_REGISTER,
                                          1'b0), COMMIT_DESCRIPTOR);
+      segment_uops[n].descriptor_use = purpose;
       segment_uops[n++].x87_format = X87_FORMAT_DESCRIPTOR;
     end else begin                   // the accessed bit set by a locked read-modify-write, then two dwords
+      segment_uops[n++] = checked_high(selector, purpose);
       segment_uops[n++] = system(SYSTEM_DESCRIPTOR_OFFSET, TEMPORARY2_REGISTER, selector);
-      segment_uops[n] = load_into(descriptor_access(KIND_LOAD, TEMPORARY2_REGISTER, 32'd4, 2'd2), TEMPORARY_REGISTER,
-                                  1'b0);
-      segment_uops[n++].function_code[1:0] = 2'(LOAD_LOCKED);
+      segment_uops[n++] = locked_high(TEMPORARY_REGISTER);
       segment_uops[n++] = system(SYSTEM_DESCRIPTOR_ACCESSED, TEMPORARY_REGISTER, TEMPORARY_REGISTER);
       segment_uops[n] = descriptor_access(KIND_STORE_ADDRESS, TEMPORARY2_REGISTER, 32'd4, 2'd2);
       segment_uops[n++].function_code[STORE_UNLOCKS] = 1'b1;
@@ -300,14 +350,7 @@ module routine
       segment_uops[n] = system(SYSTEM_DESCRIPTOR_BASE, TEMPORARY2_REGISTER, TEMPORARY_REGISTER);
       segment_uops[n++].source_b = TEMPORARY2_REGISTER;
     end
-    // the offset (before the selector's move: through the segment as it was)
-    if (pointer_in_memory) begin
-      segment_uops[n] = load_into(modrm_address, TEMPORARY_REGISTER, 1'b0);
-      segment_uops[n].kind = KIND_LOAD;
-      segment_uops[n++].size = size;
-    end
-    if (far_return || returns_from_interrupt)
-      segment_uops[n++] = load_into(stack_access(KIND_LOAD, ESP, 32'd0), TEMPORARY_REGISTER, 1'b0);
+    if (loads_offset && !offset_first) segment_uops[n++] = offset_load;
     if (delivers) begin              // the gate's offset: its high word, shifted, its low word merged
       segment_uops[n++] = load_into(gate_access(32'd6, 2'd1), TEMPORARY_REGISTER, 1'b0);
       segment_uops[n] = '0;
@@ -453,10 +496,9 @@ module routine
         protection_uops[n++].reads_flags = 1'b1;
       end
     end else begin                     // LTR: the busy bit set by a locked read-modify-write
+      protection_uops[n++] = checked_high(probed, USE_TASK);
       protection_uops[n++] = system(SYSTEM_DESCRIPTOR_OFFSET, TEMPORARY2_REGISTER, probed);
-      protection_uops[n] = load_into(descriptor_access(KIND_LOAD, TEMPORARY2_REGISTER, 32'd4, 2'd2),
-                                     TEMPORARY3_REGISTER, 1'b0);
-      protection_uops[n++].function_code[1:0] = 2'(LOAD_LOCKED);
+      protection_uops[n++] = locked_high(TEMPORARY3_REGISTER);
       protection_uops[n++] = staged(protection(PROTECTION_BUSY, TEMPORARY3_REGISTER, TEMPORARY3_REGISTER,
                                                NO_REGISTER), COMMIT_DESCRIPTOR_HIGH);
       protection_uops[n] = descriptor_access(KIND_STORE_ADDRESS, TEMPORARY2_REGISTER, 32'd4, 2'd2);

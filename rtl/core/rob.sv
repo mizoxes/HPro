@@ -33,13 +33,14 @@
 // whose accessed bit is clear, load_port.sv) is not retired: retirement stops
 // before it (`assist`), and fetch starts again at its instruction, which is
 // decoded in its long form. A micro-op done raising an event (an integer
-// port's: KIND_EVENT's, the divider's #DE) is not retired either: retirement
+// port's: KIND_EVENT's, the divider's #DE; the load port's, a descriptor's
+// check) is not retired either: retirement
 // stops before it (`event`), its value (the event_t), its instruction's EIP
 // and length given, and the front end delivers it (step4_plan.md M6c1). So
 // is an access whose segment's check failed (`faults`: the load port's, the
 // store address's): its event is #GP(0), or #SS(0) through SS, made here
-// from the micro-op's segment (step4_plan.md M6c2); it comes before an
-// assist the same access would take.
+// from the micro-op's segment (step4_plan.md M6c2); either comes before an
+// assist the same micro-op would take.
 // An x87 micro-op whose unmasked exception keeps its instruction's
 // destination (step4_plan.md M5d1; the control word's masks as retirement
 // leaves them, `retired_masks`, from the micro-ops writing CONTROL): IE, DE
@@ -120,6 +121,7 @@ module rob
   input  logic [31:0]                  load_complete_value,
   input  logic                         load_complete_assists,  // ... its instruction takes the assist
   input  logic                         load_complete_faults,   // ... its segment's check failed
+  input  logic                         load_complete_raises,   // ... its descriptor's check failed (an event)
   input  logic [DONES-1:0]             done_complete,
   input  tag_t [DONES-1:0]             done_complete_tag,
   input  logic [DONES-1:0]             done_writes_code,       // ... its store writes a code line in flight
@@ -368,7 +370,8 @@ module rob
       retire_tag[k] = head + tag_t'(k);
       oldest[k] = entry(retire_tag[k]);
       result = result_of(result_read[READS + k], oldest[k]);
-      if (going && valid[oldest[k]] && done[oldest[k]] && assists[oldest[k]] && !faults[oldest[k]]) begin
+      if (going && valid[oldest[k]] && done[oldest[k]] && assists[oldest[k]] && !faults[oldest[k]]
+          && !events[oldest[k]]) begin
         assist = 1'b1;
         assist_eip = allocated_read[k].eip;
       end
@@ -492,6 +495,7 @@ module rob
         done[loading] <= 1'b1;
         assists[loading] <= load_complete_assists;
         faults[loading] <= load_complete_faults;
+        events[loading] <= load_complete_raises;
       end
       if (x87_complete[0]) done[x87_completing[0]] <= 1'b1;   // (a load's: load_complete)
       for (int k = 0; k < WIDTH; k++) if (born_done[k]) done[born_done_entry[k]] <= 1'b1;
