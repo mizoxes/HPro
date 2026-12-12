@@ -54,7 +54,9 @@ filled line to install, or a flush.
   - **A flush** runs as an install whose way is the one holding its line: a
     dirty line leaves as a victim does, and the tag is written invalid. The
     code cache's misses use it (so the bus has every stored byte before a
-    code read). M6's snoops and WBINVD will too.
+    code read). So do WBINVD and INVD: their walk (`data_memory.sv`) flushes
+    each way of each line in turn, a flush that names its way, and takes the
+    flush only while nothing waits for the bus. M6's snoops will too.
 - **S2** releases the store: the store queue frees it now, not at S1,
   because a load that read the arrays at the store's write edge got the old
   bytes and must still find the store in the queue. An install ends here,

@@ -14,17 +14,25 @@ package hpro_pkg;
                                          // clocks, the P6's 9)
   localparam int MEMORY_ENTRIES = 16;    // the memory queue (a load waits there for older stores' addresses: 8
                                          // held a load and a store a clock to one access a clock together)
-  localparam int REGISTERS = 20;         // renamed registers (register_t's numbers), in two domains: the integer
-                                         // one, 32-bit values (the GPRs, the temporaries, the x87 control word),
-                                         // and the x87 one, 80-bit values (its value names and its temporary)
+  localparam int REGISTERS = 27;         // renamed registers (register_t's numbers), in two domains: the integer
+                                         // one, 32-bit values (the GPRs, the temporaries, the x87 control word,
+                                         // the system registers), and the x87 one above it, 80-bit values (its
+                                         // value names and its temporary)
   localparam int TEMPORARY = 8;          // the register a value passes through between an instruction's micro-ops
   localparam int TEMPORARY2 = 9;         // a second, where two values pass at once (BT* m, r's address beside the
                                          // value, SHLD m, r, CL's count)
   localparam int CONTROL = 10;           // the x87 control word (FLDCW's load writes it; x87 operations that round
                                          // read it as their third source)
-  localparam int X87_NAME = 11;          // the x87's eight value names, 11 to 18 (the stack's slots hold names:
+  // the system registers (M6a): renamed as the control word is, so an instruction that reads one (MOV r, CRn,
+  // SGDT, a descriptor's load) takes it from its writer in order, and none serializes. The hardware that reads
+  // CR0 or CR3 itself takes the committed value where its effect is in order (#NM at retirement: M6g), or
+  // waits for an older write in flight (paging and caching: M6e)
+  localparam int CR0 = 11, CR2 = 12, CR3 = 13;
+  localparam int GDT_BASE = 14, GDT_LIMIT = 15;   // GDTR (the limit a word, zero-extended)
+  localparam int IDT_BASE = 16, IDT_LIMIT = 17;   // IDTR
+  localparam int X87_NAME = 18;          // the x87's eight value names, 18 to 25 (the stack's slots hold names:
                                          // x87_stack_t)
-  localparam int X87_TEMPORARY = 19;     // a memory operand on its way to an x87 operation
+  localparam int X87_TEMPORARY = 26;     // a memory operand on its way to an x87 operation
   localparam int UOPS_PER_INSTRUCTION = 4;   // the most a decoder gives a clock (an instruction past four takes
                                              // more clocks, alone: the sequencer's)
   localparam int STORE_ENTRIES = 16;     // the store queue
@@ -79,17 +87,34 @@ package hpro_pkg;
   } kind_t;
   typedef enum logic [3:0] {CONVERT_CBW, CONVERT_CWDE, CONVERT_CWD, CONVERT_CDQ, CONVERT_ZERO8, CONVERT_ZERO16,
                             CONVERT_SIGN8, CONVERT_SIGN16, CONVERT_BSWAP} convert_t;
-  // (DF and ID, the decoded flags, are not renamed: the decoders keep them in order and put them in the
-  // micro-ops that need them, as PUSHF's immediate; CLD, STD and POPF carry them at bits 10 and 21 of their
-  // value to the architectural flags at commit. POPF carries the two it was decoded with in its function:
+  // The decoded flags, EFLAGS's DF, IF, IOPL and ID, are not renamed: the decoders keep them in order and put
+  // them in the micro-ops that need them, as PUSHF's immediate. CLD, STD, CLI, STI and POPF carry them in
+  // their value's image to the architectural flags at commit. POPF carries the decoders' in its immediate:
   // when the popped ones differ, it redirects to the next instruction, so the decoders start again from the
-  // committed ones. ID changes nothing but PUSHF's image: CPUID's detection, the i486's.)
-  typedef enum logic [3:0] {FLAGS_CLC, FLAGS_STC, FLAGS_CMC, FLAGS_LAHF, FLAGS_SAHF, FLAGS_CLD, FLAGS_STD,
-                            FLAGS_PUSHF,                          // the flags image (DF, ID from the immediate)
+  // committed ones. (DF steps the strings; IF lets INTR in at retirement; IOPL and ID change nothing but
+  // PUSHF's image until M6c, ID being CPUID's detection, the i486's.)
+  localparam int DF = 10, IF = 9, IOPL = 12, ID = 21;   // their bits in the flags image (IOPL two)
+  typedef struct packed {
+    logic       identification;          // ID
+    logic [1:0] privilege;               // IOPL
+    logic       interrupts;              // IF
+    logic       direction;               // DF
+  } decoded_flags_t;
+  function automatic logic [31:0] image_of(decoded_flags_t f);
+    return 32'(f.identification) << ID | 32'(f.privilege) << IOPL | 32'(f.interrupts) << IF | 32'(f.direction) << DF;
+  endfunction
+  function automatic decoded_flags_t decoded_of(logic [31:0] image);
+    return '{identification: image[ID], privilege: image[IOPL+1:IOPL], interrupts: image[IF], direction: image[DF]};
+  endfunction
+  typedef enum logic [3:0] {FLAGS_CLC, FLAGS_STC, FLAGS_CMC, FLAGS_LAHF, FLAGS_SAHF,
+                            FLAGS_DECODED,                        // CLD, STD, CLI, STI: the decoded flags after
+                                                                  // (the immediate's image)
+                            FLAGS_PUSHF,                          // the flags image (the decoded flags from the
+                                                                  // immediate)
                             FLAGS_WITH_COUNT,                     // the flags at bits 13:8 above a's low byte
                                                                   // (SHLD, SHRD by CL: the shift's count, flags)
-                            FLAGS_POPF = 4'd12                    // 12 to 15: POPF, decoded with DF (bit 0)
-                           } flags_function_t;                    // and ID (bit 1)
+                            FLAGS_POPF                            // the decoders' decoded flags in the immediate
+                           } flags_function_t;
   typedef enum logic [3:0] {BIT_TEST, BIT_SET, BIT_RESET, BIT_COMPLEMENT, BIT_SCAN_FORWARD, BIT_SCAN_REVERSE
                            } bit_function_t;                      // (HSoC's bit unit's operations)
   typedef enum logic [3:0] {SYSTEM_CPUID_EAX, SYSTEM_CPUID_EBX, SYSTEM_CPUID_ECX, SYSTEM_CPUID_EDX,
@@ -97,10 +122,13 @@ package hpro_pkg;
                             SYSTEM_TSC_HIGH,                      // its high half, a the low half read before (one
                                                                   // less if the low half has wrapped since)
                             SYSTEM_STRING_SETUP,                  // a REP string's batch from ECX (string_batch_t)
-                            SYSTEM_STRING_CHECK                   // ... and a redirect to the instruction itself
-                           } system_function_t;                   // when it isn't the one predicted (immediate)
-  localparam int DF = 10;                // DF's bit in the flags image
-  localparam int ID = 21;                // ID's
+                            SYSTEM_STRING_CHECK,                  // ... and a redirect to the instruction itself
+                                                                  // when it isn't the one predicted (immediate)
+                            SYSTEM_CR0,                           // CR0 as MOV CR0, r writes it: a's bits it has
+                                                                  // (PG, CD, NW, WP, TS, EM, MP), PE, ET, NE set
+                            SYSTEM_CR3,                           // CR3 as MOV CR3, r writes it (PCD, PWT, the base)
+                            SYSTEM_CLTS                           // CR0 (a) with TS clear
+                           } system_function_t;
   localparam int MULTIPLY_SIGNED = 0;    // function bit 0: IMUL (else MUL)
   localparam int MULTIPLY_HIGH = 1;      // function bit 1: the product's high half (MUL and IMUL r16/r32's eDX)
   localparam int MULTIPLY_PAIRED = 2;    // function bit 2: the low half of such a pair: the high half, next, reads
@@ -152,14 +180,14 @@ package hpro_pkg;
     btb_note_t   note;
   } fetched_t;
   // the front end's state in program order (front_end.sv): gshare's history and the return stack's top as the
-  // instructions before leave them (their branches as predicted), DF, and the code lines' tail just after the
-  // instruction's last block's place (code_lines.sv: a resteer drops the lines listed after it, and retirement
-  // moves the list's head to just before it). A branch's micro-op carries it from before its instruction, so
-  // that fetch can start again after the branch when it executes (front_after)
+  // instructions before leave them (their branches as predicted), the decoded flags, and the code lines' tail
+  // just after the instruction's last block's place (code_lines.sv: a resteer drops the lines listed after it,
+  // and retirement moves the list's head to just before it). A branch's micro-op carries it from before its
+  // instruction, so that fetch can start again after the branch when it executes (front_after)
   typedef struct packed {
     history_t                   history;
     logic [$clog2(RETURNS)-1:0] return_top;
-    logic                       direction;
+    decoded_flags_t             flags;
     code_position_t             code_tail;
   } front_state_t;
   typedef enum logic [3:0] {LOOP_NE, LOOP_E, LOOP_ANY, LOOP_JECXZ} loop_t;   // (LOOPNE E0, LOOPE E1, LOOP E2, JECXZ E3)
@@ -199,7 +227,8 @@ package hpro_pkg;
     FORM_LOAD_PRE_OPERATION_POST_STORE, // CMPXCHG m, r
     FORM_LOAD_CALL,          // CALL m: the target loaded, the return address pushed, the jump
     FORM_PRE_CALL,           // CALL ESP: ESP into the temporary first
-    FORM_ROUTINE,            // PUSHA, POPA, ENTER, BT* m, r: routine.sv's (its count: four, so it is alone)
+    FORM_ROUTINE,            // PUSHA, POPA, ENTER, BT* m, r, CPUID, RDTSC, SGDT, SIDT, LGDT, LIDT: routine.sv's
+                             // (its count: four, so it is alone)
     FORM_EXCHANGE,           // XCHG m, r: the load into the temporary, the register stored, the temporary moved
     FORM_LOAD_PRE_OPERATION, // FLD m80: the significand loaded into the x87 temporary, the sign and exponent's
                              // word (pre) into the pushed name, joined
@@ -558,6 +587,10 @@ package hpro_pkg;
     status_action_t action;
   } x87_effect_t;
 
+  // what a micro-op does to the machine as it commits, beyond its value (M6)
+  typedef enum logic [0:0] {COMMIT_NOTHING,
+                            COMMIT_WRITE_BACK      // WBINVD, INVD: the data cache's walk (data_memory.sv)
+                           } commit_action_t;
   typedef struct packed {
     kind_t        kind;
     logic [3:0]   function_code;         // the operation within the kind (above)
@@ -565,7 +598,8 @@ package hpro_pkg;
                                          // store, and its copy load, whose bytes go to that store)
     register_t    destination;           // written (merged into the whole register when narrower)
     logic         writes_flags;
-    logic         writes_decoded_flags;  // DF and ID from bits 10 and 21 of the value, at commit (CLD, STD, POPF)
+    logic         writes_decoded_flags;  // the decoded flags from the value's image, at commit (CLD, STD, CLI, STI,
+                                         // POPF)
     register_t    source_a;              // the first operand and the base a narrow result merges into; an address's base
     register_t    source_b;              // the second operand (else the immediate); an address's index; a store's data
     logic         reads_flags;
@@ -583,6 +617,7 @@ package hpro_pkg;
     logic [31:0]  eip;                   // the instruction's first byte (the ROB keeps it)
     logic         last;                  // the instruction's last micro-op
     logic         exits;                 // ... or, when it redirects, its last (a REPE's or REPNE's exit)
+    commit_action_t commit_action;       // what it does to the machine as it commits
     logic         unknown;               // outside the decoder's subset: rename stops at it
     logic         assists;               // its instruction takes the assist (its first micro-op: a stack
                                          // fault's, x87_decode.sv)

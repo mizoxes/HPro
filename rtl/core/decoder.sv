@@ -6,7 +6,8 @@
 // AND-OR). Past four the decoder is the sequencer (spec §4): it gives the
 // instruction's micro-ops over as many clocks as they take (`step`, from
 // 0; `more` while another follows), four a clock, the roles past four in
-// the second, a routine's (FORM_ROUTINE: PUSHA, POPA, ENTER, BT* m, r)
+// the second, a routine's (FORM_ROUTINE: PUSHA, POPA, ENTER, BT* m, r,
+// CPUID, RDTSC, SGDT, SIDT, LGDT, LIDT)
 // from routine.sv, an x87 image's (FNSTENV, FLDENV, FNSAVE, FRSTOR) from
 // x87_image.sv, or an assist's long form (an x87 instruction whose
 // eight-byte access was not 4-aligned, or with a stack fault: align.sv
@@ -40,9 +41,10 @@
 // only on the i486's lockable forms (a locked instruction's load is
 // LOAD_LOCKED, its store address unlocking; XCHG m is locked without it).
 // Anything else is one
-// `unknown` micro-op (rename stops at it; the testbench reports it). DF is
-// the decoders' (as hpro_pkg says): each takes it from the instruction
-// before and passes it on, changed by CLD and STD. So are the prefixes an
+// `unknown` micro-op (rename stops at it; the testbench reports it). The
+// decoded flags are the decoders' (as hpro_pkg says): each takes them from
+// the instruction before and passes them on, changed by CLD, STD, CLI and
+// STI. So are the prefixes an
 // instruction's earlier ones leave (FORM_PREFIX: no micro-op), with the
 // first one's address, the instruction's.
 // A branch is predicted as the model's decoder does (perf/predict.c): a
@@ -62,8 +64,7 @@ module decoder
   input  logic [31:0]      eip,          // its first byte's address (after the prefixes passed on)
   input  shape_t           shape,        // its form and count
   input  logic             long_form,    // ... an assist's, in its long form (an image's: x87_image.sv)
-  input  logic             direction,    // DF before it
-  input  logic             identification,   // ID (POPF changes it only by a redirect)
+  input  decoded_flags_t   flags,        // the decoded flags before it
   input  x87_stack_t       x87_stack,    // the x87 stack before it (x87_decode.sv)
   input  prefixes_t        prefixes,     // the prefixes before its own
   input  logic [4:0]       step,         // the sequencer's clock within the instruction (0: its first)
@@ -72,7 +73,7 @@ module decoder
   output uop_t [UOPS_PER_INSTRUCTION-1:0] uops,   // the first `count` are the instruction's, this clock's
   output logic [2:0]       count,
   output logic             more,         // another clock follows (the instruction stays)
-  output logic             direction_after,
+  output decoded_flags_t   flags_after,
   output x87_stack_t       x87_stack_after,
   output logic             x87,          // an x87 instruction (D8h to DFh)
   output logic             x87_stack_unknown,   // ... the stack after it its image's (FLDENV, FRSTOR)
@@ -191,6 +192,10 @@ module decoder
   localparam register_t TEMPORARY_REGISTER = '{valid: 1'b1, number: 5'(TEMPORARY), high_byte: 1'b0};
   localparam register_t TEMPORARY2_REGISTER = '{valid: 1'b1, number: 5'(TEMPORARY2), high_byte: 1'b0};
   localparam register_t CONTROL_REGISTER = '{valid: 1'b1, number: 5'(CONTROL), high_byte: 1'b0};
+  localparam register_t CR0_REGISTER = '{valid: 1'b1, number: 5'(CR0), high_byte: 1'b0};
+  function automatic register_t control_register(input logic [2:0] n);   // CR0, CR2, CR3 (opcode_form's set)
+    control_register = '{valid: 1'b1, number: n == 3'd0 ? 5'(CR0) : n == 3'd2 ? 5'(CR2) : 5'(CR3), high_byte: 1'b0};
+  endfunction
   localparam register_t EAX = '{valid: 1'b1, number: 5'd0, high_byte: 1'b0};
   localparam register_t ECX = '{valid: 1'b1, number: 5'd1, high_byte: 1'b0};
   localparam register_t EDX = '{valid: 1'b1, number: 5'd2, high_byte: 1'b0};
@@ -426,6 +431,34 @@ module decoder
             operation.source_a = operation.destination;
           end
         end
+        8'h06: begin                      // CLTS
+          operation.kind = KIND_SYSTEM;
+          operation.function_code = 4'(SYSTEM_CLTS);
+          operation.size = 2'd2;
+          operation.destination = CR0_REGISTER;
+          operation.source_a = CR0_REGISTER;
+        end
+        8'h08, 8'h09:                     // INVD, WBINVD: the data cache's walk as it commits (INVD's writes back
+          operation.commit_action = COMMIT_WRITE_BACK;   // too: step4_plan.md M6a)
+        8'h20: begin                      // MOV r32, CRn (any mod: a register form)
+          operation.kind = KIND_MOVE;
+          operation.size = 2'd2;
+          operation.destination = gpr(rm, 2'd2);
+          operation.source_b = control_register(reg_field);
+        end
+        8'h22:                            // MOV CRn, r32: CR2 moved; CR0 and CR3 as the model keeps them
+          if (reg_field == 3'd2) begin
+            operation.kind = KIND_MOVE;
+            operation.size = 2'd2;
+            operation.destination = control_register(reg_field);
+            operation.source_b = gpr(rm, 2'd2);
+          end else begin
+            operation.kind = KIND_SYSTEM;
+            operation.function_code = reg_field == 3'd0 ? 4'(SYSTEM_CR0) : 4'(SYSTEM_CR3);
+            operation.size = 2'd2;
+            operation.destination = control_register(reg_field);
+            operation.source_a = gpr(rm, 2'd2);
+          end
         default: begin                    // BSWAP r32 (66h, undefined: the low word cleared, the model's:
           operation.kind = KIND_CONVERT;  // nothing's bytes swapped, merged)
           operation.function_code = 4'(CONVERT_BSWAP);
@@ -620,26 +653,26 @@ module decoder
           operation.kind = KIND_FLAGS;
           operation.function_code = opcode == 8'hF8 ? 4'(FLAGS_CLC) : opcode == 8'hF9 ? 4'(FLAGS_STC) : 4'(FLAGS_CMC);
         end
-        8'hFC, 8'hFD: begin               // CLD, STD
+        8'hFA, 8'hFB, 8'hFC, 8'hFD: begin   // CLI, STI, CLD, STD (M6c: CLI and STI's IOPL)
           operation.kind = KIND_FLAGS;
-          operation.function_code = opcode[0] ? 4'(FLAGS_STD) : 4'(FLAGS_CLD);
+          operation.function_code = 4'(FLAGS_DECODED);
           operation.size = 2'd2;
-          operation.immediate = 32'(opcode[0]) << DF | 32'(identification) << ID;
+          operation.immediate = image_of(flags_after);
           operation.writes_decoded_flags = 1'b1;
         end
-        8'h9C: begin                      // PUSHF: the image into the temporary, DF and ID the decoders'
+        8'h9C: begin                      // PUSHF: the image into the temporary, the decoded flags the decoders'
           operation.kind = KIND_FLAGS;
           operation.function_code = 4'(FLAGS_PUSHF);
           operation.size = 2'd2;
           operation.destination = TEMPORARY_REGISTER;
-          operation.immediate = 32'(direction) << DF | 32'(identification) << ID;
+          operation.immediate = image_of(flags);
         end
-        8'h9D: begin                      // POPF: from the temporary; a DF or ID other than the decoders' redirects
+        8'h9D: begin                      // POPF: from the temporary; decoded flags other than the decoders' redirect
           operation.kind = KIND_FLAGS;    // (POPFW, the size a word, keeps ID)
-          operation.function_code = 4'(FLAGS_POPF) | {2'b00, identification, direction};
+          operation.function_code = 4'(FLAGS_POPF);
           operation.size = full_size;
           operation.source_a = TEMPORARY_REGISTER;
-          operation.immediate = next_eip;
+          operation.immediate = image_of(flags);
           operation.writes_decoded_flags = 1'b1;
         end
         8'h69, 8'h6B: begin               // IMUL r, r/m, imm (6Bh's byte widens with its sign)
@@ -732,9 +765,9 @@ module decoder
                     end
       KIND_BIT:     begin operation.writes_flags = 1'b1; operation.reads_flags = !operation.function_code[2]; end
       KIND_SELECT:  operation.reads_flags = 1'b1;
-      KIND_FLAGS:                         // (CLD, STD: neither; LAHF, PUSHF read; POPF writes; the rest both)
-        case (operation.function_code)
-          4'(FLAGS_CLD), 4'(FLAGS_STD): ;
+      KIND_FLAGS:                         // (CLD, STD, CLI, STI: neither; LAHF, PUSHF read; POPF writes; the rest
+        case (operation.function_code)    // both)
+          4'(FLAGS_DECODED): ;
           4'(FLAGS_LAHF), 4'(FLAGS_PUSHF): operation.reads_flags = 1'b1;
           4'(FLAGS_CLC), 4'(FLAGS_STC), 4'(FLAGS_CMC), 4'(FLAGS_SAHF), 4'(FLAGS_WITH_COUNT):
             begin operation.reads_flags = 1'b1; operation.writes_flags = 1'b1; end
@@ -960,7 +993,11 @@ module decoder
     assist_uop.kind = KIND_NOP;
   end
 
-  assign direction_after = known && one_byte_map && opcode[7:1] == 7'b1111110 ? opcode[0] : direction;   // CLD, STD
+  always_comb begin                     // CLD, STD (FC, FD); CLI, STI (FA, FB)
+    flags_after = flags;
+    if (known && one_byte_map && opcode[7:1] == 7'b1111110) flags_after.direction = opcode[0];
+    if (known && one_byte_map && opcode[7:1] == 7'b1111101) flags_after.interrupts = opcode[0];
+  end
 
   // a string instruction, for the string sequencer: INS 6C, OUTS 6E, MOVS A4, CMPS A6, STOS AA, LODS AC, SCAS AE
   always_comb begin
@@ -977,7 +1014,7 @@ module decoder
     string_instruction.size = group_size;
     string_instruction.repeat_prefix = own.repeat_prefix;
     string_instruction.segment = override;
-    string_instruction.direction = direction;
+    string_instruction.direction = flags.direction;
     string_instruction.eip = own.eip;
     string_instruction.next_eip = eip + 32'(length);
   end
@@ -994,7 +1031,7 @@ module decoder
     uop_t [UOPS_PER_INSTRUCTION-1:0] integer_uops;
     logic [2:0]  integer_count;
     logic        integer_more;
-    routine u_routine (.step, .two_byte, .opcode, .operand16, .modrm_address(address(ADDRESS_MODRM, 32'd0)),
+    routine u_routine (.step, .two_byte, .opcode, .reg_field, .operand16, .modrm_address(address(ADDRESS_MODRM, 32'd0)),
                        .operation, .bit_offset(gpr(reg_field, full_size)),
                        .frame_size({window[at + 4'd2], window[at + 4'd1]}), .level(window[at + 4'd3][4:0]),
                        .uops(integer_uops), .count(integer_count), .more(integer_more));

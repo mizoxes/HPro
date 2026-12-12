@@ -17,7 +17,7 @@
 // that went where fetch didn't, as it executes, from the state it carries).
 // That state is the front end's in program order (hpro_pkg's
 // front_state_t): the history and the return stack's top as the
-// instructions decoded leave them (their branches as predicted), and DF;
+// instructions decoded leave them (their branches as predicted), and the decoded flags;
 // each micro-op is given it from before its instruction. Fetch turns at the branches the BTB (btb.sv) predicts taken
 // (fetch_queue.sv), and the aligner follows. A branch the decoder predicts
 // taken where fetch went on, or a turn fetch made that the decoder finds
@@ -37,9 +37,9 @@
 // resteer keeps the entries, but fetch's path past the branch may have
 // popped and pushed over the one at its top: when commit's copy stands at
 // the same top, its entry there is the one (pushed by a committed call: the
-// return address of the function the branch is in, most often). DF is decode's (hpro_pkg): the decoders pass
-// it from one instruction to the next as their instructions move on. ID too
-// (only a flush changes it). So are the prefixes alone (decoder.sv); a
+// return address of the function the branch is in, most often). The decoded flags (DF, IF, IOPL, ID:
+// hpro_pkg) are decode's: the decoders pass them from one instruction to the next as their instructions move
+// on (CLD, STD, CLI and STI change them; a POPF that would redirects). So are the prefixes alone (decoder.sv); a
 // restart drops them. And the x87 stack (x87_decode.sv), which a flush sets
 // from commit's, and a resteer leaves stale: below.
 module front_end
@@ -52,8 +52,7 @@ module front_end
   input  logic                           flush,
   input  logic [31:0]                    flush_target,
   input  logic                           flush_assist,      // ... an assist's: its instruction long (align.sv)
-  input  logic                           flush_direction,   // the committed DF
-  input  logic                           flush_identification,   // ... and ID
+  input  decoded_flags_t                 flush_flags,       // the committed decoded flags
   input  logic [RETURNS-1:0][31:0]       flush_returns,          // ... and the return stack
   input  logic [$clog2(RETURNS)-1:0]     flush_return_top,
   input  history_t                       flush_history,          // ... and gshare's history
@@ -270,9 +269,8 @@ module front_end
   // decode, registered; then placed in order into the queue
   localparam int SLOTS = UOPS_PER_INSTRUCTION;
   uop_t [1:0][SLOTS-1:0] decoder_uops, decoding;   // the decoders'; what each gives (a string: the sequencer's)
-  logic                  direction;         // DF before the aligned instructions
-  logic                  identification;    // ID
-  logic [1:0]            direction_after;   // ... after each
+  decoded_flags_t        flags;             // the decoded flags before the aligned instructions
+  decoded_flags_t [1:0]  flags_after;       // ... after each
   x87_stack_t            x87_stack;         // the x87 stack before them
   x87_stack_t [1:0]      x87_stack_after;   // ... after each
   logic [1:0]            stack_unknown;     // ... unknown after each (FLDENV, FRSTOR: their image's)
@@ -293,13 +291,13 @@ module front_end
     decoder #(.SEQUENCER(d == 0)) u_decoder (
       .window(aligned_window[d]), .length(aligned_length[d]), .eip(aligned_eip[d]), .shape(aligned_shape[d]),
       .long_form(d == 0 && aligned_long_form),
-      .direction(d == 0 ? direction : direction_after[0]), .identification,
+      .flags(d == 0 ? flags : flags_after[0]),
       .x87_stack(d == 0 ? x87_stack : x87_stack_after[0]), .x87_stack_after(x87_stack_after[d]), .x87(x87[d]),
       .x87_stack_unknown(stack_unknown[d]),
       .prefixes(d == 0 ? prefixes : '0),
       .step(d == 0 ? step : 5'd0), .return_address(returns[return_top]), .fetched(aligned_fetched[d]),
       .uops(decoder_uops[d]), .count(decoder_count[d]), .more(decoder_more[d]), .branch(branch[d]),
-      .direction_after(direction_after[d]), .prefixes_after(prefixes_after[d]), .turns(turns[d]), .stale(stale[d]),
+      .flags_after(flags_after[d]), .prefixes_after(prefixes_after[d]), .turns(turns[d]), .stale(stale[d]),
       .turn_target(turn_target[d]),
       .string_instruction(string_instruction[d]));
   end
@@ -377,11 +375,11 @@ module front_end
   always_comb begin
     order_after.history = order_history;
     order_after.return_top = order_top;
-    order_after.direction = direction;
+    order_after.flags = flags;
     order_after.code_tail = '0;
     for (int i = 0; i < 2; i++) begin
       front_before[i] = order_after;
-      front_before[i].direction = i == 0 ? direction : direction_after[0];
+      front_before[i].flags = i == 0 ? flags : flags_after[0];
       front_before[i].code_tail = aligned_code_tail[i];
       for (int k = 0; k < SLOTS; k++)
         if (giving[i] && 3'(k) < count[i])
@@ -400,7 +398,7 @@ module front_end
     if (reset || restart) decoded_valid <= '0;
     else if (advance) begin
       decoded_valid <= giving;
-      if (giving[0] && !hold) direction <= giving[1] ? direction_after[1] : direction_after[0];
+      if (giving[0] && !hold) flags <= giving[1] ? flags_after[1] : flags_after[0];
       if (giving[0] && !hold) x87_stack <= giving[1] ? x87_stack_after[1] : x87_stack_after[0];
       if (giving[0] && !hold) prefixes <= giving[1] ? prefixes_after[1] : prefixes_after[0];
       decoded <= decoding;
@@ -410,9 +408,9 @@ module front_end
     end
     if (reset || refetch) step <= 5'd0;
     else if (advance) step <= hold ? step + 5'd1 : 5'd0;
-    if (reset) {identification, direction} <= 2'b00;
-    else if (flush) {identification, direction} <= {flush_identification, flush_direction};
-    else if (resteer) direction <= resteer_state.direction;
+    if (reset) flags <= '0;
+    else if (flush) flags <= flush_flags;
+    else if (resteer) flags <= resteer_state.flags;
     if (reset || refetch) prefixes <= '0;
     if (reset) x87_stack <= X87_STACK_RESET;
     else if (flush || stack_settles) x87_stack <= flush_stack;

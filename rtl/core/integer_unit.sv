@@ -88,12 +88,13 @@ module integer_unit
       2'(LOOP_ANY): looping = !ecx_zero;
       default:      looping = ecx_zero;            // JECXZ
     endcase
-  // a POPF whose DF or ID is not the one it was decoded with: to the next instruction (its immediate). POPFW
-  // pops no ID: it keeps the decoders'
-  logic popf, popped_id, popf_redirect;
-  assign popf = uop.kind == KIND_FLAGS && uop.function_code[3:2] == 2'b11;
-  assign popped_id = uop.size == 2'd2 ? a[ID] : uop.function_code[1];
-  assign popf_redirect = popf && {popped_id, a[DF]} != uop.function_code[1:0];
+  // a POPF whose decoded flags are not the ones it was decoded with (its immediate's): to the next instruction.
+  // POPFW pops no ID: it keeps the decoders' (M6c: IOPL changes only at CPL 0, IF only at CPL <= IOPL)
+  logic        popf, popf_redirect;
+  logic [31:0] popped;
+  assign popf = uop.kind == KIND_FLAGS && uop.function_code == 4'(FLAGS_POPF);
+  assign popped = uop.size == 2'd2 ? a : {uop.immediate[31:16], a[15:0]};
+  assign popf_redirect = popf && decoded_of(popped) != decoded_of(uop.immediate);
   // a REP string's setup or check: the batch, from ECX (the third source), ESI and EDI (a, b), for the
   // sequencer. A check whose batch isn't the one predicted redirects to the instruction itself, to run again,
   // ECX kept (one predicted without pairs is right: the sequencer then moves an element at a time); else ECX
@@ -117,21 +118,28 @@ module integer_unit
   assign jump_target = uop.size == 2'd1 ? {16'd0, a[15:0]} : a;
   assign redirect = relative && taken != uop.predicted_taken || uop.kind == KIND_JUMP && jump_target != uop.immediate
                  || popf_redirect || string_mispredicted;
-  assign target = uop.kind == KIND_JUMP ? jump_target : string_mispredicted ? uop.eip : uop.immediate;
+  assign target = uop.kind == KIND_JUMP ? jump_target : string_mispredicted ? uop.eip
+                : popf ? uop.eip + 32'(uop.length) : uop.immediate;
   assign fell_through = relative && !taken;
 
   // KIND_SYSTEM's value: CPUID's register for the leaf (leaf 0: the highest leaf, 1, and "HSoC-486-CPU" in EBX,
-  // EDX, ECX; leaf 1: family 4 model 8, an FPU and the TSC; others 0), or a half of the counter
-  function automatic logic [31:0] system_value(input system_function_t which, input logic [31:0] leaf,
+  // EDX, ECX; leaf 1: family 4 model 8, an FPU and the TSC; others 0), a half of the counter, or CR0 or CR3 as
+  // a write leaves it (the model's)
+  function automatic logic [31:0] system_value(input system_function_t which,
+                                               input logic [31:0] operand,   // a: CPUID's leaf, TSC_HIGH's low
+                                                                             // half, a control register's value
                                                input logic [63:0] counter);
     system_value = 32'd0;
     case (which)
-      SYSTEM_CPUID_EAX: system_value = leaf == 32'd0 ? 32'd1 : leaf == 32'd1 ? 32'h480 : 32'd0;
-      SYSTEM_CPUID_EBX: system_value = leaf == 32'd0 ? 32'h436F5348 : 32'd0;
-      SYSTEM_CPUID_ECX: system_value = leaf == 32'd0 ? 32'h5550432D : 32'd0;
-      SYSTEM_CPUID_EDX: system_value = leaf == 32'd0 ? 32'h3638342D : leaf == 32'd1 ? 32'h11 : 32'd0;
+      SYSTEM_CPUID_EAX: system_value = operand == 32'd0 ? 32'd1 : operand == 32'd1 ? 32'h480 : 32'd0;
+      SYSTEM_CPUID_EBX: system_value = operand == 32'd0 ? 32'h436F5348 : 32'd0;
+      SYSTEM_CPUID_ECX: system_value = operand == 32'd0 ? 32'h5550432D : 32'd0;
+      SYSTEM_CPUID_EDX: system_value = operand == 32'd0 ? 32'h3638342D : operand == 32'd1 ? 32'h11 : 32'd0;
       SYSTEM_TSC_LOW:   system_value = counter[31:0];
-      SYSTEM_TSC_HIGH:  system_value = counter[63:32] - 32'(counter[31:0] < leaf);
+      SYSTEM_TSC_HIGH:  system_value = counter[63:32] - 32'(counter[31:0] < operand);
+      SYSTEM_CR0:       system_value = operand & 32'hE001000E | 32'h31;   // (M6c: NW without CD, #GP)
+      SYSTEM_CR3:       system_value = operand & 32'hFFFFF018;
+      SYSTEM_CLTS:      system_value = operand & ~32'h8;
       default: ;
     endcase
   endfunction
@@ -170,15 +178,13 @@ module integer_unit
           4'(FLAGS_LAHF): result = {24'd0, flags_in[SF], flags_in[ZF], 1'b0, flags_in[AF], 1'b0, flags_in[PF], 1'b1,
                                     flags_in[CF]};
           4'(FLAGS_SAHF): flags = {flags_in[OF], a[7], a[6], a[4], a[2], a[0]};
-          4'(FLAGS_CLD), 4'(FLAGS_STD): result = uop.immediate;                       // DF, ID
-          4'(FLAGS_PUSHF): result = {10'd0, uop.immediate[ID], 9'd0, flags_in[OF], uop.immediate[DF], 2'b00,
-                                     flags_in[SF], flags_in[ZF], 1'b0, flags_in[AF], 1'b0, flags_in[PF], 1'b1,
-                                     flags_in[CF]};                               // (IF, TF clear: M6)
+          4'(FLAGS_DECODED): result = uop.immediate;
+          4'(FLAGS_PUSHF): result = uop.immediate | {20'd0, flags_in[OF], 3'd0, flags_in[SF], flags_in[ZF], 1'b0,
+                                    flags_in[AF], 1'b0, flags_in[PF], 1'b1, flags_in[CF]};   // (TF clear: M6f)
           4'(FLAGS_WITH_COUNT): result = {18'd0, flags_in, a[7:0]};
           default:        begin                                                          // POPF: the image's flags,
-                            flags = {a[11], a[7], a[6], a[4], a[2], a[0]};               // and DF and ID on to
-                            result = a;                                                  // commit
-                            result[ID] = popped_id;
+                            flags = {a[11], a[7], a[6], a[4], a[2], a[0]};               // and its decoded ones on
+                            result = popped;                                             // to commit
                           end
         endcase
       KIND_SETCC:   result = {31'd0, condition};

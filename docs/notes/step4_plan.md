@@ -493,3 +493,119 @@ Latencies (`tools/latency.py`): every multiply 4 (IMUL r,r; r,r,i; r,m; MUL r32;
      - *Host facts* (build/m5/host/atan_edges.c, atan_rc.c, atan_host.c): within 0.637 ulp of atan2 (quadmath); PC ignored, RC honored, C1 the round-up. The special results are the constants rounded by RC (pi, pi/2, pi/4: ..C235, ..C234 down or toward zero; 3pi/4 ..91A8, ..91A7) with PE: y +-0 over +0 or a positive x: +-0, no flags; over -0 or a negative: +-pi; a finite nonzero y over +-0: +-pi/2; y +-inf: +-pi/2, or +-pi/4 and +-3pi/4 over an infinity; x +inf: +-0, x -inf: +-pi. NaNs as the arithmetic's (a QNaN through, an SNaN IE and quieted); an unsupported encoding IE and the indefinite. A denormal y over 1: y with DE, UE, PE (UM unmasked: wrapped); 1 over a denormal: pi/2 with DE, PE; DM unmasked: kept. The result can underflow (atan(1/huge): a denormal with UE and PE; UM unmasked, wrapped), never overflow; a tiny normal y over 1 is y with PE alone.
      - *Decided: the method, for 44.* p and q the smaller and the larger of |y| and |x| (z = p/q in [0, 1]; swapped: pi/2 - atan z; x negative: pi minus that; y's sign); c = k/4096 near z (k from p's top bits times a seed of 1/q, a 2^13-entry table within 2^-13.4, so |z - c| < 2^-12.1); w = (p - c q) / (q + c p) by Goldschmidt (num and den exact, normalized; den's seed from the same table: N2 within 2^-53.7, N3 past 2^-82); atan z = A_k + w + w v P, P = -1/3 + v/5, v = w^2 (|w| < 2^-12.1: the w^7/7 term below 2^-75 of w), v from N2 beside N3's step (N2's error times v is below 2^-78). Seven multiply levels (c p and c q; G0 to G2; G3 with v; v/5 with w v; w v P), about 40 clocks. At k = 0 w's significand leads, its exponent the scale (z's relative accuracy kept), as the sine's. Tables: A_k = atan(k/4096) for k = 0 to 4096 (84 bits); the seed's 2^13 entries of 14 bits (the tangent's seed too). Prototyped in C (build/m5/host/atan_model.c, each product truncated at 2^-82): within 0.0223 ulp of atan2 before rounding (2M cases, a seventh near pi/4), so within an ulp of the host's once rounded.
      - *The rounding* through x87_round.sv (PC forced to 64 bits): its denormal results, UE, and the wrapped result when UM is unmasked; a denormal operand normalized, DE raised, the general path giving the host's results (atan(den/1) rounds to den). The truth's rounding (x87_truth.h) gets denormal results.
+
+## M6 in steps (planned 2026-12-12)
+
+M6 is the system: everything HSoC's ISA has beyond the integer set and the x87 (spec §2). Its steps follow HSoC's
+random system stages (tools/random_system.py's A to E, the order HSoC brought its CPU up in), each green before
+the next: the directed programs of its stage (HSoC's tests/programs and tests/cpu, h86's), its random system
+programs in core_random, D21's rows, mutants.
+
+- **D21 for the system instructions** (decided 2026-12-12). Agner's table gives micro-op counts for few of them,
+  and a latency for two: at three micro-ops a clock (M3's rule), far JMP 22 micro-ops (7.3 clocks), far CALL 33
+  (11), RETF 26 (8.7), CLI 9 (3), STI 17 (5.7), PUSHF 16 (5.3), POPF 17 (5.7), POP Sreg 9 (3), LSS 11 (3.7),
+  INTO 5 (1.7); MOV Sreg, r 5 clocks of latency (8 micro-ops), MOV Sreg, m 8. InstLatX86's Pentium Pro dump
+  (GenuineIntel0000617_P6) times only the user-mode instructions, of which PUSHFD 7.1 and POPFD 15, so Agner's
+  bind. *Decided: where no source gives the Pentium Pro's figure, the bound is the i486 data book's clocks*
+  (HSoC's ucode/book.txt, which HSoC's CPU meets): INT 44 to the same level, 71 to an inner one; IRET 20, 36;
+  LGDT 12; MOV CR, LAR, LSL and the rest as the book. It is the only measured figure for those instructions on
+  the ISA's own CPU, and an instruction Quake runs often (the timer's interrupt and IRET) meets it. *Except the
+  write-back cache's own work* (WBINVD, INVD), which the i486's write-through cache never had (its 4 and 5 clocks
+  invalidate): there the bound is the Pentium Pro's least work, a walk of its 256 KB L2 (8,192 lines, a clock
+  each at the least) with each dirty line written back, against HPro's 512 sets and its dirty lines.
+- *Decided: INVD writes the dirty lines back, as WBINVD does.* The model has no cache (both do nothing), and on
+  HSoC's write-through cache INVD lost nothing; dropping a dirty line would lose a store the model keeps.
+- **M6a: the system registers, ring 0, no events** (stage A): CR0, CR2, CR3 (MOV to and from), CLTS, WBINVD and
+  INVD, LGDT, LIDT, SGDT, SIDT, CLI, STI, PUSHF and POPF of every flag (IF, IOPL, ID; NT, VM and AC read 0).
+  (HLT waits for M6d, which wakes it.)
+  - **M6a built (2026-12-12)**, as planned; where it differs, this stands.
+    - *The decoded flags* (hpro_pkg's decoded_flags_t): DF and ID, which the decoders already kept in program
+      order, widen to DF, IF, IOPL and ID. CLI and STI change them at decode as CLD and STD do (FLAGS_DECODED,
+      the flags after in the immediate); the front end's state a branch carries holds them, so a resteer puts
+      them back. POPF carries the decoders' in its immediate, so its redirect to the next instruction is its
+      eip plus its length (no longer the immediate), and it redirects when any decoded flag it pops differs.
+      PUSHF's image takes them from its immediate. IF is let in at retirement (M6d); CLI's, STI's and POPF's
+      privilege rules are M6c's (CPL is 0 until then).
+    - *Decided: CR0, CR2, CR3, GDTR and IDTR are renamed registers*, as the x87 control word is (hpro_pkg's
+      CR0 to IDT_LIMIT, between the control word and the x87's names; REGISTERS 27). MOV r, CRn is a move;
+      MOV CR2, r a move; MOV CR0, r and MOV CR3, r a KIND_SYSTEM micro-op that keeps the model's bits
+      (SYSTEM_CR0, SYSTEM_CR3); CLTS one more (SYSTEM_CLTS). SGDT and SIDT are two stores of the registers
+      (routine.sv: the limit's word, the base's dword after it), LGDT and LIDT two loads into them. A
+      descriptor's load (M6b) and a gate's (M6c) read GDT_BASE and IDT_BASE as sources. *Nothing serializes:*
+      first built with a refetch after a write of CR0, CR3 or CLTS, the i486 book's 4 clocks (MOV CR, r) and 7
+      (CLTS) ruled it out; the hardware that reads CR0 or CR3 itself will take the committed value where its
+      effect is in order (#NM at retirement, M6g) or hold memory micro-ops behind an older write in flight
+      (paging and caching, M6e).
+    - *WBINVD and INVD*: one micro-op done at allocation whose `commit_action` (hpro_pkg's commit_action_t,
+      what a micro-op does to the machine as it commits: M6's HLT, INVLPG and CR3's TLB flush will join it)
+      starts data_memory.sv's walk, a flush of each way of each of the 512 lines in turn (the data cache's
+      flush now names a way, `flush_named`), behind the instructions after it: the program sees memory as
+      before, so nothing waits for it. Another WBINVD starts it over once its flush under way ends. *The walk
+      takes the flush only while nothing waits for the bus* (no code miss, the fill buffer free, no store asking
+      for its line, no load missing): first built sharing it with the code miss alone, its write-backs kept the
+      write buffer from emptying, which a line read waits for, and a store's fill and a code read starved until
+      the walk ended (stage A's seeds 11, 55, 59). *The flush's line and way follow its owner* (`walk_owns`),
+      not whoever asks: a dirty line's leaving runs the flush again from the cache's inputs, after the code miss
+      has stopped asking (core_smc found the code flush's second run taking the walk's line).
+    - *The bench* compares CR0, CR2, CR3, GDTR, IDTR and the decoded flags with the model's at every
+      instruction.
+  - **M6a's checks.** tb/core/system_flags.asm (core_system, 8 buses): CLI, STI, CLD, STD read by PUSHF at once,
+    POPF and POPFW changing each decoded flag and none, POPFW keeping ID, a mispredicted branch over CLI and STD,
+    always-taken branches seen cold whose wrong path alone is a lone CLI, then a lone STI.
+    tb/core/system_registers.asm (core_system, 8 buses): CR0 with every bit but PG written and read back, CR2,
+    CR3, CLTS, LGDT and LIDT read back by SGDT and SIDT, one across a line.
+    tb/core/write_back.asm (core_system, 8 buses): dirty lines in every way of 64 sets, WBINVD, loads and
+    stores and a far code miss during its walk, WBINVD twice, INVD with dirty lines read back at once (a line
+    dropped without its write-back would show: the bench's memory view drops a leaving line's cached bytes).
+    `make core_random_system` (in `test`): HSoC's random system programs, stage A, 200 seeds. D21
+    (latency.py): CLI 0.5 (the P6's 3), CLI; STI 0.5 (4.3), PUSHFD; POPFD 3 (5.5), PUSHFW; POPFW 3, MOV CR0,
+    r 0.5 (the i486's 4), MOV r, CR0 and back 1, CR3 and CR2 1, CLTS 1 (7), SGDT; LGDT 2 (11), SIDT; LIDT 2,
+    WBINVD 0.5 (5), INVD 0.5 (4). Mutants (build/m6/mutants_m6a.sh: the build, core_system, core_smc, 10 stage A
+    and 10 `full` random programs, core_latency): 19 of 20 caught, after system_registers.asm, the cold-branch
+    resteers and a stronger walk-drops-dirty-lines mutant (the first still wrote each line back) closed the gaps
+    the first run found; the survivor, no walk at all, is equivalent (memory as the program sees it is the
+    same, and the bench cannot see the cache).
+- **M6b: segments** (stage B): the six segment registers with their hidden parts; MOV, POP and PUSH Sreg, LDS,
+  LES, LFS, LGS, LSS; the address unit's base and the i486's limit and type checks on every access; far JMP,
+  CALL and RET through code segments; LAR, LSL, VERR, VERW, ARPL, LTR, STR; the accessed bit by a locked
+  read-modify-write; FCS's and FDS's selectors. POP Sreg's 3 clocks rule out a flush per segment load. *What the
+  P6 did* (Microprocessor Report 9:10, 1995, on the P6): a segment write drains the instructions before it, and
+  those after it wait for the segment register to be updated, not executed out of order; it has no descriptor
+  cache. So holding the micro-ops that use a segment until an older write to it commits is the P6's own
+  rule; Agner's figures (8 micro-ops, latency 5; POP Sreg 9) are what it must meet.
+  - **M6b's design (decided 2026-12-12).**
+    - *The selectors are renamed registers* (CS, SS, DS, ES, FS, GS), so MOV r, Sreg, PUSH Sreg and a far
+      CALL's pushed CS read them from their writer in order (Agner's MOV Sreg, r latency 5 is a MOV Sreg, r;
+      MOV r, Sreg chain: a wait for the write's commit would run past it). They take the integer domain's
+      18 to 23, so register numbers widen to 6 bits (hpro_pkg's register_number_t, REGISTERS 33).
+    - *The hidden parts (base, limit, attributes) are kept at commit*, not renamed: a segment load's two
+      descriptor dwords reach them by two micro-ops whose `commit_action` writes the segment's low or high
+      dword as they commit (the micro-op's `segment` names it). The address unit adds the committed base.
+    - *A memory micro-op whose segment has an older write in flight waits at allocation* (rename holds it,
+      and those after it, until that write commits: the P6's rule above). Quake loads no segments; a run of
+      segment loads never waits on itself (the descriptor loads are linear, through GDTR, no segment).
+    - *CS:* the front end fetches with the committed CS base. A far JMP or CALL is a branch to its offset
+      the front end follows as it follows a near one (a far CALL pushes the return stack, a RETF pops it), so
+      it needs no refetch; if the new CS's base differs from the old (never in a flat system) it refetches as
+      it commits. CS's limit is checked at retirement (M6c), on each instruction's last byte.
+    - *The accessed bit:* the descriptor's high dword is read without a lock; when its accessed bit is
+      already set (every load after a descriptor's first) nothing is written, as on the i486. When it is
+      clear, the instruction is done again from its start (the first piece of M6c's machinery: an event at
+      retirement that flushes from the micro-op that found it), now decoded with a locked OR of the bit into
+      the descriptor first (core_lock's locked read-modify-write), then the load as before.
+    - *The checks:* M6b computes the i486's limit and type checks but takes no fault (stage B's accesses keep
+      to their limits); M6c takes them. LAR, LSL, VERR and VERW read the descriptor and set ZF in M6b (they
+      never fault on a selector past the GDT).
+- **M6c: faults** (stage C): a micro-op's fault marked where it is found and taken at retirement (the flush, then
+  the event's flow from the decoder's sequencer: the IDT's gate, the frame, CS:EIP); #DE, #UD (the removed
+  instructions, 67h, the x87's reserved forms), #GP, #SS, #NP, #TS, INT n, INT 3, INTO, IRET; ring changes
+  through the TSS's stacks; #DF and shutdown; a fault inside a string, and inside an x87 image (M5d4's
+  obligation).
+- **M6d: external interrupts** (stage D): INTR (two INTA cycles) and NMI taken between instructions, the STI and
+  MOV SS shadows, HLT woken; the testbench's injection told to the model at the same instruction.
+- **M6e: paging** (stage E, docs/notes/paging.md): CR0.PG, the TLB and the walker (HSoC's), #PF with CR2, A and
+  D bits, U/S, R/W, WP, PCD and PWT, INVLPG; code fetch translated; stores into code through another mapping.
+- **M6f: debug**: TF's single step, DR0 to DR7, #DB, RF, the instruction and data breakpoints, the test
+  registers.
+- **M6g: the x87's events and the cache's system side**: #MF, #NM (CR0's EM, MP, TS, WAIT), the snoop of a dirty
+  line (HITM#), PCD and PWT on the bus. Then HSoC's remaining directed programs and h86's (muldiv, ud, ucode).

@@ -41,7 +41,7 @@
 //          from the store queue into the data cache and the write buffer,
 //          one a clock, and from there out on the bus (data_memory.sv).
 // Fetch follows the predictor (front_end.sv). A redirect (a branch that went
-// where fetch didn't, a POPF that changes DF or ID, a string batch predicted
+// where fetch didn't, a POPF that changes the decoded flags, a string batch predicted
 // wrong) drops everything younger the clock after it retires: a flush. A
 // branch's starts fetch again sooner, when it executes (a resteer: the
 // oldest such branch's, from the front end's state it carries), and rename
@@ -83,8 +83,7 @@ module core
   output logic [2:0][31:0] retired_eip,
   output logic [7:0][31:0] registers,
   output flags_t           flags,
-  output logic             direction,        // DF
-  output logic             identification,   // ID
+  output decoded_flags_t   decoded_flags,    // DF, IF, IOPL, ID (hpro_pkg)
   output logic             decode_unknown    // rename is held at an instruction outside the decoders' set
 );
   localparam int PORTS = INTEGER_PORTS;
@@ -97,6 +96,7 @@ module core
 
   // ---- commit: the clock after retirement, its results go into the architectural file and the map ----
   logic [WIDTH-1:0]       committing, commit_writes_flags, commit_writes_decoded_flags, commit_last;
+  commit_action_t [WIDTH-1:0] commit_action;
   tag_t [WIDTH-1:0]       commit_tag;
   tag_t [WIDTH-1:0]       retire_tag;          // (the ROB's: [0] is the oldest micro-op, which the load queue needs)
   register_t [WIDTH-1:0]  commit_destination /* verilator public_flat_rd */;   // (the testbench reads RDTSC's)
@@ -113,10 +113,9 @@ module core
   logic [31:0]            flush_target;
   logic                   commit_assist;     // the flush is an assist's: its instruction fetched again, in its
   logic [31:0]            commit_assist_eip; // long form (rob.sv)
-  // ... and the decoders start again from the DF and ID the committing micro-ops leave, and with the return
-  // stack as committed calls and returns leave it
-  logic                   architectural_direction, committed_direction;
-  logic                   architectural_identification, committed_identification;
+  // ... and the decoders start again from the decoded flags the committing micro-ops leave, and with the
+  // return stack as committed calls and returns leave it
+  decoded_flags_t         architectural_decoded_flags, committed_decoded_flags;
   branch_t [WIDTH-1:0]    commit_branch;
   logic [WIDTH-1:0][3:0]  commit_length;
   code_position_t [WIDTH-1:0] commit_code_tail;
@@ -233,10 +232,9 @@ module core
     flush_target = commit_target[0];
     for (int k = 1; k < WIDTH; k++) if (commit_redirect[k] || commit_refetch[k]) flush_target = commit_target[k];
     if (commit_assist) flush_target = commit_assist_eip;   // (an assist's: past every retirement in its clock)
-    {committed_identification, committed_direction} = {architectural_identification, architectural_direction};
+    committed_decoded_flags = architectural_decoded_flags;
     for (int k = 0; k < WIDTH; k++)
-      if (committing[k] && commit_writes_decoded_flags[k])
-        {committed_identification, committed_direction} = {commit_value[k][ID], commit_value[k][DF]};
+      if (committing[k] && commit_writes_decoded_flags[k]) committed_decoded_flags = decoded_of(commit_value[k]);
     {committed_returns, committed_return_top} = {architectural_returns, architectural_return_top};
     for (int k = 0; k < WIDTH; k++)
       if (committing[k] && calls_kind(commit_branch[k])) begin
@@ -330,8 +328,8 @@ module core
   logic [1:0][31:4] done_lines;
   logic             store_writes_code;
   front_end #(.READS(WIDTH)) u_front_end (
-    .clk, .reset, .flush(flush_fetch), .flush_target, .flush_assist(commit_assist), .flush_direction(committed_direction),
-    .flush_identification(committed_identification), .flush_returns(committed_returns),
+    .clk, .reset, .flush(flush_fetch), .flush_target, .flush_assist(commit_assist), .flush_flags(committed_decoded_flags),
+    .flush_returns(committed_returns),
     .flush_return_top(committed_return_top), .flush_stack(committed_stack), .stack_settles(flush || image_settles), .train, .train_set, .train_way, .train_entry, .train_install,
     .victim_way, .flush_history(committed_history), .gshare_write, .gshare_write_row, .gshare_write_column,
     .gshare_write_counter, .resteer, .resteer_target, .resteer_state,
@@ -706,6 +704,11 @@ module core
     .last_valid(code_last_valid), .last_line(code_last_line), .last_bytes(code_last_bytes),
     .install(code_install), .install_line(code_install_line), .install_bytes(code_install_bytes));
 
+  logic write_back;                         // a WBINVD or INVD commits
+  always_comb begin
+    write_back = 1'b0;
+    for (int k = 0; k < WIDTH; k++) write_back |= committing[k] && commit_action[k] == COMMIT_WRITE_BACK;
+  end
   data_memory u_data_memory (
     .clk, .reset, .read_dword(data_read_dword), .read_next_dword(data_read_next_dword),
     .read_at_head(data_read_at_head), .read_bytes(data_read_bytes), .read_hit(data_read_hit), .read_held(data_read_held),
@@ -714,7 +717,8 @@ module core
     .miss_data(architectural[TEMPORARY]), .fill_ended, .fill_uncached,   // (OUT's data: its move committed)
     .store(store_write), .store_dword(store_write_dword), .store_lanes(store_write_lanes),
     .store_data(store_write_bytes), .store_unlocks(store_write_unlocks), .store_accepted, .store_released, .quiet(data_quiet),
-    .code_miss(fetch_miss && !fetch_turned_away), .code_miss_line(fetch_miss_block), .code_last_valid,
+    .write_back(write_back), .code_miss(fetch_miss && !fetch_turned_away), .code_miss_line(fetch_miss_block),
+    .code_last_valid,
     .code_last_line, .code_last_bytes, .code_install, .code_install_line, .code_install_bytes, .code_store,
     .code_store_lines,
     .bus_a, .bus_be_n, .bus_ads_n, .bus_m_io, .bus_d_c, .bus_w_r, .bus_blast_n, .bus_lock_n, .bus_pcd, .bus_d_out, .bus_d_drive,
@@ -723,6 +727,7 @@ module core
 
   // ---- the ROB and retirement ----
   logic [WIDTH-1:0]       retire, retire_writes_flags, retire_writes_decoded_flags, retire_redirect, retire_last;
+  commit_action_t [WIDTH-1:0] allocate_commit_action, retire_commit_action;
   logic [WIDTH-1:0]       retire_refetch;
   logic [WIDTH-1:0]       retire_load, retire_store;
   register_t [WIDTH-1:0]  retire_destination;
@@ -755,6 +760,7 @@ module core
       allocate_eip[k] = renamed[k].eip;
       allocate_last[k] = renamed[k].last;
       allocate_exits[k] = renamed[k].exits;
+      allocate_commit_action[k] = renamed[k].commit_action;
       allocate_load[k] = renamed[k].kind == KIND_LOAD;
       allocate_branch[k] = renamed[k].branch;
       allocate_length[k] = renamed[k].length;
@@ -773,7 +779,7 @@ module core
         .RAISE_WRITES(3), .OFFSET_WRITES(2)) u_rob (
     .clk, .reset, .flush, .hold(flush),
     .allocate(dispatch), .allocate_destination, .allocate_writes_flags, .allocate_writes_decoded_flags, .allocate_eip,
-    .allocate_last, .allocate_exits,
+    .allocate_last, .allocate_exits, .allocate_commit_action,
     .allocate_load, .allocate_store, .allocate_branch, .allocate_length, .allocate_btb, .allocate_code_tail,
     .allocate_done(born_done), .allocate_state_made, .allocate_x87_state, .allocate_x87, .allocate_data_pointer, .allocate_raises,
     .allocate_assists, .retire_kept,
@@ -793,7 +799,8 @@ module core
     .offset({done_address - done_segment_base, load_w_offset}),
     .read_tag, .read_hit, .read_value, .read_flags,
     .x87_read_tag({memory_grant_source[2][0], x87_grant_source[1:0]}), .x87_read_hit, .x87_read_value,
-    .retire, .retire_tag, .retire_destination, .retire_writes_flags, .retire_writes_decoded_flags, .retire_value,
+    .retire, .retire_tag, .retire_destination, .retire_writes_flags, .retire_writes_decoded_flags, .retire_commit_action,
+    .retire_value,
     .retire_flags,
     .retire_eip, .retire_redirect, .retire_refetch, .retire_target, .retire_fell_through, .retire_last, .retire_load, .retire_store, .retire_branch,
     .retire_length, .retire_btb, .retire_code_tail, .retire_x87_value, .retire_x87, .retire_raised,
@@ -858,6 +865,7 @@ module core
     commit_destination <= retire_destination;
     commit_writes_flags <= retire_writes_flags;
     commit_writes_decoded_flags <= retire_writes_decoded_flags;
+    commit_action <= retire_commit_action;
     commit_value <= retire_value;
     commit_eip <= retire_eip;
     commit_flags <= retire_flags;
@@ -879,14 +887,14 @@ module core
       architectural_history <= '0;
       architectural <= '0;
       architectural[CONTROL] <= 32'h037F;
+      architectural[CR0] <= 32'h31;                    // PE, ET, NE
       architectural_flags <= '0;
       architectural_x87 <= '0;
       architectural_stack <= X87_STACK_RESET;
       {architectural_status, architectural_fip, architectural_fdp, architectural_fop} <= '0;
       {architectural_fcs, architectural_fds} <= '0;
       architectural_rounded_up <= 1'b0;
-      architectural_direction <= 1'b0;
-      architectural_identification <= 1'b0;
+      architectural_decoded_flags <= '0;
     end else begin
       for (int k = 0; k < WIDTH; k++) begin
         if (committing[k] && !commit_kept[k] && is_x87_register(commit_destination[k]))
@@ -896,8 +904,7 @@ module core
             ? state_made(commit_x87_state[k], commit_destination[k]) : commit_value[k];
         if (committing[k] && commit_writes_flags[k]) architectural_flags <= commit_flags[k];
       end
-      architectural_direction <= committed_direction;
-      architectural_identification <= committed_identification;
+      architectural_decoded_flags <= committed_decoded_flags;
       {architectural_returns, architectural_return_top} <= {committed_returns, committed_return_top};
       architectural_history <= committed_history;
       {architectural_stack, architectural_status} <= {committed_stack, committed_status};
@@ -912,6 +919,5 @@ module core
   assign retired_eip = commit_eip;
   assign registers = architectural[7:0];
   assign flags = architectural_flags;
-  assign direction = architectural_direction;
-  assign identification = architectural_identification;
+  assign decoded_flags = architectural_decoded_flags;
 endmodule

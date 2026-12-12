@@ -36,6 +36,11 @@ module opcode_form
         8'hAF: if (memory) form = FORM_LOAD_OPERATION;                 // IMUL r, r/m
         8'hA3, 8'hAB, 8'hB3, 8'hBB: if (memory) form = FORM_ROUTINE;   // BT, BTS, BTR, BTC r/m, r
         8'h31, 8'hA2: form = FORM_ROUTINE;                             // RDTSC, CPUID
+        8'h01: if (!memory || reg_field[2]) known = 1'b0;              // SGDT, SIDT, LGDT, LIDT (M6c: LMSW,
+               else form = FORM_ROUTINE;                               // SMSW, INVLPG, #UD in a register form)
+        8'h06, 8'h08, 8'h09: ;                                         // CLTS, INVD, WBINVD
+        8'h20, 8'h22: known = reg_field == 3'd0 || reg_field == 3'd2 || reg_field == 3'd3;   // MOV r, CRn and
+                                                                       // MOV CRn, r (a register form at any mod)
         8'hBA:                                                         // BT, BTS, BTR, BTC r/m, imm8
           if (!reg_field[2]) known = 1'b0;
           else if (memory) form = reg_field == 3'd4 ? FORM_LOAD_OPERATION : FORM_READ_MODIFY_WRITE;
@@ -88,7 +93,7 @@ module opcode_form
         8'h6C, 8'h6D, 8'h6E, 8'h6F, 8'hA4, 8'hA5, 8'hA6, 8'hA7,
         8'hAA, 8'hAB, 8'hAC, 8'hAD, 8'hAE, 8'hAF: form = FORM_STRING;  // INS, OUTS, MOVS, CMPS, STOS, LODS, SCAS
         8'hE8: form = FORM_CALL;                                       // CALL rel32 (66h: rel16)
-        8'hF5, 8'hF8, 8'hF9, 8'hFC, 8'hFD: ;                           // CMC, CLC, STC, CLD, STD
+        8'hF5, 8'hF8, 8'hF9, 8'hFA, 8'hFB, 8'hFC, 8'hFD: ;             // CMC, CLC, STC, CLI, STI, CLD, STD
         8'b11011???:                                                   // the x87's escapes (x87_decode.sv)
           if (memory)
             casez ({opcode[2:0], reg_field})       // (D8, DC, DA, DE: m32, m64, m32 and m16 integers; D9 ...)

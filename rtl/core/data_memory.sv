@@ -19,6 +19,15 @@
 // A store written (the cache's S1) invalidates its lines in the code cache
 // and in the bus interface's code read under way or its last code line
 // (`store_go`: neither delivered nor installed; M4d2).
+// WBINVD and INVD (step4_plan.md M6a: INVD writes back too) start a walk
+// as they commit, which flushes every way of every line of the data cache
+// in turn behind the instructions after them (the program sees memory as
+// before; a walk under way when another commits starts over). The walk
+// and a code miss share the cache's flush, one flush at a time; the walk
+// takes it only while nothing waits for the bus (no code miss, the fill
+// buffer free, no store asking for its line, no load missing): its
+// write-backs would keep the write buffer from emptying, which a line read
+// waits for.
 // Not yet: special cycles, INTA, HOLD, AHOLD and EADS# (M6).
 module data_memory (
   input  logic         clk,
@@ -55,6 +64,7 @@ module data_memory (
   output logic         quiet,                // no store in the write pipeline or the write buffer
   // the code cache's misses: a line fetch wants (asked again while fetch wants it); the bus interface's last
   // code line (until its next code read starts), and a line it read to install
+  input  logic         write_back,           // a WBINVD or an INVD commits: the walk (starts over)
   input  logic         code_miss,
   input  logic [31:4]  code_miss_line,
   output logic         code_last_valid,
@@ -110,6 +120,10 @@ module data_memory (
   code_state_t  code_state;
   logic [31:4]  code_wanted;
   logic         flush_accepted, flush_ended, wanted_stored;
+  logic         code_flushes, walk_flushes;     // each asks for the cache's flush now (one under way at most)
+  logic         fill_free;                      // the fill buffer takes a miss
+  logic         walk_owns;                      // the flush asked for or under way is the walk's (its line and way
+                                                // held until it ends, as a dirty line's leaving runs it again)
   assign wanted_stored = code_store && (code_store_lines[0] == code_wanted || code_store_lines[1] == code_wanted);
   always_ff @(posedge clk)
     if (reset) code_state <= CODE_IDLE;
@@ -120,21 +134,43 @@ module data_memory (
           code_wanted <= code_miss_line;
           code_state <= CODE_FLUSH;
         end
-        CODE_FLUSH: if (flush_accepted) code_state <= CODE_FLUSHING;
+        CODE_FLUSH: if (code_flushes && flush_accepted) code_state <= CODE_FLUSHING;
         CODE_FLUSHING: if (flush_ended) code_state <= CODE_READ;
         default: if (code_last_valid && code_last_line == code_wanted) code_state <= CODE_IDLE;   // CODE_READ
       endcase
+  // the walk: each way of each line (address bits 12:4) in turn, a flush of that way; started over at the first
+  // when another WBINVD or INVD commits, once a flush of its own under way has ended
+  logic        walking, walk_flushing, walk_restart;
+  logic [10:0] walk_position;                   // {the line's bits 12:4, the way}
+  assign code_flushes = code_state == CODE_FLUSH && !held && !walk_flushing;
+  assign walk_flushes = walking && !walk_restart && !walk_flushing && !held && code_state == CODE_IDLE && fill_free
+                     && !asking && !miss;
+  assign walk_owns = walk_flushes || walk_flushing;
+  always_ff @(posedge clk)
+    if (reset) {walking, walk_flushing, walk_restart} <= '0;
+    else begin
+      if (walk_flushes && flush_accepted) walk_flushing <= 1'b1;
+      else if (walk_flushing && flush_ended) walk_flushing <= 1'b0;
+      if (write_back) {walking, walk_restart} <= 2'b11;
+      else if (walk_restart) begin
+        if (!walk_flushing) {walk_position, walk_restart} <= '0;
+      end else if (walk_flushing && flush_ended) begin
+        walk_position <= walk_position + 11'd1;
+        walking <= walk_position != '1;
+      end
+    end
 
   data_cache u_cache (
     .clk, .reset, .read_dword, .read_next_dword, .read_bytes(cache_bytes), .read_hit,
     .store, .store_dword, .store_lanes, .store_data, .store_unlocks, .write_buffer_tight(tight), .store_accepted, .store_released,
     .store_writing(code_store), .store_writing_lines(code_store_lines), .push, .push_dword, .push_lanes, .push_data, .push_unlock, .asking, .asked_line, .asked_taken(store_miss), .uncacheable,
     .install, .install_line, .install_bytes, .install_cancelled, .install_accepted, .install_ended,
-    .flush(code_state == CODE_FLUSH && !held), .flush_line(code_wanted), .flush_accepted, .flush_ended,
+    .flush(code_flushes || walk_flushes), .flush_line(walk_owns ? {19'd0, walk_position[10:2]} : code_wanted),
+    .flush_named(walk_owns), .flush_way(walk_position[1:0]), .flush_accepted, .flush_ended,
     .busy(cache_busy));
 
   // the parked store's line, taken by the fill buffer when it is idle and no load misses
-  logic         store_miss, fill_free;
+  logic         store_miss;
   assign store_miss = asking && !miss && fill_free;
   assign quiet = !cache_busy && empty;
 

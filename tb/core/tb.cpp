@@ -41,6 +41,9 @@ extern "C" {
 #include "x87_truth.h"
 }
 
+// hpro_pkg's register numbers the bench reads
+enum { CONTROL = 10, CR0 = 11, CR2 = 12, CR3 = 13, GDT_BASE = 14, GDT_LIMIT = 15, IDT_BASE = 16, IDT_LIMIT = 17,
+       X87_NAME = 18 };
 static const size_t MEMORY_BYTES = 1 << 20;   // HSoC's directed programs reach 42000h
 static std::vector<uint8_t> core_memory(MEMORY_BYTES), model_memory(MEMORY_BYTES);
 static std::vector<int> cached(MEMORY_BYTES, -1);   // a byte stored into the data cache, its line there, not on the bus since
@@ -147,6 +150,11 @@ static unsigned model_flags(uint32_t eflags) {
            ((eflags >> 4 & 1) << 2) | ((eflags >> 2 & 1) << 1) | (eflags & 1);
 }
 
+// ... and its decoded flags in the core's decoded_flags_t, {ID, IOPL, IF, DF}
+static unsigned model_decoded_flags(uint32_t eflags) {
+    return ((eflags >> 21 & 1) << 4) | ((eflags >> 12 & 3) << 2) | ((eflags >> 9 & 1) << 1) | (eflags >> 10 & 1);
+}
+
 // the x87's state on the core, as FNSAVE would store it (the model's fpu_t): ST(0) to ST(7) from the stack's
 // names, the tag word from the empty slots and the values' classes, the status word as FNSTSW reads it
 struct X87State { uint16_t control, status, tag, fop, fcs, fds; uint32_t fip, fdp; uint8_t st[8][10]; };
@@ -164,7 +172,7 @@ static X87State core_x87(Vcore___024root *root) {
     uint64_t stack = root->core__DOT__architectural_stack;   // {top, names[7:0], empty[7:0]}
     unsigned top = (unsigned)(stack >> 32 & 7), empty = (unsigned)(stack & 0xFF);
     const uint32_t *file = root->core__DOT__architectural_x87.data();   // x87_value_t [8:0]: element n at 80n
-    x.control = (uint16_t)root->core__DOT__architectural[10];        // CONTROL
+    x.control = (uint16_t)root->core__DOT__architectural[CONTROL];
     x.status = (uint16_t)root->core__DOT__status_word;              // (TOP, ES and B in it)
     x.fip = root->core__DOT__architectural_fip;
     x.fdp = root->core__DOT__architectural_fdp;
@@ -354,7 +362,8 @@ int main(int argc, char **argv) {
                 if (number == 2) rdtsc_value = (rdtsc_value & 0xFFFFFFFFull) | (uint64_t)values[k] << 32;
             }
             unsigned destination = destinations >> (7 * k) & 0x7F;
-            if (destination >> 6 && (destination >> 1 & 31) >= 11 && (destination >> 1 & 31) <= 18) {   // a value name's
+            unsigned number = destination >> 1 & 31;
+            if (destination >> 6 && number >= X87_NAME && number < X87_NAME + 8) {   // a value name's
                 std::vector<uint8_t> value(10);
                 for (int b = 0; b < 80; b++) value[b / 8] |= (uint8_t)((x87_values[(80 * k + b) / 32] >> ((80 * k + b) % 32) & 1) << (b % 8));
                 results.push_back(value);
@@ -448,8 +457,7 @@ int main(int argc, char **argv) {
             c1 = kept = faulted = underflow = false;
         }
         if (!whole) continue;
-        bool same = model_flags(m.eflags) == core.flags && (m.eflags >> 10 & 1) == core.direction
-                 && (m.eflags >> 21 & 1) == core.identification;
+        bool same = model_flags(m.eflags) == core.flags && model_decoded_flags(m.eflags) == core.decoded_flags;
         for (int r = 0; r < 8; r++) same = same && core.registers[r] == m.reg[r];
         X87State x87 = core_x87(root);
         if (!x87_agrees(x87, m.fpu)) {
@@ -459,13 +467,25 @@ int main(int argc, char **argv) {
                       m.fpu.st);
             return 1;
         }
+        const uint32_t *file = root->core__DOT__architectural.data();
+        uint32_t system[7] = {file[CR0], file[CR2], file[CR3], file[GDT_BASE], file[GDT_LIMIT], file[IDT_BASE],
+                              file[IDT_LIMIT]};
+        uint32_t model_system[7] = {m.cr0, m.cr2, m.cr3, m.gdt_base, m.gdt_limit, m.idt_base, m.idt_limit};
+        if (memcmp(system, model_system, sizeof system)) {
+            fprintf(stderr, "%s: after instruction %lu at %08X, CR0 CR2 CR3 GDTR IDTR:\n", argv[1], instructions, eip);
+            for (const uint32_t *v : {system, model_system}) {
+                fprintf(stderr, "  %s", v == system ? "core " : "model");
+                for (int r = 0; r < 7; r++) fprintf(stderr, " %08X", v[r]);
+                fprintf(stderr, "\n");
+            }
+            return 1;
+        }
         if (!same) {
             fprintf(stderr, "%s: after instruction %lu at %08X:\n  core ", argv[1], instructions, eip);
             for (int r = 0; r < 8; r++) fprintf(stderr, " %08X", core.registers[r]);
-            fprintf(stderr, " flags %02X DF %d ID %d\n  model", core.flags, core.direction, core.identification);
+            fprintf(stderr, " flags %02X decoded %02X\n  model", core.flags, core.decoded_flags);
             for (int r = 0; r < 8; r++) fprintf(stderr, " %08X", m.reg[r]);
-            fprintf(stderr, " flags %02X DF %d ID %d\n", model_flags(m.eflags), (int)(m.eflags >> 10 & 1),
-                    (int)(m.eflags >> 21 & 1));
+            fprintf(stderr, " flags %02X decoded %02X\n", model_flags(m.eflags), model_decoded_flags(m.eflags));
             return 1;
         }
         if (m.eip == eip || read_bytes(model_memory, m.eip, 1) == 0xF4) draining = true;   // jmp $, or HLT next

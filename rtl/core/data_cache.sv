@@ -39,9 +39,11 @@
 //      now, as a load that read the arrays before its write still finds it
 //      there; the install has ended (loads waiting for a line try again).
 // A flush (M4d1: a code read's line, so the bus has every byte stored into
-// it; M6's snoops and WBINVD) runs as an install whose way is the one
-// holding its line, if any: a dirty line leaves as an install's victim does,
-// and the way's tag is written invalid. (Its caller asks only while no head
+// it; M6's snoops) runs as an install whose way is the one holding its line,
+// if any: a dirty line leaves as an install's victim does, and the way's tag
+// is written invalid. A flush of a way (WBINVD's and INVD's walk,
+// data_memory.sv) takes the way it names in its line's set, whatever line
+// that holds. (Its caller asks only while no head
 // access is held: the leaving line's read takes the load's port.)
 // No operation enters S0 in the clock after an install's or a flush's (that
 // read would miss the tags written at its S1 edge). A store's tag write (its
@@ -88,9 +90,11 @@ module data_cache (
   input  logic              install_cancelled,   // (read in S1)
   output logic              install_accepted,    // it enters S0 this clock
   output logic              install_ended,       // it leaves S2 (written at the last edge, or left out)
-  // a line to write back if dirty and drop (held until it has ended)
+  // a line to write back if dirty and drop (held until it has ended); or the line a way of its set holds
   input  logic              flush,
   input  logic [31:4]       flush_line,
+  input  logic              flush_named,         // ... the way named
+  input  logic [1:0]        flush_way,
   output logic              flush_accepted,      // it enters S0 this clock
   output logic              flush_ended,         // it leaves S2 (its line gone, or never here)
   output logic              busy                 // an operation in S1 or S2
@@ -181,6 +185,8 @@ module data_cache (
   // ---- the write pipeline ----
   logic        s1_store, s1_install, s2_store, s2_install;
   logic        s1_flush, s2_flush, s1_op, s2_op;   // (an install or a flush)
+  logic        s1_named;                         // a flush of a way: s1_way
+  logic [1:0]  s1_way;
   logic        s0_flush;                         // a flush enters S0
   logic [31:4] s0_line0, s0_line1, s1_line0, s1_line1;
   logic [31:2] s1_dword;
@@ -230,6 +236,7 @@ module data_cache (
     s1_rerun <= rerun;
     s1_install <= !reset && (install_accepted || redo && !leaving_flush);
     s1_flush <= !reset && (flush_accepted || redo && leaving_flush);
+    {s1_named, s1_way} <= {flush_named, flush_way};   // (held by the caller until the flush has ended)
     again <= redo;
     s2_store <= !reset && s1_store;
     s2_install <= !reset && s1_install;
@@ -286,8 +293,8 @@ module data_cache (
   function automatic logic [3:0] dwords_of(input logic [15:0] bytes);
     for (int j = 0; j < 4; j++) dwords_of[j] = |bytes[4 * j +: 4];
   endfunction
-  // an install's way: the first invalid, else the next in turn (a flush's: the one holding its line); it waits
-  // while that way's line is dirty
+  // an install's way: the first invalid, else the next in turn (a flush's: the one holding its line, or the
+  // way named); it waits while that way's line is dirty
   logic             op_bank, present, wanted, found, dirty_victim, installing, dropping;
   logic [WAYS-1:0]  victim;
   tag_word_t        victim_tag;
@@ -296,12 +303,12 @@ module data_cache (
     present = |way_hit[op_bank];
     victim = WAYS'(1) << turn;
     for (int v = WAYS - 1; v >= 0; v--) if (!s1_tag[op_bank][v].valid) victim = WAYS'(1) << v;
-    if (s1_flush) victim = way_hit[op_bank];
+    if (s1_flush) victim = s1_named ? WAYS'(1) << s1_way : way_hit[op_bank];
     victim_tag = '0;
     for (int v = 0; v < WAYS; v++) if (victim[v]) victim_tag = s1_tag[op_bank][v];
   end
   assign wanted = s1_install && !present && !install_cancelled;
-  assign found = s1_flush && present;
+  assign found = s1_flush && (s1_named ? victim_tag.valid : present);
   assign dirty_victim = victim_tag.valid && victim_tag.dirty != 4'd0;
   assign installing = wanted && (again || !dirty_victim);
   assign dropping = found && (again || !dirty_victim);

@@ -7,7 +7,7 @@ BUILD := build
 
 .PHONY: all test clean
 all: test
-test: host_check model_programs model_random_system hasm_check perf_test core_random core_system core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_integer core_x87_multiplier core_x87_divider core_x87_exponent core_x87_bcd core_x87_transcendental core_directed
+test: host_check model_programs model_random_system hasm_check perf_test core_random core_random_system core_system core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_integer core_x87_multiplier core_x87_divider core_x87_exponent core_x87_bcd core_x87_transcendental core_directed
 clean:
 	rm -rf $(BUILD)
 
@@ -191,8 +191,22 @@ core_random: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	  $(BUILD)/hasm $(BUILD)/core_random/p.asm -o $(BUILD)/core_random/p.bin && \
 	  $(BUILD)/core_tb/Vcore $(BUILD)/core_random/p.bin $$s > /dev/null || { echo "core_random: $$m seed $$s failed"; exit 1; }; \
 	done; done; echo "core_random: $(CORE_SEEDS) programs passed in each mode ($(CORE_MODES))"
-# core_system: tb/core/cpuid.asm (every leaf), and tb/core/rdtsc_wrap.asm with the counter started at each of
-# the 40 values below a wrap of its low half
+# core_random_system: CORE_SEEDS of HSoC's random system programs (its tools/random_system.py, read, never
+# written) in each stage the milestones have reached (M6a: A), each run to its HLT
+CORE_SYSTEM_STAGES ?= A
+.PHONY: core_random_system
+core_random_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
+	@mkdir -p $(BUILD)/core_random_system
+	@cp $(HSOC)/tests/programs/testlib.inc $(BUILD)/core_random_system/
+	@for t in $(CORE_SYSTEM_STAGES); do for s in $$(seq 1 $(CORE_SEEDS)); do \
+	  python3 $(HSOC)/tools/random_system.py $$s 300 $$t > $(BUILD)/core_random_system/p.asm && \
+	  $(BUILD)/hasm $(BUILD)/core_random_system/p.asm -o $(BUILD)/core_random_system/p.bin > /dev/null && \
+	  $(BUILD)/core_tb/Vcore $(BUILD)/core_random_system/p.bin $$s > /dev/null || \
+	    { echo "core_random_system: stage $$t seed $$s failed"; exit 1; }; \
+	done; done; echo "core_random_system: $(CORE_SEEDS) programs passed in each stage ($(CORE_SYSTEM_STAGES))"
+# core_system: tb/core/cpuid.asm (every leaf), tb/core/rdtsc_wrap.asm with the counter started at each of
+# the 40 values below a wrap of its low half; tb/core/system_flags.asm, tb/core/system_registers.asm and
+# tb/core/write_back.asm (M6a) on 8 buses
 .PHONY: core_system
 core_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@mkdir -p $(BUILD)/core_system
@@ -202,7 +216,12 @@ core_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@for d in $$(seq 1 40); do \
 	  $(BUILD)/core_tb/Vcore $(BUILD)/core_system/rdtsc_wrap.bin 0 $$((0x100000000 - d)) > /dev/null || \
 	    { echo "core_system: RDTSC with the counter at 2^32 - $$d failed"; exit 1; }; \
-	done; echo "core_system: CPUID passed; RDTSC passed at the 40 counters below a wrap"
+	done
+	@for p in system_flags system_registers write_back; do $(BUILD)/hasm tb/core/$$p.asm -o $(BUILD)/core_system/$$p.bin && \
+	  for s in 0 1 2 3 4 5 6 7; do $(BUILD)/core_tb/Vcore $(BUILD)/core_system/$$p.bin $$s > /dev/null || \
+	    { echo "core_system: $$p failed on bus seed $$s"; exit 1; }; \
+	done; done; echo "core_system: CPUID passed; RDTSC passed at the 40 counters below a wrap; system_flags, \
+	system_registers and write_back on 8 buses"
 # core_lock: tb/core/lock.asm (the locked forms on lines held and not, crossing, uncached) on 16 buses
 .PHONY: core_lock
 core_lock: $(BUILD)/core_tb/Vcore $(BUILD)/hasm

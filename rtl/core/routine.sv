@@ -23,7 +23,11 @@
 //   CPUID (4; 23-48)       EBX, ECX, EDX, then EAX, each a value of the leaf
 //                          in EAX (integer_unit.sv);
 //   RDTSC (2; 31)          the counter's low half into EAX, then its high
-//                          half into EDX (corrected by the low half read).
+//                          half into EDX (corrected by the low half read);
+//   SGDT, SIDT (4; the     GDTR's or IDTR's limit stored as a word at the
+//     i486's 10 clocks)    ModRM's address, its base as a dword after it;
+//   LGDT, LIDT (2; 12)     ... loaded into them (step4_plan.md M6a: renamed
+//                          registers).
 // Combinational.
 module routine
   import hpro_pkg::*;
@@ -31,6 +35,7 @@ module routine
   input  logic [4:0]  step,
   input  logic        two_byte,
   input  logic [7:0]  opcode,
+  input  logic [2:0]  reg_field,      // the ModRM's (0F 01's: SGDT, SIDT, LGDT, LIDT)
   input  logic        operand16,
   input  uop_t        modrm_address,  // the ModRM's address: its segment, base, index, scale and displacement
   input  uop_t        operation,      // BT*'s, on the temporary (the decoder's)
@@ -106,12 +111,26 @@ module routine
     system.source_a = a;
   endfunction
 
-  logic pusha, popa, enter, cpuid, rdtsc;
+  logic pusha, popa, enter, cpuid, rdtsc, tables;
   assign pusha = !two_byte && opcode == 8'h60;
   assign popa = !two_byte && opcode == 8'h61;
   assign enter = !two_byte && opcode == 8'hC8;
   assign cpuid = two_byte && opcode == 8'hA2;
   assign rdtsc = two_byte && opcode == 8'h31;
+  assign tables = two_byte && opcode == 8'h01;
+  // the descriptor table's registers (IDTR's for reg 1 and 3), and the limit's and base's places
+  register_t table_limit, table_base;
+  uop_t      limit_at, base_at;
+  always_comb begin
+    table_limit = '{valid: 1'b1, number: reg_field[0] ? 5'(IDT_LIMIT) : 5'(GDT_LIMIT), high_byte: 1'b0};
+    table_base = '{valid: 1'b1, number: reg_field[0] ? 5'(IDT_BASE) : 5'(GDT_BASE), high_byte: 1'b0};
+    limit_at = modrm_address;
+    limit_at.kind = reg_field[1] ? KIND_LOAD : KIND_STORE_ADDRESS;
+    limit_at.size = 2'd1;
+    base_at = limit_at;
+    base_at.size = 2'd2;
+    base_at.immediate = modrm_address.immediate + 32'd2;
+  end
   // PUSHA's register in a clock's k-th micro-op (two each: address, data); POPA's slot above ESP (ESP's, 3,
   // skipped)
   function automatic logic [2:0] pushed(input logic [4:0] at_step, input int k);
@@ -212,6 +231,17 @@ module routine
       uops[0] = system(SYSTEM_TSC_LOW, gpr(3'd0), NO_REGISTER);
       uops[1] = system(SYSTEM_TSC_HIGH, gpr(3'd2), gpr(3'd0));
       count = 3'd2;
+    end else if (tables) begin
+      if (reg_field[1]) begin          // LGDT, LIDT
+        uops[0] = load_into(limit_at, table_limit, 1'b0);
+        uops[1] = load_into(base_at, table_base, 1'b0);
+        count = 3'd2;
+      end else begin                   // SGDT, SIDT
+        uops[0] = limit_at;
+        uops[1] = data_of(limit_at, table_limit);
+        uops[2] = base_at;
+        uops[3] = data_of(base_at, table_base);
+      end
     end else begin                     // BT* m, r
       for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) uops[k] = bit_uops[4 * int'(step[0]) + k];
       count = step[0] ? 3'(1) + 3'(writes) * 3'd2 + 3'(operand16) : 3'd4;

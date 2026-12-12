@@ -5,14 +5,14 @@
 // so it names its entry only while the entry is valid with that wrap bit.
 // Up to WIDTH allocations and RETIRES retirements a clock; retirement stops
 // after a redirect (a branch that went where fetch didn't, a POPF that
-// changes DF or ID, a string batch predicted wrong). The architectural file takes a retirement's result the
+// changes the decoded flags, a string batch predicted wrong). The architectural file takes a retirement's result the
 // clock after it, so the entry stays valid (readable) that clock too,
 // though the head has moved past it. Completions come from the integer
 // ports (a value, flags, and a redirect with its target, and whether a
 // relative branch fell through), the load port (a value), and the
 // store address and store data ports (done alone). Retirement says which
 // retiring micro-ops are loads (their load queue entries are freed), store
-// data (their stores are committed), and write DF, and which end their
+// data (their stores are committed), and write the decoded flags, and which end their
 // instructions (the last, or one marked `exits` that redirects: a REPE's
 // exit; a REP's check that redirects to the instruction itself ends none),
 // and each one's instruction's length (a refetch's next instruction; for
@@ -76,10 +76,11 @@ module rob
   input  logic [WIDTH-1:0]             allocate,
   input  register_t [WIDTH-1:0]        allocate_destination,
   input  logic [WIDTH-1:0]             allocate_writes_flags,
-  input  logic [WIDTH-1:0]             allocate_writes_decoded_flags,   // DF and ID from the value (CLD, STD, POPF)
+  input  logic [WIDTH-1:0]             allocate_writes_decoded_flags,   // the decoded flags from the value (CLD, STD, CLI, STI, POPF)
   input  logic [WIDTH-1:0][31:0]       allocate_eip,
   input  logic [WIDTH-1:0]             allocate_last,          // the instruction's last micro-op
   input  logic [WIDTH-1:0]             allocate_exits,         // ... or its last when it redirects (uop_t)
+  input  commit_action_t [WIDTH-1:0]   allocate_commit_action, // what it does as it commits (uop_t)
   input  logic [WIDTH-1:0]             allocate_load,
   input  logic [WIDTH-1:0]             allocate_store,         // a store's data
   input  branch_t [WIDTH-1:0]          allocate_branch,        // an instruction's branch (uop_t)
@@ -100,7 +101,7 @@ module rob
   input  tag_t [PORTS-1:0]             complete_tag,
   input  logic [PORTS-1:0][31:0]       complete_value,
   input  flags_t [PORTS-1:0]           complete_flags,
-  input  logic [PORTS-1:0]             complete_redirect,       // a redirect: a jump taken, a POPF changing DF or ID
+  input  logic [PORTS-1:0]             complete_redirect,       // a redirect: a jump taken, a POPF changing the decoded flags
   input  logic [PORTS-1:0][31:0]       complete_target,
   input  logic [PORTS-1:0]             complete_fell_through,   // ... a relative branch not taken: the target its
                                                                 // taken one
@@ -135,6 +136,7 @@ module rob
   output register_t [RETIRES-1:0]      retire_destination,
   output logic [RETIRES-1:0]           retire_writes_flags,
   output logic [RETIRES-1:0]           retire_writes_decoded_flags,
+  output commit_action_t [RETIRES-1:0] retire_commit_action,
   output logic [RETIRES-1:0][31:0]     retire_value,
   output flags_t [RETIRES-1:0]         retire_flags,
   output logic [RETIRES-1:0][31:0]     retire_eip,
@@ -190,6 +192,7 @@ module rob
   typedef struct packed {
     register_t   destination;
     logic        writes_flags, writes_decoded_flags, last, exits, load, store;
+    commit_action_t commit_action;
     logic [31:0] eip;
     branch_t     branch;
     logic [3:0]  length;
@@ -230,6 +233,7 @@ module rob
       allocated_written[k].writes_decoded_flags = allocate_writes_decoded_flags[k];
       allocated_written[k].last = allocate_last[k];
       allocated_written[k].exits = allocate_exits[k];
+      allocated_written[k].commit_action = allocate_commit_action[k];
       allocated_written[k].load = allocate_load[k];
       allocated_written[k].store = allocate_store[k];
       allocated_written[k].eip = allocate_eip[k];
@@ -373,6 +377,7 @@ module rob
       retire_destination[k] = allocated_read[k].destination;
       retire_writes_flags[k] = allocated_read[k].writes_flags;
       retire_writes_decoded_flags[k] = allocated_read[k].writes_decoded_flags;
+      retire_commit_action[k] = allocated_read[k].commit_action;
       retire_value[k] = result.value;
       retire_flags[k] = result.flags;
       retire_eip[k] = allocated_read[k].eip;

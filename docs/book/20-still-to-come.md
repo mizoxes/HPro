@@ -12,6 +12,21 @@ inside an image (20.2).
 
 ## 20.2 M6: the system
 
+M6 follows HSoC's random system stages, A to E (step4_plan.md's "M6 in
+steps"). Built so far, M6a, stage A's:
+- **The decoded flags.** DF, IF, IOPL and ID are kept by the decoders in
+  program order, as DF was: CLI and STI change IF at decode, and a POPF
+  that changes any of them redirects to the next instruction.
+- **The system registers are renamed**, as the x87's control word is: CR0,
+  CR2, CR3, GDTR and IDTR. MOV to and from a control register is one
+  micro-op, SGDT two stores, LGDT two loads, and none serializes (the i486
+  book's 4 clocks for MOV CR, r rule a refetch out).
+- **WBINVD and INVD** start a walk of the data cache as they commit, which
+  writes back and drops every line behind the instructions after them,
+  taking the cache's flush only while nothing waits for the bus. INVD
+  writes back too: the model keeps every store.
+
+Still to come:
 - **Events at retirement**: faults, interrupts, #DB, page misses. Precise by
   construction: an event is taken when its micro-op is the oldest.
 - **Protection**: segment registers with their descriptors, limits and
@@ -20,10 +35,9 @@ inside an image (20.2).
   of its loaded words applied (M5d4).
 - **Paging** with HSoC's TLBs (a 32-entry 4-way TLB and a 4-entry code TLB)
   and walker. The code cache's tags become physical.
-- **CR and DR registers**, debug breakpoints, and the test registers.
-- **The write-back cache's system side**: a snoop of a dirty line (HITM#),
-  WBINVD and PWT. The data cache's flush operation (chapter 13) serves the
-  snoop and WBINVD.
+- **The DR registers**, debug breakpoints, and the test registers.
+- **The write-back cache's system side**: a snoop of a dirty line (HITM#)
+  and PWT. The data cache's flush operation (chapter 13) serves the snoop.
 - **Verification**: HSoC's random system programs (stages A to E), interrupt
   injection, h86's system programs.
 
