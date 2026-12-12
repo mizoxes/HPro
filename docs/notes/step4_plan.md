@@ -625,8 +625,7 @@ programs in core_random, D21's rows, mutants.
       load keeps, is the one bit that says so); the hidden part's zeros come as the selector commits.
     - *The hidden part's type is compared without its accessed bit* (the model keeps the bit as it read it;
       no instruction reads it from the hidden part).
-    - *The checks:* M6b computes the i486's limit and type checks but takes no fault (stage B's accesses keep
-      to their limits); M6c takes them. LAR, LSL, VERR and VERW read the descriptor and set ZF in M6b (they
+    - *The checks:* M6c's (stage B's accesses keep to their limits; M6c2a checks them). LAR, LSL, VERR and VERW read the descriptor and set ZF in M6b (they
       never fault on a selector past the GDT).
   - **M6b2 built (2026-12-12): the segment loads** (MOV Sreg, POP Sreg, LDS ... LSS, MOV r/m, Sreg, PUSH
     Sreg), as designed above. Checks: tb/core/segments.asm (core_system, 8 buses): a GDT whose descriptors
@@ -792,6 +791,45 @@ programs in core_random, D21's rows, mutants.
     fault's frame without RF, a trap gate clearing IF, an interrupt gate keeping it, IRET clearing it, the
     long form not put in again, an event retiring; and the delivery's jump not redirecting, caught by IRET
     to the next instruction once events.asm had it).
+  - **M6c2's design (decided 2026-12-12).** In three parts: **M6c2a** every access's check and the micro-op order
+    it needs; **M6c2b** the segment loads' checks (#GP(selector), #NP, SS's #SS), a far transfer's and LTR's,
+    and the delivery's gate checks (IDT limit, type, presence); **M6c2c** the frame's range check (a far CALL,
+    a delivery) and CS's limit at fetch.
+    - *An access's check* (segment_check.sv, the model's mem.c check()): the committed hidden part (rename has
+      held the access until every older write to its segment committed, M6b) against the offset, the size and
+      whether it writes: a null segment, a write to code or read-only data, a read of execute-only code, the
+      limit (G scaling it), expand-down's range (below the limit or past 64 K / 4 G by B). The linear space
+      (a descriptor's or a gate's load) and I/O are never checked. The offset (the base, index and
+      displacement without the segment's base) has an adder of its own beside the linear address's, and the
+      compare is the next stage's (the load port's memory stage; the store address's done stage, core.sv), so
+      neither stage's path grows by an adder.
+    - *A fault is one bit into the ROB* (`faults`, from the load port's write stage or the store address's
+      done): every access fault is #GP(0), or #SS(0) when the segment is SS, and the ROB keeps each micro-op's
+      segment already (FDS's), so it makes the event_t at retirement. A faulting load completes at once
+      (never blocked or missing: it asks for no line), so a retry is never checked: a load that waits passed.
+    - *Every check before the first write* (decided, D28's order made whole): an instruction's store address
+      now comes right after its loads, before its operation, its moves and its ESP's adjust; its data still
+      last (the data takes the store queue entry of the latest store address before it, so only another store
+      address may not come between). The read-modify-write forms (ADD m, r ...; SHLD, SHRD, XADD, CMPXCHG m),
+      SETcc m, FNSTSW m, PUSHF and POP m change order; POP m's address, which the i486 forms with ESP after
+      the pop, adds the step to its displacement when its base is ESP. LEAVE becomes the load of [EBP] into
+      the temporary, ESP from EBP plus the step, then EBP from the temporary (it wrote ESP before its load).
+      The x87's two-store forms (FSTP m80, FBSTP) keep their first store's data before the second's address:
+      D84's, whose earlier stores stay.
+  - **M6c2a built (2026-12-12): every access's segment check; every check before the first write**, as designed
+    above. Checks: tb/core/faults.asm (core_system, 8 buses, through HSoC's testlib): #GP(0) for a null
+    segment (a byte within its zero limit too), SMALL0's limit by a byte, word, dword and an eight-byte x87
+    load (not 4-aligned: the fault before the assist), a flat dword across 4 G, DOWN0's expand-down range
+    (and its 64 K top without B), every store form to RO0 with ZF set (MOV, ADD, INC, XADD, CMPXCHG, SETcc,
+    POP m, FST: the bench compares the flags and registers after each delivery), a write through readable
+    code, a read and a write through execute-only code; #SS(0) by MOV, POP and LEAVE past STACK0LIM; POP m
+    through ESP. D21 (latency.py): unchanged (ADD m, r 5; XADD m 5; CMPXCHG m 6; ENTER; LEAVE 2.5 against
+    3.5). Mutants (build/m6/mutants_m6c2a.sh, _again.sh): 15, all caught (the null check, a write to code,
+    a read of execute-only code, G, the expand-down limit and top, the size, the 33rd bit, a faulting load
+    waiting, #SS as #GP, the assist before the fault, the read-modify-write's, POP m's and XADD m's order,
+    POP m's address); four survived the first run, each a gap in faults.asm (a null segment's zero limit
+    faulting a dword anyway, only execute-only code written, no 16-bit expand-down, flags unchanged by the
+    operation), closed.
 - **M6d: external interrupts** (stage D): INTR (two INTA cycles) and NMI taken between instructions, the STI and
   MOV SS shadows, HLT woken; the testbench's injection told to the model at the same instruction.
 - **M6e: paging** (stage E, docs/notes/paging.md): CR0.PG, the TLB and the walker (HSoC's), #PF with CR2, A and

@@ -23,7 +23,7 @@
 //   load           from memory (the ModRM's address, the stack's, a moffs,
 //                  XLAT's table) or a port (IN, OUT);
 //   pre, post      the moves around the operation (XCHG through the
-//                  temporary, LEAVE's ESP from EBP, XLAT's index from AL,
+//                  temporary, LEAVE's EBP from it, XLAT's index from AL,
 //                  OUT's eAX into the temporary, which the port write takes,
 //                  XADD's), its second half (MUL's high half, DIV's
 //                  remainder: into eDX; CMPXCHG's destination), or what it
@@ -658,11 +658,12 @@ module decoder
           operation.use_immediate = 1'b1;
           operation.immediate = group_immediate;
         end
-        8'hC9: begin                      // LEAVE: ESP from EBP first
-          pre.kind = KIND_MOVE;
-          pre.size = 2'd2;
-          pre.destination = ESP;
-          pre.source_b = EBP;
+        8'hC9: begin                      // LEAVE: EBP from the temporary last (66h: merged into BP)
+          post.kind = KIND_MOVE;
+          post.size = full_size;
+          post.destination = EBP;
+          post.source_a = merge_base(EBP, full_size);
+          post.source_b = TEMPORARY_REGISTER;
         end
         8'hE6, 8'hE7, 8'hEE, 8'hEF: begin // OUT: eAX into the temporary first (the port write takes it at the head)
           pre.kind = KIND_MOVE;
@@ -860,19 +861,18 @@ module decoder
     store_address = form == FORM_PUSH || form == FORM_LOAD_PUSH || form == FORM_OPERATION_PUSH || calls
                     ? ADDRESS_STACK
                   : moffs ? ADDRESS_MOFFS : ADDRESS_MODRM;
-    // the load straight into its register: MOV r, m, MOVZX r32, m, MOV eAX, moffs, IN, XLAT, POP, LEAVE's EBP,
-    // POP ESP (OUT writes none); else the temporary. Into a register narrower than a dword it merges.
+    // the load straight into its register: MOV r, m, MOVZX r32, m, MOV eAX, moffs, IN, XLAT, POP, POP ESP (OUT
+    // writes none); else the temporary. Into a register narrower than a dword it merges.
     case (form)
       FORM_LOAD:  load_destination = port || moffs ? gpr(3'd0, group_size) : pop_esp ? ESP
                                    : two_byte ? gpr(reg_field, 2'd2) : gpr(reg_field, group_size);
       FORM_TABLE: load_destination = gpr(3'd0, 2'd0);
       FORM_POP:   load_destination = gpr(opcode == 8'h8F ? rm : opcode[2:0], 2'd2);
-      FORM_LEAVE: load_destination = EBP;
       FORM_OUT:   load_destination = NO_REGISTER;
       default:    load_destination = TEMPORARY_REGISTER;
     endcase
     load_merges = (form == FORM_LOAD && !two_byte && !pop_esp && group_size != 2'd2)
-               || form == FORM_TABLE || (form == FORM_POP || form == FORM_LEAVE) && operand16;
+               || form == FORM_TABLE || form == FORM_POP && operand16;
     // the store's data: the temporary, a register, an immediate (MOV m, imm; PUSH imm), the return address
     store_source = TEMPORARY_REGISTER;
     store_immediate = 32'd0;
@@ -911,7 +911,10 @@ module decoder
     load_uop.size = stack_form ? full_size : access_size;
     load_uop.destination = load_destination;
     load_uop.function_code[LOAD_MERGES] = load_merges;
+    if (form == FORM_LEAVE) load_uop.source_a = EBP;          // (LEAVE's: at EBP, through SS)
     store_address_uop = address(store_address, -stack_step);   // (a push's store goes below ESP)
+    if (form == FORM_POP_STORE && base.valid && base.number == ESP.number)
+      store_address_uop.immediate = displacement + stack_step;   // (POP m's address, before the pop: ESP's after)
     store_address_uop.kind = KIND_STORE_ADDRESS;
     store_address_uop.size = stack_form ? full_size : access_size;
     store_data_uop = store_address_uop;
@@ -1026,7 +1029,7 @@ module decoder
     adjust_uop.kind = KIND_LEA;
     adjust_uop.size = 2'd2;
     adjust_uop.destination = ESP;
-    adjust_uop.source_a = ESP;
+    adjust_uop.source_a = form == FORM_LEAVE ? EBP : ESP;     // (LEAVE's: ESP past the frame's EBP)
     adjust_uop.immediate = adjustment;
     // the closing jump: LOOP's on ECX and ZF, CALL rel32's to its target, CALL r's to the register, RET's, JMP
     // m's, CALL m's and CALL ESP's to the temporary

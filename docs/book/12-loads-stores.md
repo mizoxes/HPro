@@ -26,8 +26,27 @@ before it has its address.
 ## 12.2 Addresses
 
 The address unit adds the segment's base, the base register, the index
-shifted by the scale, and the displacement, modulo 2^32. (Segment bases are
-0 until M6 brings the segment registers; limits and protection come then too.)
+shifted by the scale, and the displacement, modulo 2^32. The base is the
+segment's hidden part as committed: an access whose segment has an older
+write in flight waits at rename until that write commits.
+
+**The segment's check** (M6c2a) is the i486's, on the same hidden part: a
+null segment, a write to code or to read-only data, a read of execute-only
+code, an access past the limit, or outside an expand-down segment's range.
+The offset (the address without the segment's base) has an adder of its
+own beside the linear address's, so the check costs that stage nothing; the
+compare is in the next stage. An access that fails is done at once, marked
+`faults`, and never waits for a line. The ROB makes its event, #GP(0) or,
+through SS, #SS(0), as it becomes the oldest (chapter 15).
+
+So that a fault leaves nothing behind, every instruction's micro-ops do
+their checks before their first write. A store's address comes right after
+the loads: before the operation, the moves and ESP's adjustment. Its data
+comes last. (A store's data takes the queue entry of the latest store
+address before it, so nothing but another store address may come between
+them.) LEAVE loads [EBP] into the temporary before it moves ESP. POP m forms
+its address before the pop and adds the step, which gives the i486's address
+with ESP after the pop.
 
 ## 12.3 The load port
 

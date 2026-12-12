@@ -42,6 +42,11 @@
 // descriptor's accessed bit is clear (its long form sets it, locked); a null
 // selector's reads a dword (its value unused: the hidden part's zeros come
 // as the selector commits) and never assists.
+// Each access through a segment is checked (segment_check.sv: its offset by
+// an adder of its own in the address stage, the compare in the memory
+// stage); one that faults is done at once, never blocked (it asks for no
+// line), with `w_faults` (#GP(0), SS's #SS(0): the ROB makes the event).
+// A retry is never checked: a load that waits passed its check.
 module load_port
   import hpro_pkg::*;
 (
@@ -81,6 +86,7 @@ module load_port
   input  tag_t [INTEGER_PORTS-1:0]       all_w_tag,
   input  logic [INTEGER_PORTS-1:0][31:0] all_w_result,
   input  logic [SEGMENTS:0][31:0]        segment_base,   // (SEGMENT_LINEAR's 0)
+  input  descriptor_t [SEGMENTS-1:0]     descriptors,    // the hidden parts, as committed (the checks')
   // the address stage: the early wakeup
   output logic                           a_valid,
   output tag_t                           a_tag,
@@ -118,6 +124,7 @@ module load_port
   output x87_value_t                     w_x87_value,      // ... an x87 value (FLDCW's: in w_value)
   output x87_raised_t                    w_raised,         // ... and the flags it raises
   output logic                           w_assists,        // eight bytes not 4-aligned: the assist
+  output logic                           w_faults,         // its segment's check failed (done at once)
   output logic                           w_offset_write,   // an x87 memory micro-op's first pass (blocked or
   output logic [31:0]                    w_offset,         // not): its operand's offset, for FDP
   output logic                           w_blocked,
@@ -180,6 +187,8 @@ module load_port
   logic             a_data_pointer;
   uop_t             a_uop;
   logic [31:0]      a_segment_base;                // (a port's: none)
+  logic             a_checked;                     // through a segment (not a port's, the linear space's, a retry's)
+  segment_t         a_segment;
   logic [31:0]      a_base, a_index;
   logic [31:0]      a_address, a_next, a_previous;   // a retry's address as it was, and 4 after and before it
   logic [31:0]      a_displacement_next, a_displacement_previous;
@@ -201,6 +210,9 @@ module load_port
     a_format <= r_retry ? r_retry_format : issue_uop.x87_format;
     a_data_pointer <= !r_retry && issue_uop.data_pointer;
     a_segment_base <= !is_port(load_function_t'(issue_uop.function_code[1:0])) ? segment_base[issue_uop.segment] : 32'd0;
+    a_checked <= !r_retry && !is_port(load_function_t'(issue_uop.function_code[1:0]))
+              && issue_uop.segment != SEGMENT_LINEAR;
+    a_segment <= issue_uop.segment;
     a_size <= r_retry ? r_retry_size : issue_uop.size;
     a_address <= r_retry_address;
     a_next <= r_retry_address + 32'd4;
@@ -228,7 +240,7 @@ module load_port
   end
 
   // address
-  logic [31:0] base, index, linear, linear_next, linear_previous, address;
+  logic [31:0] base, index, linear, linear_next, linear_previous, address, offset;
   assign base = bypassed(a_base, a_bypass[0], 1'b0, all_w_result);
   logic [31:0] index_read;               // (a descriptor's: the selector)
   logic        descriptor, null_selector;
@@ -238,6 +250,8 @@ module load_port
   assign index = descriptor ? index_read & 32'hFFF8 : index_read;
   address_unit u_address (.segment_base(a_segment_base), .base, .index, .scale(a_uop.scale),
                           .displacement(a_uop.immediate), .linear);
+  address_unit u_offset (.segment_base(32'd0), .base, .index, .scale(a_uop.scale),
+                         .displacement(a_uop.immediate), .linear(offset));
   address_unit u_next (.segment_base(a_segment_base), .base, .index, .scale(a_uop.scale),
                        .displacement(a_displacement_next), .linear(linear_next));
   address_unit u_previous (.segment_base(a_segment_base), .base, .index, .scale(a_uop.scale),
@@ -250,6 +264,9 @@ module load_port
   load_function_t m_function;
   logic           m_data_pointer;
   logic [31:0]    m_segment_base;
+  logic           m_checked;
+  segment_t       m_segment;
+  logic [31:0]    m_offset;
   register_t      m_merged;
   logic           m_merged_in_rob;
   tag_t           m_merged_source;
@@ -268,19 +285,26 @@ module load_port
     m_format <= a_format;
     m_data_pointer <= a_data_pointer;
     m_segment_base <= a_segment_base;
+    m_checked <= a_checked;
+    m_segment <= a_segment;
+    m_offset <= offset;
     m_merged <= a_merged;
     m_merged_in_rob <= a_merged_in_rob;
     m_merged_source <= a_merged_source;
     m_merge_base <= bypassed(a_merge_base, a_bypass[2], 1'b0, all_w_result);
   end
 
-  // memory: a miss when a dword the load needs isn't in the cache and no store covers the load; the oldest
-  // load's retry, when its head access isn't held; IN, OUT and a locked load, else
-  logic needs_next, missed, stopped;
+  // memory: the segment's check; a miss when a dword the load needs isn't in the cache and no store covers
+  // the load; the oldest load's retry, when its head access isn't held; IN, OUT and a locked load, else
+  logic faults, needs_next, missed, stopped;
+  logic segment_faults;
+  segment_check u_check (.descriptor(descriptors[m_segment == SEGMENT_LINEAR ? SEGMENT_ES : m_segment]),
+                         .offset(m_offset), .size(m_size), .write(1'b0), .faults(segment_faults));
+  assign faults = m_checked && segment_faults;
   assign needs_next = m_size == 2'd3 || (m_size == 2'd2 ? m_address[1:0] != 2'd0 : m_size == 2'd1 && m_address[1:0] == 2'd3);
   assign missed = m_at_head ? !data_read_held
                             : m_function != LOAD_MEMORY || !forward && !(data_read_hit[0] && (data_read_hit[1] || !needs_next));
-  assign stopped = blocked || missed;
+  assign stopped = (blocked || missed) && !faults;
   // ... into the write stage
   logic        w_forward;
   logic [63:0] w_memory;                         // the cache's two dwords
@@ -294,6 +318,7 @@ module load_port
     w_valid <= !reset && !flush && m_valid && !stopped;
     w_blocked <= !reset && !flush && m_valid && stopped;
     failed <= !reset && !flush && m_valid && stopped;
+    w_faults <= faults;
     w_missed <= !blocked && (m_function == LOAD_MEMORY || m_at_head);   // (IN, OUT, locked: first the head)
     w_missed_dword <= data_read_hit[0] && !m_at_head ? m_next_dword : m_address[31:2];
     w_at_head <= m_at_head;

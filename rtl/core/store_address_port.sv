@@ -11,7 +11,8 @@
 //           gives its segment's base too, for its offset (FDP's); an
 //           eight-byte one not 4-aligned (a fast string's are aligned) is
 //           done to take the assist (its long form stores dwords:
-//           decoder.sv).
+//           decoder.sv). Its offset (its own adder) and segment go to the
+//           done stage's check (core.sv, segment_check.sv).
 module store_address_port
   import hpro_pkg::*;
 (
@@ -50,6 +51,8 @@ module store_address_port
   output logic                           a_unlocks,        // a locked instruction's store
   output logic                           a_data_pointer,
   output logic [31:0]                    a_segment_base,
+  output logic [31:0]                    a_offset,         // the address before the segment's base
+  output segment_t                       a_segment,
   output logic                           a_assists         // eight bytes not 4-aligned: the assist
 );
   uop_t             a_uop;
@@ -75,7 +78,12 @@ module store_address_port
   assign a_data_pointer = a_uop.data_pointer;
   assign a_segment_base = segment_base[a_uop.segment];
   assign a_assists = a_uop.size == 2'd3 && address[1:0] != 2'd0;
-  address_unit u_address (.segment_base(a_segment_base), .base(bypassed(a_base, a_bypass[0], 1'b0, all_w_result)),
-                          .index(bypassed(a_index, a_bypass[1], 1'b0, all_w_result)), .scale(a_uop.scale),
+  assign a_segment = a_uop.segment;
+  logic [31:0] base, index;
+  assign base = bypassed(a_base, a_bypass[0], 1'b0, all_w_result);
+  assign index = bypassed(a_index, a_bypass[1], 1'b0, all_w_result);
+  address_unit u_address (.segment_base(a_segment_base), .base, .index, .scale(a_uop.scale),
                           .displacement(a_uop.immediate), .linear(address));
+  address_unit u_offset (.segment_base(32'd0), .base, .index, .scale(a_uop.scale),
+                         .displacement(a_uop.immediate), .linear(a_offset));
 endmodule

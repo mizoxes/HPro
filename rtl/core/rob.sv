@@ -35,7 +35,11 @@
 // decoded in its long form. A micro-op done raising an event (an integer
 // port's: KIND_EVENT's, the divider's #DE) is not retired either: retirement
 // stops before it (`event`), its value (the event_t), its instruction's EIP
-// and length given, and the front end delivers it (step4_plan.md M6c1).
+// and length given, and the front end delivers it (step4_plan.md M6c1). So
+// is an access whose segment's check failed (`faults`: the load port's, the
+// store address's): its event is #GP(0), or #SS(0) through SS, made here
+// from the micro-op's segment (step4_plan.md M6c2); it comes before an
+// assist the same access would take.
 // An x87 micro-op whose unmasked exception keeps its instruction's
 // destination (step4_plan.md M5d1; the control word's masks as retirement
 // leaves them, `retired_masks`, from the micro-ops writing CONTROL): IE, DE
@@ -115,10 +119,12 @@ module rob
   input  tag_t                         load_complete_tag,
   input  logic [31:0]                  load_complete_value,
   input  logic                         load_complete_assists,  // ... its instruction takes the assist
+  input  logic                         load_complete_faults,   // ... its segment's check failed
   input  logic [DONES-1:0]             done_complete,
   input  tag_t [DONES-1:0]             done_complete_tag,
   input  logic [DONES-1:0]             done_writes_code,       // ... its store writes a code line in flight
   input  logic [DONES-1:0]             done_assists,           // ... its instruction takes the assist
+  input  logic [DONES-1:0]             done_faults,            // ... its segment's check failed
   input  logic [X87_WRITES-1:0]        x87_complete,           // an x87 result (the load's done by load_complete)
   input  tag_t [X87_WRITES-1:0]        x87_complete_tag,
   input  x87_value_t [X87_WRITES-1:0]  x87_complete_value,
@@ -174,7 +180,7 @@ module rob
   output logic [31:0]                  event_eip,              // ... its instruction's address
   output logic [3:0]                   event_length            // ... and length (a trap's next EIP)
 );
-  logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, fell_through, writes_code, assists, events;
+  logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, fell_through, writes_code, assists, events, faults;
   logic                         code_written;   // a micro-op retired of the instruction retiring wrote code
   logic                         code_written_next;
   logic                         keeping, keeping_next;   // ... kept its instruction's destination
@@ -362,17 +368,21 @@ module rob
       retire_tag[k] = head + tag_t'(k);
       oldest[k] = entry(retire_tag[k]);
       result = result_of(result_read[READS + k], oldest[k]);
-      if (going && valid[oldest[k]] && done[oldest[k]] && assists[oldest[k]]) begin
+      if (going && valid[oldest[k]] && done[oldest[k]] && assists[oldest[k]] && !faults[oldest[k]]) begin
         assist = 1'b1;
         assist_eip = allocated_read[k].eip;
       end
-      if (going && valid[oldest[k]] && done[oldest[k]] && events[oldest[k]]) begin
+      if (going && valid[oldest[k]] && done[oldest[k]] && (events[oldest[k]] || faults[oldest[k]])) begin
         event_raised = 1'b1;
-        event_value = event_t'(result.value);
+        event_value = faults[oldest[k]]
+                    ? '{vector_number: allocated_read[k].segment == SEGMENT_SS ? VECTOR_SS : VECTOR_GP,
+                        has_code: 1'b1, default: '0}
+                    : event_t'(result.value);
         event_eip = allocated_read[k].eip;
         event_length = allocated_read[k].length;
       end
       going = going && valid[oldest[k]] && done[oldest[k]] && !assists[oldest[k]] && !events[oldest[k]]
+           && !faults[oldest[k]]
            && !((ended || k > 1) && allocated_read[k].state_made);
       ended = ended || allocated_read[k].last;
       retire[k] = going;
@@ -481,6 +491,7 @@ module rob
       if (load_complete) begin
         done[loading] <= 1'b1;
         assists[loading] <= load_complete_assists;
+        faults[loading] <= load_complete_faults;
       end
       if (x87_complete[0]) done[x87_completing[0]] <= 1'b1;   // (a load's: load_complete)
       for (int k = 0; k < WIDTH; k++) if (born_done[k]) done[born_done_entry[k]] <= 1'b1;
@@ -489,6 +500,7 @@ module rob
           done[finishing[p]] <= 1'b1;
           writes_code[finishing[p]] <= done_writes_code[p];
           assists[finishing[p]] <= done_assists[p];
+          faults[finishing[p]] <= done_faults[p];
         end
       for (int k = 0; k < RETIRES; k++)
         if (released[k]) valid[released_entry[k]] <= 1'b0;
@@ -504,6 +516,7 @@ module rob
           writes_code[allocating[k]] <= 1'b0;
           assists[allocating[k]] <= allocate_assists[k];
           events[allocating[k]] <= 1'b0;
+          faults[allocating[k]] <= 1'b0;
         end
       tail <= tail + count(8'(allocate));
     end

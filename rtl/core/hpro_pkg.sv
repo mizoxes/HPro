@@ -177,7 +177,8 @@ package hpro_pkg;
     logic [15:0] code;
   } event_t;
   localparam int EVENT_ON_OVERFLOW = 0;  // KIND_EVENT's function bit 0: only when OF is set (INTO)
-  localparam logic [7:0] VECTOR_DE = 8'd0, VECTOR_BP = 8'd3, VECTOR_OF = 8'd4, VECTOR_UD = 8'd6;
+  localparam logic [7:0] VECTOR_DE = 8'd0, VECTOR_BP = 8'd3, VECTOR_OF = 8'd4, VECTOR_UD = 8'd6, VECTOR_SS = 8'd12,
+                         VECTOR_GP = 8'd13;
   // an event's delivery through the IDT (routine.sv): INT n's and INT 3's, or the front end's after an event's
   // flush (its pseudo instruction, at the event's instruction's EIP)
   typedef struct packed {
@@ -252,28 +253,31 @@ package hpro_pkg;
 
   // an instruction's form: its micro-ops' roles, in order (the decoder builds each role's micro-op; the fetch
   // queue counts them). Past four, the decoder gives them over two clocks, four in the first; a routine's
-  // micro-ops are routine.sv's, over as many clocks as it takes.
+  // micro-ops are routine.sv's, over as many clocks as it takes. Every check comes before the first write to
+  // the machine (step4_plan.md M6c2): the loads, then a store's address, then the rest; its data last.
   typedef enum logic [2:0] {ROLE_LOAD, ROLE_PRE, ROLE_OPERATION, ROLE_POST, ROLE_STORE_ADDRESS, ROLE_STORE_DATA,
                             ROLE_ADJUST, ROLE_BRANCH} role_t;
   typedef enum logic [5:0] {
     FORM_OPERATION,          // the operation (an unknown instruction's: its #UD)
     FORM_LOAD,               // a load into its register, a narrow one merged (MOV r, m; IN; OUT)
     FORM_LOAD_OPERATION,     // a load into the temporary, the operation on it
-    FORM_READ_MODIFY_WRITE,  // ... and the result stored back
+    FORM_READ_MODIFY_WRITE,  // ... and the result stored back (the store's address before the operation)
     FORM_STORE,              // a store (MOV m, r/imm)
-    FORM_OPERATION_STORE,    // the operation into the temporary, stored (SETcc m)
+    FORM_OPERATION_STORE,    // the store's address, the operation into the temporary, stored (SETcc m)
     FORM_PUSH,               // the store below ESP, ESP's adjustment
-    FORM_OPERATION_PUSH,     // PUSHF: the operation into the temporary, pushed
+    FORM_OPERATION_PUSH,     // PUSHF: the store's address below ESP, the operation into the temporary, its data,
+                             // ESP's adjustment
     FORM_POP_OPERATION,      // POPF: the load at ESP into the temporary, ESP's adjustment, the operation on it
     FORM_LOAD_PUSH,          // PUSH m: the load into the temporary first
     FORM_POP,                // the load at ESP, ESP's adjustment
-    FORM_POP_STORE,          // POP m: ... then the store (its address after ESP moves)
+    FORM_POP_STORE,          // POP m: the load at ESP, the store's address (formed with ESP after the pop), ESP's
+                             // adjustment, the store's data
     FORM_OPERATION_POST,     // MUL, DIV r16/r32: the operation into eAX, the second into eDX
     FORM_LOAD_OPERATION_POST,// ... their memory forms: the load into the temporary first
     FORM_PRE_OPERATION,      // SHLD, SHRD r, r, CL: the count and flags first; XADD r, r: the move, paired
     FORM_PRE_OPERATION_POST, // XCHG r, r: the temporary takes one, the one the other, the other the temporary;
                              // CMPXCHG r, r: the compare, then each write; XADD r8, r8 in one register
-    FORM_LEAVE,              // ESP from EBP, EBP loaded, ESP's adjustment
+    FORM_LEAVE,              // the load at EBP into the temporary, ESP from EBP past it, EBP from the temporary
     FORM_TABLE,              // XLAT: the index from AL, the load into AL
     FORM_OUT,                // OUT: eAX into the temporary, then the port write, which takes it at the head
     FORM_LOOP,               // ECX's decrement, the jump on it
@@ -281,8 +285,9 @@ package hpro_pkg;
     FORM_RETURN,             // the return address loaded, ESP's adjustment, the jump
     FORM_LOAD_BRANCH,        // JMP m: the target loaded, the jump
     FORM_PREFIX,             // a prefix before the one its instruction counts: no micro-op (the decoders pass it on)
-    FORM_LOAD_PRE_OPERATION_STORE,      // XADD m, r; SHLD, SHRD m, r, CL (the count into the second temporary)
-    FORM_LOAD_PRE_OPERATION_POST_STORE, // CMPXCHG m, r
+    FORM_LOAD_PRE_OPERATION_STORE,      // XADD m, r; SHLD, SHRD m, r, CL (the count into the second temporary):
+                                        // the load, the store's address, ..., the store's data
+    FORM_LOAD_PRE_OPERATION_POST_STORE, // CMPXCHG m, r (the same)
     FORM_LOAD_CALL,          // CALL m: the target loaded, the return address pushed, the jump
     FORM_PRE_CALL,           // CALL ESP: ESP into the temporary first
     FORM_ROUTINE,            // PUSHA, POPA, ENTER, BT* m, r, CPUID, RDTSC, SGDT, SIDT, LGDT, LIDT: routine.sv's
@@ -321,20 +326,20 @@ package hpro_pkg;
       FORM_OPERATION:         form_sequence = '{3'd1, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_OPERATION}};
       FORM_LOAD:              form_sequence = '{3'd1, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_LOAD}};
       FORM_LOAD_OPERATION:    form_sequence = '{3'd2, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_OPERATION, ROLE_LOAD}};
-      FORM_READ_MODIFY_WRITE: form_sequence = '{3'd4, '0, '{ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_OPERATION, ROLE_LOAD}};
+      FORM_READ_MODIFY_WRITE: form_sequence = '{3'd4, '0, '{ROLE_STORE_DATA, ROLE_OPERATION, ROLE_STORE_ADDRESS, ROLE_LOAD}};
       FORM_STORE:             form_sequence = '{3'd2, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_STORE_DATA, ROLE_STORE_ADDRESS}};
-      FORM_OPERATION_STORE:   form_sequence = '{3'd3, '0, '{ROLE_LOAD, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_OPERATION}};
+      FORM_OPERATION_STORE:   form_sequence = '{3'd3, '0, '{ROLE_LOAD, ROLE_STORE_DATA, ROLE_OPERATION, ROLE_STORE_ADDRESS}};
       FORM_PUSH:              form_sequence = '{3'd3, '0, '{ROLE_LOAD, ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS}};
-      FORM_OPERATION_PUSH:    form_sequence = '{3'd4, '0, '{ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_OPERATION}};
+      FORM_OPERATION_PUSH:    form_sequence = '{3'd4, '0, '{ROLE_ADJUST, ROLE_STORE_DATA, ROLE_OPERATION, ROLE_STORE_ADDRESS}};
       FORM_POP_OPERATION:     form_sequence = '{3'd3, '0, '{ROLE_LOAD, ROLE_OPERATION, ROLE_ADJUST, ROLE_LOAD}};
       FORM_LOAD_PUSH:         form_sequence = '{3'd4, '0, '{ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_LOAD}};
       FORM_POP:               form_sequence = '{3'd2, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_ADJUST, ROLE_LOAD}};
-      FORM_POP_STORE:         form_sequence = '{3'd4, '0, '{ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_ADJUST, ROLE_LOAD}};
+      FORM_POP_STORE:         form_sequence = '{3'd4, '0, '{ROLE_STORE_DATA, ROLE_ADJUST, ROLE_STORE_ADDRESS, ROLE_LOAD}};
       FORM_OPERATION_POST:    form_sequence = '{3'd2, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_POST, ROLE_OPERATION}};
       FORM_LOAD_OPERATION_POST: form_sequence = '{3'd3, '0, '{ROLE_LOAD, ROLE_POST, ROLE_OPERATION, ROLE_LOAD}};
       FORM_PRE_OPERATION:     form_sequence = '{3'd2, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_OPERATION, ROLE_PRE}};
       FORM_PRE_OPERATION_POST: form_sequence = '{3'd3, '0, '{ROLE_LOAD, ROLE_POST, ROLE_OPERATION, ROLE_PRE}};
-      FORM_LEAVE:             form_sequence = '{3'd3, '0, '{ROLE_LOAD, ROLE_ADJUST, ROLE_LOAD, ROLE_PRE}};
+      FORM_LEAVE:             form_sequence = '{3'd3, '0, '{ROLE_LOAD, ROLE_POST, ROLE_ADJUST, ROLE_LOAD}};
       FORM_TABLE:             form_sequence = '{3'd2, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_PRE}};
       FORM_OUT:               form_sequence = '{3'd2, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_PRE}};
       FORM_LOOP:              form_sequence = '{3'd2, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_BRANCH, ROLE_OPERATION}};
@@ -348,10 +353,10 @@ package hpro_pkg;
                                 '{ROLE_PRE, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_OPERATION}};
       FORM_LOAD_PRE_OPERATION_STORE:
         form_sequence = '{3'd5, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_STORE_DATA},
-                                '{ROLE_STORE_ADDRESS, ROLE_OPERATION, ROLE_PRE, ROLE_LOAD}};
+                                '{ROLE_OPERATION, ROLE_PRE, ROLE_STORE_ADDRESS, ROLE_LOAD}};
       FORM_LOAD_PRE_OPERATION_POST_STORE:
-        form_sequence = '{3'd6, '{ROLE_LOAD, ROLE_LOAD, ROLE_STORE_DATA, ROLE_STORE_ADDRESS},
-                                '{ROLE_POST, ROLE_OPERATION, ROLE_PRE, ROLE_LOAD}};
+        form_sequence = '{3'd6, '{ROLE_LOAD, ROLE_LOAD, ROLE_STORE_DATA, ROLE_POST},
+                                '{ROLE_OPERATION, ROLE_PRE, ROLE_STORE_ADDRESS, ROLE_LOAD}};
       FORM_LOAD_CALL:
         form_sequence = '{3'd5, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_BRANCH},
                                 '{ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_LOAD}};

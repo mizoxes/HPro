@@ -584,6 +584,7 @@ module core
   x87_value_t       load_w_x87_value;
   x87_raised_t      load_w_raised;
   logic             load_w_assists;
+  logic             load_w_faults;
   logic [31:0]      load_w_offset;
   load_index_t      load_w_load;
   logic [31:2]      m_next_dword, m_previous_dword;
@@ -603,12 +604,13 @@ module core
     .read_hit(read_hit[LOAD_READ +: 3]), .read_value(read_value[LOAD_READ +: 3]), .architectural,
     .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid), .all_w_tag(w_tag),
     .all_w_result(w_result),
-    .segment_base, .a_valid(load_a_valid), .a_tag(load_a_tag),
+    .segment_base, .descriptors, .a_valid(load_a_valid), .a_tag(load_a_tag),
     .data_read_dword, .data_read_next_dword, .data_read_at_head, .data_read_bytes, .data_read_hit, .data_read_held,
     .m_valid, .m_tag, .m_address, .m_next_dword, .m_previous_dword, .m_size, .m_format, .m_store, .m_load, .forward, .forward_store, .w_forward_store(forwarding_store),
     .forward_data, .blocked, .blocked_on, .blocked_until_written,
     .w_valid(load_w_valid), .w_tag(load_w_tag), .w_value(load_w_value), .w_bytes(load_w_bytes),
     .w_format(load_w_format), .w_x87_value(load_w_x87_value), .w_raised(load_w_raised), .w_assists(load_w_assists),
+    .w_faults(load_w_faults),
     .w_offset_write(load_w_offset_write), .w_offset(load_w_offset), .w_blocked(load_w_blocked),
     .w_failed(load_w_failed),
     .w_address(load_w_address), .w_size(load_w_size), .w_store(load_w_store), .w_load(load_w_load),
@@ -633,6 +635,8 @@ module core
   logic             address_data_pointer;
   logic [31:0]      address_segment_base;
   logic             address_assists;
+  logic [31:0]      address_offset;
+  segment_t         address_segment;
   assign read_tag[ADDRESS_READ +: 2] = memory_grant_source[1][1:0];
   store_address_port u_store_address_port (
     .clk, .reset, .flush, .issue_valid(memory_issue_valid[1]), .issue_uop(memory_issue_uop[1]),
@@ -645,8 +649,10 @@ module core
     .load_valid(load_w_valid), .load_tag(load_w_tag), .load_value(load_w_value), .load_failed(load_w_failed),
     .segment_base, .a_valid(address_valid), .a_tag(address_tag), .a_store(address_store), .address(store_address),
     .a_size(store_size), .a_unlocks(store_unlocks), .a_data_pointer(address_data_pointer),
-    .a_segment_base(address_segment_base), .a_assists(address_assists));
-  // its done a clock later (M4d2), with whether its lines are code lines in flight (compared from flops)
+    .a_segment_base(address_segment_base), .a_assists(address_assists), .a_offset(address_offset),
+    .a_segment(address_segment));
+  // its done a clock later (M4d2), with whether its lines are code lines in flight (compared from flops), and
+  // whether its segment's check fails (segment_check.sv: a write)
   logic             address_done;
   tag_t             address_done_tag;
   logic [31:0]      done_address;
@@ -654,6 +660,9 @@ module core
   logic [31:0]      done_segment_base;
   logic             done_assists;                // eight bytes not 4-aligned: the assist
   logic [1:0]       done_size;
+  logic [31:0]      done_offset;
+  segment_t         done_segment;
+  logic             done_segment_faults, done_faults;
   logic [4:0]       done_last;   // the store's last byte from its line's start (16 or more: the next line)
   always_ff @(posedge clk) begin
     address_done <= !reset && !flush && address_valid;
@@ -663,7 +672,12 @@ module core
     done_segment_base <= address_segment_base;
     done_assists <= address_assists;
     done_size <= store_size;
+    done_offset <= address_offset;
+    done_segment <= address_segment;
   end
+  segment_check u_store_check (.descriptor(descriptors[done_segment == SEGMENT_LINEAR ? SEGMENT_ES : done_segment]),
+                               .offset(done_offset), .size(done_size), .write(1'b1), .faults(done_segment_faults));
+  assign done_faults = done_segment != SEGMENT_LINEAR && done_segment_faults;
   assign done_last = {1'b0, done_address[3:0]} + (5'd1 << done_size) - 5'd1;
   assign done_lines[0] = done_address[31:4];
   assign done_lines[1] = done_address[31:4] + 28'(done_last[4]);
@@ -860,9 +874,10 @@ module core
     .complete(w_valid), .complete_tag(w_tag), .complete_value(w_result), .complete_flags(w_flags),
     .complete_redirect(w_redirect), .complete_target(w_target), .complete_raises(w_raises), .complete_fell_through(w_fell_through),
     .load_complete(load_w_valid), .load_complete_tag(load_w_tag), .load_complete_value(load_w_value),
-    .load_complete_assists(load_w_assists),
+    .load_complete_assists(load_w_assists), .load_complete_faults(load_w_faults),
     .done_complete({data_valid, address_done}), .done_complete_tag({data_tag, address_done_tag}),
     .done_writes_code({1'b0, store_writes_code}), .done_assists({1'b0, done_assists}),
+    .done_faults({1'b0, done_faults}),
     .x87_complete({load_w_valid && load_w_format != X87_FORMAT_NONE, x87_w_valid}), .x87_complete_tag({load_w_tag, x87_w_tag}),
     .x87_complete_value({load_w_x87_value, x87_w_result}),
     .raise({data_valid && data_x87_store, load_w_valid && load_w_format != X87_FORMAT_NONE, x87_w_valid}),

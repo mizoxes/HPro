@@ -68,13 +68,15 @@ And M6b's segment loads:
 
 - **Events** (M6c1) are taken as their micro-op becomes the oldest, through
   a pseudo instruction the front end puts into the first decoder (chapter
-  15): #DE, #UD, INT n, INT 3, INTO and IRET so far.
+  15): #DE, #UD, INT n, INT 3, INTO and IRET, and every access's segment
+  check (#GP(0), #SS(0), chapter 12) so far.
 
 Still to come:
-- **The other events at retirement**: the segment and privilege faults,
-  interrupts, #DB, page misses.
-- **Protection**: the segment limits and checks; privilege levels; LTR's
-  type and presence checks; HSoC's GDT-only rules. A fault
+- **The other events at retirement**: the segment loads' faults (#GP with
+  the selector, #NP), privilege faults, interrupts, #DB, page misses.
+- **Protection**: the segment loads', far transfers' and gates' checks; CS's
+  limit at fetch; privilege levels; LTR's type and presence checks; HSoC's
+  GDT-only rules. A fault
   inside an x87 image leaves none of its loaded words applied (M5d4).
 - **Paging** with HSoC's TLBs (a 32-entry 4-way TLB and a 4-entry code TLB)
   and walker. The code cache's tags become physical.
