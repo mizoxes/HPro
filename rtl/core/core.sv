@@ -154,7 +154,7 @@ module core
         if (!commit_kept[k]) committed_stack = commit_x87[k].after;
         if (commit_x87[k].action == STATUS_CLEAR) committed_status[6:0] = '0;
         for (int c = 0; c < 4; c++)
-          if (commit_x87[k].condition_mask[c])
+          if (commit_x87[k].condition_mask[c] && !(commit_raised[k].codes_kept && (c == 0 || c == 3)))
             committed_status[c == 3 ? STATUS_C3 : STATUS_C0 + c] = commit_x87[k].condition[c] || commit_raised[k].condition[c]
                                                                  || c == 1 && commit_raised[k].round_up;
         if (commit_x87[k].pointers) {committed_fip, committed_fop} = {commit_eip[k], commit_x87[k].opcode};

@@ -168,13 +168,13 @@ module x87_port
                          .unordered_quiet(e_uop.function_code == 4'(X87_COMPARE_UNORDERED)),
                          .examine(e_uop.function_code == 4'(X87_EXAMINE)), .empty(e_uop.immediate[0]),
                          .raised(compared));
-  // a stack fault's flags: IE and SF, the condition codes 111 (a compare's) with C1 an overflow's
+  // a stack fault's flags: IE and SF; C1 an overflow's, C3 C2 C0 111 for a compare (unordered), else 000
   x87_raised_t faulted;
   always_comb begin
     faulted = '0;
     faulted.exceptions[X87_IE] = 1'b1;
     faulted.stack_fault = 1'b1;
-    faulted.condition = {2'b11, e_uop.immediate[0], 1'b1};
+    faulted.condition = {{2{e_uop.immediate[1]}}, e_uop.immediate[0], e_uop.immediate[1]};   // ({C3, C2, C1, C0})
   end
   logic compares;
   assign compares = e_uop.function_code == 4'(X87_COMPARE) || e_uop.function_code == 4'(X87_COMPARE_UNORDERED)
@@ -211,7 +211,7 @@ module x87_port
   x87_value_t  quotient;
   x87_raised_t quotient_raised;
   x87_divider u_divider (.clk, .reset, .flush, .start(e_valid && e_iterative), .a(operand[0]), .b(operand[1]),
-                         .root(e_uop.function_code == 4'(X87_SQUARE_ROOT)), .denormal_operand,
+                         .operation(x87_divider_operation_t'(e_uop.immediate[1:0])), .denormal_operand,
                          .precision(control[9:8]), .rounding, .overflow_masked(control[3]),
                          .underflow_masked(control[4]), .busy(divider_busy_now), .claim(divider_claim),
                          .waking(divider_waking), .finishing(quotient_finishing), .result(quotient),

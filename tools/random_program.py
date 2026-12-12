@@ -452,8 +452,9 @@ def x87():
     image = r.choice(["fnstenv %s", "fnstenv %s", "fnsave %s"]) % ("[%s%+d]" % (r.choice(["ebx", "esi", "edi", "ebp"]), r.randrange(-8, 8) * 4))
     return image.replace(" ", "w ", 1) if r.randrange(4) == 0 else image     # (FNSTENVW, FNSAVEW)
 
-# The fast path's x87 (HPro M5b5, `fastx87`): the instructions built so far (M5c's divides and square root
-# among them), none that takes the long path (M5d's: the rest, the images, BCD, and any stack fault). Each pass starts
+# The fast path's x87 (HPro M5b5, `fastx87`): the instructions built so far (M5c's divides and square root,
+# M5d2a's remainders among them), none that takes the long path (M5d's: the rest, the images, BCD, and any stack
+# fault). Each pass starts
 # from FNINIT, and the stack is followed here (which slots are empty), so no instruction overflows the
 # stack or reads an empty register.
 FAST_MEMORY_ARITH = ["fadd", "fmul", "fcom", "fcomp", "fsub", "fsubr", "fdiv", "fdivr"]
@@ -511,6 +512,8 @@ def fast_x87():
                 pop()
             return "%s st(%d)" % (op, i)                     # (FXCH: both full, the names swap, both stay full)
         if k == 8 and full(0) and full(1):
+            if r.randrange(2):
+                return r.choice(["fprem", "fprem1"])
             pop()
             pop()
             return r.choice(["fcompp", "fucompp"])

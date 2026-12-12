@@ -325,9 +325,11 @@ package hpro_pkg;
   endfunction
   // the flags an x87 micro-op's execution raises, ORed into the status word as it commits: the exceptions
   // (the status word's bits 5:0: PE UE OE ZE DE IE) and SF (a stack fault, bit 6), C1's round-up (an
-  // instruction that rounds sets C1 to it), and the condition codes a compare, FXAM or a stack fault finds,
-  // {C3, C2, C1, C0} (ORed with its decoded ones)
+  // instruction that rounds sets C1 to it), and the condition codes a compare, FXAM, a remainder or a stack
+  // fault finds, {C3, C2, C1, C0} (ORed with its decoded ones), but for C3 and C0 when they are kept (a
+  // remainder's NaN result: the host's)
   typedef struct packed {
+    logic       codes_kept;
     logic       stack_fault;
     logic [3:0] condition;
     logic       round_up;
@@ -439,13 +441,19 @@ package hpro_pkg;
                             X87_TEST,              // a against zero (FTST)
                             X87_EXAMINE,           // a's class (FXAM; the immediate's bit 0: a is empty)
                             X87_MULTIPLY,          // a × b (x87_multiplier.sv: five clocks, rounded by PC and RC)
-                            X87_DIVIDE,            // a / b (x87_divider.sv: one at a time, its clocks by PC)
-                            X87_SQUARE_ROOT,       // a's root
-                            X87_STACK_FAULT        // a stack fault's masked response: the indefinite, IE, SF, and
-                                                   // the condition codes 111 with C1 the immediate's bit 0 (an
-                                                   // overflow: a push onto a full register)
+                            X87_DIVIDER,           // x87_divider.sv's operation the immediate names
+                                                   // (x87_divider_operation_t): one at a time, its clocks by its
+                                                   // operands and PC
+                            X87_STACK_FAULT        // a stack fault's masked response: the indefinite, IE, SF, C1
+                                                   // the immediate's bit 0 (an overflow: a push onto a full
+                                                   // register), C3 C2 C0 its bit 1 (a compare's: unordered)
                            } x87_function_t;
 
+  typedef enum logic [1:0] {DIVIDER_QUOTIENT,      // a / b (FDIV)
+                            DIVIDER_ROOT,          // a's root (FSQRT)
+                            DIVIDER_REMAINDER,     // a's partial remainder by b, the quotient truncated (FPREM)
+                            DIVIDER_REMAINDER_NEAREST   // ... the quotient rounded to nearest (FPREM1)
+                           } x87_divider_operation_t;
   typedef enum logic [2:0] {CONSTANT_ONE, CONSTANT_L2T, CONSTANT_L2E, CONSTANT_PI, CONSTANT_LG2, CONSTANT_LN2,
                             CONSTANT_ZERO} x87_constant_t;   // (D9 E8 to EE, in order)
   // the status word's bits: B, C3, TOP (13:11), C2, C1, C0, ES, SF, PE, UE, OE, ZE, DE, IE
@@ -524,7 +532,7 @@ package hpro_pkg;
   endfunction
   function automatic logic x87_iterative(input uop_t uop);
     x87_iterative = uop.kind == KIND_X87
-                 && (uop.function_code == 4'(X87_DIVIDE) || uop.function_code == 4'(X87_SQUARE_ROOT));
+                 && uop.function_code == 4'(X87_DIVIDER);
   endfunction
   function automatic logic x87_long(input uop_t uop);
     x87_long = x87_latency(uop) != 3'd1 || x87_iterative(uop);

@@ -65,12 +65,14 @@ module x87_decode
   endfunction
   logic [2:0] pushed;
   assign pushed = stack_before.top - 3'd1;
-  register_t st0, sti, new_top;
+  register_t st0, st1, sti, new_top;
   assign st0 = name_register(stack_before.names[slot(3'd0)]);
+  assign st1 = name_register(stack_before.names[slot(3'd1)]);
   assign sti = name_register(stack_before.names[slot(i)]);
   assign new_top = name_register(stack_before.names[pushed]);
-  logic st0_empty, sti_empty, push_full;
+  logic st0_empty, st1_empty, sti_empty, push_full;
   assign st0_empty = stack_before.empty[slot(3'd0)];
+  assign st1_empty = stack_before.empty[slot(3'd1)];
   assign sti_empty = stack_before.empty[slot(i)];
   assign push_full = !stack_before.empty[pushed];
 
@@ -120,7 +122,7 @@ module x87_decode
     case (reg_field)
       3'd1:       arithmetic_function = X87_MULTIPLY;
       3'd4, 3'd5: arithmetic_function = X87_SUBTRACT;
-      3'd6, 3'd7: arithmetic_function = X87_DIVIDE;
+      3'd6, 3'd7: arithmetic_function = X87_DIVIDER;   // (the immediate 0: DIVIDER_QUOTIENT)
       default:    arithmetic_function = X87_ADD;
     endcase
   // a compare's or FXAM's micro-op: ST(0) against b, the condition codes its result
@@ -340,19 +342,37 @@ module x87_decode
               after.empty[pushed] = 1'b0;
               effect.condition_mask[1] = 1'b1;
             end
-            3'd6: begin                                   // FDECSTP (F6), FINCSTP (F7)
-              in_set = i == 3'd6 || i == 3'd7;
-              after.top = i[0] ? stack_before.top + 3'd1 : pushed;
-              effect.condition_mask[1] = 1'b1;
-            end
+            3'd6:
+              if (i == 3'd5) begin                        // FPREM1
+                in_set = 1'b1;
+                faults = st0_empty || st1_empty;
+                written = st0;
+                after.empty[slot(3'd0)] = 1'b0;
+                operation = arithmetic(X87_DIVIDER, st0, st0, st1);
+                operation.immediate = 32'(DIVIDER_REMAINDER_NEAREST);
+                effect.condition_mask = 4'b1111;
+              end else begin                              // FDECSTP (F6), FINCSTP (F7)
+                in_set = i == 3'd6 || i == 3'd7;
+                after.top = i[0] ? stack_before.top + 3'd1 : pushed;
+                effect.condition_mask[1] = 1'b1;
+              end
             3'd7:
               if (i == 3'd2) begin                        // FSQRT
                 in_set = 1'b1;
                 faults = st0_empty;
                 written = st0;
                 after.empty[slot(3'd0)] = 1'b0;
-                operation = arithmetic(X87_SQUARE_ROOT, st0, st0, st0);
+                operation = arithmetic(X87_DIVIDER, st0, st0, st0);
+                operation.immediate = 32'(DIVIDER_ROOT);
                 effect.condition_mask[1] = 1'b1;
+              end else if (i == 3'd0) begin               // FPREM
+                in_set = 1'b1;
+                faults = st0_empty || st1_empty;
+                written = st0;
+                after.empty[slot(3'd0)] = 1'b0;
+                operation = arithmetic(X87_DIVIDER, st0, st0, st1);
+                operation.immediate = 32'(DIVIDER_REMAINDER);
+                effect.condition_mask = 4'b1111;
               end
             default: ;
           endcase
@@ -437,6 +457,9 @@ module x87_decode
     fault_operation.function_code = 4'(X87_STACK_FAULT);
     fault_operation.destination = written;
     fault_operation.immediate[0] = overflow;
+    fault_operation.immediate[1] = operation.kind == KIND_X87 && (operation.function_code == 4'(X87_COMPARE)
+                                   || operation.function_code == 4'(X87_COMPARE_UNORDERED)
+                                   || operation.function_code == 4'(X87_TEST));   // (unordered)
     fault_second = '0;
     if (escape == 3'd1 && modrm[7:3] == 5'b11001 && st0_empty && sti_empty) begin   // FXCH of two empty
       fault_second = fault_operation;

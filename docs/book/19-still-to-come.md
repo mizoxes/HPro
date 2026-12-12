@@ -39,6 +39,11 @@ step4_plan.md's "M5 in steps". Built so far:
   keeps the control word's masks, and an unmasked IE, DE or ZE (a
   store's OE or UE) keeps the instruction's destination: no value, no
   change of the stack, no store, only the flags and condition codes.
+- M5d2a: FPREM and FPREM1 in the divider, which makes a remainder's
+  quotient two bits a clock (a partial reduction's 33 to 64 bits when
+  the exponents differ by 64 or more, as HSoC's), then rounds FPREM1's
+  quotient to nearest. A remainder below the divisor's exponent writes 7
+  clocks after its grant: it claims the port's write at its start.
 
 The plan:
 - **The stack resolved at decode.** The decoders keep TOP, the value name

@@ -178,6 +178,18 @@ CASES = [
                                                                            "fdiv qword ptr [ebx]",       1, 38),
     ("fdiv by 1.0",      "fninit\n    fld1\n    fldpi",                  "fdiv st, st(1)",             1, 9),
     ("fsqrt",            "fninit\n    fldpi",                             "fsqrt",                      1, 69),
+    # FPREM and FPREM1 (step4_plan.md M5d2): micro-ops at three a clock below D 0 (no quotient bits), else the
+    # divide that makes their D + 1 bits (18, 32, 38 by the bits), and the add that keeps D
+    ("fprem D < 0",      "fninit\n    fldpi\n    fld1",                  "fprem",                      1, 7.7),
+    ("fprem1 D < 0",     "fninit\n    fldpi\n    fld1",                  "fprem1",                     1, 11),
+    ("fprem D 20 + fadd", "fninit\n    mov ebx, 1100h\n    mov dword ptr [ebx], 200000h\n    mov dword ptr [ebx+4], 0\n    fild qword ptr [ebx]\n    fldpi\n    fild qword ptr [ebx]",
+                                                                           "fprem\n    fadd st, st(2)", 1, 21),
+    ("fprem1 D 20 + fadd", "fninit\n    mov ebx, 1100h\n    mov dword ptr [ebx], 200000h\n    mov dword ptr [ebx+4], 0\n    fild qword ptr [ebx]\n    fldpi\n    fild qword ptr [ebx]",
+                                                                           "fprem1\n    fadd st, st(2)", 1, 21),
+    ("fprem D 61 + fadd", "fninit\n    mov ebx, 1100h\n    mov dword ptr [ebx], 0\n    mov dword ptr [ebx+4], 40000000h\n    fild qword ptr [ebx]\n    fldpi\n    fild qword ptr [ebx]",
+                                                                           "fprem\n    fadd st, st(2)", 1, 41),
+    ("fprem1 D 61 + fadd", "fninit\n    mov ebx, 1100h\n    mov dword ptr [ebx], 0\n    mov dword ptr [ebx+4], 40000000h\n    fild qword ptr [ebx]\n    fldpi\n    fild qword ptr [ebx]",
+                                                                           "fprem1\n    fadd st, st(2)", 1, 41),
 ]
 N = 64
 
