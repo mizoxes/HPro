@@ -1,0 +1,57 @@
+# 19. Still to come
+
+The order is decided (2026-12-12): the x87 and the system, which Quake needs
+to run at all, come before the speed-up of recovering rename at the branch.
+
+## 19.1 M5: the x87
+
+Quake's renderer, math and sound mixing are floating point. The spec's plan
+(§4) is:
+- **The stack renamed.** Eight value names in the map, with the status and
+  control words. FXCH costs no micro-op: it swaps two names, as the Pentium
+  Pro's does.
+- **An x87 queue** of 6 entries and one issue port.
+- **Units**: a pipelined adder (3 clocks) and a pipelined multiplier on DSP
+  blocks (5 clocks), at the Pentium Pro's latencies (D21); an iterative
+  divider and square root.
+- **The long operations** (transcendentals, FSAVE and FRSTOR, ...) in
+  microcode. HSoC's rule is that the transcendentals are within an ulp of
+  the host's result (D78), and every other result is bit-exact.
+- **Verification**: HSoC's model runs every x87 instruction on the host's own
+  x87, so every result, rounding and condition code is checked exactly. The
+  x87 random programs and HSoC's x87 directed tests come over.
+
+## 19.2 M6: the system
+
+- **Events at retirement**: faults, interrupts, #DB, page misses. Precise by
+  construction: an event is taken when its micro-op is the oldest.
+- **Protection**: segment registers with their descriptors, limits and
+  checks; privilege levels; far transfers; HSoC's GDT-only rules.
+- **Paging** with HSoC's TLBs (a 32-entry 4-way TLB and a 4-entry code TLB)
+  and walker. The code cache's tags become physical.
+- **CR and DR registers**, debug breakpoints, and the test registers.
+- **The write-back cache's system side**: a snoop of a dirty line (HITM#),
+  WBINVD and PWT. The data cache's flush operation (chapter 13) serves the
+  snoop and WBINVD.
+- **Verification**: HSoC's random system programs (stages A to E), interrupt
+  injection, h86's system programs.
+
+## 19.3 M4c2: recovery at the branch
+
+Today a resteer starts fetch at once, but rename waits until the branch
+retires (chapter 15). M4c2 restores rename at the branch. The map is
+restored from a checkpoint taken at the branch, the ROB's and queues' tails
+move back, and younger micro-ops are dropped from the queues and ports by
+their age. The model gives about 1.6% of a frame for it.
+
+## 19.4 M7: Quake on the KV260
+
+- **The flow moves to Vivado**: the free edition, with the Zynq UltraScale+
+  and Kria devices. The block RAM wrappers gain Xilinx's style hints, and
+  the core is synthesized for its first LUT and Fmax figures.
+- **The board**: the ARM processing system takes the roles of HSoC's
+  board-side helpers: booting, the disk image, the keyboard. Memory is the
+  processing system's DDR4 behind its AXI ports. A miss costs more there than
+  in the performance model, and an L2 in UltraRAM is the answer to measure.
+- **Quake in simulation** against its trace first, clocks a frame against the
+  model. Then on the board, `timedemo demo1`.

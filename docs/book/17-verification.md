@@ -1,0 +1,95 @@
+# 17. Verification
+
+The question at every step is the same: does HPro do what HSoC's model does,
+instruction by instruction, in every sequence, on every bus? Everything below
+serves that, and `make test` runs it all. A milestone is green only when all
+of it passes.
+
+## 17.1 The model
+
+HSoC's C model (`model/`, about 1,700 lines) runs one instruction, or
+delivers one event, at a time. It knows nothing of clocks. It is itself
+checked against the host processor (`make host_check`) and against programs
+whose results are known (`make model_programs`, `make model_random_system`).
+The performance model's decoder is checked against its traces (chapter 2).
+
+## 17.2 The lockstep testbench
+
+`tb/core/tb.cpp` runs the core (Verilator) beside the model. After each
+clock that ends with a whole instruction retired, it compares:
+- the instruction's address;
+- the eight registers, the status flags, DF and ID.
+
+The first difference stops the run with both sides printed.
+
+**Memory.** The core reads code and data through the i486 bus, behind which
+`bus_slave.h` keeps a copy of memory, and the model has its own. The data
+cache is write-back, so memory as the program sees it is the bus's plus the
+bytes stored into lines still in the cache. The cache's write pipeline shows
+the testbench what it stores and evicts (`cached`, `evicted`), so a dirty
+byte lost when its line leaves is caught. At the end, the testbench lets
+every store finish, then compares both memories and both I/O port spaces.
+
+**The bus.** Each run's seed chooses the bus's behaviour: waits, RDY# or
+BRDY#, KEN# (an uncacheable window on odd seeds) and BOFF#. Seed 0 is the
+fastest bus. Programs run on 4 or 8 seeds each.
+
+**RDTSC** is checked to be a sample of the core's counter taken since the
+previous one, and the model is given the same value.
+
+## 17.3 The programs
+
+- **Random programs** (`tools/random_program.py`, `make core_random`). Each
+  is run three times over, so the predictor meets trained branches with new
+  data. The modes, each a superset of the last:
+  - `reg`: register instructions;
+  - `memory`: loads, stores, read-modify-writes, PUSH and POP, stores closely
+    followed by overlapping loads;
+  - `cache`: data spread over one cache set's tags so lines are evicted and
+    refilled, stores meeting fills, accesses crossing lines, pointers loaded
+    from missing lines and used at once (speculative wakeups that fail);
+  - `io`: IN and OUT;
+  - `full`: every integer instruction the decoders know, with prefixes,
+    locked forms, strings with every prefix and direction.
+
+  `make test` runs hundreds in every mode.
+- **Random system programs** (`tools/random_system.py`): HSoC's, staged
+  A to E, for M6.
+- **Directed programs**:
+  - HSoC's `tests/cpu` (fill races, flags through stores, I/O, locks,
+    self-modifying code, a store under an install);
+  - h86's programs, judged by Intel's documents (ALU, bits, branches, loops,
+    memory stress, shifts, strings, and more);
+  - HPro's own `tb/core/*.asm`:
+    - `predict.asm`: every wrong turn the predictor can take;
+    - `string.asm`;
+    - `lock.asm`;
+    - `smc.asm`: self-modifying code in flight;
+    - `cpuid.asm`, `rdtsc_wrap.asm`.
+
+## 17.4 Mutants
+
+Passing tests prove little unless the tests can fail. Each new mechanism is
+checked by mutants, scripts that break it one way at a time and run the
+tests (`build/*/mutants_*.sh`). Two examples:
+- the predictor's 14 mutants (a jump a byte late, a carried block dropped, a
+  flush keeping fetch's history, ...);
+- self-modifying code's 14 (no invalidation, no turning away, a crossing
+  store's second line, the list's head never moving, ...).
+
+A surviving mutant means either a test is missing, which is then written, or
+the mechanism costs only clocks. A mechanism that costs only clocks is
+measured instead, and the reason it stays is recorded.
+
+## 17.5 The latency check
+
+`make core_latency` (chapter 2) is part of the regression. Any instruction
+slower than the Pentium Pro fails it, as does a trained branch run that
+flushes more than allowed.
+
+## 17.6 The method around it
+
+- Every block is built in a small step, green before the next (D7).
+- A bug found is reproduced as a test before it is fixed, then the fix is
+  checked by the test and the regression.
+- Commits are made only when everything is green.
