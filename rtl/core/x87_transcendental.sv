@@ -5,6 +5,7 @@
 // (`elapsed`) and the bank's products, and gives the bank its factors:
 //   sine, cosine, tangent    x87_trigonometric.sv (FSIN, FCOS, FSINCOS, FPTAN)
 //   arctangent               x87_arctangent.sv (FPATAN)
+//   exponential              x87_exponential.sv (F2XM1)
 // At the start the function says whether its operands are special (their
 // result and flags then, in LEAST clocks) and by which clock its value is
 // ready (its DONE). The bank is six 84-bit multiplies, pipelined
@@ -12,13 +13,14 @@
 // factors the running function's. A value, a magnitude in fixed point
 // times 2^scale and a sign, is normalized the clock after its DONE and
 // rounded the next (x87_normalize.sv, x87_round.sv) once at 64 bits by RC
-// whatever PC, its bits below taken as never all 0 (PE; a tiny result
+// whatever PC, its bits below taken as never all 0 but where the function
+// says it is exact (PE all the same, the host's; a tiny result
 // denormal with UE, or with UE unmasked wrapped; C1 its round-up, but for
 // FSINCOS's sine: the host's C1 is its cosine's; DE beside a denormal
 // operand). One micro-op at a time, as the divider (the x87 port's
 // iterative slot): started in the port's first execute stage, the result
 // after a fixed count of clocks by the function (the sine and cosine 23,
-// the tangent 41, the arctangent 35, a special 7), its write claimed seven
+// the tangent 41, the arctangent 35, the exponential 24, a special 7), its write claimed seven
 // clocks ahead (`claim`), its consumers woken three ahead (`waking`).
 module x87_transcendental
   import hpro_pkg::*;
@@ -54,25 +56,38 @@ module x87_transcendental
     logic [83:0]        magnitude;                   // (from its DONE on)
     logic signed [17:0] scale;
     logic               negative;
+    logic               exact;                       // (nothing below the magnitude)
   } function_t;
-  function_t        trigonometric, arctangent, chosen, running_function;
+  localparam int TRIGONOMETRIC = 0, ARCTANGENT = 1, EXPONENTIAL = 2;   // (the functions, by their module)
+  function automatic logic [1:0] function_of(input x87_transcendental_operation_t op);
+    function_of = op == TRANSCENDENTAL_ARCTANGENT ? 2'(ARCTANGENT) : op == TRANSCENDENTAL_EXPONENTIAL ? 2'(EXPONENTIAL)
+                : 2'(TRIGONOMETRIC);
+  endfunction
+  function_t [2:0]  functions;
+  function_t        chosen, running_function;
   x87_fixed_t [5:0] product;
   logic [5:0]       elapsed;                         // clocks since the start
   x87_trigonometric #(.MULTIPLY_STAGES(M)) u_trigonometric (.clk, .start, .elapsed, .x, .operation, .underflow_masked,
-    .special(trigonometric.special), .special_result(trigonometric.special_result),
-    .special_raised(trigonometric.special_raised), .done(trigonometric.done), .product,
-    .factor_a(trigonometric.factor_a), .factor_b(trigonometric.factor_b), .magnitude(trigonometric.magnitude),
-    .scale(trigonometric.scale), .negative(trigonometric.negative));
+    .special(functions[TRIGONOMETRIC].special), .special_result(functions[TRIGONOMETRIC].special_result),
+    .special_raised(functions[TRIGONOMETRIC].special_raised), .done(functions[TRIGONOMETRIC].done), .product,
+    .factor_a(functions[TRIGONOMETRIC].factor_a), .factor_b(functions[TRIGONOMETRIC].factor_b),
+    .magnitude(functions[TRIGONOMETRIC].magnitude), .scale(functions[TRIGONOMETRIC].scale),
+    .negative(functions[TRIGONOMETRIC].negative));
+  assign functions[TRIGONOMETRIC].exact = 1'b0;
   x87_arctangent #(.MULTIPLY_STAGES(M)) u_arctangent (.clk, .start, .elapsed, .y, .x,
-    .special(arctangent.special), .special_result(arctangent.special_result),
-    .special_raised(arctangent.special_raised), .done(arctangent.done), .product,
-    .factor_a(arctangent.factor_a), .factor_b(arctangent.factor_b), .magnitude(arctangent.magnitude),
-    .scale(arctangent.scale), .negative(arctangent.negative));
-  function automatic function_t function_of(input x87_transcendental_operation_t op, input function_t t,
-                                            input function_t a);
-    function_of = op == TRANSCENDENTAL_ARCTANGENT ? a : t;
-  endfunction
-  assign chosen = function_of(operation, trigonometric, arctangent);
+    .special(functions[ARCTANGENT].special), .special_result(functions[ARCTANGENT].special_result),
+    .special_raised(functions[ARCTANGENT].special_raised), .done(functions[ARCTANGENT].done), .product,
+    .factor_a(functions[ARCTANGENT].factor_a), .factor_b(functions[ARCTANGENT].factor_b),
+    .magnitude(functions[ARCTANGENT].magnitude), .scale(functions[ARCTANGENT].scale),
+    .negative(functions[ARCTANGENT].negative));
+  assign functions[ARCTANGENT].exact = 1'b0;
+  x87_exponential #(.MULTIPLY_STAGES(M)) u_exponential (.clk, .start, .elapsed, .x,
+    .special(functions[EXPONENTIAL].special), .special_result(functions[EXPONENTIAL].special_result),
+    .special_raised(functions[EXPONENTIAL].special_raised), .done(functions[EXPONENTIAL].done), .product,
+    .factor_a(functions[EXPONENTIAL].factor_a), .factor_b(functions[EXPONENTIAL].factor_b),
+    .magnitude(functions[EXPONENTIAL].magnitude), .scale(functions[EXPONENTIAL].scale),
+    .negative(functions[EXPONENTIAL].negative), .exact(functions[EXPONENTIAL].exact));
+  assign chosen = functions[function_of(operation)];
 
   // ---- the state ----
   logic       running;
@@ -109,7 +124,7 @@ module x87_transcendental
       if (finishing) running <= 1'b0;
     end
   end
-  assign running_function = function_of(s.operation, trigonometric, arctangent);
+  assign running_function = functions[function_of(s.operation)];
 
   // ---- the bank: six multiplies, the running function's factors ----
   for (genvar i = 0; i < 6; i++) begin : g_bank
@@ -120,7 +135,7 @@ module x87_transcendental
   end
 
   // ---- normalized (x87_normalize.sv): the function's value, its bit 83 2^(1 + scale), the bits below it never
-  // all 0 ----
+  // all 0 but an exact value's ----
   typedef struct packed {
     logic               sign;
     logic [127:0]       normalized;
@@ -128,7 +143,7 @@ module x87_transcendental
   } normalized_t;
   normalized_t normalized, normalized_q;
   assign normalized.sign = running_function.negative;
-  x87_normalize u_normalize (.value({running_function.magnitude, 43'd0, 1'b1}),
+  x87_normalize u_normalize (.value({running_function.magnitude, 43'd0, !running_function.exact}),
                              .top_exponent(18'sd16384 + running_function.scale), .bounded(s.underflow_masked),
                              .normalized(normalized.normalized), .exponent(normalized.exponent),
                              .unbounded(normalized.unbounded));
@@ -147,6 +162,7 @@ module x87_transcendental
     if (!s.special) begin
       raised.round_up = rounded_raised.round_up && s.reports;
       raised.exceptions[X87_DE] = s.denormal;
+      raised.exceptions[X87_PE] = 1'b1;                // (an exact value's too: the host's)
     end
   end
 endmodule

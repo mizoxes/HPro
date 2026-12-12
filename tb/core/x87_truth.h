@@ -1,13 +1,13 @@
 // x87_truth: the truth the benches check the transcendentals against (quadmath's 113 bits): the function of x
-// reduced exactly by the x87's pi/2 to 66 bits, P (x = q P + r, q to nearest), or atan(y / x) (FPATAN's, of
-// the quadrant: atan2), and whether a result is that truth rounded by RC (a tiny one denormal, or with UE
+// reduced exactly by the x87's pi/2 to 66 bits, P (x = q P + r, q to nearest), atan(y / x) (FPATAN's, of
+// the quadrant: atan2), or 2^x - 1 (F2XM1's), and whether a result is that truth rounded by RC (a tiny one denormal, or with UE
 // unmasked wrapped), the truth taken within 0.03 ulp (the unit's error before rounding, 0.022). Its users link
 // -lquadmath.
 #pragma once
 #include <cstdint>
 #include <quadmath.h>
 struct reg80 { uint64_t m; uint16_t se; } __attribute__((packed));
-enum truth_function { TRUTH_SINE, TRUTH_COSINE, TRUTH_TANGENT, TRUTH_ARCTANGENT };
+enum truth_function { TRUTH_SINE, TRUTH_COSINE, TRUTH_TANGENT, TRUTH_ARCTANGENT, TRUTH_EXPONENTIAL };
 static __float128 value_of(reg80 v) {
     int exponent = v.se & 0x7FFF;
     __float128 r = ldexpq((__float128)v.m, (exponent ? exponent : 1) - 16383 - 63);   // (a denormal's at 1)
@@ -27,8 +27,22 @@ static bool arctangent_special(reg80 y, reg80 x) {
     bool zero_y = (y.se & 0x7FFF) == 0 && y.m == 0, infinite_x = top(x) && x.m << 1 == 0;
     return odd(y) || odd(x) || (!(x.se >> 15) && (zero_y || (infinite_x && !top(y))));
 }
-// sin x, cos x or tan x by P (x normal, |x| < 2^63); atan(y / x) (neither a NaN nor unsupported)
+// whether the function's value is exact, so a result must be it, C1 0 (F2XM1's at +-1: 1 and -1/2)
+static bool truth_exact(reg80 x, truth_function function) {
+    return function == TRUTH_EXPONENTIAL && (x.se & 0x7FFF) == 16383 && x.m == 1ull << 63;
+}
+// whether F2XM1's x is special (the unit's: no truth): not a number in [-1, 1], or a zero
+static bool exponential_special(reg80 x) {
+    int exponent = x.se & 0x7FFF;
+    return exponent == 0x7FFF || (exponent != 0 && !(x.m >> 63)) || (exponent == 0 && x.m == 0)
+        || (exponent >= 16383 && !(exponent == 16383 && x.m == 1ull << 63));
+}
+// sin x, cos x or tan x by P (x normal, |x| < 2^63); atan(y / x) (neither a NaN nor unsupported); 2^x - 1
 static __float128 truth(reg80 x, truth_function function, reg80 y = {}) {
+    if (function == TRUTH_EXPONENTIAL) {                            // (from 1/2: 2^x less 1, exact at +-1)
+        __float128 v = value_of(x);
+        return fabsq(v) >= 0.5Q ? exp2q(v) - 1 : expm1q(v * M_LN2q);
+    }
     if (function == TRUTH_ARCTANGENT) {
         bool infinite_y = (y.se & 0x7FFF) == 0x7FFF, infinite_x = (x.se & 0x7FFF) == 0x7FFF;
         __float128 vy = infinite_y ? (y.se >> 15 ? -1 : 1) * HUGE_VALQ : value_of(y);
@@ -74,13 +88,19 @@ static reg80 rounded(__float128 v, int rc, bool underflow_masked = true) {
 }
 // whether r is t rounded by RC, t within 0.03 ulp; `up_known` when that leaves the rounding one way and r is
 // clear of t by more (else C1 is the unit's own error's: the host's alike; nor for a wrapped result), `up` then
-// whether it raised the magnitude (C1). Below 2^-16420 quadmath's subnormals lack the bits: any r passes.
-static bool rounds_truth(reg80 r, __float128 t, int rc, bool &up_known, bool &up, bool underflow_masked = true) {
+// whether it raised the magnitude (C1); an exact t (truth_exact) must be r itself, C1 0. Below 2^-16420
+// quadmath's subnormals lack the bits: any r passes.
+static bool rounds_truth(reg80 r, __float128 t, int rc, bool &up_known, bool &up, bool underflow_masked = true,
+                         bool exact = false) {
     up_known = up = false;
     if (fabsq(t) < ldexpq(1, -16420)) return true;
     __float128 slack = ldexpq(fabsq(t), -64) * 0.06Q;              // (0.03 ulp or more)
     reg80 low = rounded(t - slack, rc, underflow_masked), high = rounded(t + slack, rc, underflow_masked);
     auto same = [](reg80 a, reg80 b) { return a.m == b.m && a.se == b.se; };
+    if (exact) {
+        up_known = true;
+        return same(r, rounded(t, rc, underflow_masked));
+    }
     bool wrapped = !underflow_masked && fabsq(t) < ldexpq(1, -16382);   // (its value 2^24576 times the result's)
     up_known = same(low, high) && fabsq(value_of(low) - t) > slack && !wrapped;
     up = fabsq(value_of(r)) > fabsq(t);

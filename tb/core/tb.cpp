@@ -108,12 +108,14 @@ static uint32_t transcendental(uint32_t address) {
     return is ? modrm : 0;
 }
 // the truths a transcendental's results must round, in the order its micro-ops commit them (FSIN's, FCOS's,
-// FSINCOS's cosine and sine, FPTAN's 1.0, exact, and tangent, FPATAN's of y = ST(1) over x = ST(0)), and the
-// result whose rounding is C1; none for an operand not a normal number below 2^63 (FPATAN's: special)
+// FSINCOS's cosine and sine, FPTAN's 1.0, exact, and tangent, FPATAN's of y = ST(1) over x = ST(0), F2XM1's),
+// and the result whose rounding is C1; none for an operand not a normal number below 2^63 (FPATAN's and
+// F2XM1's: special)
 struct Truths { std::vector<int> functions; size_t c1_result; };   // (a truth_function, or EXACT)
 enum { EXACT = -1 };
 static Truths truths(uint32_t modrm, reg80 x, reg80 y) {
     if (modrm == 0xF3) return arctangent_special(y, x) ? Truths{{}, 0} : Truths{{TRUTH_ARCTANGENT}, 0};
+    if (modrm == 0xF0) return exponential_special(x) ? Truths{{}, 0} : Truths{{TRUTH_EXPONENTIAL}, 0};
     int e = (x.se & 0x7FFF) - 16383;
     if (!(x.m >> 63) || (x.se & 0x7FFF) == 0 || (x.se & 0x7FFF) == 0x7FFF || e >= 63) return {{}, 0};
     if (modrm == 0xFE) return {{TRUTH_SINE}, 0};
@@ -130,7 +132,8 @@ static uint64_t ulps(const uint8_t x[10], const uint8_t y[10]) {
         return (__int128)((v[9] & 0x7F) << 8 | v[8]) << 63 | (m & ~(1ull << 63));
     };
     __int128 d = ordinal(x) - ordinal(y);
-    return (uint64_t)(d < 0 ? -d : d);
+    if (d < 0) d = -d;
+    return d >> 64 ? ~0ull : (uint64_t)d;              // (past 2^64 ulps: past any tolerance)
 }
 
 // the model's status flags in the core's order, {OF, SF, ZF, AF, PF, CF}
@@ -403,7 +406,8 @@ int main(int argc, char **argv) {
                     bool checked = r < expected.functions.size(), exact = checked && expected.functions[r] == EXACT;
                     if (exact ? memcmp(st, results[r].data(), 10) != 0
                         : checked && (!rounds_truth(result, truth(operand, truth_function(expected.functions[r]), dividend),
-                                                    rc, up_known, up, underflow_masked)
+                                                    rc, up_known, up, underflow_masked,
+                                                    truth_exact(operand, truth_function(expected.functions[r])))
                                       || (r == expected.c1_result && up_known && c1 != up))) {
                         fprintf(stderr, "%s: instruction %lu at %08X: its result ST(%zu) %04X:%016llX (C1 %d) is not the "
                                 "truth rounded by RC %d\n", argv[1], instructions, eip, r, result.se,

@@ -1,14 +1,16 @@
 // x87_transcendental (the transcendental unit) against the host's x87: FSIN, FCOS, FSINCOS's sine (its C1
-// never raised: the instruction's is the cosine's), FPTAN's tangent and FPATAN of random operands (every class:
-// zeros, denormals and pseudo-denormals, the unsupported encodings, infinities, NaNs; tiny ones (below 2^-68 the
-// host's sine and tangent are x, its cosine 1, exact: specials), ones below pi/4
-// and around it, up to 2^63 and past it, and near multiples of pi/2; FPATAN's y also near x, or x scaled down),
+// never raised: the instruction's is the cosine's), FPTAN's tangent, FPATAN and F2XM1 of random operands (every
+// class: zeros, denormals and pseudo-denormals, the unsupported encodings, infinities, NaNs; tiny ones (below
+// 2^-68 the host's sine and tangent are x, its cosine 1, exact: specials), ones below pi/4
+// and around it, up to 2^63 and past it, and near multiples of pi/2; FPATAN's y also near x, or x scaled down;
+// F2XM1's x mostly in [-1, 1], near its table's points k/512 and +-1),
 // each RC, UM now and then unmasked (a tiny result wrapped); the result within an ulp of the host's (D78; a
 // special's exact), the flags and C2 exact (C1 aside: it follows each one's rounding; UE too where the two
 // results differ about the smallest normal: the host takes a small argument as its own result, rounding it
 // alone), out of range `unchanged`; and its clocks: from the start to finishing 23, a tangent's 41, an
-// arctangent's 35, a special's 7, with the claim six clocks before finishing and the wakeup two. The host must
-// be an x86 with an x87 (x86-64 has one): its FSIN, FCOS, FPTAN, FPATAN and FNSTSW are the reference. A general
+// arctangent's 35, an exponential's 24, a special's 7, with the claim six clocks before finishing and the
+// wakeup two. The host must be an x86 with an x87 (x86-64 has one): its FSIN, FCOS, FPTAN, FPATAN, F2XM1 and
+// FNSTSW are the reference. A general
 // result is checked against the truth too (x87_truth.h): it must be the truth rounded by RC, and C1 whether
 // that rounding raised the magnitude (where the truth's slack leaves it one way).
 #include "Vx87_transcendental.h"
@@ -16,11 +18,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include "x87_truth.h"
-enum { SINE, COSINE, SINCOS_SINE, TANGENT, ARCTANGENT };   // (x87_transcendental_operation_t)
+enum { SINE, COSINE, SINCOS_SINE, TANGENT, ARCTANGENT, EXPONENTIAL };   // (x87_transcendental_operation_t)
 // (UE unmasked: FNCLEX before the store, which would take the pending exception; FNINIT after, masking all)
 static reg80 host(reg80 x, reg80 y, int op, int rc, bool underflow_masked, int &sw) {
     reg80 r; uint16_t s, cw = (0x036F | underflow_masked << 4) | rc << 10;
-    if (op == ARCTANGENT)
+    if (op == EXPONENTIAL)
+        __asm__ volatile("fninit; fldcw %3; fldt %2; f2xm1; fnstsw %1; fnclex; fstpt %0; fninit" : "=m"(r), "=m"(s) : "m"(x), "m"(cw));
+    else if (op == ARCTANGENT)
         __asm__ volatile("fninit; fldcw %4; fldt %3; fldt %2; fpatan; fnstsw %1; fnclex; fstpt %0; fninit" : "=m"(r), "=m"(s) : "m"(x), "m"(y), "m"(cw));
     else if (op == TANGENT)                    // (its tangent ST(1): out of range, nothing pushed, the store's not compared)
         __asm__ volatile("fninit; fldcw %3; fldt %2; fptan; fnstsw %1; fnclex; fstp %%st(0); fstpt %0; fninit" : "=m"(r), "=m"(s) : "m"(x), "m"(cw));
@@ -56,12 +60,31 @@ static reg80 dividend(reg80 x) {
     if (kind == 1) { reg80 y = operand(); y.se = (y.se & 0x8000) | ((x.se & 0x7FFF) - rand() % 80); return y; }
     return operand();
 }
+// F2XM1's x: mostly in [-1, 1] (tiny too), near k/512 and +-1 now and then; else an operand
+static reg80 power(void) {
+    int kind = rand() % 8;
+    if (kind < 3) return operand();
+    reg80 v;
+    if (kind < 5) {                                                 // near k/512 (k from -512 to 512)
+        long double x = (long double)(rand() % 1025 - 512) / 512;
+        __builtin_memcpy(&v, &x, 10);
+        if (x == 0) { v.se = 16383 - 10 - rand() % 60; v.m = rnd() | 1ull << 63; }
+        else v.m += (uint64_t)(rand() % 64) - 32;
+        if (!(v.m >> 63)) v.m = ~0ull - rand() % 64, v.se--;       // (below a power of 2)
+        return v;
+    }
+    v.m = rnd() | 1ull << 63;
+    v.se = (kind == 5 ? 16383 - rand() % 2 : 16383 - 1 - rand() % 80) | (rand() % 2) << 15;
+    if (kind == 5 && (v.se & 0x7FFF) == 16383) v.m = rand() % 2 ? 1ull << 63 : (1ull << 63) + rand() % 4;   // (+-1, past)
+    return v;
+}
 // the values' distance in ulps (both finite, the same sign; else a large number)
 static uint64_t ulps(reg80 x, reg80 y) {
     if ((x.se ^ y.se) >> 15) return ~0ull;
     auto ordinal = [](reg80 v) { return (__int128)(v.se & 0x7FFF) << 63 | (v.m & ~(1ull << 63)); };
     __int128 d = ordinal(x) - ordinal(y);
-    return (uint64_t)(d < 0 ? -d : d);
+    if (d < 0) d = -d;
+    return d >> 64 ? ~0ull : (uint64_t)d;              // (past 2^64 ulps: past any tolerance)
 }
 static Vx87_transcendental *c;
 static void tick() { c->clk = 0; c->eval(); c->clk = 1; c->eval(); }
@@ -70,11 +93,11 @@ int main(int argc, char **argv) {
     c = new Vx87_transcendental;
     srand(7);
     c->reset = 1; tick(); c->reset = 0; c->flush = 0;
-    const char *names[5] = {"fsin", "fcos", "fsincos's sine", "fptan", "fpatan"};
+    const char *names[6] = {"fsin", "fcos", "fsincos's sine", "fptan", "fpatan", "f2xm1"};
     for (long i = 0; i < n; i++) {
-        int op = rand() % 5, rc = rand() & 3, sw;
+        int op = rand() % 6, rc = rand() & 3, sw;
         bool underflow_masked = rand() % 4 != 0;
-        reg80 x = operand(), y = dividend(x), hr = host(x, y, op, rc, underflow_masked, sw);
+        reg80 x = op == EXPONENTIAL ? power() : operand(), y = dividend(x), hr = host(x, y, op, rc, underflow_masked, sw);
         c->x[0] = (uint32_t)x.m; c->x[1] = (uint32_t)(x.m >> 32); c->x[2] = x.se;
         c->y[0] = (uint32_t)y.m; c->y[1] = (uint32_t)(y.m >> 32); c->y[2] = y.se;
         c->operation = op; c->rounding = rc; c->underflow_masked = underflow_masked;
@@ -91,7 +114,7 @@ int main(int argc, char **argv) {
         tick();                                           // (the write: the unit free again)
         bool out = sw >> 10 & 1;                          // (out of range: C2, ST(0) as it was)
         int x_exponent = x.se & 0x7FFF;
-        bool special = op == ARCTANGENT ? arctangent_special(y, x)
+        bool special = op == ARCTANGENT ? arctangent_special(y, x) : op == EXPONENTIAL ? exponential_special(x)
                      : out || x_exponent < 16383 - 68 || x_exponent == 0x7FFF || !(x.m >> 63);   // (below 2^-68: x, 1)
         uint64_t distance = out ? 0 : ulps(cr, hr);
         bool exact = special ? distance == 0 : distance <= 1;
@@ -99,8 +122,10 @@ int main(int argc, char **argv) {
         if (!special) {                                   // (the truth: the result its rounding, C1 its direction)
             bool up_known, up;
             truth_function function = op == COSINE ? TRUTH_COSINE : op == TANGENT ? TRUTH_TANGENT
-                                    : op == ARCTANGENT ? TRUTH_ARCTANGENT : TRUTH_SINE;
-            exact = exact && rounds_truth(cr, truth(x, function, y), rc, up_known, up, underflow_masked)
+                                    : op == ARCTANGENT ? TRUTH_ARCTANGENT : op == EXPONENTIAL ? TRUTH_EXPONENTIAL
+                                    : TRUTH_SINE;
+            exact = exact && rounds_truth(cr, truth(x, function, y), rc, up_known, up, underflow_masked,
+                                         truth_exact(x, function))
                           && (op == SINCOS_SINE ? (c->raised >> 6 & 1) == 0 : !up_known || (c->raised >> 6 & 1) == up);
             if (distance != 0 && (tiny(cr, underflow_masked) || tiny(hr, underflow_masked)))
                 host_flags = (host_flags & ~0x10) | (flags & 0x10);   // (UE: each one's own result's)
@@ -112,7 +137,7 @@ int main(int argc, char **argv) {
                        names[op], rc, underflow_masked, y.se, (unsigned long long)y.m, x.se, (unsigned long long)x.m,
                        hr.se, (unsigned long long)hr.m, sw & 0x3F, out, cr.se, (unsigned long long)cr.m, flags, c2,
                        unchanged ? " unchanged" : "");
-        } else if (clocks != (special ? 7 : op == TANGENT ? 41 : op == ARCTANGENT ? 35 : 23) || claimed != clocks - 6
+        } else if (clocks != (special ? 7 : op == TANGENT ? 41 : op == ARCTANGENT ? 35 : op == EXPONENTIAL ? 24 : 23) || claimed != clocks - 6
                    || woken != clocks - 2) {
             if (slow++ < 12)
                 printf("%s %04X:%016llX: finishing after %d clocks, claimed at %d, woken at %d\n", names[op], x.se,

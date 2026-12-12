@@ -1,12 +1,13 @@
-; x87_trig: M5d3a's FSIN, FCOS and FSINCOS, M5d3b's FPTAN and M5d3c's FPATAN (step4_plan.md M5d3) against the
-; model at every retirement, the results within an ulp (D78: the bench copies the core's into the model) and the
-; truth rounded by RC: each on values of every class under each RC (zeros, denormals, a pseudo-denormal, tiny
-; values, values below pi/4 and up to 2^62, near multiples of pi/2, 2^63 and past it: C2, nothing changed;
-; infinities, NaNs, an unnormal; FPATAN of every pair of them), the status word kept in memory beside each; IE
+; x87_trig: M5d3a's FSIN, FCOS and FSINCOS, M5d3b's FPTAN, M5d3c's FPATAN and M5d3d's F2XM1 (step4_plan.md
+; M5d3) against the model at every retirement, the results within an ulp (D78: the bench copies the core's into
+; the model) and the truth rounded by RC: each on values of every class under each RC (zeros, denormals, a
+; pseudo-denormal, tiny values, values below pi/4 and up to 2^62, near multiples of pi/2, 2^63 and past it: C2,
+; nothing changed; infinities, NaNs, an unnormal; FPATAN of every pair of them; F2XM1 of its own, about +-1 and
+; inside), the status word kept in memory beside each; IE
 ; unmasked (kept: the registers as they were); a denormal with UM unmasked (wrapped) and DM (kept); back to back,
 ; and into adds and multiplies; one-clock operations beside the unit at every clock (its claimed write); the stack
-; faults (C3 and C0 kept, FPREM's too; FPATAN's C2 too): an empty ST(0) or ST(1), FSINCOS and FPTAN onto a full
-; stack.
+; faults (C3 and C0 kept, FPREM's too; FPATAN's and F2XM1's C2 too): an empty ST(0) or ST(1), FSINCOS and FPTAN
+; onto a full stack.
     fninit
     mov ebp, 0                             ; RC in bits 11:10
 each_control:
@@ -87,6 +88,34 @@ atan_x:
     jnz atan_control
     fninit
 
+    ; F2XM1 of its values under each RC
+    mov ebp, 0
+power_control:
+    mov eax, ebp
+    shl eax, 10
+    or eax, 037Fh
+    mov dword ptr [1100h], eax
+    fldcw word ptr [1100h]
+    mov edi, ebp
+    shl edi, 9
+    add edi, 12000h
+    mov esi, OFFSET powers
+    mov ecx, 24
+power_value:
+    fnclex
+    fld tbyte ptr [esi]
+    f2xm1
+    fnstsw word ptr [edi]
+    fstp tbyte ptr [edi+2]
+    add esi, 12
+    add edi, 12
+    dec ecx
+    jnz power_value
+    inc ebp
+    cmp ebp, 4
+    jnz power_control
+    fninit
+
     ; IE unmasked: kept, ST(0) as it was
     mov dword ptr [1104h], 037Eh
     fldcw word ptr [1104h]
@@ -107,6 +136,13 @@ atan_x:
     fnclex
     fstp tbyte ptr [2B02h]
     fstp tbyte ptr [2B0Ch]
+    fninit
+    fldcw word ptr [1104h]
+    fld tbyte ptr [values+204]             ; an SNaN
+    f2xm1                                  ; (kept)
+    fnstsw word ptr [2BC0h]
+    fnclex
+    fstp tbyte ptr [2BC2h]
     fninit
 
     ; a denormal with UM unmasked (its sine wrapped, FSINCOS's too) and with DM unmasked (kept: nothing written)
@@ -171,6 +207,18 @@ atan_x:
     fnstsw word ptr [2B40h]
     fnclex
     fstp tbyte ptr [2B42h]
+    fld tbyte ptr [values+24]
+    f2xm1                                  ; a denormal, UM unmasked: wrapped
+    fnstsw word ptr [2BA0h]
+    fnclex
+    fstp tbyte ptr [2BA2h]
+    fninit
+    fldcw word ptr [110Ch]
+    fld tbyte ptr [values+24]
+    f2xm1                                  ; DM unmasked: kept
+    fnstsw word ptr [2BB0h]
+    fnclex
+    fstp tbyte ptr [2BB2h]
     fninit
 
     ; back to back, into adds and multiplies
@@ -195,6 +243,10 @@ chain:
     fld1
     fchs
     fpatan
+    faddp st(1), st
+    fld st(0)
+    fsin
+    f2xm1
     faddp st(1), st
     dec ecx
     jnz chain
@@ -308,6 +360,12 @@ one_clock_arctangent:
     fnstsw word ptr [2B8Ch]
     fstp tbyte ptr [2B8Eh]
     fninit
+    fld tbyte ptr [values+180]
+    fcomp st(0)
+    f2xm1                                  ; ST(0) empty: the indefinite; C3, C2 and C0 kept
+    fnstsw word ptr [2BD0h]
+    fstp tbyte ptr [2BD2h]
+    fninit
     fld1
     fld1
     fld1
@@ -355,3 +413,28 @@ values:                                    ; m80s (the significand's dwords, the
     dd 1, 0C0000000h, 7FFFh                ; a QNaN
     dd 0, 0, 3FFFh                         ; an unnormal: IE
     dd 1, 80000000h, 7FFFh                 ; an SNaN: IE, quieted
+powers:                                    ; F2XM1's m80s
+    dd 0, 0, 0                             ; +0
+    dd 0, 0, 8000h                         ; -0
+    dd 5, 0, 0                             ; a denormal
+    dd 0, 80000000h, 8000h                 ; -(a pseudo-denormal)
+    dd 0, 80000000h, 3FB9h                 ; 2^-70
+    dd 0FEDCBA98h, 87654321h, 0BFD7h       ; -2^-40...
+    dd 0, 80000000h, 3FF6h                 ; 2^-9: k 1
+    dd 0FFFFFFFFh, 0FFFFFFFFh, 3FF4h       ; just below 2^-10: k 0
+    dd 12345678h, 9ABCDEF0h, 3FFEh         ; 0.6...
+    dd 12345678h, 9ABCDEF0h, 0BFFEh        ; -0.6...
+    dd 0, 80000000h, 3FFEh                 ; 0.5
+    dd 0, 80000000h, 0BFFEh                ; -0.5
+    dd 0FFFFFFFFh, 0FFFFFFFFh, 3FFEh       ; just below 1
+    dd 0FFFFFFFFh, 0FFFFFFFFh, 0BFFEh      ; just above -1
+    dd 0, 80000000h, 3FFFh                 ; 1: 1, PE
+    dd 0, 80000000h, 0BFFFh                ; -1: -0.5, PE
+    dd 1, 80000000h, 3FFFh                 ; past 1: x, PE
+    dd 0, 0C0000000h, 0C044h               ; far past -1: x, PE
+    dd 0, 80000000h, 7FFFh                 ; +infinity: itself
+    dd 0, 80000000h, 0FFFFh                ; -infinity: -1
+    dd 1, 0C0000000h, 7FFFh                ; a QNaN
+    dd 1, 80000000h, 7FFFh                 ; an SNaN: IE, quieted
+    dd 0, 0, 3FFFh                         ; an unnormal: IE
+    dd 0, 80000000h, 0BFF5h                ; -2^-10: k 0 (its half up)

@@ -82,6 +82,12 @@ step4_plan.md's "M5 in steps". Built so far:
   count and the products of one shared bank of six multipliers, and gives
   the bank its factors; the unit holds the specials' choice, the timing,
   the bank and the one rounding.
+- M5d3d2: F2XM1 (x87_exponential.sv). x = k/512 + t; 2^x - 1 is 2^(k/512)
+  - 1 from a table, plus 2^(k/512) times e^u - 1 (u = t ln 2) by a short
+  series; near zero (k = 0) x's significand leads, so a tiny result keeps
+  every bit. 24 clocks; the Pentium Pro's 66. A function may now say its
+  value is exact (F2XM1 of +-1), so the rounding leaves it alone, as the
+  host does.
 
 The plan:
 - **The stack resolved at decode.** The decoders keep TOP, the value name

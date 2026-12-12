@@ -28,7 +28,7 @@
 // two micro-ops, `second_operation` its exponent's), FBLD and FBSTP (the
 // BCD unit's: FBLD loaded as FLD m80, converted in place of the join;
 // FBSTP converted into the x87 temporary, stored from it as FSTP m80);
-// M5d3's FSIN, FCOS, FSINCOS, FPTAN and FPATAN (the transcendental unit's:
+// M5d3's FSIN, FCOS, FSINCOS, FPTAN, FPATAN and F2XM1 (the transcendental unit's:
 // FSINCOS two, its cosine pushed first, its sine `second_operation`; FPTAN
 // two, its 1.0 pushed first, its tangent `second_operation`).
 // The decoder puts a memory form's register, size and format in its
@@ -400,6 +400,14 @@ module x87_decode
                 after.empty[slot(3'd0)] = 1'b1;
                 after.empty[slot(3'd1)] = 1'b0;
                 after.top = stack_before.top + 3'd1;
+                effect.condition_mask[1] = 1'b1;
+              end else if (i == 3'd0) begin               // F2XM1
+                in_set = 1'b1;
+                faults = st0_empty;
+                written = st0;
+                after.empty[slot(3'd0)] = 1'b0;
+                operation = arithmetic(X87_TRANSCENDENTAL, st0, '0, st0);
+                operation.immediate = 32'(TRANSCENDENTAL_EXPONENTIAL);
                 effect.condition_mask[1] = 1'b1;
               end else begin                              // FDECSTP (F6), FINCSTP (F7)
                 in_set = i == 3'd6 || i == 3'd7;

@@ -441,6 +441,18 @@ package hpro_pkg;
     x87_class_of.signaling = x87_class_of.nan && !v.significand[62];
     x87_class_of.unsupported = !integer_bit && v.exponent != '0;       // an unnormal, a pseudo-NaN or -infinity
   endfunction
+  // a value's significand normalized and its exponent unbiased (a denormal's leading zeros shifted out)
+  typedef struct packed {
+    logic [63:0]        significand;
+    logic signed [17:0] exponent;
+  } x87_normal_t;
+  function automatic x87_normal_t x87_normal_of(input x87_value_t v);
+    logic [5:0] zeros;
+    zeros = '0;
+    for (int i = 0; i < 64; i++) if (v.significand[i]) zeros = 6'(63 - i);
+    x87_normal_of.significand = v.significand << zeros;
+    x87_normal_of.exponent = 18'(v.exponent == '0 ? 15'd1 : v.exponent) - 18'sd16383 - 18'(zeros);
+  endfunction
   // the result of two operands, one a NaN at least (one operand's: given twice): the NaN of the larger
   // significand (on a tie the positive), quieted
   function automatic x87_value_t x87_nan_result(input x87_value_t a, input x87_value_t b);
@@ -505,7 +517,8 @@ package hpro_pkg;
                             TRANSCENDENTAL_SINCOS_SINE,   // sin a, its round-up not raised (FSINCOS's second:
                                                           // its C1 is the cosine's, the host's)
                             TRANSCENDENTAL_TANGENT,       // tan a (FPTAN's second)
-                            TRANSCENDENTAL_ARCTANGENT     // atan(y / x) of the quadrant, y ST(1), x ST(0) (FPATAN)
+                            TRANSCENDENTAL_ARCTANGENT,    // atan(y / x) of the quadrant, y ST(1), x ST(0) (FPATAN)
+                            TRANSCENDENTAL_EXPONENTIAL    // 2^x - 1 (F2XM1)
                            } x87_transcendental_operation_t;
   typedef enum logic [2:0] {CONSTANT_ONE, CONSTANT_L2T, CONSTANT_L2E, CONSTANT_PI, CONSTANT_LG2, CONSTANT_LN2,
                             CONSTANT_ZERO,         // (D9 E8 to EE, in order)

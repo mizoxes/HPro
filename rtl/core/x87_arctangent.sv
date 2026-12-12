@@ -65,18 +65,6 @@ module x87_arctangent
   typedef logic signed [85:0] wide_t;            // ... to +-8 (den, the bases and the sum)
   localparam fixed_t ONE = fixed_t'(1) <<< 82;
 
-  // an operand's significand normalized and its exponent, unbiased (a denormal's leading zeros shifted out)
-  typedef struct packed {
-    logic [63:0]        significand;
-    logic signed [17:0] exponent;
-  } normal_t;
-  function automatic normal_t normal_of(input x87_value_t v);
-    logic [5:0] zeros;
-    zeros = '0;
-    for (int i = 0; i < 64; i++) if (v.significand[i]) zeros = 6'(63 - i);
-    normal_of.significand = v.significand << zeros;
-    normal_of.exponent = 18'(v.exponent == '0 ? 15'd1 : v.exponent) - 18'sd16383 - 18'(zeros);
-  endfunction
   // v's top bit (v > 0): 2^(top - 82)
   function automatic logic [6:0] top_of(input wide_t v);
     top_of = '0;
@@ -115,7 +103,7 @@ module x87_arctangent
     if (start) {y_q, x_q} <= {y, x};
     if (elapsed == 6'(ORDERED)) begin
       automatic x87_class_t yc = x87_class_of(y_q), xc = x87_class_of(x_q);
-      automatic normal_t    ny = normal_of(y_q), nx = normal_of(x_q);
+      automatic x87_normal_t ny = x87_normal_of(y_q), nx = x87_normal_of(x_q);
       // |y| above |x| (an infinity above a finite value, a finite value above 0; two infinities equal: z 1);
       // z 0 (a zero, one infinity)
       automatic logic above = yc.infinity ? !xc.infinity
@@ -123,7 +111,7 @@ module x87_arctangent
                             : xc.zero || ny.exponent > nx.exponent
                               || ny.exponent == nx.exponent && ny.significand > nx.significand;
       automatic logic z_zero = yc.zero || xc.zero || yc.infinity != xc.infinity;
-      automatic normal_t smaller = above ? nx : ny, larger = above ? ny : nx;
+      automatic x87_normal_t smaller = above ? nx : ny, larger = above ? ny : nx;
       swapped <= above;
       p <= z_zero ? '0 : fixed_t'(84'(smaller.significand) << 19);
       q <= fixed_t'(84'(larger.significand) << 19);

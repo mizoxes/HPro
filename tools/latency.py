@@ -201,6 +201,9 @@ CASES = [
     # zero's chain stays 0: the unit's special)
     ("fpatan 0 + fld",   "fninit\n    fldz",                              "fld1\n    fpatan",             1, 44),
     ("fpatan + fld",     "fninit\n    fld1",                              "fld1\n    fpatan",             1, 44),
+    # F2XM1 (M5d3d): 66 for every operand; its chain through ST(0) (from log10 2: in (0, 1), 2^x - 1 below x)
+    ("f2xm1 0",          "fninit\n    fldz",                              "f2xm1",                      1, 66),
+    ("f2xm1",            "fninit\n    fldlg2",                            "f2xm1",                      1, 66),
     # FBLD and FBSTP (M5d2c): their micro-ops at three a clock (FBLD's 38, FBSTP's 165; FSTP ST(0)'s one), and
     # their chain through memory
     ("fbld + fstp",      "fninit\n    mov ebx, 1100h\n    fldpi\n    fbstp tbyte ptr [ebx]",
