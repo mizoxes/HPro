@@ -5,11 +5,17 @@ to run at all, come before the speed-up of recovering rename at the branch.
 
 ## 19.1 M5: the x87
 
-Quake's renderer, math and sound mixing are floating point. The plan
-(step4_plan.md, "M5 in steps"; M5a1, the register forms that move values,
-M5a2, the loads and stores of m32 and m64 with FLDCW, FNSTCW and
-FNSTSW m16, and M5a3, FLD m80 and FSTP m80 and the assist that gives an
-m64 or m80 not 4-aligned its long form, are built) is:
+Quake's renderer, math and sound mixing are floating point. The plan is
+step4_plan.md's "M5 in steps". Built so far:
+- M5a1: the register forms that move values;
+- M5a2: the loads and stores of m32 and m64, with FLDCW, FNSTCW and
+  FNSTSW m16;
+- M5a3: FLD m80 and FSTP m80, and the assist that gives an m64 or m80 not
+  4-aligned its long form;
+- M5b1 and M5b2: the adder, with FADD, FSUB and FSUBR in every form, 3
+  clocks as the Pentium Pro's.
+
+The plan:
 - **The stack resolved at decode.** The decoders keep TOP, the value name
   each slot holds, and which slots are empty, in program order. Eight value
   names are renamed with the control word; the status word's flags are

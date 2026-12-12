@@ -146,13 +146,14 @@ module decoder
   logic [1:0]  x87_memory_size;
   register_t   x87_memory_register;
   x87_format_t x87_memory_format;
+  logic        x87_memory_stores;
   logic        x87_data_pointer;
   assign x87 = !two_byte && opcode[7:3] == 5'b11011;
   logic escape_m80;                      // DB: m80's (FLD, FSTP), among the x87's memory forms
   assign escape_m80 = opcode[2:0] == 3'd3;
   x87_decode u_x87_decode (.escape(opcode[2:0]), .modrm, .stack_before(x87_stack), .known(x87_known),
                            .operation(x87_operation), .memory_size(x87_memory_size),
-                           .memory_register(x87_memory_register), .memory_format(x87_memory_format),
+                           .memory_register(x87_memory_register), .memory_format(x87_memory_format), .memory_stores(x87_memory_stores),
                            .data_pointer(x87_data_pointer),
                            .effect(x87_effect));
   assign known = shape.opcode.known && !(own.lock && form != FORM_PREFIX && !lockable) && !(x87 && !x87_known);
@@ -851,8 +852,8 @@ module decoder
     post_uop = form == FORM_TWO_STORES ? exponent_store_data : post;
     // an assist's long form, of dwords (step4_plan.md M5a3c): a load's low dword into the temporary, its high
     // one merged with it (hpro_pkg's x87_format_t), so the eight bytes arrive whole; a store's data a dword of
-    // its piece each. FLD m64 2 micro-ops; FST(P) m64 4; FLD m80 4 (the word and the join after); FSTP m80 6
-    // (the word's store in a second clock)
+    // its piece each. FLD m64 2 micro-ops; FADD m64 and the like 3 (the operation after); FST(P) m64 4; FLD
+    // m80 4 (the word and the join after); FSTP m80 6 (the word's store in a second clock)
     low_load = load_uop;
     low_load.size = 2'd2;
     low_load.destination = TEMPORARY_REGISTER;
@@ -875,9 +876,12 @@ module decoder
     long_uops = '0;
     long_count = 3'd4;
     long_more = 1'b0;
-    if (!reg_field[1]) begin                       // FLD m64, FLD m80
+    if (!x87_memory_stores) begin                  // FLD m64, an operation's m64, FLD m80
       long_uops = {operation, exponent_load, high_load, low_load};
-      if (!escape_m80) long_count = 3'd2;
+      if (!escape_m80) begin
+        long_uops[2] = operation;
+        long_count = operation.kind == KIND_X87 ? 3'd3 : 3'd2;
+      end
     end else if (step == 5'd0) begin               // FST(P) m64, FSTP m80
       long_uops = {high_store_data, high_store_address, low_store_data, low_store_address};
       long_more = escape_m80;

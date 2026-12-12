@@ -254,11 +254,11 @@ core_x87_convert: rtl/core/x87_store_convert.sv rtl/core/hpro_pkg.sv tb/core/x87
 	  || { cat $(BUILD)/core_x87_convert.log; exit 1; }
 	@$(BUILD)/core_x87_convert/Vx87_store_convert 1000000 > $(BUILD)/core_x87_convert.out; status=$$?; \
 	  sed 's/^/core_x87_convert: /' $(BUILD)/core_x87_convert.out; exit $$status
-# core_x87_adder: x87_adder.sv against the host's x87 on a million operand pairs (tb/core/x87_adder.cpp)
+# core_x87_adder: x87_adder.sv (combinational) against the host's x87 on a million operand pairs (tb/core/x87_adder.cpp)
 .PHONY: core_x87_adder
 core_x87_adder: rtl/core/x87_adder.sv rtl/core/hpro_pkg.sv tb/core/x87_adder.cpp
 	@verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
-	  --top-module x87_adder -Mdir $(BUILD)/core_x87_adder rtl/core/hpro_pkg.sv \
+	  --top-module x87_adder -GPIPELINED=0 -Mdir $(BUILD)/core_x87_adder rtl/core/hpro_pkg.sv \
 	  rtl/core/x87_adder.sv tb/core/x87_adder.cpp > $(BUILD)/core_x87_adder.log 2>&1 \
 	  || { cat $(BUILD)/core_x87_adder.log; exit 1; }
 	@$(BUILD)/core_x87_adder/Vx87_adder 1000000 > $(BUILD)/core_x87_adder.out; status=$$?; \

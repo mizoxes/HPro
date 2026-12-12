@@ -413,8 +413,11 @@ package hpro_pkg;
                             X87_ABSOLUTE,          // b, its sign cleared (FABS)
                             X87_CONSTANT,          // the constant the immediate names (x87_constant_t), rounded
                                                    // by the control word's RC
-                            X87_JOIN               // a's significand under b's sign and exponent (FLD m80's)
+                            X87_JOIN,              // a's significand under b's sign and exponent (FLD m80's)
+                            X87_ADD,               // a + b (x87_adder.sv: three clocks, rounded by PC and RC)
+                            X87_SUBTRACT           // a - b
                            } x87_function_t;
+
   typedef enum logic [2:0] {CONSTANT_ONE, CONSTANT_L2T, CONSTANT_L2E, CONSTANT_PI, CONSTANT_LG2, CONSTANT_LN2,
                             CONSTANT_ZERO} x87_constant_t;   // (D9 E8 to EE, in order)
   // the status word's bits: B, C3, TOP (13:11), C2, C1, C0, ES, SF, PE, UE, OE, ZE, DE, IE
@@ -476,9 +479,13 @@ package hpro_pkg;
   function automatic logic raises_x87(input uop_t uop);
     raises_x87 = uop.kind == KIND_X87 || uop.x87_format != X87_FORMAT_NONE;
   endfunction
+  // an x87 micro-op of the adder's (three clocks: it wakes its consumers two clocks after its grant)
+  function automatic logic x87_long(input uop_t uop);
+    x87_long = uop.kind == KIND_X87 && (uop.function_code == 4'(X87_ADD) || uop.function_code == 4'(X87_SUBTRACT));
+  endfunction
   // an x87 micro-op that reads the control word (its third source): one that rounds
   function automatic logic reads_control(input uop_t uop);
-    reads_control = uop.kind == KIND_X87 && uop.function_code == 4'(X87_CONSTANT);
+    reads_control = uop.kind == KIND_X87 && uop.function_code == 4'(X87_CONSTANT) || x87_long(uop);
   endfunction
 
   // the front end's state after a micro-op from the state before it: a branch's, taken or not (a conditional fetch
@@ -554,9 +561,12 @@ package hpro_pkg;
     tag_t                       load_tag;
     logic [INTEGER_PORTS-1:0]   long_wake;       // each integer port's long micro-op three clocks from its write
     tag_t [INTEGER_PORTS-1:0]   long_tag;        // stage
-    logic                       x87;             // the x87 port's micro-op, so its consumers execute as it writes
+    logic                       x87;             // the x87 port's one-clock micro-op granted, so its consumers
+                                                 // execute as it writes
     tag_t                       x87_tag;         // (x87_port.sv) ...
     logic                       x87_speculative; // ... granted on a ready bit of age 1
+    logic                       x87_long;        // the x87 port's long micro-op (x87_long) in its first execute
+    tag_t                       x87_long_tag;    // stage, so its consumers execute as it writes
     logic                       committed;       // FNSTSW's micro-op as it commits (its value is the file's then)
     tag_t                       committed_tag;
   } wakeup_t;
@@ -569,6 +579,7 @@ package hpro_pkg;
     wakes.spec = {1'b0, wakes.woken};
     for (int p = 0; p < INTEGER_PORTS; p++) if (w.long_wake[p] && w.long_tag[p] == source) wakes.woken = 1'b1;
     if (w.committed && w.committed_tag == source) wakes.woken = 1'b1;
+    if (w.x87_long && w.x87_long_tag == source) wakes.woken = 1'b1;
     if (w.x87 && w.x87_tag == source) begin
       wakes.woken = 1'b1;
       if (w.x87_speculative) wakes.spec[1] = 1'b1;

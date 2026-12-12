@@ -6,15 +6,18 @@
 //           integer port reads a register (the integer and load write stages
 //           among the bypasses); cancelled, when granted speculatively, by
 //           the load's failure;
-//   execute the operation (M5a1's, one clock: x87_function_t), its operands
-//           taken from the write stage when their producer was there at
-//           read (x87's, or an integer port's: the control word);
+//   execute the operation (x87_function_t), its operands taken from the
+//           write stage when their producer was there at read (x87's, or
+//           an integer port's: the control word): a one-clock one, or the
+//           adder's (x87_adder.sv: this clock and two more, a long one);
 //   write   the result into its ROB entry, and to its consumers' read and
-//           execute stages.
-// Its micro-ops wake their consumers as they are granted (the x87 queue's),
-// so a dependent one executes as its producer writes; a load's consumer is
-// granted on the load's early wakeup, to read its value from the load's
-// write stage (x87_queue.sv).
+//           execute stages, and the flags it raised (the adder's).
+// A one-clock micro-op wakes its consumers as it is granted (the x87
+// queue's), a long one in its first execute stage (once its read is not
+// cancelled), so a dependent one executes as its producer writes; a load's
+// consumer is granted on the load's early wakeup, to read its value from the
+// load's write stage (x87_queue.sv). The queue keeps a one-clock micro-op
+// from the write stage a long one takes.
 module x87_port
   import hpro_pkg::*;
 (
@@ -46,12 +49,16 @@ module x87_port
   input  logic [31:0]                    load_value,
   input  x87_value_t                     load_x87_value,
   input  logic                           load_failed,
-  // the execute stage (FST's store data takes its result next clock: store_data_port.sv), the write stage
-  output logic                           e_valid,
-  output tag_t                           e_tag,
+  // the long micro-op in its first execute stage (its consumers woken); the stage that writes next clock
+  // (FST's store data takes its result then: store_data_port.sv); the write stage
+  output logic                           long_wake,
+  output tag_t                           long_wake_tag,
+  output logic                           finishing_valid,
+  output tag_t                           finishing_tag,
   output logic                           w_valid,
   output tag_t                           w_tag,
-  output x87_value_t                     w_result
+  output x87_value_t                     w_result,
+  output x87_raised_t                    w_raised
 );
   // ---- read ----
   function automatic x87_value_t x87_operand(input register_t r, input logic in_rob, input logic hit,
@@ -60,7 +67,9 @@ module x87_port
     if (in_rob && w_valid && w_tag == source) x87_operand = w_result;
     if (in_rob && load_valid && load_tag == source) x87_operand = load_x87_value;
   endfunction
+  logic                     e_valid;
   uop_t                     e_uop;
+  tag_t                     e_tag;
   x87_value_t [1:0]         e_operand;
   logic [1:0]               e_in_rob;
   tag_t [1:0]               e_source;
@@ -132,10 +141,31 @@ module x87_port
     endcase
   end
 
+  // the adder: its operands now, its result two clocks later (a long micro-op's second and third stages)
+  logic        e_long;
+  logic        e2_valid, e3_valid;
+  tag_t        e2_tag, e3_tag;
+  x87_value_t  sum;
+  x87_raised_t sum_raised;
+  assign e_long = x87_long(e_uop);
+  x87_adder u_adder (.clk, .a(operand[0]), .b(operand[1]), .subtract(e_uop.function_code == 4'(X87_SUBTRACT)),
+                     .precision(control[9:8]), .rounding, .result(sum), .raised(sum_raised));
+  always_ff @(posedge clk) begin
+    e2_valid <= !reset && !flush && e_valid && e_long;
+    e2_tag <= e_tag;
+    e3_valid <= !reset && !flush && e2_valid;
+    e3_tag <= e2_tag;
+  end
+  assign long_wake = e_valid && e_long;
+  assign long_wake_tag = e_tag;
+  assign finishing_valid = e_valid && !e_long || e3_valid;
+  assign finishing_tag = e3_valid ? e3_tag : e_tag;
+
   // ---- write ----
   always_ff @(posedge clk) begin
-    w_valid <= !reset && !flush && e_valid;
-    w_tag <= e_tag;
-    w_result <= result;
+    w_valid <= !reset && !flush && finishing_valid;
+    w_tag <= finishing_tag;
+    w_result <= e3_valid ? sum : result;
+    w_raised <= e3_valid ? sum_raised : '0;
   end
 endmodule

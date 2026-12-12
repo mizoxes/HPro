@@ -7,7 +7,11 @@
 // wakeup, so FLD m32's consumer executes as the load writes) is held a clock
 // and cancelled in the port's read stage by its load's failure. Up to WIDTH
 // are written a clock, in program order, into the lowest free slots. Age is a matrix: older[i][j] when entry i was written
-// before entry j (the memory queue's way).
+// before entry j (the memory queue's way). A long micro-op (hpro_pkg's
+// x87_long: the adder's) writes two clocks after a one-clock one granted
+// with it, so a one-clock micro-op is not granted two clocks after a long
+// one (the write stage reserved); a long one's consumers are woken by the
+// port, not at its grant.
 module x87_queue
   import hpro_pkg::*;
 #(
@@ -30,9 +34,10 @@ module x87_queue
   // every wakeup of this clock
   input  wakeup_t                      wakeup,
   input  logic                         load_failed,       // the load that woke two clocks ago is blocked
-  // the micro-op granted this clock: its tag (it wakes its consumers: one-clock operations, M5a1), whether
-  // on a ready bit of age 1, and its sources (the ROB is read with them, for its read next clock)
+  // the micro-op granted this clock: its tag (a one-clock one wakes its consumers: granted_long says it is
+  // not), whether on a ready bit of age 1, and its sources (the ROB is read with them, for its read next clock)
   output logic                         granted,
+  output logic                         granted_long,
   output tag_t                         granted_tag,
   output logic                         granted_speculative,
   output tag_t [2:0]                   grant_source,
@@ -55,6 +60,8 @@ module x87_queue
   logic [ENTRIES-1:0]               held;           // granted last clock on a bit of age 1: its slot kept until
                                                     // its load's outcome (valid again if the load fails)
   logic [ENTRIES-1:0]               young;          // a source's bit has age 2 (from the ages: a flop)
+  logic [ENTRIES-1:0]               long_op;        // x87_long
+  logic [1:0]                       long_granted;   // a long micro-op granted a clock ago, two clocks ago
   tag_t                             source [ENTRIES][SOURCES];
   logic [ENTRIES-1:0][ENTRIES-1:0]  older;
 
@@ -75,7 +82,7 @@ module x87_queue
   always_comb begin
     for (int i = 0; i < ENTRIES; i++) begin
       speculative[i] = spec[i][0][0] || spec[i][1][0] || spec[i][2][0];
-      request[i] = valid[i] && &ready[i] && !(load_failed && young[i]);
+      request[i] = valid[i] && &ready[i] && !(load_failed && young[i]) && !(long_granted[1] && !long_op[i]);
     end
     for (int i = 0; i < ENTRIES; i++) begin
       grant[i] = request[i];
@@ -84,6 +91,7 @@ module x87_queue
   end
   assign granted = |grant;
   assign granted_speculative = |(grant & speculative);
+  assign granted_long = |(grant & long_op);
   always_comb begin
     granted_tag = '0;
     grant_source = '0;
@@ -146,6 +154,7 @@ module x87_queue
       valid <= '0;
       held <= '0;
       issue_valid <= 1'b0;
+      long_granted <= '0;
     end else begin
       for (int i = 0; i < ENTRIES; i++) begin
         for (int k = 0; k < SOURCES; k++) ready[i][k] <= kept(ready[i][k], spec[i][k], load_failed) || wake[i][k].woken;
@@ -157,6 +166,7 @@ module x87_queue
       end
       issue_valid <= granted;
       issue_speculative <= granted_speculative;
+      long_granted <= {long_granted[0], granted_long};
       for (int i = 0; i < ENTRIES; i++)
         if (grant[i]) begin
           valid[i] <= 1'b0;
@@ -170,6 +180,7 @@ module x87_queue
           automatic int k = int'(writer[i]);
           valid[i] <= 1'b1;
           tag[i] <= write_tag[k];
+          long_op[i] <= x87_long(write_uop[k]);
           in_rob[i] <= write_in_rob[k];
           for (int j = 0; j < SOURCES; j++) begin
             source[i][j] <= write_source[k][j];

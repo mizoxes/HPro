@@ -7,7 +7,7 @@
 //           the control word, its register;
 //   data    a register whose producer was in an integer port's finishing
 //           stage at read takes its result from the write stage, an x87
-//           value whose producer was in the x87 port's execute stage takes
+//           value whose producer was in the x87 port's finishing stage takes
 //           it from that port's write stage; FST's value converted
 //           (x87_store_convert.sv) with the flags it raises, or FSTP m80's
 //           piece of it as it is (raising none), or a dword of either (an
@@ -46,8 +46,8 @@ module store_data_port
   input  logic                           x87_read_hit,
   input  x87_value_t                     x87_read_value,
   input  x87_value_t [8:0]               x87_file,
-  input  logic                           x87_e_valid,
-  input  tag_t                           x87_e_tag,
+  input  logic                           x87_finishing_valid,
+  input  tag_t                           x87_finishing_tag,
   input  logic                           x87_w_valid,
   input  tag_t                           x87_w_tag,
   input  x87_value_t                     x87_w_result,
@@ -71,7 +71,8 @@ module store_data_port
                                         all_w_result,
                                         load_producer(issue_in_rob[1], issue_source[1], load_valid, load_tag),
                                         load_value);
-  // FST's value as read (x87_port.sv's operand read), and whether its producer is in the x87 port's execute stage
+  // FST's value as read (x87_port.sv's operand read), and whether its producer is in the x87 port's finishing
+  // stage (the one that writes next clock)
   x87_value_t x87_read, d_x87;
   logic       d_x87_bypass;
   always_comb begin
@@ -92,7 +93,7 @@ module store_data_port
     d_bypass <= producer_in(issue_in_rob[1], issue_source[1], all_finishing_valid, all_finishing_tag);
     d_format <= issue_uop.x87_format;
     d_x87 <= x87_read;
-    d_x87_bypass <= issue_in_rob[0] && x87_e_valid && x87_e_tag == issue_source[0];
+    d_x87_bypass <= issue_in_rob[0] && x87_finishing_valid && x87_finishing_tag == issue_source[0];
   end
   logic [31:0] value, repeated;
   assign value = bypassed(d_data, d_bypass, d_high_byte, all_w_result);

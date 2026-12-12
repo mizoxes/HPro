@@ -13,7 +13,10 @@
 // FNSTCW, and FNSTSW m16 (the status word into the temporary, then stored);
 // M5a3b's: FLD m80 (its significand into the x87 temporary, the sign and
 // exponent into the pushed name, joined: X87_JOIN) and FSTP m80 (the
-// significand stored, then the sign and exponent), their bits as they are.
+// significand stored, then the sign and exponent), their bits as they are;
+// M5b2's: FADD, FSUB and FSUBR, their popping forms and m32 and m64 (the
+// operand loaded into the x87 temporary first), FSUBR as FSUB with its
+// operands swapped.
 // The decoder puts a memory form's register, size and format in its
 // load or store micro-ops (m80's: the significand's; the decoder adds the
 // sign and exponent's word). A stack fault (a read of an empty register, a push onto a
@@ -30,6 +33,7 @@ module x87_decode
   output logic [1:0]  memory_size,       // a memory form's operand: its size (hpro_pkg's)
   output register_t   memory_register,   // ... the register its load writes or its store stores
   output x87_format_t memory_format,     // ... its format
+  output logic        memory_stores,     // ... a store (else a load)
   output logic        data_pointer,      // ... and whether FDP takes its offset (not a control instruction)
   output x87_effect_t effect             // (`after`: the stack after it)
 );
@@ -60,6 +64,20 @@ module x87_decode
   localparam register_t TEMPORARY_REGISTER = '{valid: 1'b1, number: 5'(TEMPORARY), high_byte: 1'b0};
   localparam register_t X87_TEMPORARY_REGISTER = '{valid: 1'b1, number: 5'(X87_TEMPORARY), high_byte: 1'b0};
 
+  // an operation of the adder's: destination = first + second, or first - second
+  function automatic uop_t arithmetic(input logic subtract, input register_t destination, input register_t first,
+                                      input register_t second);
+    arithmetic = '0;
+    arithmetic.kind = KIND_X87;
+    arithmetic.size = 2'd2;
+    arithmetic.function_code = subtract ? 4'(X87_SUBTRACT) : 4'(X87_ADD);
+    arithmetic.destination = destination;
+    arithmetic.source_a = first;
+    arithmetic.source_b = second;
+  endfunction
+  logic fsubr;                           // /5 (D8's, DC's memory forms): the operand less ST(0)
+  assign fsubr = reg_field == 3'd5;
+
   logic in_set, faults, control;         // control: FIP and FOP stay (the model's control instructions)
   x87_stack_t after;
   always_comb begin
@@ -74,6 +92,7 @@ module x87_decode
     memory_size = 2'd2;
     memory_register = '0;
     memory_format = X87_FORMAT_NONE;
+    memory_stores = 1'b0;
     if (modrm[7:6] != 2'd3)
       case ({escape, reg_field})
         {3'd1, 3'd0}, {3'd5, 3'd0}: begin                // FLD m32, FLD m64
@@ -84,6 +103,17 @@ module x87_decode
           memory_format = escape[2] ? X87_FORMAT_DOUBLE : X87_FORMAT_SINGLE;
           after.top = pushed;
           after.empty[pushed] = 1'b0;
+          effect.condition_mask[1] = 1'b1;
+        end
+        {3'd0, 3'd0}, {3'd0, 3'd4}, {3'd0, 3'd5},         // FADD, FSUB, FSUBR m32
+        {3'd4, 3'd0}, {3'd4, 3'd4}, {3'd4, 3'd5}: begin   // ... m64
+          in_set = 1'b1;
+          faults = st0_empty;
+          operation = fsubr ? arithmetic(1'b1, st0, X87_TEMPORARY_REGISTER, st0)
+                            : arithmetic(reg_field[2], st0, st0, X87_TEMPORARY_REGISTER);
+          memory_size = escape[2] ? 2'd3 : 2'd2;
+          memory_register = X87_TEMPORARY_REGISTER;
+          memory_format = escape[2] ? X87_FORMAT_DOUBLE : X87_FORMAT_SINGLE;
           effect.condition_mask[1] = 1'b1;
         end
         {3'd3, 3'd5}: begin                               // FLD m80
@@ -107,6 +137,7 @@ module x87_decode
           memory_size = 2'd3;
           memory_register = st0;
           memory_format = X87_FORMAT_SIGNIFICAND;
+          memory_stores = 1'b1;
           after.empty[slot(3'd0)] = 1'b1;
           after.top = stack_before.top + 3'd1;
           effect.condition_mask[1] = 1'b1;
@@ -124,6 +155,7 @@ module x87_decode
           memory_size = escape[2] ? 2'd3 : 2'd2;
           memory_register = st0;
           memory_format = escape[2] ? X87_FORMAT_DOUBLE : X87_FORMAT_SINGLE;
+          memory_stores = 1'b1;
           if (reg_field[0]) begin
             after.empty[slot(3'd0)] = 1'b1;
             after.top = stack_before.top + 3'd1;
@@ -135,6 +167,7 @@ module x87_decode
           control = 1'b1;
           memory_size = 2'd1;
           memory_register = CONTROL_REGISTER;
+          memory_stores = 1'b1;
         end
         {3'd5, 3'd7}: begin                               // FNSTSW m16
           in_set = 1'b1;
@@ -144,6 +177,7 @@ module x87_decode
           operation.destination = TEMPORARY_REGISTER;
           memory_size = 2'd1;
           memory_register = TEMPORARY_REGISTER;
+          memory_stores = 1'b1;
         end
         default: ;
       endcase
@@ -211,6 +245,24 @@ module x87_decode
             after.empty = 8'hFF;
           end
         end
+        3'd0:                                             // FADD, FSUB, FSUBR ST, ST(i)
+          if (reg_field == 3'd0 || reg_field == 3'd4 || reg_field == 3'd5) begin
+            in_set = 1'b1;
+            faults = st0_empty || sti_empty;
+            operation = fsubr ? arithmetic(1'b1, st0, sti, st0) : arithmetic(reg_field[2], st0, st0, sti);
+            effect.condition_mask[1] = 1'b1;
+          end
+        3'd4, 3'd6:                                       // FADD, FSUBR (E0), FSUB (E8) ST(i), ST; DE: and pop
+          if (reg_field == 3'd0 || reg_field == 3'd4 || reg_field == 3'd5) begin
+            in_set = 1'b1;
+            faults = st0_empty || sti_empty;
+            operation = reg_field == 3'd5 ? arithmetic(1'b1, sti, sti, st0) : arithmetic(reg_field[2], sti, st0, sti);
+            if (escape[1]) begin
+              after.empty[slot(3'd0)] = 1'b1;
+              after.top = stack_before.top + 3'd1;
+            end
+            effect.condition_mask[1] = 1'b1;
+          end
         3'd5:
           case (reg_field)
             3'd0: begin                                   // FFREE ST(i)

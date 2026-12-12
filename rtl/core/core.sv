@@ -487,8 +487,8 @@ module core
   assign wakeup = '{granted: integer_granted, speculative: integer_granted_speculative, entry_tag: integer_entry_tag,
                     entry_one_clock: integer_entry_one_clock,
                     load: load_a_valid, load_tag: load_a_tag, long_wake: port_long_wake,
-                    long_tag: port_long_tag, x87: x87_granted, x87_tag: x87_granted_tag,
-                    x87_speculative: x87_granted_speculative,
+                    long_tag: port_long_tag, x87: x87_granted && !x87_granted_long, x87_tag: x87_granted_tag,
+                    x87_speculative: x87_granted_speculative, x87_long: x87_long_wake, x87_long_tag: x87_long_wake_tag,
                     committed: committing[0] && commit_status_word[0], committed_tag: commit_tag[0]};
 
   // the store-address port
@@ -542,8 +542,9 @@ module core
 
   // the x87 port's signals (the store data port reads its results too)
   logic             x87_granted, x87_granted_speculative, x87_issue_valid, x87_issue_speculative, x87_w_valid;
-  tag_t             x87_granted_tag, x87_issue_tag, x87_e_tag, x87_w_tag;
-  logic             x87_e_valid;
+  tag_t             x87_granted_tag, x87_issue_tag, x87_finishing_tag, x87_long_wake_tag, x87_w_tag;
+  logic             x87_finishing_valid, x87_long_wake, x87_granted_long;
+  x87_raised_t      x87_w_raised;
   tag_t [2:0]       x87_grant_source, x87_issue_source;
   uop_t             x87_issue_uop;
   logic [2:0]       x87_issue_in_rob;
@@ -568,7 +569,7 @@ module core
     .all_w_result(w_result),
     .load_valid(load_w_valid), .load_tag(load_w_tag), .load_value(load_w_value), .load_x87_value(load_w_x87_value),
     .load_failed(load_w_failed), .x87_read_hit(x87_read_hit[2]), .x87_read_value(x87_read_value[2]),
-    .x87_file(architectural_x87), .x87_e_valid, .x87_e_tag, .x87_w_valid, .x87_w_tag, .x87_w_result,
+    .x87_file(architectural_x87), .x87_finishing_valid, .x87_finishing_tag, .x87_w_valid, .x87_w_tag, .x87_w_result,
     .d_valid(data_valid), .d_tag(data_tag), .d_store(data_store), .data(store_data), .d_x87_store(data_x87_store),
     .d_raised(data_raised));
 
@@ -577,7 +578,7 @@ module core
     .clk, .reset, .flush, .write(dispatch & x87_uop), .write_uop(renamed), .write_tag(new_tag),
     .write_in_rob(in_rob), .write_waiting(waiting), .write_woken_now(woken_now), .write_woken_spec(woken_spec),
     .write_source(source_tag), .room(x87_room), .wakeup, .load_failed(load_w_failed),
-    .granted(x87_granted), .granted_tag(x87_granted_tag), .granted_speculative(x87_granted_speculative),
+    .granted(x87_granted), .granted_long(x87_granted_long), .granted_tag(x87_granted_tag), .granted_speculative(x87_granted_speculative),
     .grant_source(x87_grant_source), .issue_valid(x87_issue_valid), .issue_uop(x87_issue_uop),
     .issue_tag(x87_issue_tag), .issue_in_rob(x87_issue_in_rob), .issue_source(x87_issue_source),
     .issue_speculative(x87_issue_speculative));
@@ -590,7 +591,9 @@ module core
     .architectural, .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid),
     .all_w_tag(w_tag), .all_w_result(w_result), .load_valid(load_w_valid), .load_tag(load_w_tag),
     .load_value(load_w_value), .load_x87_value(load_w_x87_value), .load_failed(load_w_failed),
-    .e_valid(x87_e_valid), .e_tag(x87_e_tag), .w_valid(x87_w_valid), .w_tag(x87_w_tag), .w_result(x87_w_result));
+    .long_wake(x87_long_wake), .long_wake_tag(x87_long_wake_tag), .finishing_valid(x87_finishing_valid),
+    .finishing_tag(x87_finishing_tag), .w_valid(x87_w_valid), .w_tag(x87_w_tag), .w_result(x87_w_result),
+    .w_raised(x87_w_raised));
 
   // ---- the store queue and the load queue ----
   store_queue #(.WIDTH(WIDTH), .RETIRES(WIDTH)) u_store_queue (
@@ -712,7 +715,7 @@ module core
     .x87_complete({load_w_valid && load_w_format != X87_FORMAT_NONE, x87_w_valid}), .x87_complete_tag({load_w_tag, x87_w_tag}),
     .x87_complete_value({load_w_x87_value, x87_w_result}),
     .raise({data_valid && data_x87_store, load_w_valid && load_w_format != X87_FORMAT_NONE, x87_w_valid}),
-    .raise_tag({data_tag, load_w_tag, x87_w_tag}), .raised({data_raised, load_w_raised, x87_raised_t'(0)}),
+    .raise_tag({data_tag, load_w_tag, x87_w_tag}), .raised({data_raised, load_w_raised, x87_w_raised}),
     .offset_write({done_data_pointer, load_w_offset_write}), .offset_tag({address_done_tag, load_w_tag}),
     .offset({done_address - done_segment_base, load_w_offset}),
     .read_tag, .read_hit, .read_value, .read_flags,

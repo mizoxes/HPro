@@ -133,6 +133,16 @@ CASES = [
     # chain, by those micro-ops, is m64's pair (4) with a p0 micro-op before the store data (the piece made), the
     # second piece a clock behind the first (one p4, one p2) and a p0 micro-op after the loads (the value joined)
     ("fstp m80; fld m80", "fninit\n    fld1\n    mov ebx, 1100h",     "fstp tbyte ptr [ebx]\n    fld tbyte ptr [ebx]", 2, (4 + 1 + 1 + 1) / 2),
+    # M5b2: the adder (Agner's FADD, FSUB, FSUBR: 3; FCHS 2), a chain through ST(0); the memory operand loaded
+    # beside it
+    ("fadd st,st(1)",    "fninit\n    fld1\n    fld1",                  "fadd st, st(1)",             1, 3),
+    ("fsubr st,st(1)",   "fninit\n    fld1\n    fld1",                  "fsubr st, st(1)",            1, 3),
+    ("fadd st(1),st",    "fninit\n    fld1\n    fld1",                  "fadd st(1), st\n    fxch st(1)", 2, 1.5),
+    ("fadd m32",         "fninit\n    fld1\n    mov ebx, 1100h\n    mov dword ptr [ebx], 3F800000h",
+                                                                           "fadd dword ptr [ebx]",       1, 3),
+    ("fsub m64",         "fninit\n    fld1\n    mov ebx, 1100h\n    mov dword ptr [ebx+4], 3FF00000h",
+                                                                           "fsub qword ptr [ebx]",       1, 3),
+    ("fadd; fchs",       "fninit\n    fld1\n    fld1",                  "fadd st, st(1)\n    fchs",   2, 2.5),
 ]
 N = 64
 
