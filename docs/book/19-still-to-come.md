@@ -32,6 +32,13 @@ step4_plan.md's "M5 in steps". Built so far:
   divisor of 1.0 (its 9), FSQRT 36 (its 69). It takes one micro-op at a
   time and claims the port's write stage seven clocks ahead, as its
   latency is known only once it has read the control word.
+- M5d1: the exceptions' responses. The units give an unmasked overflow's
+  or underflow's wrapped result (the exponent moved by 24576). A stack
+  fault, known at decode, takes the assist: its instruction comes again
+  in a fault form that writes the indefinite with IE and SF. Retirement
+  keeps the control word's masks, and an unmasked IE, DE or ZE (a
+  store's OE or UE) keeps the instruction's destination: no value, no
+  change of the stack, no store, only the flags and condition codes.
 
 The plan:
 - **The stack resolved at decode.** The decoders keep TOP, the value name

@@ -26,16 +26,24 @@
 // forms, FIDIV and FIDIVR (/6, /7), and FSQRT.
 // The decoder puts a memory form's register, size and format in its
 // load or store micro-ops (m80's: the significand's; the decoder adds the
-// sign and exponent's word). A stack fault (a read of an empty register, a push onto a
-// full one) is known here, from the state, and is outside the set until the
-// long path (M5d). Combinational.
+// sign and exponent's word). A stack fault (a read of an empty register, a
+// push onto a full one) is known here, from the state (M5d1): the
+// instruction takes the assist, and its long form is its masked response,
+// X87_STACK_FAULT micro-ops (`fault_operation`, and `fault_second` for FXCH
+// of two empty registers) writing the indefinite where it writes a value:
+// its load, if any, a dword into the temporary (FDP's), its store, if any,
+// the x87 temporary's (the indefinite in its format). The slot it writes is
+// full after it. Combinational.
 module x87_decode
   import hpro_pkg::*;
 (
   input  logic [2:0]  escape,            // the opcode less D8h
   input  logic [7:0]  modrm,
   input  x87_stack_t  stack_before,           // the stack before it
-  output logic        known,             // in the set, and no stack fault
+  output logic        known,             // in the set
+  output logic        faults,            // ... with a stack fault: the masked response (its long form):
+  output uop_t        fault_operation,   // ... the indefinite where it writes, IE, SF
+  output uop_t        fault_second,      // ... and FXCH's other register when both are empty (else none)
   output uop_t        operation,
   output logic [1:0]  memory_size,       // a memory form's operand: its size (hpro_pkg's)
   output register_t   memory_register,   // ... the register its load writes or its store stores
@@ -133,7 +141,9 @@ module x87_decode
                          || escape == 3'd6 && modrm == 8'hD9 || escape == 3'd2 && modrm == 8'hE9;
   assign compare_pops = escape == 3'd6 || escape == 3'd2 ? 2'd2 : 2'(reg_field[0]);
 
-  logic in_set, faults, control;         // control: FIP and FOP stay (the model's control instructions)
+  logic      in_set, control;            // control: FIP and FOP stay (the model's control instructions)
+  register_t written;                    // the register a stack fault's response writes (none: a compare's)
+  logic      overflow;                   // ... a push onto a full register (C1), else a read of an empty one
   x87_stack_t after;
   always_comb begin
     operation = '0;
@@ -142,6 +152,8 @@ module x87_decode
     after = stack_before;
     in_set = 1'b0;
     faults = 1'b0;
+    written = '0;
+    overflow = 1'b0;
     control = 1'b0;
     effect = '0;
     memory_size = 2'd2;
@@ -153,6 +165,7 @@ module x87_decode
         {3'd1, 3'd0}, {3'd5, 3'd0}, {3'd3, 3'd0}, {3'd7, 3'd0}, {3'd7, 3'd5}: begin   // FLD, FILD; FILD m64
           in_set = 1'b1;
           faults = push_full;
+          {written, overflow} = {new_top, 1'b1};
           memory_size = operand_size;
           memory_register = new_top;
           memory_format = operand_format;
@@ -168,6 +181,8 @@ module x87_decode
           faults = st0_empty;
           operation = reversed ? arithmetic(arithmetic_function, st0, X87_TEMPORARY_REGISTER, st0)
                                : arithmetic(arithmetic_function, st0, st0, X87_TEMPORARY_REGISTER);
+          written = st0;
+          after.empty[slot(3'd0)] = 1'b0;
           memory_size = operand_size;
           memory_register = X87_TEMPORARY_REGISTER;
           memory_format = as_operand(operand_format);
@@ -192,6 +207,7 @@ module x87_decode
         {3'd3, 3'd5}: begin                               // FLD m80
           in_set = 1'b1;
           faults = push_full;
+          {written, overflow} = {new_top, 1'b1};
           operation.kind = KIND_X87;
           operation.function_code = 4'(X87_JOIN);
           operation.destination = new_top;
@@ -207,6 +223,7 @@ module x87_decode
         {3'd3, 3'd7}: begin                               // FSTP m80
           in_set = 1'b1;
           faults = st0_empty;
+          written = X87_TEMPORARY_REGISTER;
           memory_size = 2'd3;
           memory_register = st0;
           memory_format = X87_FORMAT_SIGNIFICAND;
@@ -226,6 +243,7 @@ module x87_decode
         {3'd3, 3'd2}, {3'd3, 3'd3}, {3'd7, 3'd2}, {3'd7, 3'd3}, {3'd7, 3'd7}: begin   // FIST(P); FISTP m64
           in_set = 1'b1;
           faults = st0_empty;
+          written = X87_TEMPORARY_REGISTER;
           memory_size = operand_size;
           memory_register = st0;
           memory_format = operand_format;
@@ -272,6 +290,7 @@ module x87_decode
             3'd0: begin                                   // FLD ST(i)
               in_set = 1'b1;
               faults = sti_empty || push_full;
+              {written, overflow} = {new_top, push_full};
               operation.kind = KIND_X87;
               operation.function_code = 4'(X87_MOVE);
               operation.destination = new_top;
@@ -283,8 +302,11 @@ module x87_decode
             3'd1: begin                                   // FXCH ST(i): the names swapped
               in_set = 1'b1;
               faults = st0_empty || sti_empty;
+              written = st0_empty ? st0 : sti;  // (both empty: ST(i) fault_second's)
               after.names[slot(3'd0)] = stack_before.names[slot(i)];
               after.names[slot(i)] = stack_before.names[slot(3'd0)];
+              after.empty[slot(3'd0)] = 1'b0;
+              after.empty[slot(i)] = 1'b0;
               effect.condition_mask[1] = 1'b1;
             end
             3'd2: in_set = i == 3'd0;                     // FNOP
@@ -298,6 +320,8 @@ module x87_decode
               end else begin                              // FCHS, FABS
                 in_set = i == 3'd0 || i == 3'd1;
                 faults = st0_empty;
+                written = st0;
+                after.empty[slot(3'd0)] = 1'b0;
                 operation.kind = KIND_X87;
                 operation.function_code = i[0] ? 4'(X87_ABSOLUTE) : 4'(X87_CHANGE_SIGN);
                 operation.destination = st0;
@@ -307,6 +331,7 @@ module x87_decode
             3'd5: begin                                   // FLD1 FLDL2T FLDL2E FLDPI FLDLG2 FLDLN2 FLDZ
               in_set = i != 3'd7;
               faults = push_full;
+              {written, overflow} = {new_top, 1'b1};
               operation.kind = KIND_X87;
               operation.function_code = 4'(X87_CONSTANT);
               operation.immediate = 32'(i);
@@ -324,6 +349,8 @@ module x87_decode
               if (i == 3'd2) begin                        // FSQRT
                 in_set = 1'b1;
                 faults = st0_empty;
+                written = st0;
+                after.empty[slot(3'd0)] = 1'b0;
                 operation = arithmetic(X87_SQUARE_ROOT, st0, st0, st0);
                 effect.condition_mask[1] = 1'b1;
               end
@@ -347,6 +374,8 @@ module x87_decode
           if (arithmetic_form) begin
             in_set = 1'b1;
             faults = st0_empty || sti_empty;
+            written = st0;
+            after.empty[slot(3'd0)] = 1'b0;
             operation = reversed ? arithmetic(arithmetic_function, st0, sti, st0) : arithmetic(arithmetic_function, st0, st0, sti);
             effect.condition_mask[1] = 1'b1;
           end
@@ -354,6 +383,8 @@ module x87_decode
           if (arithmetic_form) begin                      // (F8) ST(i), ST; DE: and pop
             in_set = 1'b1;
             faults = st0_empty || sti_empty;
+            written = sti;
+            after.empty[slot(i)] = 1'b0;
             operation = reversed ? arithmetic(arithmetic_function, sti, sti, st0) : arithmetic(arithmetic_function, sti, st0, sti);
             if (escape[1]) begin
               after.empty[slot(3'd0)] = 1'b1;
@@ -371,6 +402,7 @@ module x87_decode
             3'd2, 3'd3: begin                             // FST ST(i), FSTP ST(i)
               in_set = 1'b1;
               faults = st0_empty;
+              written = sti;
               operation.kind = KIND_X87;
               operation.function_code = 4'(X87_MOVE);
               operation.destination = sti;
@@ -397,7 +429,27 @@ module x87_decode
     effect.after = after;
     effect.pointers = !control;
     effect.opcode = {escape, modrm};
+    // a stack fault's masked response: the indefinite written, a load's operand only read (FDP's), a store's
+    // data the x87 temporary
+    fault_operation = '0;
+    fault_operation.kind = KIND_X87;
+    fault_operation.size = 2'd2;
+    fault_operation.function_code = 4'(X87_STACK_FAULT);
+    fault_operation.destination = written;
+    fault_operation.immediate[0] = overflow;
+    fault_second = '0;
+    if (escape == 3'd1 && modrm[7:3] == 5'b11001 && st0_empty && sti_empty) begin   // FXCH of two empty
+      fault_second = fault_operation;
+      fault_second.destination = sti;
+    end
+    if (faults && memory_format != X87_FORMAT_NONE)
+      if (memory_stores) memory_register = X87_TEMPORARY_REGISTER;
+      else begin
+        memory_register = TEMPORARY_REGISTER;
+        memory_format = X87_FORMAT_NONE;
+        memory_size = memory_size == 2'd1 ? 2'd1 : 2'd2;
+      end
   end
   assign data_pointer = modrm[7:6] != 2'd3 && !control;
-  assign known = in_set && !faults;
+  assign known = in_set;
 endmodule

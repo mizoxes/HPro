@@ -28,8 +28,16 @@
 // instruction's last micro-op (`retire_refetch`), as after a redirect, and
 // fetch starts again at the next instruction (core.sv). A micro-op done
 // with `assists` (an eight-byte x87 access not 4-aligned: its instruction's
-// first) is not retired: retirement stops before it (`assist`), and fetch
-// starts again at its instruction, which is decoded in its long form.
+// first; or one allocated so: a stack fault's, x87_decode.sv) is not
+// retired: retirement stops before it (`assist`), and fetch starts again at
+// its instruction, which is decoded in its long form.
+// An x87 micro-op whose unmasked exception keeps its instruction's
+// destination (step4_plan.md M5d1; the control word's masks as retirement
+// leaves them, `retired_masks`, from the micro-ops writing CONTROL): IE, DE
+// or ZE, a load's IE alone (its DE loads), a store's data's IE, OE or UE.
+// It and the rest of its instruction retire `retire_kept` (commit writes
+// none of their values, nor the stack's change, nor their stores), and the
+// instruction refetches the next, as a code write's does.
 // The x87's results (80 bits, step4_plan.md M5) are kept beside the others
 // in a RAM of their own, written by the x87 port and the load port, read by
 // the x87 port's operands and by retirement; and, read by retirement, the
@@ -75,6 +83,7 @@ module rob
   input  x87_effect_t [WIDTH-1:0]      allocate_x87,           // an x87 instruction's effect (uop_t)
   input  logic [WIDTH-1:0]             allocate_data_pointer,  // FDP takes its offset (uop_t)
   input  logic [WIDTH-1:0]             allocate_raises,        // its port writes the flags it raises (raises_x87)
+  input  logic [WIDTH-1:0]             allocate_assists,       // it takes the assist (a stack fault's, uop_t)
   output tag_t [WIDTH-1:0]             new_tag,       // the tags the allocations take
   output logic                         room,          // WIDTH entries are free (a flop)
   // completion
@@ -122,6 +131,8 @@ module rob
   output logic [RETIRES-1:0][31:0]     retire_eip,
   output logic [RETIRES-1:0]           retire_redirect,
   output logic [RETIRES-1:0]           retire_refetch,         // an instruction's last, whose store wrote code
+                                                                // or whose destination is kept
+  output logic [RETIRES-1:0]           retire_kept,            // its instruction's destination is kept (M5d1)
   output logic [RETIRES-1:0][31:0]     retire_target,
   output logic [RETIRES-1:0]           retire_fell_through,
   output logic [RETIRES-1:0]           retire_last,
@@ -143,6 +154,8 @@ module rob
   logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, fell_through, writes_code, assists;
   logic                         code_written;   // a micro-op retired of the instruction retiring wrote code
   logic                         code_written_next;
+  logic                         keeping, keeping_next;   // ... kept its instruction's destination
+  logic [5:0]                   retired_masks, retired_masks_next;   // the control word's exception masks
   tag_t                         head, tail;   // positions with the wrap bit
   tag_t                         head_next;    // ... head's next clock
   logic [RETIRES-1:0]           released;     // last clock's retirements, cleared now
@@ -298,10 +311,14 @@ module rob
   // and not one that takes the assist
   logic [RETIRES-1:0][ROB_INDEX-1:0] oldest;
   always_comb begin
-    logic going, written;
+    logic       going, written, keeps;
+    logic [5:0] masks, unmasked;
     going = !hold;
     written = code_written;
     code_written_next = code_written;
+    keeps = keeping;
+    keeping_next = keeping;
+    masks = retired_masks;
     assist = 1'b0;
     assist_eip = '0;
     for (int k = 0; k < RETIRES; k++) begin
@@ -318,9 +335,16 @@ module rob
       retire[k] = going;
       retire_last[k] = allocated_read[k].last || redirect[oldest[k]] && allocated_read[k].exits;
       written = written || writes_code[oldest[k]];
-      retire_refetch[k] = written && retire_last[k];
-      if (retire_last[k]) written = 1'b0;
-      if (going) code_written_next = written;
+      retire_raised[k] = allocated_read[k].raises ? raised_read[k] : '0;
+      unmasked = retire_raised[k].exceptions & ~masks;
+      keeps = keeps || (allocated_read[k].store ? unmasked[X87_IE] || unmasked[X87_OE] || unmasked[X87_UE]
+                    : allocated_read[k].load ? unmasked[X87_IE]
+                    : unmasked[X87_IE] || unmasked[X87_DE] || unmasked[X87_ZE]);
+      retire_kept[k] = keeps;
+      retire_refetch[k] = (written || keeps) && retire_last[k];   // (its flush clears both)
+      if (going) {code_written_next, keeping_next} = {written, keeps};
+      if (going && allocated_read[k].destination.valid && allocated_read[k].destination.number == 5'(CONTROL))
+        masks = result.value[5:0];
       going = going && !redirect[oldest[k]] && !retire_refetch[k];
       retire_destination[k] = allocated_read[k].destination;
       retire_writes_flags[k] = allocated_read[k].writes_flags;
@@ -339,10 +363,10 @@ module rob
       retire_code_tail[k] = allocated_read[k].code_tail;
       retire_x87_value[k] = x87_read[X87_READS + k];
       retire_x87[k] = allocated_read[k].x87;
-      retire_raised[k] = allocated_read[k].raises ? raised_read[k] : '0;
       retire_data_pointer[k] = allocated_read[k].data_pointer;
       retire_status_word[k] = allocated_read[k].status_word;
     end
+    retired_masks_next = masks;
   end
   // how many bits are set (of up to eight)
   function automatic tag_t count(input logic [7:0] bits);
@@ -382,6 +406,8 @@ module rob
   always_ff @(posedge clk) begin
     room <= reset || flush || used_at_most[room_limit];
     code_written <= !(reset || flush) && code_written_next;
+    keeping <= !(reset || flush) && keeping_next;
+    retired_masks <= reset ? 6'h3F : retired_masks_next;
     born_done <= reset || flush ? '0 : allocate & allocate_done;
     born_done_entry <= allocating;
     if (reset || flush) begin
@@ -421,7 +447,7 @@ module rob
           done[allocating[k]] <= 1'b0;
           redirect[allocating[k]] <= 1'b0;
           writes_code[allocating[k]] <= 1'b0;
-          assists[allocating[k]] <= 1'b0;
+          assists[allocating[k]] <= allocate_assists[k];
         end
       tail <= tail + count(8'(allocate));
     end

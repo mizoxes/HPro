@@ -32,7 +32,6 @@ module x87_multiplier
   output x87_value_t  result,              // (PIPELINED: four clocks after its operands)
   output x87_raised_t raised
 );
-  localparam x87_value_t INDEFINITE = '{1'b1, 15'h7FFF, 64'hC000_0000_0000_0000};
 
   // ---- unpack ----
   typedef struct packed {
@@ -82,7 +81,7 @@ module x87_multiplier
     unpacked.special = 1'b1;
     unpacked.special_raised = '0;
     if (a_class.unsupported || b_class.unsupported) begin
-      unpacked.special_result = INDEFINITE;
+      unpacked.special_result = X87_INDEFINITE;
       unpacked.special_raised.exceptions[X87_IE] = 1'b1;
     end else if (a_class.nan || b_class.nan) begin
       unpacked.special_result = !b_class.nan || a_class.nan && {a.significand[62:0], !a.sign} >= {b.significand[62:0], !b.sign}
@@ -90,7 +89,7 @@ module x87_multiplier
       unpacked.special_result.significand[62] = 1'b1;
       unpacked.special_raised.exceptions[X87_IE] = a_class.signaling || b_class.signaling;
     end else if (a_class.infinity && b_class.zero || a_class.zero && b_class.infinity) begin
-      unpacked.special_result = INDEFINITE;
+      unpacked.special_result = X87_INDEFINITE;
       unpacked.special_raised.exceptions[X87_IE] = 1'b1;
     end else if (a_class.infinity || b_class.infinity) begin
       unpacked.special_result = '{unpacked.sign, 15'h7FFF, 64'h8000_0000_0000_0000};
@@ -100,7 +99,7 @@ module x87_multiplier
       unpacked.special_raised.exceptions[X87_DE] = unpacked.denormal;
     end else begin
       unpacked.special = 1'b0;
-      unpacked.special_result = INDEFINITE;
+      unpacked.special_result = X87_INDEFINITE;
     end
   end
 

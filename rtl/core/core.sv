@@ -51,9 +51,12 @@
 // on a match its instruction refetches the next after it retires (a flush).
 // Until a store is written, fetch's blocks of its lines are turned away
 // (the store queue), and its write invalidates them in the code cache.
-// An assist (M5a3c: an x87 instruction's eight-byte access not 4-aligned)
-// flushes before its instruction, which is fetched again and decoded in its
-// long form (rob.sv, align.sv, decoder.sv).
+// An assist (M5a3c: an x87 instruction's eight-byte access not 4-aligned;
+// M5d1: a stack fault) flushes before its instruction, which is fetched
+// again and decoded in its long form (rob.sv, align.sv, decoder.sv). An x87
+// instruction whose unmasked exception keeps its destination (rob.sv)
+// commits its flags and condition codes alone: no value, no change of the
+// stack, no store; and the next is fetched again.
 module core
   import hpro_pkg::*;
 (
@@ -121,6 +124,7 @@ module core
   x87_effect_t [WIDTH-1:0] commit_x87;
   logic [WIDTH-1:0]        commit_status_word;
   x87_raised_t [WIDTH-1:0] commit_raised;
+  logic [WIDTH-1:0]        commit_kept;      // an unmasked exception keeps its instruction's destination (rob.sv)
   logic [WIDTH-1:0]        commit_data_pointer;
   logic [WIDTH-1:0][31:0]  commit_offset;
   // the x87's architectural state (the testbench reads it): the values (the names', then the temporary's), the
@@ -144,10 +148,10 @@ module core
     {committed_stack, committed_status} = {architectural_stack, architectural_status};
     {committed_fip, committed_fdp, committed_fop} = {architectural_fip, architectural_fdp, architectural_fop};
     for (int k = 0; k < WIDTH; k++) begin
-      if (committing[k]) committed_status[5:0] = committed_status[5:0] | commit_raised[k].exceptions;
+      if (committing[k]) committed_status[6:0] = committed_status[6:0] | {commit_raised[k].stack_fault, commit_raised[k].exceptions};
       if (committing[k] && commit_data_pointer[k]) committed_fdp = commit_offset[k];
       if (committing[k] && commit_x87[k].valid) begin
-        committed_stack = commit_x87[k].after;
+        if (!commit_kept[k]) committed_stack = commit_x87[k].after;
         if (commit_x87[k].action == STATUS_CLEAR) committed_status[6:0] = '0;
         for (int c = 0; c < 4; c++)
           if (commit_x87[k].condition_mask[c])
@@ -676,7 +680,8 @@ module core
   x87_effect_t [WIDTH-1:0] allocate_x87, retire_x87;
   x87_value_t [WIDTH-1:0] retire_x87_value;
   x87_raised_t [WIDTH-1:0] retire_raised;
-  logic [WIDTH-1:0]       allocate_data_pointer, retire_data_pointer, allocate_raises;
+  logic [WIDTH-1:0]       allocate_data_pointer, retire_data_pointer, allocate_raises, allocate_assists;
+  logic [WIDTH-1:0]       retire_kept;
   logic [WIDTH-1:0][31:0] retire_offset;
   logic [WIDTH-1:0][31:0] allocate_eip, retire_value, retire_eip;
   flags_t [WIDTH-1:0]     retire_flags;
@@ -697,6 +702,7 @@ module core
       allocate_x87[k] = renamed[k].x87;
       allocate_data_pointer[k] = renamed[k].data_pointer;
       allocate_raises[k] = raises_x87(renamed[k]);
+      allocate_assists[k] = renamed[k].assists;
       allocate_store[k] = renamed[k].kind == KIND_STORE_DATA
                        || renamed[k].kind == KIND_LOAD && copies(renamed[k].size, renamed[k].x87_format);
     end
@@ -707,6 +713,7 @@ module core
     .allocate_last, .allocate_exits,
     .allocate_load, .allocate_store, .allocate_branch, .allocate_length, .allocate_btb, .allocate_code_tail,
     .allocate_done(born_done), .allocate_status_word, .allocate_x87, .allocate_data_pointer, .allocate_raises,
+    .allocate_assists, .retire_kept,
     .new_tag,
     .room(rob_room),
     .complete(w_valid), .complete_tag(w_tag), .complete_value(w_result), .complete_flags(w_flags),
@@ -735,7 +742,8 @@ module core
     stores_retiring = '0;
     for (int k = 0; k < WIDTH; k++) begin
       loads_retiring = loads_retiring + 2'(retire[k] && retire_load[k]);
-      stores_retiring = stores_retiring + 2'(retire[k] && retire_store[k]);
+      stores_retiring = stores_retiring + 2'(retire[k] && retire_store[k] && !retire_kept[k]);   // (a kept one:
+                                                                                                // the flush's)
     end
   end
 
@@ -798,6 +806,7 @@ module core
     commit_x87 <= retire_x87;
     commit_status_word <= retire_status_word;
     commit_raised <= retire_raised;
+    commit_kept <= retire_kept;
     commit_data_pointer <= retire_data_pointer;
     commit_offset <= retire_offset;
     if (reset) begin
@@ -813,9 +822,9 @@ module core
       architectural_identification <= 1'b0;
     end else begin
       for (int k = 0; k < WIDTH; k++) begin
-        if (committing[k] && is_x87_register(commit_destination[k]))
+        if (committing[k] && !commit_kept[k] && is_x87_register(commit_destination[k]))
           architectural_x87[4'(commit_destination[k].number - 5'(X87_NAME))] <= commit_x87_value[k];
-        else if (committing[k] && commit_destination[k].valid)   // (FNSTSW's: the status word, merged)
+        else if (committing[k] && !commit_kept[k] && commit_destination[k].valid)   // (FNSTSW's: the status word, merged)
           architectural[commit_destination[k].number] <= commit_status_word[k]
             ? {architectural[commit_destination[k].number][31:16], status_word} : commit_value[k];
         if (committing[k] && commit_writes_flags[k]) architectural_flags <= commit_flags[k];

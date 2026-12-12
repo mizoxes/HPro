@@ -324,9 +324,11 @@ package hpro_pkg;
     endcase
   endfunction
   // the flags an x87 micro-op's execution raises, ORed into the status word as it commits: the exceptions
-  // (the status word's bits 5:0: PE UE OE ZE DE IE), C1's round-up (an instruction that rounds sets C1 to it),
-  // and the condition codes a compare or FXAM finds, {C3, C2, C1, C0} (ORed with its decoded ones)
+  // (the status word's bits 5:0: PE UE OE ZE DE IE) and SF (a stack fault, bit 6), C1's round-up (an
+  // instruction that rounds sets C1 to it), and the condition codes a compare, FXAM or a stack fault finds,
+  // {C3, C2, C1, C0} (ORed with its decoded ones)
   typedef struct packed {
+    logic       stack_fault;
     logic [3:0] condition;
     logic       round_up;
     logic [5:0] exceptions;
@@ -412,6 +414,7 @@ package hpro_pkg;
     logic [14:0] exponent;
     logic [63:0] significand;
   } x87_value_t;
+  localparam x87_value_t X87_INDEFINITE = '{1'b1, 15'h7FFF, 64'hC000_0000_0000_0000};   // the QNaN an invalid operation gives
   // The stack in program order, as the decoders keep it: TOP, the value name each slot (physical register)
   // holds, and which slots are empty (their tag 11). ST(i) is slot TOP + i. FXCH swaps two slots' names, so no
   // value moves.
@@ -437,7 +440,10 @@ package hpro_pkg;
                             X87_EXAMINE,           // a's class (FXAM; the immediate's bit 0: a is empty)
                             X87_MULTIPLY,          // a × b (x87_multiplier.sv: five clocks, rounded by PC and RC)
                             X87_DIVIDE,            // a / b (x87_divider.sv: one at a time, its clocks by PC)
-                            X87_SQUARE_ROOT        // a's root
+                            X87_SQUARE_ROOT,       // a's root
+                            X87_STACK_FAULT        // a stack fault's masked response: the indefinite, IE, SF, and
+                                                   // the condition codes 111 with C1 the immediate's bit 0 (an
+                                                   // overflow: a push onto a full register)
                            } x87_function_t;
 
   typedef enum logic [2:0] {CONSTANT_ONE, CONSTANT_L2T, CONSTANT_L2E, CONSTANT_PI, CONSTANT_LG2, CONSTANT_LN2,
@@ -485,6 +491,8 @@ package hpro_pkg;
     logic         last;                  // the instruction's last micro-op
     logic         exits;                 // ... or, when it redirects, its last (a REPE's or REPNE's exit)
     logic         unknown;               // outside the decoder's subset: rename stops at it
+    logic         assists;               // its instruction takes the assist (its first micro-op: a stack
+                                         // fault's, x87_decode.sv)
     x87_format_t  x87_format;            // an x87 load's or store data's format (x87_format_t)
     logic         data_pointer;          // an x87 instruction's memory micro-op (not a control one's): FDP
                                          // takes its operand's offset as it commits

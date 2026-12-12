@@ -44,7 +44,6 @@ module x87_adder
   output x87_value_t  result,              // (PIPELINED: two clocks after its operands)
   output x87_raised_t raised
 );
-  localparam x87_value_t INDEFINITE = '{1'b1, 15'h7FFF, 64'hC000_0000_0000_0000};
   localparam x87_value_t INFINITY = '{1'b0, 15'h7FFF, 64'h8000_0000_0000_0000};
   localparam int WIDE = 67;                // the significand and three bits below it (guard, round, sticky)
 
@@ -108,7 +107,7 @@ module x87_adder
     aligned.special = 1'b1;
     aligned.special_raised = '0;
     if (a_class.unsupported || b_class.unsupported) begin
-      aligned.special_result = INDEFINITE;
+      aligned.special_result = X87_INDEFINITE;
       aligned.special_raised.exceptions[X87_IE] = 1'b1;
     end else if (a_class.nan || b_class.nan) begin
       aligned.special_result = !b_class.nan || a_class.nan && {a.significand[62:0], !a.sign} >= {b.significand[62:0], !b.sign}
@@ -116,7 +115,7 @@ module x87_adder
       aligned.special_result.significand[62] = 1'b1;
       aligned.special_raised.exceptions[X87_IE] = a_class.signaling || b_class.signaling;
     end else if (a_class.infinity && b_class.infinity && a.sign != b_sign) begin
-      aligned.special_result = INDEFINITE;
+      aligned.special_result = X87_INDEFINITE;
       aligned.special_raised.exceptions[X87_IE] = 1'b1;
     end else if (a_class.infinity || b_class.infinity) begin
       aligned.special_result = INFINITY;
@@ -124,7 +123,7 @@ module x87_adder
       aligned.special_raised.exceptions[X87_DE] = aligned.denormal;
     end else begin
       aligned.special = 1'b0;
-      aligned.special_result = INDEFINITE;
+      aligned.special_result = X87_INDEFINITE;
     end
   end
 

@@ -53,7 +53,6 @@ module x87_divider
   output x87_value_t  result,
   output x87_raised_t raised
 );
-  localparam x87_value_t INDEFINITE = '{1'b1, 15'h7FFF, 64'hC000_0000_0000_0000};
   localparam int        R = 70;            // the remainder's bits (a root's: below 2Q + 1, Q to 65 bits, by 16)
 
   // ---- unpack ----
@@ -113,7 +112,7 @@ module x87_divider
     unpacked.underflow_masked = underflow_masked;
     unpacked.special = 1'b1;
     unpacked.special_raised = '0;
-    unpacked.special_result = INDEFINITE;
+    unpacked.special_result = X87_INDEFINITE;
     if (a_class.unsupported || !root && b_class.unsupported)
       unpacked.special_raised.exceptions[X87_IE] = 1'b1;
     else if (a_class.nan || !root && b_class.nan) begin

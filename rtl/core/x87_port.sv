@@ -16,7 +16,8 @@
 //   write   the result into its ROB entry, and to its consumers' read and
 //           execute stages, and the flags it raised (the adder's, the
 //           multiplier's or the divider's; a compare's or FXAM's, with its
-//           condition codes: x87_compare.sv).
+//           condition codes: x87_compare.sv; a stack fault's: IE, SF and
+//           its condition codes, with the indefinite).
 // A one-clock micro-op wakes its consumers as it is granted (the x87
 // queue's), a long one three clocks before it writes (its first execute
 // stage the adder's, its third the multiplier's, the divider's count; its
@@ -148,6 +149,7 @@ module x87_port
       4'(X87_ABSOLUTE):    result.sign = 1'b0;
       4'(X87_CONSTANT):    result = '{1'b0, constant.exponent, constant.truncated + 64'(rounds_up)};
       4'(X87_JOIN):        result.significand = operand[0].significand;
+      4'(X87_STACK_FAULT): result = X87_INDEFINITE;
       default: ;                             // X87_MOVE; the compares (no value)
     endcase
   end
@@ -166,6 +168,14 @@ module x87_port
                          .unordered_quiet(e_uop.function_code == 4'(X87_COMPARE_UNORDERED)),
                          .examine(e_uop.function_code == 4'(X87_EXAMINE)), .empty(e_uop.immediate[0]),
                          .raised(compared));
+  // a stack fault's flags: IE and SF, the condition codes 111 (a compare's) with C1 an overflow's
+  x87_raised_t faulted;
+  always_comb begin
+    faulted = '0;
+    faulted.exceptions[X87_IE] = 1'b1;
+    faulted.stack_fault = 1'b1;
+    faulted.condition = {2'b11, e_uop.immediate[0], 1'b1};
+  end
   logic compares;
   assign compares = e_uop.function_code == 4'(X87_COMPARE) || e_uop.function_code == 4'(X87_COMPARE_UNORDERED)
                  || e_uop.function_code == 4'(X87_TEST) || e_uop.function_code == 4'(X87_EXAMINE);
@@ -225,6 +235,7 @@ module x87_port
     w_tag <= finishing_tag;
     w_result <= sum_finishing ? sum : product_finishing ? product : quotient_finishing ? quotient : result;
     w_raised <= sum_finishing ? sum_raised : product_finishing ? product_raised
-              : quotient_finishing ? quotient_raised : compares ? compared : '0;
+              : quotient_finishing ? quotient_raised : compares ? compared
+              : e_uop.function_code == 4'(X87_STACK_FAULT) ? faulted : '0;
   end
 endmodule

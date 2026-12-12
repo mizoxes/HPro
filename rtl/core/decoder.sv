@@ -8,8 +8,10 @@
 // 0; `more` while another follows), four a clock, the roles past four in
 // the second, a routine's (FORM_ROUTINE: PUSHA, POPA, ENTER, BT* m, r)
 // from routine.sv, or an assist's long form (an x87 instruction whose
-// eight-byte access was not 4-aligned: align.sv gives it as FORM_ROUTINE;
-// below); the front end holds the instruction meanwhile. A string
+// eight-byte access was not 4-aligned, or with a stack fault: align.sv
+// gives it as FORM_ROUTINE; below); the front end holds the instruction
+// meanwhile. An x87 instruction with a stack fault is, until then, one
+// micro-op that takes the assist. A string
 // instruction (FORM_STRING) it describes (`string_instruction`) for the
 // string sequencer (string_sequencer.sv), whose micro-ops the front end
 // takes in place of these.
@@ -139,9 +141,9 @@ module decoder
               || opcode[7:1] == 7'b1111011 && reg_field[2:1] == 2'b01
               || opcode[7:1] == 7'b1111111 && reg_field[2:1] == 2'b00
               || opcode[7:1] == 7'b1000011;
-  // an x87 instruction: x87_decode's (its set within the escapes, and no stack fault)
-  logic        x87_known;
-  uop_t        x87_operation;
+  // an x87 instruction: x87_decode's (its set within the escapes; a stack fault's response)
+  logic        x87_known, x87_faults;
+  uop_t        x87_operation, x87_fault_operation, x87_fault_second;
   x87_effect_t x87_effect;
   logic [1:0]  x87_memory_size;
   register_t   x87_memory_register;
@@ -152,7 +154,8 @@ module decoder
   logic escape_m80;                      // DB: m80's (FLD, FSTP), its only eight-byte accesses (the assist's)
   assign escape_m80 = opcode[2:0] == 3'd3;
   x87_decode u_x87_decode (.escape(opcode[2:0]), .modrm, .stack_before(x87_stack), .known(x87_known),
-                           .operation(x87_operation), .memory_size(x87_memory_size),
+                           .faults(x87_faults), .fault_operation(x87_fault_operation),
+                           .fault_second(x87_fault_second), .operation(x87_operation), .memory_size(x87_memory_size),
                            .memory_register(x87_memory_register), .memory_format(x87_memory_format), .memory_stores(x87_memory_stores),
                            .data_pointer(x87_data_pointer),
                            .effect(x87_effect));
@@ -793,7 +796,7 @@ module decoder
   end
 
   // each role's micro-op whole
-  uop_t load_uop, store_address_uop, store_data_uop, adjust_uop, branch_uop, unknown_uop;
+  uop_t load_uop, store_address_uop, store_data_uop, adjust_uop, branch_uop, unknown_uop, assist_uop;
   uop_t exponent_load, exponent_store_address, exponent_store_data, pre_uop, post_uop;
   uop_t low_load, high_load, low_store_address, low_store_data, high_store_address, high_store_data;
   uop_t [UOPS_PER_INSTRUCTION-1:0] long_uops;
@@ -891,6 +894,29 @@ module decoder
       long_uops[1] = exponent_store_data;
       long_count = 3'd2;
     end
+    // a stack fault's long form (x87_decode.sv): the indefinite written (FXCH of two empty registers: both), a
+    // load's operand read into the temporary first (its address FDP's), a store's from the x87 temporary
+    // after (eight bytes or ten in dwords, the second clock's from the high one's data)
+    if (x87_faults) begin
+      long_uops = '0;
+      long_more = 1'b0;
+      if (!memory) begin
+        long_uops[1:0] = {x87_fault_second, x87_fault_operation};
+        long_count = x87_fault_second.kind == KIND_X87 ? 3'd2 : 3'd1;
+      end else if (!x87_memory_stores) begin
+        long_uops[1:0] = {x87_fault_operation, load_uop};
+        long_count = 3'd2;
+      end else if (x87_memory_size != 2'd3) begin
+        long_uops[2:0] = {store_data_uop, store_address_uop, x87_fault_operation};
+        long_count = 3'd3;
+      end else if (step == 5'd0) begin
+        long_uops = {high_store_address, low_store_data, low_store_address, x87_fault_operation};
+        long_more = 1'b1;
+      end else begin
+        long_uops[2:0] = {exponent_store_data, exponent_store_address, high_store_data};
+        long_count = escape_m80 ? 3'd3 : 3'd1;
+      end
+    end
     adjust_uop = '0;
     adjust_uop.kind = KIND_LEA;
     adjust_uop.size = 2'd2;
@@ -916,6 +942,10 @@ module decoder
     unknown_uop = '0;
     unknown_uop.unknown = 1'b1;
     unknown_uop.kind = KIND_NOP;
+    // an x87 instruction with a stack fault, before its long form: one micro-op that takes the assist
+    assist_uop = '0;
+    assist_uop.assists = 1'b1;
+    assist_uop.kind = KIND_NOP;
   end
 
   assign direction_after = known && one_byte_map && opcode[7:1] == 7'b1111110 ? opcode[0] : direction;   // CLD, STD
@@ -969,8 +999,10 @@ module decoder
   assign beyond_four = SEQUENCER && shape.opcode.count > 3'd4;
   assign form_count = !beyond_four ? shape.opcode.count : step[0] ? shape.opcode.count - 3'd4 : 3'd4;
   assign clock_roles = step[0] ? roles.second : roles.first;
-  assign count = !known ? 3'd1 : routine ? routine_count : form_count;
-  assign more = known && (routine ? routine_more : beyond_four && !step[0]);
+  logic stack_faults;                    // an x87 instruction with a stack fault, before its long form: the assist
+  assign stack_faults = x87 && x87_faults && !routine;
+  assign count = !known || stack_faults ? 3'd1 : routine ? routine_count : form_count;
+  assign more = known && !stack_faults && (routine ? routine_more : beyond_four && !step[0]);
 
   // placed: each position takes its role's micro-op (an AND-OR, not a chain of overrides), with the
   // instruction's address (its first prefix's); a locked instruction's load and store address marked; a
@@ -979,18 +1011,21 @@ module decoder
     when = chosen ? uop : '0;
   endfunction
   uop_t [UOPS_PER_INSTRUCTION-1:0] placed;
+  logic ordinary;                        // known, its form's roles
+  assign ordinary = known && !routine && !stack_faults;
   always_comb
     for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) begin
       placed[k] = when(!known && k == 0, unknown_uop)
+                | when(known && stack_faults && k == 0, assist_uop)
                 | when(known && routine, routine_uops[k])
-                | when(known && !routine && clock_roles[k] == ROLE_LOAD, load_uop)
-                | when(known && !routine && clock_roles[k] == ROLE_PRE, pre_uop)
-                | when(known && !routine && clock_roles[k] == ROLE_OPERATION, operation)
-                | when(known && !routine && clock_roles[k] == ROLE_POST, post_uop)
-                | when(known && !routine && clock_roles[k] == ROLE_STORE_ADDRESS, store_address_uop)
-                | when(known && !routine && clock_roles[k] == ROLE_STORE_DATA, store_data_uop)
-                | when(known && !routine && clock_roles[k] == ROLE_ADJUST, adjust_uop)
-                | when(known && !routine && clock_roles[k] == ROLE_BRANCH, branch_uop);
+                | when(ordinary && clock_roles[k] == ROLE_LOAD, load_uop)
+                | when(ordinary && clock_roles[k] == ROLE_PRE, pre_uop)
+                | when(ordinary && clock_roles[k] == ROLE_OPERATION, operation)
+                | when(ordinary && clock_roles[k] == ROLE_POST, post_uop)
+                | when(ordinary && clock_roles[k] == ROLE_STORE_ADDRESS, store_address_uop)
+                | when(ordinary && clock_roles[k] == ROLE_STORE_DATA, store_data_uop)
+                | when(ordinary && clock_roles[k] == ROLE_ADJUST, adjust_uop)
+                | when(ordinary && clock_roles[k] == ROLE_BRANCH, branch_uop);
       placed[k].eip = own.eip;
       placed[k].length = 4'(next_eip - own.eip);
       placed[k].last = !more && 3'(k) == count - 3'd1;
