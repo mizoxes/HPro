@@ -277,7 +277,7 @@ module front_end
                             8'hCD};
       aligned_length[0] <= 4'd2;
       aligned_shape[0] <= '{prefixed: 1'b0, two_byte: 1'b0,
-                            opcode: '{known: 1'b1, form: FORM_ROUTINE, count: 3'd4}};
+                            opcode: '{known: 1'b1, known_opcode: 1'b1, form: FORM_ROUTINE, count: 3'd4}};
       aligned_eip[0] <= flush_target;
       aligned_fetched[0] <= '0;
     end else if (moves) begin

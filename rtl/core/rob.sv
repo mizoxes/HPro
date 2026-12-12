@@ -40,7 +40,11 @@
 // is an access whose segment's check failed (`faults`: the load port's, the
 // store address's): its event is #GP(0), or #SS(0) through SS, made here
 // from the micro-op's segment (step4_plan.md M6c2); either comes before an
-// assist the same micro-op would take.
+// assist the same micro-op would take. Before both, CS's limit: a micro-op
+// whose instruction's bytes fetched by it (uop_t's `fetched`, as an offset)
+// end past the limit raises #GP(0), done or not (step4_plan.md M6c2c: the
+// model's fetch). The limit comes a clock late (core.sv's `code_bound`), so
+// retirement stops after a micro-op that loads CS and pauses the next clock.
 // An x87 micro-op whose unmasked exception keeps its instruction's
 // destination (step4_plan.md M5d1; the control word's masks as retirement
 // leaves them, `retired_masks`, from the micro-ops writing CONTROL): IE, DE
@@ -94,6 +98,9 @@ module rob
   input  logic [WIDTH-1:0]             allocate_store,         // a store's data
   input  branch_t [WIDTH-1:0]          allocate_branch,        // an instruction's branch (uop_t)
   input  logic [WIDTH-1:0][3:0]        allocate_length,        // ... its instruction's length
+  input  logic [WIDTH-1:0][32:0]       allocate_fetched_last,  // ... its last byte fetched by it, as an offset
+                                                               // (0: none checked)
+  input  logic [32:0]                  code_bound,             // CS's limit, a clock late (core.sv)
   input  btb_note_t [WIDTH-1:0]        allocate_btb,           // ... the BTB's entry as fetch found it
   input  code_position_t [WIDTH-1:0]   allocate_code_tail,     // ... its tail in the code lines (front_state_t)
   input  logic [WIDTH-1:0]             allocate_done,          // done as it is allocated (no port's work)
@@ -215,6 +222,7 @@ module rob
     logic [31:0] eip;
     branch_t     branch;
     logic [3:0]  length;
+    logic [32:0] fetched_last;
     btb_note_t   btb;
     code_position_t code_tail;
     logic        state_made;
@@ -259,6 +267,7 @@ module rob
       allocated_written[k].eip = allocate_eip[k];
       allocated_written[k].branch = allocate_branch[k];
       allocated_written[k].length = allocate_length[k];
+      allocated_written[k].fetched_last = allocate_fetched_last[k];
       allocated_written[k].btb = allocate_btb[k];
       allocated_written[k].code_tail = allocate_code_tail[k];
       allocated_written[k].state_made = allocate_state_made[k];
@@ -344,15 +353,27 @@ module rob
     end
   end
 
-  // retirement: each of the oldest entries in turn while they are done, none after a redirect or a refetch,
-  // and not one that takes the assist or raises an event
+  // (an entry retires no sooner than two clocks after its allocation: the fields given then are in the RAM. So
+  // one done as it is allocated is marked done a clock later: born_done; and CS's limit, checked done or not,
+  // skips the entries allocated the clock before: born)
+  logic [WIDTH-1:0]                born, born_done;
+  logic [WIDTH-1:0][ROB_INDEX-1:0] born_entry;
+  function automatic logic newborn(input logic [ROB_INDEX-1:0] e);
+    newborn = 1'b0;
+    for (int k = 0; k < WIDTH; k++) if (born[k] && born_entry[k] == e) newborn = 1'b1;
+  endfunction
+  // retirement: each of the oldest entries in turn while they are done, none after a redirect, a refetch or
+  // a load of CS (nor the clock after that: code_settling), and not one that takes the assist or raises an event
   logic [RETIRES-1:0][ROB_INDEX-1:0] oldest;
+  logic code_settling, code_settling_next;
+  always_ff @(posedge clk) code_settling <= !reset && code_settling_next;
   always_comb begin
     logic       going, written, keeps;
     logic       ended;                               // an instruction ended before, this clock
     logic [5:0] masks, unmasked;
     logic       before_result;                       // an operation's unmasked IE, DE or ZE
-    going = !hold;
+    going = !hold && !code_settling;
+    code_settling_next = 1'b0;
     written = code_written;
     code_written_next = code_written;
     keeps = keeping;
@@ -367,25 +388,31 @@ module rob
     ended = 1'b0;
     for (int k = 0; k < RETIRES; k++) begin
       automatic result_t result;
+      automatic logic past_limit, loads_code;
       retire_tag[k] = head + tag_t'(k);
       oldest[k] = entry(retire_tag[k]);
       result = result_of(result_read[READS + k], oldest[k]);
+      past_limit = allocated_read[k].fetched_last > code_bound && !newborn(oldest[k]);
+      loads_code = allocated_read[k].commit_action.kind == COMMIT_SEGMENT
+                && allocated_read[k].commit_action.segment == SEGMENT_CS;
       if (going && valid[oldest[k]] && done[oldest[k]] && assists[oldest[k]] && !faults[oldest[k]]
-          && !events[oldest[k]]) begin
+          && !events[oldest[k]] && !past_limit) begin
         assist = 1'b1;
         assist_eip = allocated_read[k].eip;
       end
-      if (going && valid[oldest[k]] && done[oldest[k]] && (events[oldest[k]] || faults[oldest[k]])) begin
+      if (going && valid[oldest[k]] && (past_limit || done[oldest[k]] && (events[oldest[k]] || faults[oldest[k]])))
+      begin
         event_raised = 1'b1;
-        event_value = faults[oldest[k]]
-                    ? '{vector_number: allocated_read[k].segment == SEGMENT_SS ? VECTOR_SS : VECTOR_GP,
+        event_value = past_limit || faults[oldest[k]]
+                    ? '{vector_number: !past_limit && allocated_read[k].segment == SEGMENT_SS ? VECTOR_SS
+                                                                                            : VECTOR_GP,
                         has_code: 1'b1, default: '0}
                     : event_t'(result.value);
         event_eip = allocated_read[k].eip;
         event_length = allocated_read[k].length;
       end
       going = going && valid[oldest[k]] && done[oldest[k]] && !assists[oldest[k]] && !events[oldest[k]]
-           && !faults[oldest[k]]
+           && !faults[oldest[k]] && !past_limit
            && !((ended || k > 1) && allocated_read[k].state_made);
       ended = ended || allocated_read[k].last;
       retire[k] = going;
@@ -409,7 +436,8 @@ module rob
       if (going) {code_written_next, keeping_next} = {written, keeps};
       if (going && allocated_read[k].destination.valid && allocated_read[k].destination.number == register_number_t'(CONTROL))
         masks = result.value[5:0];
-      going = going && !redirect[oldest[k]] && !retire_refetch[k];
+      if (going && loads_code) code_settling_next = 1'b1;
+      going = going && !redirect[oldest[k]] && !retire_refetch[k] && !loads_code;
       retire_destination[k] = allocated_read[k].destination;
       retire_writes_flags[k] = allocated_read[k].writes_flags;
       retire_writes_decoded_flags[k] = allocated_read[k].writes_decoded_flags;
@@ -464,10 +492,6 @@ module rob
     for (int k = 0; k < RETIRES; k++) room_limit = room_limit + int'(retire[k]);
   end
 
-  // (an entry retires no sooner than two clocks after its allocation: the fields given then are in the RAM. So
-  // one done as it is allocated is marked done a clock later: born_done)
-  logic [WIDTH-1:0]                born_done;
-  logic [WIDTH-1:0][ROB_INDEX-1:0] born_done_entry;
   assign head_next = reset || flush ? '0 : head + count(8'(retire));
 
   always_ff @(posedge clk) begin
@@ -475,8 +499,9 @@ module rob
     code_written <= !(reset || flush) && code_written_next;
     keeping <= !(reset || flush) && keeping_next;
     retired_masks <= reset ? 6'h3F : retired_masks_next;
+    born <= reset || flush ? '0 : allocate;
     born_done <= reset || flush ? '0 : allocate & allocate_done;
-    born_done_entry <= allocating;
+    born_entry <= allocating;
     if (reset || flush) begin
       valid <= '0;
       head <= '0;
@@ -498,7 +523,7 @@ module rob
         events[loading] <= load_complete_raises;
       end
       if (x87_complete[0]) done[x87_completing[0]] <= 1'b1;   // (a load's: load_complete)
-      for (int k = 0; k < WIDTH; k++) if (born_done[k]) done[born_done_entry[k]] <= 1'b1;
+      for (int k = 0; k < WIDTH; k++) if (born_done[k]) done[born_entry[k]] <= 1'b1;
       for (int p = 0; p < DONES; p++)
         if (done_complete[p]) begin
           done[finishing[p]] <= 1'b1;
@@ -526,3 +551,4 @@ module rob
     end
   end
 endmodule
+

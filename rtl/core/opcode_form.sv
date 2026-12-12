@@ -15,8 +15,9 @@ module opcode_form
   input  logic       two_byte,           // the two-byte map's (0Fh before the opcode)
   input  logic       operand16,          // 66h before
   output form_t      form,
-  output logic       known               // in the set
-);
+  output logic       known,              // in the set
+  output logic       known_opcode        // the opcode in it, for some ModRM (else the model's #UD comes before
+);                                       // its ModRM)
   logic [2:0] reg_field;
   logic       memory;
   assign reg_field = modrm[5:3];
@@ -26,6 +27,7 @@ module opcode_form
   always_comb begin
     form = FORM_OPERATION;
     known = 1'b1;
+    known_opcode = 1'b1;
     if (two_byte)
       casez (opcode)
         8'b1000????: ;                                                 // Jcc rel32
@@ -63,7 +65,7 @@ module opcode_form
         8'hC0, 8'hC1:                                                  // XADD r/m, r (r8, r8 in one register: three)
           form = memory ? FORM_LOAD_PRE_OPERATION_STORE
                : byte_halves(opcode, modrm) ? FORM_PRE_OPERATION_POST : FORM_PRE_OPERATION;
-        default: known = 1'b0;
+        default: {known, known_opcode} = 2'b00;
       endcase
     else
       casez (opcode)
@@ -75,7 +77,7 @@ module opcode_form
         8'b01011???:                                                   // POP r (ESP: loaded straight in; SP
           form = opcode != 8'h5C ? FORM_POP : operand16 ? FORM_POP_OPERATION : FORM_LOAD;   // merges into ESP moved)
         8'h69, 8'h6B: if (memory) form = FORM_LOAD_OPERATION;          // IMUL r, r/m, imm
-        8'h80, 8'h81, 8'h83:                                           // the ALU group, r/m, imm
+        8'h80, 8'h81, 8'h82, 8'h83:                                    // the ALU group, r/m, imm (82h: 80h's alias)
           if (memory) form = reg_field == 3'd7 ? FORM_LOAD_OPERATION : FORM_READ_MODIFY_WRITE;
         8'h84, 8'h85: if (memory) form = FORM_LOAD_OPERATION;          // TEST r/m, r
         8'h86, 8'h87: form = memory ? FORM_EXCHANGE : FORM_PRE_OPERATION_POST;      // XCHG r/m, r (memory: locked)
@@ -154,7 +156,7 @@ module opcode_form
             3'd6: begin form = memory ? FORM_LOAD_PUSH : FORM_PUSH; known = opcode[0]; end   // PUSH r/m
             default: known = 1'b0;
           endcase
-        default: known = 1'b0;
+        default: {known, known_opcode} = 2'b00;
       endcase
     if (!known) form = FORM_OPERATION;
   end

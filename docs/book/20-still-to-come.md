@@ -77,13 +77,17 @@ And M6b's segment loads:
   one more micro-op. A fault in a delivery is delivered in turn.
   A long form, and LTR, check with a plain read of the descriptor's high
   dword before their locked one: a locked read that faulted would leave
-  the bus locked.
+  the bus locked. And CS's limit (M6c2c), at retirement: each micro-op
+  carries how many of its instruction's bytes the model has fetched by it,
+  since the model fetches as it executes (an immediate after a memory
+  read, a #UD before the ModRM), and the ROB compares their last one with
+  the committed limit, pausing a clock after a load of CS.
 
 Still to come:
 - **The other events at retirement**: privilege changes, the double fault,
   interrupts, #DB, page misses.
-- **Protection**: a far CALL's and a delivery's frame checked whole; CS's
-  limit at fetch; privilege levels. A fault
+- **Protection**: a far CALL's and a delivery's frame checked whole;
+  privilege levels. A fault
   inside an x87 image leaves none of its loaded words applied (M5d4).
 - **Paging** with HSoC's TLBs (a 32-entry 4-way TLB and a 4-entry code TLB)
   and walker. The code cache's tags become physical.

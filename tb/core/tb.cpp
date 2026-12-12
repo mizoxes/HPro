@@ -104,13 +104,13 @@ static bool is_locked(uint32_t address) {
                                || ((opcode & 0xFE) == 0xFE && (reg >> 1) == 0);
     return lock && lockable;
 }
-// a GDT's descriptors with their accessed bit set, in the model's memory: a segment load that sets one does so
+// each GDT descriptor's accessed bit, in the model's memory: a segment load that sets one does so
 // with a locked read-modify-write (spec §2), a locked sequence on the bus
-static unsigned accessed_descriptors(uint32_t gdt_base, uint16_t gdt_limit) {
-    unsigned count = 0;
+static std::vector<bool> accessed_descriptors(uint32_t gdt_base, uint16_t gdt_limit) {
+    std::vector<bool> accessed;
     for (uint32_t offset = 8; offset + 7 <= gdt_limit; offset += 8)
-        count += read_bytes(model_memory, gdt_base + offset + 4, 4) >> 8 & 1;
-    return count;
+        accessed.push_back(read_bytes(model_memory, gdt_base + offset + 4, 4) >> 8 & 1);
+    return accessed;
 }
 // the segment register an instruction loads from the GDT (MOV Sreg, POP Sreg, LDS, LES, LFS, LGS, LSS), else -1
 static int loaded_segment(uint32_t address) {
@@ -473,7 +473,7 @@ int main(int argc, char **argv) {
             bool overflow = m.eflags >> 11 & 1;            // (INTO's)
             uint32_t gdt_base = m.gdt_base;                // (the table as the instruction starts: LGDT's old one)
             uint16_t gdt_limit = m.gdt_limit;
-            unsigned accessed = accessed_descriptors(gdt_base, gdt_limit);
+            std::vector<bool> accessed = accessed_descriptors(gdt_base, gdt_limit);
             step_t step;                                   // (an event's: its delivery, the core's pseudo
             do                                             // instruction's)
                 if (step = model_step(&m); step != STEP_OK && step != STEP_EVENT) {
@@ -486,7 +486,9 @@ int main(int argc, char **argv) {
             // the assist's long form, which sets the bit locked whether it was set or not), for a segment load, a
             // CS load, unless it faulted (its check comes before its locked read), or an event's delivery (its
             // handler's CS); and for LTR, unless it faulted
-            unsigned set = accessed_descriptors(gdt_base, gdt_limit) - accessed;
+            std::vector<bool> accessed_after = accessed_descriptors(gdt_base, gdt_limit);
+            unsigned set = 0;                              // (a store may clear one: not counted)
+            for (size_t d = 0; d < accessed.size(); d++) set += accessed_after[d] && !accessed[d];
             int segment = loaded_segment(eip);
             locked += set ? set : (gdt_base & 3) && (step == STEP_EVENT
                                                      || step == STEP_OK && (loads_code_segment(eip, overflow)

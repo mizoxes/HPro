@@ -23,8 +23,7 @@ module segment_check
   assign readable_or_writable = descriptor.high[9];   // (code: readable; data: writable)
   assign expand_down = !code && descriptor.high[10];
   assign big = descriptor.high[22];
-  assign limit = descriptor.high[23] ? {descriptor.high[19:16], descriptor.low[15:0], 12'hFFF}
-                                     : {12'd0, descriptor.high[19:16], descriptor.low[15:0]};
+  assign limit = limit_of(descriptor);
   assign last = {1'b0, offset} + (33'd1 << size) - 33'd1;
   assign faults = !present
                || (write ? code || !readable_or_writable : code && !readable_or_writable)

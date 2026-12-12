@@ -512,6 +512,14 @@ module core
   always_ff @(posedge clk)
     if (reset) fetch_base <= base_of(FLAT_CODE);
     else if (flush) fetch_base <= base_of(committed_descriptors[SEGMENT_CS]);
+  // CS's limit, against which retirement checks the bytes each instruction's micro-ops have fetched
+  // (step4_plan.md M6c2c): as committed, a clock late (retirement pauses a clock after a load of CS: rob.sv);
+  // a limit of 4 G a bound past any byte (the model's EIP wraps within it)
+  logic [32:0] code_bound;
+  always_ff @(posedge clk)
+    if (reset) code_bound <= '1;
+    else code_bound <= &limit_of(committed_descriptors[SEGMENT_CS]) ? '1
+                     : {1'b0, limit_of(committed_descriptors[SEGMENT_CS])};
 
   // the load port's write stage (declared here: every port reads a load's value from it)
   tag_t             load_w_tag;
@@ -826,6 +834,7 @@ module core
   logic [WIDTH-1:0]       allocate_load, allocate_store;
   branch_t [WIDTH-1:0]    allocate_branch, retire_branch;
   logic [WIDTH-1:0][3:0]  allocate_length, retire_length;
+  logic [WIDTH-1:0][32:0] allocate_fetched_last;
   btb_note_t [WIDTH-1:0]  allocate_btb, retire_btb;
   code_position_t [WIDTH-1:0] allocate_code_tail, retire_code_tail;
   logic [WIDTH-1:0]       allocate_state_made, retire_state_made;
@@ -855,6 +864,8 @@ module core
       allocate_load[k] = renamed[k].kind == KIND_LOAD;
       allocate_branch[k] = renamed[k].branch;
       allocate_length[k] = renamed[k].length;
+      allocate_fetched_last[k] = renamed[k].fetched == 4'd0 ? '0   // (fetch_base: as the micro-op was fetched)
+                               : {1'b0, renamed[k].eip - fetch_base} + 33'(renamed[k].fetched) - 33'd1;
       allocate_btb[k] = renamed[k].btb;
       allocate_code_tail[k] = renamed[k].front.code_tail;
       allocate_state_made[k] = renamed[k].kind == KIND_X87_STATE;
@@ -872,7 +883,8 @@ module core
     .clk, .reset, .flush, .hold(flush),
     .allocate(dispatch), .allocate_destination, .allocate_writes_flags, .allocate_writes_decoded_flags, .allocate_eip,
     .allocate_last, .allocate_exits, .allocate_commit_action,
-    .allocate_load, .allocate_store, .allocate_branch, .allocate_length, .allocate_btb, .allocate_code_tail,
+    .allocate_load, .allocate_store, .allocate_branch, .allocate_length, .allocate_fetched_last, .code_bound,
+    .allocate_btb, .allocate_code_tail,
     .allocate_done(born_done), .allocate_state_made, .allocate_x87_state, .allocate_x87, .allocate_data_pointer, .allocate_segment, .allocate_raises,
     .allocate_assists, .retire_kept,
     .new_tag,

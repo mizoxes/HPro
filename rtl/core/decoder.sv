@@ -536,10 +536,10 @@ module decoder
           operation.function_code = opcode[3:0];
           operation.immediate = relative_target;
         end
-        8'h80, 8'h81, 8'h83: begin        // the ALU group, r/m, immediate (83h's byte widens with its sign)
-          operation.kind = KIND_ALU;
+        8'h80, 8'h81, 8'h82, 8'h83: begin // the ALU group, r/m, immediate (83h's byte widens with its sign;
+          operation.kind = KIND_ALU;      // 82h: 80h's alias, the model's)
           operation.function_code = {1'b0, reg_field};
-          operation.size = opcode == 8'h80 ? 2'd0 : full_size;
+          operation.size = group_size;
           operation.source_a = rm_operand(rm, operation.size, memory);
           operation.destination = reg_field == 3'd7 ? NO_REGISTER : operation.source_a;
           operation.use_immediate = 1'b1;
@@ -1140,6 +1140,22 @@ module decoder
   uop_t [UOPS_PER_INSTRUCTION-1:0] placed;
   logic ordinary;                        // known, its form's roles
   assign ordinary = known && !routine && !stack_faults;
+  // the bytes the model has fetched by the first micro-op, checked against CS's limit as it retires
+  // (step4_plan.md M6c2c): the whole instruction; an unknown one's through its opcode, or through its ModRM and
+  // displacement when the opcode is known (BT's group's imm8 not yet); one that reads its memory operand before
+  // it fetches its immediate (the ALU group's, IMUL's, a shift's and TEST's with an immediate: the model's order)
+  // all but the immediate, which its second micro-op, after the load, checks. The front end's pseudo instruction
+  // checks none (its bytes were not fetched)
+  logic [3:0] whole, immediate_bytes, head;
+  logic       reads_before_immediate;
+  assign whole = 4'(next_eip - own.eip);
+  assign reads_before_immediate = ordinary && memory && one_byte_map
+                               && (opcode[7:2] == 6'b100000 || opcode == 8'h69 || opcode == 8'h6B
+                                   || opcode[7:1] == 7'b1100000 || opcode[7:1] == 7'b1111011 && reg_field[2:1] == 2'd0);
+  assign immediate_bytes = opcode == 8'h81 || opcode == 8'h69 || opcode == 8'hF7 ? (operand16 ? 4'd2 : 4'd4) : 4'd1;
+  assign head = known ? (reads_before_immediate ? whole - immediate_bytes : whole)
+              : shape.opcode.known_opcode ? whole - 4'(two_byte && opcode == 8'hBA)
+              : 4'(eip - own.eip) + at + 4'd1;
   always_comb
     for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) begin
       placed[k] = when(!known && k == 0, unknown_uop)
@@ -1154,7 +1170,9 @@ module decoder
                 | when(ordinary && clock_roles[k] == ROLE_ADJUST, adjust_uop)
                 | when(ordinary && clock_roles[k] == ROLE_BRANCH, branch_uop);
       placed[k].eip = own.eip;
-      placed[k].length = 4'(next_eip - own.eip);
+      placed[k].length = whole;
+      placed[k].fetched = delivers || step != 5'd0 ? 4'd0
+                        : k == 0 ? head : k == 1 && reads_before_immediate ? whole : 4'd0;
       placed[k].last = !more && 3'(k) == count - 3'd1;
       if (x87 && placed[k].last) placed[k].x87 = x87_effect;
       if (!routine && (placed[k].kind == KIND_BRANCH || placed[k].kind == KIND_LOOP || placed[k].kind == KIND_JUMP)) begin

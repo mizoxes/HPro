@@ -207,12 +207,12 @@ module fetch_queue (
     for (m = 0; m < 2; m++) begin : g_map
       for (w = 0; w < 2; w++) begin : g_size
         hpro_pkg::form_t     form;
-        logic                known;
+        logic                known, known_opcode;
         hpro_pkg::sequence_t roles;
         opcode_form u_form (.opcode(span_bytes[i]), .modrm(span_bytes[i + 1]), .two_byte(1'(m)),
-                            .operand16(1'(w)), .form, .known);
+                            .operand16(1'(w)), .form, .known, .known_opcode);
         assign roles = hpro_pkg::form_sequence(form);
-        assign opcode_shape[i][m][w] = {known, form, roles.count};   // (opcode_shape_t's order)
+        assign opcode_shape[i][m][w] = '{known: known, known_opcode: known_opcode, form: form, count: roles.count};
       end
     end
   end

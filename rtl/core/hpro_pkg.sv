@@ -332,6 +332,8 @@ package hpro_pkg;
   // with each byte (the decoder starts from it, a flop, not from the bytes)
   typedef struct packed {
     logic       known;                   // in the decoders' set (else the form is FORM_OPERATION)
+    logic       known_opcode;            // the opcode in it, for some ModRM: an unknown instruction's #UD comes
+                                         // after its ModRM (and displacement), else after its opcode (the model's)
     form_t      form;
     logic [2:0] count;                   // its micro-ops: the form's
   } opcode_shape_t;                      // (what the opcode, the map and 66h decide)
@@ -341,7 +343,7 @@ package hpro_pkg;
     opcode_shape_t opcode;
   } shape_t;
   localparam shape_t PREFIX_SHAPE = '{prefixed: 1'b0, two_byte: 1'b0,
-                                      opcode: '{known: 1'b1, form: FORM_PREFIX, count: 3'd0}};
+                                      opcode: '{known: 1'b1, known_opcode: 1'b1, form: FORM_PREFIX, count: 3'd0}};
 
   function automatic sequence_t form_sequence(input form_t form);
     case (form)
@@ -488,6 +490,10 @@ package hpro_pkg;
   } descriptor_t;
   function automatic logic [31:0] base_of(input descriptor_t d);
     base_of = {d.high[31:24], d.high[7:0], d.low[31:16]};
+  endfunction
+  // ... its limit, in bytes (G scales it by 4 K)
+  function automatic logic [31:0] limit_of(input descriptor_t d);
+    limit_of = d.high[23] ? {d.high[19:16], d.low[15:0], 12'hFFF} : {12'd0, d.high[19:16], d.low[15:0]};
   endfunction
   localparam descriptor_t FLAT_CODE = '{high: 32'h00CF_9B00, low: 32'h0000_FFFF};   // reset's CS (spec §2)
   localparam descriptor_t FLAT_DATA = '{high: 32'h00CF_9300, low: 32'h0000_FFFF};   // ... and the others
@@ -735,6 +741,8 @@ package hpro_pkg;
     front_state_t front;                 // ... the front end's state before its instruction
     logic         predicted_taken;       // a branch (KIND_BRANCH, KIND_LOOP): fetch went on at its target
     logic [3:0]   length;                // its instruction's length (the next instruction's offset from `eip`)
+    logic [3:0]   fetched;               // ... its bytes the model has fetched by it, checked against CS's limit as
+                                         // it retires (0: none checked; step4_plan.md M6c2c)
     logic [31:0]  eip;                   // the instruction's first byte (the ROB keeps it)
     logic         last;                  // the instruction's last micro-op
     logic         exits;                 // ... or, when it redirects, its last (a REPE's or REPNE's exit)

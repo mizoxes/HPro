@@ -371,6 +371,7 @@ module string_sequencer
     for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) begin
       uops[k].eip = s.eip;
       uops[k].length = 4'(s.next_eip - s.eip);
+      uops[k].fetched = uops[k].length;    // (each checks the whole instruction: a string never loads CS)
       uops[k].last = ends && 3'(k) == count - 3'd1;
     end
   end

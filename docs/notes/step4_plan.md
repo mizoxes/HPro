@@ -794,7 +794,7 @@ programs in core_random, D21's rows, mutants.
   - **M6c2's design (decided 2026-12-12).** In three parts: **M6c2a** every access's check and the micro-op order
     it needs; **M6c2b** the segment loads' checks (#GP(selector), #NP, SS's #SS), a far transfer's and LTR's,
     and the delivery's gate checks (IDT limit, type, presence); **M6c2c** the frame's range check (a far CALL,
-    a delivery) and CS's limit at fetch.
+    a delivery: moved to M6c4) and CS's limit at fetch.
     - *An access's check* (segment_check.sv, the model's mem.c check()): the committed hidden part (rename has
       held the access until every older write to its segment committed, M6b) against the offset, the size and
       whether it writes: a null segment, a write to code or read-only data, a read of execute-only code, the
@@ -881,6 +881,51 @@ programs in core_random, D21's rows, mutants.
       RPL, a busy TSS (its first mutant was wrong: it still refused 0Bh), EXT, a null CS, SS or TR, outside
       the GDT, SS's #SS, a retry's outside, a misaligned descriptor's bytes, the assist before the event,
       the gate's type, the IDT's limit, a gate not present, the offset's and IRET's EFLAGS's order).
+  - **M6c2c's design (decided 2026-12-12): CS's limit.**
+    - *Checked at retirement* (rob.sv): an instruction whose last byte is past the committed CS limit (its
+      EIP and length, less fetch_base: every address in flight is in that one frame) raises #GP(0) at its
+      first micro-op, a fault, so nothing of it commits and its own EIP is pushed: the model's fetch, which
+      faults at the first byte past the limit (a far transfer's target too, after the transfer). A limit of
+      4 G never faults, even for an instruction that wraps (the model's EIP wraps). Retirement stops after
+      an instruction that commits CS, so the next is compared with the new limit (a far transfer that keeps
+      the base does not redirect, M6b3). The front end's pseudo instruction (`delivers`: its bytes were not
+      fetched) is never checked. Why at retirement: at decode the limit might be stale (an older far
+      transfer to the same base and another limit in flight), and making such a transfer redirect would cost
+      a flush (a far JMP's 2 clocks against the P6's 7.3).
+    - *The frame's range check moves to M6c4* (decided): a far CALL's or a delivery's push that faults at
+      CPL 0 is #SS, whose delivery pushes on the same stack and faults again: #DF, M6c4's. Only there can a
+      check see what the frame wrote.
+  - **M6c2c built (2026-12-13): CS's limit**, as designed, and as built:
+    - *Each micro-op carries `fetched`*, the bytes of its instruction the model has fetched by it, and the
+      ROB keeps their last one's offset (eip less fetch_base, plus fetched, less 1: 33 bits; 0 checks none).
+      The model fetches as it executes, so the first micro-op checks the whole instruction but for two
+      kinds: one that reads its memory operand before it fetches its immediate (the ALU group's, IMUL's, a
+      shift's, TEST's: the model's exec.c), whose first micro-op checks the head and the next, after the
+      load, the immediate (a memory fault comes first; a displacement across the limit comes before it); and
+      an unknown instruction, whose #UD the model raises after its opcode (an opcode it has no case for:
+      opcode_form's new `known_opcode`, kept in the shape) or after its ModRM and displacement (BT's group's
+      imm8 not yet fetched). A string's micro-ops all check the whole (a string never loads CS).
+    - *The limit is a register* (core.sv's `code_bound`, the committed limit a clock late, for timing: 4 G a
+      bound past any byte), so retirement stops after a micro-op that loads CS and pauses the next clock: a
+      far JMP 2 to 3 clocks (the P6's 7.3), INT n with IRET 22.2 to 23.7 (32).
+    - *Checked done or not* (an I/O read or a locked one past the limit must not run at the head first), so
+      it skips an entry allocated the clock before (`born`): the allocated fields' RAM is read a clock ahead,
+      and its word is stale then (found by the first run: a delivery's new entries raised the old ones'
+      fault).
+    - *82h* (80h's alias, which the model runs) was outside the decoders' set, so the core raised #UD:
+      found comparing the model's cases with opcode_form's; now in. The rest of the model's cases are in
+      the set but MOV to and from DRn and TRn (M6f).
+    - Checks: tb/core/code_limit.asm (core_system, 8 buses): an instruction across the limit, one ending at
+      it, a jump's target past it; the read-before-immediate forms (#SS first, a displacement across first,
+      nothing written); #UD against the limit (UD2, BOUND, BT's group /0, LEA's register form, 67h, 66h
+      D6h); far JMPs (a target past, a lower limit loaded with its target just past, into a flat CS); REP
+      STOSB; INT n to a handler past the limit, IRET past it; a 4 G limit wrapped across. events.asm: 82h.
+      The bench counts only accessed bits an instruction sets (a store may clear one). Latency within every
+      bound (latency_c2c.log). Mutants (build/m6/mutants_m6c2c*.sh): 15, all caught; three only after the
+      test grew: a locked RMW across the limit (the check waiting for done let its locked read run), two
+      prefixes before an unknown opcode (one passed on), and the lower-limit far JMP predicted and after a
+      DIV and two NOPs, so its selector's move retires first in a clock with its target last (without the
+      stop after a CS load, the target was checked against the old limit).
 - **M6d: external interrupts** (stage D): INTR (two INTA cycles) and NMI taken between instructions, the STI and
   MOV SS shadows, HLT woken; the testbench's injection told to the model at the same instruction.
 - **M6e: paging** (stage E, docs/notes/paging.md): CR0.PG, the TLB and the walker (HSoC's), #PF with CR2, A and

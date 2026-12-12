@@ -1,11 +1,11 @@
 ; tb/core/events.asm: M6c1's events against the model at every retirement (`make core_system`, 8 buses), through
 ; HSoC's testlib (its IDT's interrupt gates to one handler that records the event and IRETs to the armed label):
 ; #DE (a zero divisor, a quotient past its size, IDIV's at its signed range's ends), #UD (UD2, the removed DAA and
-; LMSW, 67h; not LOCK where it may not be: ignored, the model's), INT n of several vectors, INT 3, INTO with OF set and
-; clear, IF set (an interrupt gate clears it, a trap gate keeps it, IRET restores it); a delivery's code
-; descriptor with its accessed bit clear (its long form: INT n's, and a fault's, whose
-; pseudo instruction is put in again); IRET with 66h, and to the next instruction setting DF; the frames each leaves below ESP compared in memory at the
-; end (the pushed EFLAGS with a fault's RF).
+; LMSW, 67h; not LOCK where it may not be: ignored, the model's; nor 82h, 80h's alias), INT n of several
+; vectors, INT 3, INTO with OF set and clear, IF set (an interrupt gate clears it, a trap gate keeps it, IRET
+; restores it); a delivery's code descriptor with its accessed bit clear (its long form: INT n's, and a
+; fault's, whose pseudo instruction is put in again); IRET with 66h, and to the next instruction setting DF;
+; the frames each leaves below ESP compared in memory at the end (the pushed EFLAGS with a fault's RF).
     INCLUDE "testlib.inc"
 
 tests:
@@ -66,6 +66,9 @@ tests:
     DB 0F0h, 8Bh, 0C1h                     ; LOCK MOV EAX, ECX (LOCK ignored)
     cmp eax, 5
     CHECK e, 10
+    DB 82h, 0C1h, 3                        ; ADD CL, 3 (82h: 80h's alias, the model's)
+    cmp ecx, 8
+    CHECK e, 23
     TRY int0
     int 20h
     CATCH int0, 20h, -1, 11
