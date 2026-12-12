@@ -113,6 +113,7 @@ module core
   // unless the redirect resteered it
   logic                   flush, flush_fetch;
   logic [31:0]            flush_target;
+  logic [31:0]            fetch_base;        // the frame of the linear addresses in flight (below)
   logic                   commit_assist;     // the flush is an assist's: its instruction fetched again, in its
   logic [31:0]            commit_assist_eip; // long form (rob.sv)
   // ... and the decoders start again from the decoded flags the committing micro-ops leave, and with the
@@ -130,6 +131,7 @@ module core
   logic [WIDTH-1:0]        commit_kept /* verilator public_flat_rd */;   // an unmasked exception keeps its
                                                                           // instruction's destination (rob.sv)
   logic [WIDTH-1:0]        commit_data_pointer;
+  segment_t [WIDTH-1:0]    commit_segment;     // ... its operand's segment
   logic [WIDTH-1:0][31:0]  commit_offset;
   // the x87's architectural state (the testbench reads it): the values (the names', then the temporary's), the
   // stack, the status word's kept bits (TOP is the stack's; ES and B are derived), FIP, FOP, FDP, FCS and FDS
@@ -182,16 +184,20 @@ module core
                                          : architectural[destination.number][31:16], status_word};
     endcase
   endfunction
+  logic [SEGMENTS-1:0][15:0] selectors;    // the selectors as each committing micro-op sees them (FCS's, FDS's)
   always_comb begin
     {committed_stack, committed_status} = {architectural_stack, architectural_status};
     {committed_fip, committed_fdp, committed_fop} = {architectural_fip, architectural_fdp, architectural_fop};
     {committed_fcs, committed_fds} = {architectural_fcs, architectural_fds};
     committed_rounded_up = architectural_rounded_up;
+    for (int s = 0; s < SEGMENTS; s++) selectors[s] = architectural[SELECTOR + s][15:0];
     for (int k = 0; k < WIDTH; k++) begin
+      if (committing[k] && commit_action[k].kind == COMMIT_SEGMENT)   // (a segment load's, in this clock's order)
+        selectors[commit_action[k].segment] = commit_value[k][15:0];
       if (committing[k]) committed_status[6:0] = committed_status[6:0] | {commit_raised[k].stack_fault, commit_raised[k].exceptions};
       if (committing[k]) committed_rounded_up = committed_rounded_up || commit_raised[k].round_up;
-      if (committing[k] && commit_data_pointer[k])     // (M6: FDS the segment's selector)
-        {committed_fdp, committed_fds} = {commit_offset[k], 16'd0};
+      if (committing[k] && commit_data_pointer[k])
+        {committed_fdp, committed_fds} = {commit_offset[k], selectors[commit_segment[k]]};
       // an image's word, loaded (FLDENV, FRSTOR): the status word's kept bits and TOP (FRSTOR's: slot TOP + i
       // then holds name i, which its register i is loaded into), the empty slots, the pointers
       if (committing[k] && !commit_state_made[k])
@@ -218,8 +224,9 @@ module core
             committed_status[c == 3 ? STATUS_C3 : STATUS_C0 + c] = commit_x87[k].condition[c] || commit_raised[k].condition[c]
                                                                  || c == 1 && committed_rounded_up;
         committed_rounded_up = 1'b0;
-        if (commit_x87[k].pointers)                      // (M6: FCS the code segment's selector)
-          {committed_fip, committed_fop, committed_fcs} = {commit_eip[k], commit_x87[k].opcode, 16'd0};
+        if (commit_x87[k].pointers)
+          {committed_fip, committed_fop, committed_fcs} = {commit_eip[k] - fetch_base, commit_x87[k].opcode,
+                                                           selectors[SEGMENT_CS]};
         if (commit_x87[k].action == STATUS_INITIALIZE) begin
           committed_status = '0;
           {committed_fip, committed_fdp, committed_fop, committed_fcs, committed_fds} = '0;
@@ -330,7 +337,7 @@ module core
   logic [1:0][31:4] done_lines;
   logic             store_writes_code;
   front_end #(.READS(WIDTH)) u_front_end (
-    .clk, .reset, .flush(flush_fetch), .flush_target, .flush_assist(commit_assist), .flush_flags(committed_decoded_flags),
+    .clk, .reset, .flush(flush_fetch), .flush_target, .fetch_base, .flush_assist(commit_assist), .flush_flags(committed_decoded_flags),
     .flush_returns(committed_returns),
     .flush_return_top(committed_return_top), .flush_stack(committed_stack), .stack_settles(flush || image_settles), .train, .train_set, .train_way, .train_entry, .train_install,
     .victim_way, .flush_history(committed_history), .gshare_write, .gshare_write_row, .gshare_write_column,
@@ -492,6 +499,12 @@ module core
     segment_base = '0;
     for (int s = 0; s < SEGMENTS; s++) segment_base[s] = base_of(descriptors[s]);
   end
+  // the frame of every linear address in flight (step4_plan.md M6b3): CS's base as of the last flush, which
+  // takes it as committed with the flush's own retirements (a far transfer to another base redirects as it
+  // retires). An instruction's EIP is its address less it
+  always_ff @(posedge clk)
+    if (reset) fetch_base <= base_of(FLAT_CODE);
+    else if (flush) fetch_base <= base_of(committed_descriptors[SEGMENT_CS]);
 
   // the load port's write stage (declared here: every port reads a load's value from it)
   tag_t             load_w_tag;
@@ -521,7 +534,7 @@ module core
     integer_port #(.SHIFTER(p == 0), .DIVIDER(p == 1)) u_port (
       .clk, .reset, .flush, .issue_valid(issue_valid[p]), .issue_uop(issue_uop[p]), .issue_tag(issue_tag[p]),
       .issue_in_rob(issue_in_rob[p]), .issue_source(issue_source[p]), .issue_speculative(issue_speculative[p]),
-      .read_hit(read_hit[p * 3 +: 3]), .read_value(read_value[p * 3 +: 3]), .read_flags(read_flags[p * 3 + 2]), .tsc,
+      .read_hit(read_hit[p * 3 +: 3]), .read_value(read_value[p * 3 +: 3]), .read_flags(read_flags[p * 3 + 2]), .tsc, .fetch_base,
       .architectural, .architectural_flags,
       .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid),
       .all_w_tag(w_tag), .all_w_result(w_result), .all_w_flags(w_flags),
@@ -794,6 +807,7 @@ module core
   x87_value_t [WIDTH-1:0] retire_x87_value;
   x87_raised_t [WIDTH-1:0] retire_raised;
   logic [WIDTH-1:0]       allocate_data_pointer, retire_data_pointer, allocate_raises, allocate_assists;
+  segment_t [WIDTH-1:0]   allocate_segment, retire_segment;
   logic [WIDTH-1:0]       retire_kept;
   logic [WIDTH-1:0][31:0] retire_offset;
   logic [WIDTH-1:0][31:0] allocate_eip, retire_value, retire_eip;
@@ -816,6 +830,7 @@ module core
       allocate_x87_state[k] = renamed[k].x87_state;
       allocate_x87[k] = renamed[k].x87;
       allocate_data_pointer[k] = renamed[k].data_pointer;
+      allocate_segment[k] = renamed[k].segment;
       allocate_raises[k] = raises_x87(renamed[k]);
       allocate_assists[k] = renamed[k].assists;
       allocate_store[k] = renamed[k].kind == KIND_STORE_DATA
@@ -827,7 +842,7 @@ module core
     .allocate(dispatch), .allocate_destination, .allocate_writes_flags, .allocate_writes_decoded_flags, .allocate_eip,
     .allocate_last, .allocate_exits, .allocate_commit_action,
     .allocate_load, .allocate_store, .allocate_branch, .allocate_length, .allocate_btb, .allocate_code_tail,
-    .allocate_done(born_done), .allocate_state_made, .allocate_x87_state, .allocate_x87, .allocate_data_pointer, .allocate_raises,
+    .allocate_done(born_done), .allocate_state_made, .allocate_x87_state, .allocate_x87, .allocate_data_pointer, .allocate_segment, .allocate_raises,
     .allocate_assists, .retire_kept,
     .new_tag,
     .room(rob_room),
@@ -850,7 +865,7 @@ module core
     .retire_flags,
     .retire_eip, .retire_redirect, .retire_refetch, .retire_target, .retire_fell_through, .retire_last, .retire_load, .retire_store, .retire_branch,
     .retire_length, .retire_btb, .retire_code_tail, .retire_x87_value, .retire_x87, .retire_raised,
-    .retire_data_pointer, .retire_offset, .retire_state_made, .retire_x87_state, .assist,
+    .retire_data_pointer, .retire_segment, .retire_offset, .retire_state_made, .retire_x87_state, .assist,
     .assist_eip);
 
   logic [1:0] loads_retiring, stores_retiring;
@@ -927,6 +942,7 @@ module core
     commit_raised <= retire_raised;
     commit_kept <= retire_kept;
     commit_data_pointer <= retire_data_pointer;
+    commit_segment <= retire_segment;
     commit_offset <= retire_offset;
     if (reset) begin
       architectural_return_top <= '0;
@@ -964,7 +980,7 @@ module core
 
   assign retired = committing;
   assign retired_last = commit_last;
-  assign retired_eip = commit_eip;
+  always_comb for (int k = 0; k < WIDTH; k++) retired_eip[k] = commit_eip[k] - fetch_base;
   assign registers = architectural[7:0];
   assign flags = architectural_flags;
   assign decoded_flags = architectural_decoded_flags;

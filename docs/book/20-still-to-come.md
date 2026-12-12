@@ -7,8 +7,7 @@ the branch.
 ## 20.1 M5: the x87
 
 The x87 is built (chapter 17). What remains of it waits for the system:
-#MF, #NM, the reserved forms' #UD, FCS's and FDS's selectors, and a fault
-inside an image (20.2).
+#MF, #NM, the reserved forms' #UD, and a fault inside an image (20.2).
 
 ## 20.2 M6: the system
 
@@ -46,15 +45,21 @@ And M6b's segment loads:
   form sets the bit with a locked read-modify-write and reads the
   descriptor as two dwords. Every later load of that descriptor writes
   nothing.
+- **Far JMP, CALL and RETF** (M6b3) are predicted as near branches are,
+  in the current base, and so cost no refetch in a flat system. The
+  descriptor's load leaves the new base in a temporary, and the far jump's
+  target is that base plus the offset. A far transfer that changes the
+  base redirects as it retires, never earlier, so fetch never runs ahead in
+  a frame it doesn't know (chapter 6). JMP far takes 2 clocks and CALL far
+  with RETF 3.3 an instruction, against the P6's 7.3 and 9.8.
+- **FCS and FDS** take the selectors as each x87 instruction commits.
 
 Still to come:
 - **Events at retirement**: faults, interrupts, #DB, page misses. Precise by
   construction: an event is taken when its micro-op is the oldest.
-- **Protection**: the segment limits and checks; privilege levels; far
-  transfers (CS: fetch by its committed base); LTR, STR, LAR, LSL, VERR,
-  VERW and ARPL; HSoC's GDT-only rules. The x87's
-  FCS and FDS take the selectors, and a fault inside an image leaves none
-  of its loaded words applied (M5d4).
+- **Protection**: the segment limits and checks; privilege levels; LTR,
+  STR, LAR, LSL, VERR, VERW and ARPL; HSoC's GDT-only rules. A fault
+  inside an x87 image leaves none of its loaded words applied (M5d4).
 - **Paging** with HSoC's TLBs (a 32-entry 4-way TLB and a 4-entry code TLB)
   and walker. The code cache's tags become physical.
 - **The DR registers**, debug breakpoints, and the test registers.

@@ -93,6 +93,7 @@ module rob
   input  x87_state_t [WIDTH-1:0]       allocate_x87_state,     // ... its word, or an image's load's (uop_t)
   input  x87_effect_t [WIDTH-1:0]      allocate_x87,           // an x87 instruction's effect (uop_t)
   input  logic [WIDTH-1:0]             allocate_data_pointer,  // FDP takes its offset (uop_t)
+  input  segment_t [WIDTH-1:0]         allocate_segment,       // ... and FDS its segment's selector
   input  logic [WIDTH-1:0]             allocate_raises,        // its port writes the flags it raises (raises_x87)
   input  logic [WIDTH-1:0]             allocate_assists,       // it takes the assist (a stack fault's, uop_t)
   output tag_t [WIDTH-1:0]             new_tag,       // the tags the allocations take
@@ -158,6 +159,7 @@ module rob
   output x87_effect_t [RETIRES-1:0]    retire_x87,
   output x87_raised_t [RETIRES-1:0]    retire_raised,
   output logic [RETIRES-1:0]           retire_data_pointer,
+  output segment_t [RETIRES-1:0]       retire_segment,
   output logic [RETIRES-1:0][31:0]     retire_offset,
   output logic [RETIRES-1:0]           retire_state_made,
   output x87_state_t [RETIRES-1:0]     retire_x87_state,
@@ -202,6 +204,7 @@ module rob
     logic        state_made;
     x87_state_t  x87_state;
     logic        data_pointer, raises;
+    segment_t    segment;
     x87_effect_t x87;
   } allocated_t;
   localparam int RESULT_READS = READS + RETIRES;
@@ -245,6 +248,7 @@ module rob
       allocated_written[k].state_made = allocate_state_made[k];
       allocated_written[k].x87_state = allocate_x87_state[k];
       allocated_written[k].data_pointer = allocate_data_pointer[k];
+      allocated_written[k].segment = allocate_segment[k];
       allocated_written[k].raises = allocate_raises[k];
       allocated_written[k].x87 = allocate_x87[k];
     end
@@ -394,6 +398,7 @@ module rob
       retire_x87_value[k] = x87_read[X87_READS + k];
       retire_x87[k] = allocated_read[k].x87;
       retire_data_pointer[k] = allocated_read[k].data_pointer;
+      retire_segment[k] = allocated_read[k].segment;
       retire_state_made[k] = allocated_read[k].state_made;
       retire_x87_state[k] = allocated_read[k].x87_state;
     end

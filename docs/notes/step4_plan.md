@@ -642,6 +642,48 @@ programs in core_random, D21's rows, mutants.
     a null selector read whole, the bit not set, LES loading DS, MOV Sreg, r reading the temporary, MOV m,
     Sreg storing another); the survivor, the selector unmasked as the descriptor's index, is equivalent: any
     RPL makes the eight-byte load unaligned, whose long form masks it (only slower).
+  - **M6b3 built (2026-12-12): far JMP, CALL and RETF, fetch by linear address, FCS and FDS**, as designed
+    above. The routine's far transfers (5, 10 and 6 micro-ops; the long form 7 more): the selector (moved
+    from the instruction, or loaded), the descriptor's load (now leaving the base in the second temporary;
+    the long form makes it of the two dwords, SYSTEM_DESCRIPTOR_BASE), the target into the temporary, a far
+    CALL's pushes, CS's selector (a far JMP's or CALL's with the CPL's RPL: SYSTEM_CODE_SELECTOR), then the
+    stack and a jump (JUMP_FAR) to the base plus the target, of the near branch kind it is predicted as (EA
+    and 9A direct: the decoder's target is `fetch_base` plus the offset). `fetch_base` in core.sv; the
+    decoder's pushed return EIP and 66h's wrapped relative target, the integer unit's jump target, FIP and
+    the bench's EIP are moved by it. *FCS and FDS* (an M6b item): the selectors as each committing micro-op
+    sees them (a segment load's commit in the same clock counted), FDS by the operand's segment, which the
+    ROB now keeps beside the data pointer. Checks: tb/core/far_transfers.asm (core_system, 8 buses): far
+    transfers among flat code segments, immediate and through memory, RETF and RETF 8, the conforming
+    segment by a selector with RPL 3; a code segment based at 1003h, entered with retirement held behind a
+    divide (the far jump runs long before it retires) and left, a near CALL first at each new base (its
+    pushed EIP made as it is decoded), a loop, an indirect jump, x87 pointers stored there (FDS through DS
+    and through ES, each its own selector), a far call out and its RETF back; 66h's far JMP, CALL and RETF;
+    a 66h relative jump in code at 12000h, run in a segment based at 10000h. D21 (latency.py): JMP far 2
+    (the P6's 7.3), CALL far; RETF 3.25 (9.8), CALL m16:32; RETF 3.17 (9.8), JMP m16:32 1.3 (3.1). Mutants
+    (build/m6/mutants_m6b3.sh, _again, _wrap): 14 of 14 caught, after the test closed three gaps (a far
+    transfer resteering needed the jump to run long before it retires and its descriptor's accessed bit
+    set, else the assist's refetch hides it; FDS always DS's needed ES's own selector; 66h's wrap needed
+    code past 64 KB).
+  - **M6b4's design (decided 2026-12-12): LAR, LSL, VERR, VERW, ARPL, LTR, STR.** Agner gives the P6 no
+    figures; the i486 book's are the bound (LAR, LSL, VERR, VERW 10; ARPL 9; LTR 20; STR 2, 3). A new
+    kind, KIND_PROTECTION (KIND_SYSTEM's 16 functions are spent), for their own micro-ops:
+    - *The probes* (LAR, LSL, VERR, VERW: 5 to 8 micro-ops) read no descriptor outside the GDT: the offset
+      is the selector's when it names one (not null, TI clear, its eight bytes within GDTR's limit), else 0
+      (PROTECTION_OFFSET, of the selector and GDT_LIMIT), so the reads stay in the table (M6e: the model
+      reads nothing for such a selector; a page fault from a GDT whose limit is below 7 is M6e's to keep
+      out). The descriptor's high dword (and LSL's low) are loaded at that offset; the level a descriptor
+      must allow is max(RPL, CPL) (PROTECTION_LEVEL, of the selector and CS's), or none when the offset is 0
+      (PROTECTION_REACH); then the probe's own micro-op sets ZF from the high dword and the level (and
+      gives LAR's value: the high dword & 00F0FF00h; LSL's limit comes of both dwords, G applied:
+      PROTECTION_LIMIT), and KIND_SELECT writes the register only when ZF is set (the model's).
+    - *ARPL* is one micro-op (the value and ZF); its memory form a read-modify-write that writes the word
+      back unchanged when ZF is clear (the model writes nothing then: equal in memory; M6e must keep a
+      read-only page from faulting on it).
+    - *TR*: its selector a renamed register (STR one micro-op, a move or a store), its descriptor kept at
+      commit as the segments' are (staged, then taken as the selector commits: COMMIT_TASK). LTR reads the
+      descriptor's high dword locked, sets the busy bit (PROTECTION_BUSY, whose value is also staged as the
+      high dword: the hidden part's type is 11, the model's) and writes it back, then reads the low dword
+      (M6c checks the type, presence and CPL 0).
 - **M6c: faults** (stage C): a micro-op's fault marked where it is found and taken at retirement (the flush, then
   the event's flow from the decoder's sequencer: the IDT's gate, the frame, CS:EIP); #DE, #UD (the removed
   instructions, 67h, the x87's reserved forms), #GP, #SS, #NP, #TS, INT n, INT 3, INTO, IRET; ring changes

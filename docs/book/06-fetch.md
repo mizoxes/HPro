@@ -8,6 +8,16 @@ decoding them. Three blocks do it:
 - predecode with the length logic (`predecode.sv`, `instruction_length.sv`,
   `instruction_shape.sv`, `opcode_form.sv`), brought over from HSoC.
 
+**Its addresses are linear** (M6b3), and so are the BTB's, the return
+stack's and every micro-op's. They are all in the frame of one base,
+`fetch_base`: CS's base as of the last flush. An instruction's EIP is its
+address less that base, worked out only where software can see it: the
+return address a CALL pushes, a register's jump target, FIP, an event's
+pushed EIP. The self-modifying-code checks (chapter 16) compare linear
+addresses, so they need nothing for a code segment with a base. A far
+transfer to a different base redirects as it retires, and that flush takes
+the new base.
+
 ## 6.1 The code cache
 
 8 KB, 4 ways of 128 sets, with 16-byte lines (the i486's and HSoC's line).

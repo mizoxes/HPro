@@ -328,7 +328,7 @@ module load_port
                                             : {w_merge_base[31:8], loaded[7:0]};
       2'd1:    w_value = w_format == X87_FORMAT_CONTROL_WORD ? {16'd0, loaded[15:0] & 16'h1F3F | 16'h0040}
                                     : {w_merge_base[31:16], loaded[15:0]};
-      default: w_value = w_format == X87_FORMAT_DESCRIPTOR ? loaded[63:32] : loaded[31:0];
+      default: w_value = w_format == X87_FORMAT_DESCRIPTOR ? base_of(loaded) : loaded[31:0];   // (a descriptor's: its base)
     endcase
   assign w_offset_write = w_data_pointer;
   assign w_offset = w_address - w_segment_base;

@@ -74,7 +74,8 @@ package hpro_pkg;
                     // for a source of 0
     KIND_BRANCH,    // a relative jump: conditional (the condition in function) or not
     KIND_LOOP,      // a relative jump on ECX (source a) and ZF (loop_t)
-    KIND_JUMP,      // an indirect jump: to source a (the immediate: the target predicted)
+    KIND_JUMP,      // an indirect jump: to source a in fetch's frame (EIP plus `fetch_base`), or a far transfer's
+                    // to a plus b (JUMP_FAR); the immediate: the target predicted
     KIND_NOP,
     KIND_MULTIPLY,  // a multiplier's product of a and b at the size (MULTIPLY_SIGNED, MULTIPLY_HIGH), 4 clocks
     KIND_SYSTEM,    // a value of the processor's (system_function_t): CPUID's for the leaf in a, the time-stamp counter
@@ -134,7 +135,11 @@ package hpro_pkg;
                             SYSTEM_CR3,                           // CR3 as MOV CR3, r writes it (PCD, PWT, the base)
                             SYSTEM_CLTS,                          // CR0 (a) with TS clear
                             SYSTEM_DESCRIPTOR_OFFSET,             // a selector's (a) offset in the GDT (FFF8h)
-                            SYSTEM_DESCRIPTOR_ACCESSED            // a high dword (a) with its accessed bit set
+                            SYSTEM_DESCRIPTOR_ACCESSED,           // a high dword (a) with its accessed bit set
+                            SYSTEM_DESCRIPTOR_BASE,               // a descriptor's base from its low (a) and high (b)
+                                                                  // dwords
+                            SYSTEM_CODE_SELECTOR                  // CS's selector after a far JMP or CALL: a's with
+                                                                  // the RPL of b's (CS's: the CPL)
                            } system_function_t;
   localparam int MULTIPLY_SIGNED = 0;    // function bit 0: IMUL (else MUL)
   localparam int MULTIPLY_HIGH = 1;      // function bit 1: the product's high half (MUL and IMUL r16/r32's eDX)
@@ -342,8 +347,8 @@ package hpro_pkg;
                             X87_FORMAT_INTEGER, X87_FORMAT_INTEGER_LOW, X87_FORMAT_INTEGER_HIGH,
                             X87_FORMAT_SINGLE_OPERAND, X87_FORMAT_DOUBLE_OPERAND,
                             X87_FORMAT_DESCRIPTOR  // (no x87 value: a segment load's descriptor, eight bytes at the
-                                                   // selector's offset, the whole in the x87 value's significand:
-                                                   // load_port.sv)
+                                                   // selector's offset, the whole in the x87 value's significand,
+                                                   // its base the value: load_port.sv)
                            } x87_format_t;
   // an eight-byte store's format's dword (the assist's long form)
   function automatic x87_format_t x87_dword(input x87_format_t format, input logic high);
@@ -383,6 +388,8 @@ package hpro_pkg;
     logic [5:0] exceptions;
   } x87_raised_t;
   localparam int X87_IE = 0, X87_DE = 1, X87_ZE = 2, X87_OE = 3, X87_UE = 4, X87_PE = 5;
+  localparam int JUMP_FAR = 0;           // a jump's function bit 0: a far transfer's (its target a plus b, the new
+                                         // CS's base; it redirects at retirement only, step4_plan.md M6b3)
   localparam int STORE_UNLOCKS = 0;      // a store address's function bit 0: the locked instruction's store
   function automatic logic is_port(input load_function_t load_function);   // IN, OUT: an I/O cycle at a port
     is_port = load_function == LOAD_IN || load_function == LOAD_OUT;

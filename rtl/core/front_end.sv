@@ -51,6 +51,8 @@ module front_end
   input  logic                           reset,
   input  logic                           flush,
   input  logic [31:0]                    flush_target,
+  input  logic [31:0]                    fetch_base,        // the frame of fetch's linear addresses (core.sv): an
+                                                            // instruction's EIP is its address less it
   input  logic                           flush_assist,      // ... an assist's: its instruction long (align.sv)
   input  decoded_flags_t                 flush_flags,       // the committed decoded flags
   input  logic [RETURNS-1:0][31:0]       flush_returns,          // ... and the return stack
@@ -295,7 +297,7 @@ module front_end
       .x87_stack(d == 0 ? x87_stack : x87_stack_after[0]), .x87_stack_after(x87_stack_after[d]), .x87(x87[d]),
       .x87_stack_unknown(stack_unknown[d]),
       .prefixes(d == 0 ? prefixes : '0),
-      .step(d == 0 ? step : 5'd0), .return_address(returns[return_top]), .fetched(aligned_fetched[d]),
+      .step(d == 0 ? step : 5'd0), .fetch_base, .return_address(returns[return_top]), .fetched(aligned_fetched[d]),
       .uops(decoder_uops[d]), .count(decoder_count[d]), .more(decoder_more[d]), .branch(branch[d]),
       .flags_after(flags_after[d]), .prefixes_after(prefixes_after[d]), .turns(turns[d]), .stale(stale[d]),
       .turn_target(turn_target[d]),

@@ -36,12 +36,13 @@ import re, subprocess, sys
 hasm, vcore, work = sys.argv[1:4]
 
 # name, the prologue, one link of the chain, the instructions in a link, the Pentium Pro's clocks an instruction
-# a GDT at 3100h (its pointer over the null descriptor) with a flat data descriptor, 8, loaded into ES; EBX at a
-# word holding 8, after a far pointer's offset (0) and before LSS's (1F00h, 8)
-SEGMENTS = ("mov dword ptr [3108h], 0000FFFFh\n    mov dword ptr [310Ch], 00CF9300h\n    mov word ptr [3100h], 0Fh\n"
+# a GDT at 3100h (its pointer over the null descriptor) with a flat data descriptor, 8, loaded into ES, and a flat
+# code one, 10h (accessed), loaded into CS (a far CALL pushes it); EBX at a word holding 8, after a far pointer's offset (0) and before LSS's (1F00h, 8)
+SEGMENTS = ("mov dword ptr [3108h], 0000FFFFh\n    mov dword ptr [310Ch], 00CF9300h\n"
+            "    mov dword ptr [3110h], 0000FFFFh\n    mov dword ptr [3114h], 00CF9B00h\n    mov word ptr [3100h], 17h\n"
             "    mov dword ptr [3102h], 3100h\n    lgdt fword ptr [3100h]\n    mov ax, 8\n    mov es, ax\n"
             "    mov ebx, 3204h\n    mov dword ptr [ebx - 4], 0\n    mov dword ptr [ebx], 8\n"
-            "    mov dword ptr [ebx + 8], 1F00h\n    mov dword ptr [ebx + 12], 8")
+            "    mov dword ptr [ebx + 8], 1F00h\n    mov dword ptr [ebx + 12], 8\n    jmp 10h:segments_set\nsegments_set:")
 CASES = [
     ("add r,r",          "mov ecx, 1",                                    "add eax, ecx",               1, 1),
     ("inc r",            "",                                              "inc eax",                    1, 1),
@@ -268,8 +269,9 @@ CASES = [
 N = 64
 
 # name, the prologue, the body of copy i (its label its own: b{i}), the instructions in a copy, the Pentium Pro's
-# clocks an instruction. The loop counts in EBP and leaves ZF clear; f: is a RET. A taken branch's copy is 8
-# bytes, two a block: the BTB keeps a block's branches in one set of four ways (fetch reads them at once)
+# clocks an instruction. The loop counts in EBP and leaves ZF clear; f: is a RET, fr: a RETF. A taken branch's copy
+# is 8 bytes, two a block: the BTB keeps a block's branches in one set of four ways (fetch reads them at once). The
+# far transfers' (Agner's: JMP far 22 micro-ops, CALL far 33, RETF 26) stay in flat code, 10h: no refetch
 PAD = "db " + ", ".join(["0CCh"] * 6)
 BRANCHES = [
     ("jmp short",        "",                   "jmp short b{i}\n    %s\nb{i}:" % PAD,                1, 2),
@@ -280,6 +282,12 @@ BRANCHES = [
     ("call r; ret",      "mov ecx, OFFSET f",  "call ecx",                                            2, 2),
     ("loop taken",       "mov ecx, 0FFFFFFFh", "loop b{i}\n    %s\nb{i}:" % PAD,                     1, 11 / 3),
     ("jecxz not taken",  "mov ecx, 1",         "jecxz b{i}\nb{i}:",                                   1, 1),
+    ("jmp far",          SEGMENTS,             "jmp 10h:b{i}\n    db 0CCh\nb{i}:",                      1, 22 / 3),
+    ("call far; retf",   SEGMENTS,             "call 10h:fr",                                         2, (33 + 26) / 6),
+    ("call m16:32; retf", SEGMENTS + "\n    mov dword ptr [ebx + 16], OFFSET fr\n    mov dword ptr [ebx + 20], 10h",
+                                               "call fword ptr [ebx + 16]",                           2, (33 + 26) / 6),
+    ("jmp m16:32",       SEGMENTS,             "mov dword ptr [ebx + 24], OFFSET b{i}\n    mov dword ptr [ebx + 28], 10h\n"
+                                               "    jmp fword ptr [ebx + 24]\n    db 0CCh\nb{i}:",     3, (1 + 1 + 22 / 3) / 3),
 ]
 ITERATIONS, K = 32, 6
 
@@ -315,7 +323,7 @@ def branch_run(name, prologue, parts, copies, iterations, routine="", head=""):
         for body in parts:
             for i in range(copies):
                 f.write("    %s\n" % body.format(i=i))
-        f.write("    dec ebp\n    jnz top\n    jmp $\nf:  ret\ng:\n    DB 64 DUP (90h)\n    ret\n")
+        f.write("    dec ebp\n    jnz top\n    jmp $\nf:  ret\nfr: retf\ng:\n    DB 64 DUP (90h)\n    ret\n")
         for i in range(copies if routine else 0):
             f.write("%s\n" % routine.format(i=i))
     subprocess.run([hasm, path + ".asm", "-o", path + ".bin"], check=True)

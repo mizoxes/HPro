@@ -41,6 +41,7 @@ module integer_port
   input  logic [2:0][31:0]                    read_value,
   input  flags_t                              read_flags,       // (source 2's)
   input  logic [63:0]                         tsc,              // the time-stamp counter
+  input  logic [31:0]                         fetch_base,       // the frame of the addresses in flight (core.sv)
   input  logic [REGISTERS-1:0][31:0]          architectural,
   input  flags_t                              architectural_flags,
   // every integer port's finishing and write stages (this one's among them)
@@ -138,7 +139,9 @@ module integer_port
     w_string_batch <= string_batch;
     w_target <= target;
     w_fell_through <= x_one_clock && fell_through;
-    w_resteer <= !reset && !flush && x_one_clock && redirect && x_uop.branch != BRANCH_NONE;
+    // (a far transfer's never resteers: the instructions after it may be in another frame, step4_plan.md M6b3)
+    w_resteer <= !reset && !flush && x_one_clock && redirect && x_uop.branch != BRANCH_NONE
+              && !(x_uop.kind == KIND_JUMP && x_uop.function_code[JUMP_FAR]);
     w_resteer_target <= fell_through ? x_uop.eip + 32'(x_uop.length) : target;
     w_resteer_state <= front_after(x_uop.front, x_uop, !fell_through);
   end
@@ -158,7 +161,7 @@ module integer_port
     taking_remainder = x_valid && x_uop.kind == KIND_DIVIDE && x_uop.function_code[DIVIDE_REMAINDER];
   end
   integer_unit #(.SHIFTER(SHIFTER)) u_unit (.uop(x_uop), .a, .b, .base, .c, .shift_amount(shifter_amount), .shift_nothing(shifter_nothing),
-                                           .flags_in(flags_operand), .tsc, .value(result), .flags(result_flags), .redirect,
+                                           .flags_in(flags_operand), .tsc, .fetch_base, .value(result), .flags(result_flags), .redirect,
                                            .target, .fell_through, .string_batch);
 
   // a shift's count: as read (or the immediate), else from the write stage the bypass names, each decoded

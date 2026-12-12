@@ -61,7 +61,8 @@ module decoder
 ) (
   input  logic [15:0][7:0] window,       // the instruction, from byte 0
   input  logic [3:0]       length,       // its length (the aligner's): an immediate ends it
-  input  logic [31:0]      eip,          // its first byte's address (after the prefixes passed on)
+  input  logic [31:0]      eip,          // its first byte's linear address (after the prefixes passed on)
+  input  logic [31:0]      fetch_base,   // the frame of the linear addresses (core.sv): EIP is an address less it
   input  shape_t           shape,        // its form and count
   input  logic             long_form,    // ... an assist's, in its long form (an image's: x87_image.sv)
   input  decoded_flags_t   flags,        // the decoded flags before it
@@ -258,7 +259,7 @@ module decoder
   assign group_immediate = group_size == 2'd0 ? immediate8 : group_size == 2'd1 ? immediate16 : immediate32;
   assign next_eip = eip + 32'(length);
   // (eip + length + displacement: one carry-save step, then one adder, not two in a row; 66h: rel16, and the
-  // target wraps at 64 KB, the model's)
+  // target's EIP wraps at 64 KB, the model's)
   logic [31:0] displacement_branch, target_sum, target_carry, target;
   assign displacement_branch = !(two_byte || opcode == 8'hE8 || opcode == 8'hE9) ? immediate8_signed
                              : operand16 ? {{16{immediate16[15]}}, immediate16[15:0]} : immediate32;
@@ -266,7 +267,15 @@ module decoder
   assign target_carry = {(eip[30:0] & 31'(length)) | (eip[30:0] & displacement_branch[30:0])
                          | (31'(length) & displacement_branch[30:0]), 1'b0};
   assign target = target_sum + target_carry;
-  assign relative_target = operand16 ? {16'd0, target[15:0]} : target;
+  assign relative_target = operand16 ? fetch_base + {16'd0, 16'(target - fetch_base)} : target;
+  // EIP's: the return address a call pushes; and a far JMP or CALL's target (EA, 9A), predicted in this frame
+  // (its offset: the dword, or word with 66h, before the selector: step4_plan.md M6b3)
+  logic [31:0] return_eip, far_offset, direct_target;
+  logic        far_direct;
+  assign return_eip = next_eip - fetch_base;
+  assign far_direct = !two_byte && (opcode == 8'hEA || opcode == 8'h9A);
+  assign far_offset = operand16 ? word_at(window, length - 4'd4) : dword_at(window, length - 4'd6);
+  assign direct_target = far_direct ? fetch_base + far_offset : relative_target;
 
   // an address: the ModRM's (SS for an ESP or EBP base), the stack's (ESP + an offset), a moffs, XLAT's
   // table (EBX + the temporary), a port (DX or the immediate: no segment); a segment override where it applies
@@ -844,7 +853,7 @@ module decoder
         end else store_source = pushes_segment ? selector_register(opcode[5:3])
                               : opcode == 8'hFF ? gpr(rm, 2'd2) : gpr(opcode[2:0], 2'd2);
       FORM_EXCHANGE: store_source = gpr(reg_field, group_size);
-      default: if (calls) begin store_source = NO_REGISTER; store_immediate = next_eip; end
+      default: if (calls) begin store_source = NO_REGISTER; store_immediate = return_eip; end
     endcase
     adjustment = form == FORM_PUSH || form == FORM_LOAD_PUSH || form == FORM_OPERATION_PUSH || calls
                ? -stack_step
@@ -1050,6 +1059,7 @@ module decoder
                        .modrm_address(address(ADDRESS_MODRM, 32'd0)),
                        .operation, .bit_offset(gpr(reg_field, full_size)),
                        .frame_size({window[at + 4'd2], window[at + 4'd1]}), .level(window[at + 4'd3][4:0]),
+                       .far_offset, .last_word(immediate16[15:0]), .return_eip,
                        .uops(integer_uops), .count(integer_count), .more(integer_more));
     uop_t [UOPS_PER_INSTRUCTION-1:0] image_uops;
     logic [2:0]  image_count;
@@ -1078,7 +1088,7 @@ module decoder
 
   // placed: each position takes its role's micro-op (an AND-OR, not a chain of overrides), with the
   // instruction's address (its first prefix's); a locked instruction's load and store address marked; a
-  // branch's kind and its instruction's length
+  // branch's kind (a routine's, its own: a far transfer's) and its instruction's length
   function automatic uop_t when(input logic chosen, input uop_t uop);
     when = chosen ? uop : '0;
   endfunction
@@ -1102,7 +1112,7 @@ module decoder
       placed[k].length = 4'(next_eip - own.eip);
       placed[k].last = !more && 3'(k) == count - 3'd1;
       if (x87 && placed[k].last) placed[k].x87 = x87_effect;
-      if (placed[k].kind == KIND_BRANCH || placed[k].kind == KIND_LOOP || placed[k].kind == KIND_JUMP) begin
+      if (!routine && (placed[k].kind == KIND_BRANCH || placed[k].kind == KIND_LOOP || placed[k].kind == KIND_JUMP)) begin
         placed[k].branch = placed[k].kind == KIND_JUMP ? (calls ? BRANCH_INDIRECT_CALL
                                                           : form == FORM_RETURN ? BRANCH_RETURN : BRANCH_INDIRECT)
                          : placed[k].kind == KIND_LOOP || placed[k].conditional ? BRANCH_CONDITIONAL
@@ -1126,14 +1136,14 @@ module decoder
     for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) if (3'(k) < count && placed[k].branch != BRANCH_NONE) branch_kind = placed[k].branch;
   end
   assign branch = branch_kind;
-  assign backward = relative_target < own.eip;
+  assign backward = direct_target < own.eip;
   assign direct = branch_kind == BRANCH_CONDITIONAL || branch_kind == BRANCH_JUMP || branch_kind == BRANCH_CALL;
-  assign stale = fetched.jumped && !more && (branch_kind != fetched.kind || direct && relative_target != fetched.target);
+  assign stale = fetched.jumped && !more && (branch_kind != fetched.kind || direct && direct_target != fetched.target);
   assign trusted = fetched.jumped && !stale;
   assign by_counter = !fetched.jumped && fetched.note.hit && branch_kind == BRANCH_CONDITIONAL;
   assign relative_taken = trusted || !by_counter && (branch_kind == BRANCH_JUMP || branch_kind == BRANCH_CALL || backward);
   assign turns = stale || !fetched.jumped && !more && (direct && relative_taken || branch_kind == BRANCH_RETURN);
-  assign turn_target = direct && relative_taken ? relative_target : branch_kind == BRANCH_RETURN ? return_address
+  assign turn_target = direct && relative_taken ? direct_target : branch_kind == BRANCH_RETURN ? return_address
                      : next_eip;
   always_comb
     for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) begin
@@ -1143,7 +1153,7 @@ module decoder
         uops[k].btb = fetched.note;
         uops[k].btb.hit = fetched.note.hit && !stale;
       end
-      if (placed[k].kind == KIND_JUMP)
-        uops[k].immediate = trusted ? fetched.target : branch_kind == BRANCH_RETURN ? return_address : next_eip;
+      if (placed[k].kind == KIND_JUMP)               // (its prediction: an indirect one's where fetch goes on)
+        uops[k].immediate = trusted ? fetched.target : turn_target;
     end
 endmodule

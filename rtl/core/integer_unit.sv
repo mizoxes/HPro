@@ -2,8 +2,9 @@
 // operands as operand read and the bypass prepared them, and the flags, the
 // destination's whole register (a narrow result merged into the old value),
 // the new flags, and a branch's outcome: a redirect when it went where fetch
-// didn't, its target (the immediate, or operand a for an indirect jump), and
-// whether a relative one fell through. HSoC's ALU, shifter and bit unit do
+// didn't, its target (the immediate, or operand a for an indirect jump,
+// moved into fetch's frame: plus `fetch_base`; a far transfer's plus b, the
+// new CS's base, step4_plan.md M6b3), and whether a relative one fell through. HSoC's ALU, shifter and bit unit do
 // the arithmetic. Port 0 has the shifter (SHIFTER); the queue never sends a
 // shift to port 1. A double shift (SHLD, SHRD) shifts its third source,
 // the destination's old value, taking bits from a, by the count in b (by
@@ -24,6 +25,8 @@ module integer_unit
   input  logic         shift_nothing,
   input  flags_t       flags_in,
   input  logic [63:0]  tsc,              // the time-stamp counter (clocks since reset)
+  input  logic [31:0]  fetch_base,       // the frame of the linear addresses in flight (CS's base as of the last
+                                         // flush)
   output logic [31:0]  value,            // the destination's whole register
   output flags_t       flags,            // all six, written or kept
   output logic         redirect,         // a branch taken
@@ -110,13 +113,16 @@ module integer_unit
                                 || setup.predicted.pairs && !string_batch.pairs);
   // a branch redirects when it goes where fetch didn't: a relative one taken or not against its prediction, an
   // indirect one to a target other than the one predicted (its immediate); to where it goes, or a relative one
-  // not taken to its fall-through (commit adds the length: the target stays, for the BTB)
-  logic        relative, taken;
+  // not taken to its fall-through (commit adds the length: the target stays, for the BTB). A far transfer
+  // whose CS base isn't fetch's redirects too, to flush with the new frame (as it retires: integer_port.sv)
+  logic        relative, taken, far;
   logic [31:0] jump_target;
   assign relative = uop.kind == KIND_BRANCH || uop.kind == KIND_LOOP;
   assign taken = uop.kind == KIND_BRANCH ? !uop.conditional || condition : looping;
-  assign jump_target = uop.size == 2'd1 ? {16'd0, a[15:0]} : a;
-  assign redirect = relative && taken != uop.predicted_taken || uop.kind == KIND_JUMP && jump_target != uop.immediate
+  assign far = uop.function_code[JUMP_FAR];
+  assign jump_target = (uop.size == 2'd1 ? {16'd0, a[15:0]} : a) + (far ? b : fetch_base);
+  assign redirect = relative && taken != uop.predicted_taken
+                 || uop.kind == KIND_JUMP && (jump_target != uop.immediate || far && b != fetch_base)
                  || popf_redirect || string_mispredicted;
   assign target = uop.kind == KIND_JUMP ? jump_target : string_mispredicted ? uop.eip
                 : popf ? uop.eip + 32'(uop.length) : uop.immediate;
@@ -129,6 +135,8 @@ module integer_unit
                                                input logic [31:0] operand,   // a: CPUID's leaf, TSC_HIGH's low
                                                                              // half, a control register's value,
                                                                              // a selector, a descriptor's dword
+                                               input logic [31:0] second,    // b: a descriptor's high dword, CS's
+                                                                             // selector
                                                input logic [63:0] counter);
     system_value = 32'd0;
     case (which)
@@ -143,6 +151,8 @@ module integer_unit
       SYSTEM_CLTS:      system_value = operand & ~32'h8;
       SYSTEM_DESCRIPTOR_OFFSET: system_value = operand & 32'hFFF8;
       SYSTEM_DESCRIPTOR_ACCESSED: system_value = operand | 32'h100;
+      SYSTEM_DESCRIPTOR_BASE: system_value = base_of('{high: second, low: operand});
+      SYSTEM_CODE_SELECTOR: system_value = {16'd0, operand[15:2], second[1:0]};
       default: ;
     endcase
   endfunction
@@ -191,7 +201,7 @@ module integer_unit
                           end
         endcase
       KIND_SETCC:   result = {31'd0, condition};
-      KIND_SYSTEM:  result = !string_setup ? system_value(system_function_t'(uop.function_code), a, tsc)
+      KIND_SYSTEM:  result = !string_setup ? system_value(system_function_t'(uop.function_code), a, b, tsc)
                            : string_mispredicted || !setup.moves_ecx ? c : c - 32'(string_batch.count);   // ECX
       KIND_SELECT:  result = condition ? b : a;
       KIND_BIT:     begin result = bit_writes ? bit_result : a; flags = bit_flags; end

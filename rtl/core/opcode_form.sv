@@ -91,6 +91,7 @@ module opcode_form
         8'hA2, 8'hA3: form = FORM_STORE;                               // MOV moffs, eAX
         8'hC0, 8'hC1, 8'hD0, 8'hD1, 8'hD2, 8'hD3: if (memory) form = FORM_READ_MODIFY_WRITE;   // shifts, rotates
         8'hC2, 8'hC3: form = FORM_RETURN;                              // RET imm16, RET
+        8'hEA, 8'h9A, 8'hCA, 8'hCB: form = FORM_ROUTINE;               // far JMP, CALL ptr16:32; RETF imm16, RETF
         8'hC6, 8'hC7: if (memory) form = FORM_STORE;                   // MOV r/m, imm (any reg field: the model's)
         8'hC9: form = FORM_LEAVE;
         8'h60, 8'h61, 8'hC8: form = FORM_ROUTINE;                      // PUSHA, POPA, ENTER
@@ -138,6 +139,8 @@ module opcode_form
               known = opcode[0];
             end
             3'd4: begin if (memory) form = FORM_LOAD_BRANCH; known = opcode[0]; end   // JMP r/m
+            3'd3, 3'd5: begin form = FORM_ROUTINE; known = opcode[0] && memory; end   // CALL, JMP m16:32 (M6c: #UD
+                                                                                       // in a register form)
             3'd6: begin form = memory ? FORM_LOAD_PUSH : FORM_PUSH; known = opcode[0]; end   // PUSH r/m
             default: known = 1'b0;
           endcase
