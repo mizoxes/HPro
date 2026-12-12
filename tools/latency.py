@@ -167,6 +167,17 @@ CASES = [
                                                                            "fimul word ptr [ebx]",       1, 5),
     ("fmul; fadd",       "fninit\n    fld1\n    fld1",                  "fmul st, st(1)\n    fadd st, st(1)", 2, 4),
     ("fmul; fchs",       "fninit\n    fld1\n    fld1",                  "fmul st, st(1)\n    fchs",   2, 3.5),
+    # M5c: the divider (Agner's FDIV 38 at 64 bits, 32 at 53, 18 at 24 (footnote h); FSQRT 69), a chain through
+    # ST(0) divided by pi; a divisor of 1.0 (a power of 2: the P6's 9, its divider's early out)
+    ("fdiv pc 64",       "fninit\n    fldpi\n    fld1",                  "fdiv st, st(1)",             1, 38),
+    ("fdiv pc 53",       "fninit\n    mov ebx, 1100h\n    mov dword ptr [ebx], 027Fh\n    fldcw word ptr [ebx]\n    fldpi\n    fld1",
+                                                                           "fdiv st, st(1)",             1, 32),
+    ("fdiv pc 24",       "fninit\n    mov ebx, 1100h\n    mov dword ptr [ebx], 007Fh\n    fldcw word ptr [ebx]\n    fldpi\n    fld1",
+                                                                           "fdiv st, st(1)",             1, 18),
+    ("fdiv m64",         "fninit\n    fld1\n    mov ebx, 1100h\n    mov dword ptr [ebx], 54442D18h\n    mov dword ptr [ebx+4], 400921FBh",
+                                                                           "fdiv qword ptr [ebx]",       1, 38),
+    ("fdiv by 1.0",      "fninit\n    fld1\n    fldpi",                  "fdiv st, st(1)",             1, 9),
+    ("fsqrt",            "fninit\n    fldpi",                             "fsqrt",                      1, 69),
 ]
 N = 64
 

@@ -22,7 +22,8 @@
 // integers: FILD m16, m32, m64 and FIST(P) m16, m32, FISTP m64 (an integer
 // format), FIADD, FISUB, FISUBR, FICOM and FICOMP m16 and m32 (the m32 and
 // m64 forms' with the operand an integer); M5b4b's FMUL, FMULP and FIMUL,
-// in the arithmetic forms' places (/1).
+// in the arithmetic forms' places (/1); M5c2's FDIV, FDIVR, their popping
+// forms, FIDIV and FIDIVR (/6, /7), and FSQRT.
 // The decoder puts a memory form's register, size and format in its
 // load or store micro-ops (m80's: the significand's; the decoder adds the
 // sign and exponent's word). A stack fault (a read of an empty register, a push onto a
@@ -101,12 +102,19 @@ module x87_decode
       default:           as_operand = format;
     endcase
   endfunction
-  // the arithmetic forms by ModRM's reg: /0 FADD, /1 FMUL, /4 FSUB, /5 FSUBR (FSUB, its operands swapped)
-  logic          arithmetic_form, fsubr;
+  // the arithmetic forms by ModRM's reg: /0 FADD, /1 FMUL, /4 FSUB, /5 FSUBR, /6 FDIV, /7 FDIVR (/5 and /7 the
+  // operation of /4 and /6, its operands swapped: `reversed`)
+  logic          arithmetic_form, reversed;
   x87_function_t arithmetic_function;
-  assign arithmetic_form = reg_field == 3'd0 || reg_field == 3'd1 || reg_field == 3'd4 || reg_field == 3'd5;
-  assign fsubr = reg_field == 3'd5;
-  assign arithmetic_function = reg_field == 3'd1 ? X87_MULTIPLY : reg_field[2] ? X87_SUBTRACT : X87_ADD;
+  assign arithmetic_form = reg_field != 3'd2 && reg_field != 3'd3;
+  assign reversed = reg_field == 3'd5 || reg_field == 3'd7;
+  always_comb
+    case (reg_field)
+      3'd1:       arithmetic_function = X87_MULTIPLY;
+      3'd4, 3'd5: arithmetic_function = X87_SUBTRACT;
+      3'd6, 3'd7: arithmetic_function = X87_DIVIDE;
+      default:    arithmetic_function = X87_ADD;
+    endcase
   // a compare's or FXAM's micro-op: ST(0) against b, the condition codes its result
   function automatic uop_t compare(input x87_function_t which, input register_t second);
     compare = '0;
@@ -152,14 +160,14 @@ module x87_decode
           after.empty[pushed] = 1'b0;
           effect.condition_mask[1] = 1'b1;
         end
-        {3'd0, 3'd0}, {3'd0, 3'd1}, {3'd0, 3'd4}, {3'd0, 3'd5},          // FADD, FMUL, FSUB, FSUBR
-        {3'd4, 3'd0}, {3'd4, 3'd1}, {3'd4, 3'd4}, {3'd4, 3'd5},
-        {3'd2, 3'd0}, {3'd2, 3'd1}, {3'd2, 3'd4}, {3'd2, 3'd5},          // FIADD, FIMUL, FISUB, FISUBR
-        {3'd6, 3'd0}, {3'd6, 3'd1}, {3'd6, 3'd4}, {3'd6, 3'd5}: begin
+        {3'd0, 3'd0}, {3'd0, 3'd1}, {3'd0, 3'd4}, {3'd0, 3'd5}, {3'd0, 3'd6}, {3'd0, 3'd7},   // FADD ... FDIVR
+        {3'd4, 3'd0}, {3'd4, 3'd1}, {3'd4, 3'd4}, {3'd4, 3'd5}, {3'd4, 3'd6}, {3'd4, 3'd7},
+        {3'd2, 3'd0}, {3'd2, 3'd1}, {3'd2, 3'd4}, {3'd2, 3'd5}, {3'd2, 3'd6}, {3'd2, 3'd7},   // FIADD ... FIDIVR
+        {3'd6, 3'd0}, {3'd6, 3'd1}, {3'd6, 3'd4}, {3'd6, 3'd5}, {3'd6, 3'd6}, {3'd6, 3'd7}: begin
           in_set = 1'b1;
           faults = st0_empty;
-          operation = fsubr ? arithmetic(X87_SUBTRACT, st0, X87_TEMPORARY_REGISTER, st0)
-                            : arithmetic(arithmetic_function, st0, st0, X87_TEMPORARY_REGISTER);
+          operation = reversed ? arithmetic(arithmetic_function, st0, X87_TEMPORARY_REGISTER, st0)
+                               : arithmetic(arithmetic_function, st0, st0, X87_TEMPORARY_REGISTER);
           memory_size = operand_size;
           memory_register = X87_TEMPORARY_REGISTER;
           memory_format = as_operand(operand_format);
@@ -312,6 +320,13 @@ module x87_decode
               after.top = i[0] ? stack_before.top + 3'd1 : pushed;
               effect.condition_mask[1] = 1'b1;
             end
+            3'd7:
+              if (i == 3'd2) begin                        // FSQRT
+                in_set = 1'b1;
+                faults = st0_empty;
+                operation = arithmetic(X87_SQUARE_ROOT, st0, st0, st0);
+                effect.condition_mask[1] = 1'b1;
+              end
             default: ;
           endcase
         3'd3: begin                                       // DB E0-E4: FENI, FDISI (no-ops), FNCLEX, FNINIT,
@@ -328,18 +343,18 @@ module x87_decode
             after.empty = 8'hFF;
           end
         end
-        3'd0:                                             // FADD, FMUL, FSUB, FSUBR ST, ST(i)
+        3'd0:                                             // FADD, FMUL, FSUB, FSUBR, FDIV, FDIVR ST, ST(i)
           if (arithmetic_form) begin
             in_set = 1'b1;
             faults = st0_empty || sti_empty;
-            operation = fsubr ? arithmetic(X87_SUBTRACT, st0, sti, st0) : arithmetic(arithmetic_function, st0, st0, sti);
+            operation = reversed ? arithmetic(arithmetic_function, st0, sti, st0) : arithmetic(arithmetic_function, st0, st0, sti);
             effect.condition_mask[1] = 1'b1;
           end
-        3'd4, 3'd6:                                       // FADD, FMUL, FSUBR (E0), FSUB (E8) ST(i), ST; DE: and pop
-          if (arithmetic_form) begin
+        3'd4, 3'd6:                                       // FADD, FMUL, FSUBR (E0), FSUB (E8), FDIVR (F0), FDIV
+          if (arithmetic_form) begin                      // (F8) ST(i), ST; DE: and pop
             in_set = 1'b1;
             faults = st0_empty || sti_empty;
-            operation = fsubr ? arithmetic(X87_SUBTRACT, sti, sti, st0) : arithmetic(arithmetic_function, sti, st0, sti);
+            operation = reversed ? arithmetic(arithmetic_function, sti, sti, st0) : arithmetic(arithmetic_function, sti, st0, sti);
             if (escape[1]) begin
               after.empty[slot(3'd0)] = 1'b1;
               after.top = stack_before.top + 3'd1;

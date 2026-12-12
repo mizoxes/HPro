@@ -26,6 +26,12 @@ step4_plan.md's "M5 in steps". Built so far:
   it writes.
 - M5b5: random programs with x87 instructions of the fast path (the
   generator follows the stack, so none faults), in core_random.
+- M5c: the divider and square root, one radix-4 unit (x87_divider.sv),
+  with FDIV, FDIVR, FIDIV, FIDIVR in every form and FSQRT: 36, 31 or 16
+  clocks by the precision control (the Pentium Pro's 38, 32, 18), 8 for a
+  divisor of 1.0 (its 9), FSQRT 36 (its 69). It takes one micro-op at a
+  time and claims the port's write stage seven clocks ahead, as its
+  latency is known only once it has read the control word.
 
 The plan:
 - **The stack resolved at decode.** The decoders keep TOP, the value name
@@ -43,7 +49,8 @@ The plan:
 - **An x87 queue** of 6 entries and one issue port.
 - **Units**: a pipelined adder (3 clocks) and a pipelined multiplier on DSP
   blocks (5 clocks), at the Pentium Pro's latencies (D21); an iterative
-  divider and square root.
+  divider and square root (a radix-4 digit a clock), sharing the
+  multiplier's normalize and round.
 - **The long operations** (transcendentals, FSAVE and FRSTOR, ...) in
   microcode. HSoC's rule is that the transcendentals are within an ulp of
   the host's result (D78), and every other result is bit-exact.

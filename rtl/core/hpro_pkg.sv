@@ -435,7 +435,9 @@ package hpro_pkg;
                             X87_COMPARE_UNORDERED, // ... FUCOM's (a QNaN raises no IE)
                             X87_TEST,              // a against zero (FTST)
                             X87_EXAMINE,           // a's class (FXAM; the immediate's bit 0: a is empty)
-                            X87_MULTIPLY           // a × b (x87_multiplier.sv: five clocks, rounded by PC and RC)
+                            X87_MULTIPLY,          // a × b (x87_multiplier.sv: five clocks, rounded by PC and RC)
+                            X87_DIVIDE,            // a / b (x87_divider.sv: one at a time, its clocks by PC)
+                            X87_SQUARE_ROOT        // a's root
                            } x87_function_t;
 
   typedef enum logic [2:0] {CONSTANT_ONE, CONSTANT_L2T, CONSTANT_L2E, CONSTANT_PI, CONSTANT_LG2, CONSTANT_LN2,
@@ -501,7 +503,8 @@ package hpro_pkg;
   endfunction
   // an x87 micro-op of the adder's (three clocks: it wakes its consumers two clocks after its grant)
   // an x87 micro-op's latency: the clocks from its grant to its consumer's (the adder's 3, the multiplier's 5,
-  // else 1); a long one's (more than 1) consumers are woken by the port, three clocks before it writes
+  // else 1); a long one's (more than 1) consumers are woken by the port, three clocks before it writes. The
+  // divider's (x87_iterative) is known only in the port: it claims its write there
   function automatic logic [2:0] x87_latency(input uop_t uop);
     if (uop.kind != KIND_X87) x87_latency = 3'd1;
     else
@@ -511,8 +514,12 @@ package hpro_pkg;
         default:                       x87_latency = 3'd1;
       endcase
   endfunction
+  function automatic logic x87_iterative(input uop_t uop);
+    x87_iterative = uop.kind == KIND_X87
+                 && (uop.function_code == 4'(X87_DIVIDE) || uop.function_code == 4'(X87_SQUARE_ROOT));
+  endfunction
   function automatic logic x87_long(input uop_t uop);
-    x87_long = x87_latency(uop) != 3'd1;
+    x87_long = x87_latency(uop) != 3'd1 || x87_iterative(uop);
   endfunction
   // an x87 micro-op that reads the control word (its third source): one that rounds
   function automatic logic reads_control(input uop_t uop);

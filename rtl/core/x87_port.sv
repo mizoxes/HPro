@@ -10,14 +10,17 @@
 //           write stage when their producer was there at read (x87's, or
 //           an integer port's: the control word): a one-clock one, or a
 //           long one's: the adder's (x87_adder.sv: this clock and two
-//           more) or the multiplier's (x87_multiplier.sv: this and four);
+//           more), the multiplier's (x87_multiplier.sv: this and four) or
+//           the divider's (x87_divider.sv: its clocks by PC, one micro-op
+//           at a time, its write claimed seven clocks ahead);
 //   write   the result into its ROB entry, and to its consumers' read and
-//           execute stages, and the flags it raised (the adder's or the
-//           multiplier's; a compare's or FXAM's, with its condition codes:
-//           x87_compare.sv).
+//           execute stages, and the flags it raised (the adder's, the
+//           multiplier's or the divider's; a compare's or FXAM's, with its
+//           condition codes: x87_compare.sv).
 // A one-clock micro-op wakes its consumers as it is granted (the x87
 // queue's), a long one three clocks before it writes (its first execute
-// stage the adder's, its third the multiplier's; its read not cancelled),
+// stage the adder's, its third the multiplier's, the divider's count; its
+// read not cancelled),
 // so a dependent one executes as its producer writes; a load's consumer is
 // granted on the load's early wakeup, to read its value from the load's
 // write stage (x87_queue.sv). The queue grants none whose write would meet
@@ -53,6 +56,10 @@ module x87_port
   input  logic [31:0]                    load_value,
   input  x87_value_t                     load_x87_value,
   input  logic                           load_failed,
+  // the divider: taken (a divide or root granted now would start, two clocks on, before it is free),
+  // claiming its write seven clocks on
+  output logic                           divider_busy,
+  output logic                           divider_claim,
   // the long micro-op three clocks from writing (its consumers woken); the stage that writes next clock
   // (FST's store data takes its result then: store_data_port.sv); the write stage
   output logic                           long_wake,
@@ -165,13 +172,14 @@ module x87_port
 
   // the adder and the multiplier: their operands now, their results two and four clocks later; a long
   // micro-op's later stages (e2 to e5), the adder's leaving after e3
-  logic        e_long, e_multiplies;
+  logic        e_long, e_multiplies, e_iterative;
   logic [5:2]  stage_valid, stage_multiplies;
   tag_t [5:2]  stage_tag;
   x87_value_t  sum, product;
   x87_raised_t sum_raised, product_raised;
   assign e_long = x87_long(e_uop);
   assign e_multiplies = e_uop.function_code == 4'(X87_MULTIPLY);
+  assign e_iterative = x87_iterative(e_uop);
   x87_adder u_adder (.clk, .a(operand[0]), .b(operand[1]), .denormal_operand,
                      .subtract(e_uop.function_code == 4'(X87_SUBTRACT)),
                      .precision(control[9:8]), .rounding, .result(sum), .raised(sum_raised));
@@ -179,26 +187,42 @@ module x87_port
                                .rounding,
                                .result(product), .raised(product_raised));
   always_ff @(posedge clk) begin
-    stage_valid[2] <= !reset && !flush && e_valid && e_long;
+    stage_valid[2] <= !reset && !flush && e_valid && e_long && !e_iterative;
     stage_valid[3] <= !reset && !flush && stage_valid[2];
     stage_valid[4] <= !reset && !flush && stage_valid[3] && stage_multiplies[3];
     stage_valid[5] <= !reset && !flush && stage_valid[4];
     stage_tag <= {stage_tag[4:2], e_tag};
     stage_multiplies <= {stage_multiplies[4:2], e_multiplies};
   end
+  // the divider: one micro-op at a time, its tag kept from its start
+  logic        divider_busy_now, divider_waking, quotient_finishing;
+  tag_t        divider_tag;
+  x87_value_t  quotient;
+  x87_raised_t quotient_raised;
+  x87_divider u_divider (.clk, .reset, .flush, .start(e_valid && e_iterative), .a(operand[0]), .b(operand[1]),
+                         .root(e_uop.function_code == 4'(X87_SQUARE_ROOT)), .denormal_operand,
+                         .precision(control[9:8]), .rounding, .busy(divider_busy_now), .claim(divider_claim),
+                         .waking(divider_waking), .finishing(quotient_finishing), .result(quotient),
+                         .raised(quotient_raised));
+  always_ff @(posedge clk) if (e_valid && e_iterative) divider_tag <= e_tag;
+  assign divider_busy = issue_valid && x87_iterative(issue_uop) || e_valid && e_iterative || divider_busy_now;
+
   logic sum_finishing, product_finishing;
   assign sum_finishing = stage_valid[3] && !stage_multiplies[3];
   assign product_finishing = stage_valid[5];
-  assign long_wake = e_valid && e_long && !e_multiplies || stage_valid[3] && stage_multiplies[3];
-  assign long_wake_tag = stage_valid[3] && stage_multiplies[3] ? stage_tag[3] : e_tag;
-  assign finishing_valid = e_valid && !e_long || sum_finishing || product_finishing;
-  assign finishing_tag = sum_finishing ? stage_tag[3] : product_finishing ? stage_tag[5] : e_tag;
+  assign long_wake = e_valid && e_long && !e_multiplies && !e_iterative || stage_valid[3] && stage_multiplies[3]
+                  || divider_waking;
+  assign long_wake_tag = divider_waking ? divider_tag : stage_valid[3] && stage_multiplies[3] ? stage_tag[3] : e_tag;
+  assign finishing_valid = e_valid && !e_long || sum_finishing || product_finishing || quotient_finishing;
+  assign finishing_tag = sum_finishing ? stage_tag[3] : product_finishing ? stage_tag[5]
+                       : quotient_finishing ? divider_tag : e_tag;
 
   // ---- write ----
   always_ff @(posedge clk) begin
     w_valid <= !reset && !flush && finishing_valid;
     w_tag <= finishing_tag;
-    w_result <= sum_finishing ? sum : product_finishing ? product : result;
-    w_raised <= sum_finishing ? sum_raised : product_finishing ? product_raised : compares ? compared : '0;
+    w_result <= sum_finishing ? sum : product_finishing ? product : quotient_finishing ? quotient : result;
+    w_raised <= sum_finishing ? sum_raised : product_finishing ? product_raised
+              : quotient_finishing ? quotient_raised : compares ? compared : '0;
   end
 endmodule

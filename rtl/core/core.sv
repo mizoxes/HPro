@@ -545,6 +545,7 @@ module core
   logic             x87_granted, x87_granted_speculative, x87_issue_valid, x87_issue_speculative, x87_w_valid;
   tag_t             x87_granted_tag, x87_issue_tag, x87_finishing_tag, x87_long_wake_tag, x87_w_tag;
   logic             x87_finishing_valid, x87_long_wake, x87_granted_long;
+  logic             x87_divider_busy, x87_divider_claim;
   x87_raised_t      x87_w_raised;
   tag_t [2:0]       x87_grant_source, x87_issue_source;
   uop_t             x87_issue_uop;
@@ -579,7 +580,7 @@ module core
     .clk, .reset, .flush, .write(dispatch & x87_uop), .write_uop(renamed), .write_tag(new_tag),
     .write_in_rob(in_rob), .write_waiting(waiting), .write_woken_now(woken_now), .write_woken_spec(woken_spec),
     .write_source(source_tag), .room(x87_room), .wakeup, .load_failed(load_w_failed),
-    .granted(x87_granted), .granted_long(x87_granted_long), .granted_tag(x87_granted_tag), .granted_speculative(x87_granted_speculative),
+    .divider_busy(x87_divider_busy), .divider_claim(x87_divider_claim), .granted(x87_granted), .granted_long(x87_granted_long), .granted_tag(x87_granted_tag), .granted_speculative(x87_granted_speculative),
     .grant_source(x87_grant_source), .issue_valid(x87_issue_valid), .issue_uop(x87_issue_uop),
     .issue_tag(x87_issue_tag), .issue_in_rob(x87_issue_in_rob), .issue_source(x87_issue_source),
     .issue_speculative(x87_issue_speculative));
@@ -592,6 +593,7 @@ module core
     .architectural, .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid),
     .all_w_tag(w_tag), .all_w_result(w_result), .load_valid(load_w_valid), .load_tag(load_w_tag),
     .load_value(load_w_value), .load_x87_value(load_w_x87_value), .load_failed(load_w_failed),
+    .divider_busy(x87_divider_busy), .divider_claim(x87_divider_claim),
     .long_wake(x87_long_wake), .long_wake_tag(x87_long_wake_tag), .finishing_valid(x87_finishing_valid),
     .finishing_tag(x87_finishing_tag), .w_valid(x87_w_valid), .w_tag(x87_w_tag), .w_result(x87_w_result),
     .w_raised(x87_w_raised));

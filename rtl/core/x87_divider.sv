@@ -43,7 +43,7 @@ module x87_divider
   input  logic        denormal_operand,    // a memory operand was a denormal in its format (DE)
   input  logic [1:0]  precision,           // the control word's PC: 0 24 bits, 2 53, 3 64 (1 reserved: 64)
   input  logic [1:0]  rounding,            // ... and RC
-  output logic        busy,                // a micro-op started and not yet finishing
+  output logic        busy,                // a micro-op started now would come before this one finished
   output logic        claim,               // it writes seven clocks from now
   output logic        waking,              // ... three
   output logic        finishing,           // its result now (the write next clock)
@@ -148,7 +148,7 @@ module x87_divider
   logic [65:0]        d, d3;               // a divisor's D and 3D
   logic [127:0]       radicand;            // a root's radicand bits still to come, from the top
   logic signed [17:0] top_exponent;        // the result's, at the quotient's or root's first bit
-  assign busy = running;
+  assign busy = running && to_write > 7'd2;   // (its grant two clocks before its start)
   assign claim = running && to_write == 7'd7;
   assign waking = running && to_write == 7'd3;
   assign finishing = running && to_write == 7'd1;

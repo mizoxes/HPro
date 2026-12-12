@@ -92,8 +92,8 @@ module opcode_form
         8'b11011???:                                                   // the x87's escapes (x87_decode.sv)
           if (memory)
             casez ({opcode[2:0], reg_field})       // (D8, DC, DA, DE: m32, m64, m32 and m16 integers; D9 ...)
-              {3'b??0, 3'd0}, {3'b??0, 3'd1}, {3'b??0, 3'd4},             // FADD, FMUL, FSUB, FSUBR;
-              {3'b??0, 3'd5},                                             // FIADD ...
+              {3'b??0, 3'd0}, {3'b??0, 3'd1}, {3'b??0, 3'd4},             // FADD, FMUL, FSUB, FSUBR,
+              {3'b??0, 3'd5}, {3'b??0, 3'd6}, {3'b??0, 3'd7},             // FDIV, FDIVR; FIADD ...
               {3'b??0, 3'd2}, {3'b??0, 3'd3}: form = FORM_LOAD_OPERATION; // FCOM, FCOMP; FICOM, FICOMP
               {3'b??1, 3'd0}, {3'd7, 3'd5}, {3'd1, 3'd5}: form = FORM_LOAD;   // FLD, FILD; FILD m64; FLDCW
               {3'b??1, 3'd2}, {3'b??1, 3'd3}, {3'd7, 3'd7},               // FST(P), FIST(P); FISTP m64;
