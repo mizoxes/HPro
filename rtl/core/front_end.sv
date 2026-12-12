@@ -385,7 +385,10 @@ module front_end
   always_ff @(posedge clk) begin
     pending <= '0;
     if (reset) return_top <= '0;
-    else if (flush) {returns, return_top} <= {flush_returns, flush_return_top};
+    else if (flush) begin
+      returns <= flush_returns;
+      return_top <= flush_return_top;
+    end
     else if (resteer) begin
       return_top <= resteer_state.return_top;
       if (resteer_state.return_top == flush_return_top)

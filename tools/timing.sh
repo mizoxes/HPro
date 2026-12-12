@@ -12,7 +12,11 @@
 #                      dch -f)
 #   TIMING_TARGET_FO4  the mapper's delay target (default 20: the bottom of
 #                      D10's 20-25 FO4 budget); it only steers ABC.
+#   TIMING_MEMORY_GB   the most memory Yosys and ABC may take (default 8): a
+#                      run past it fails, where the whole M4 core once took
+#                      the 15 GB machine down (2026-12-12)
 work=$1; top=$2; shift 2
+ulimit -v $(( ${TIMING_MEMORY_GB:-8} * 1024 * 1024 ))
 lib=$HOME/tools/osu/osu035_stdcells.lib
 fo4_ps=157                                  # osu035, typical: an INVX1 driving four copies of itself
 target_ps=$(( ${TIMING_TARGET_FO4:-20} * fo4_ps ))

@@ -175,7 +175,9 @@ module string_sequencer
     store_data.kind = KIND_STORE_DATA;
     store_data.size = size;
     store_data.source_b = source;
-    store_data.function_code = 4'(s.size);       // (eight bytes: the element repeated)
+    store_data.function_code = {2'b00, s.size};  // the element's size (eight bytes: the element repeated; bits,
+                                                 // not a cast: Yosys's reader takes no cast of a module signal
+                                                 // in a function, after sv2v)
   endfunction
   function automatic uop_t compare(input register_t a, input register_t b);
     compare = '0;
@@ -206,7 +208,8 @@ module string_sequencer
     exit_branch.immediate = s.next_eip;
     exit_branch.exits = 1'b1;                    // (taken, it ends the instruction)
   endfunction
-  function automatic uop_t setup_uop(input system_function_t which);   // (ECX its third source: it writes it)
+  // the setup's or the check's micro-op, its immediate the setup given (ECX its third source: it writes it)
+  function automatic uop_t setup_uop(input system_function_t which, input string_setup_t given);
     setup_uop = '0;
     setup_uop.kind = KIND_SYSTEM;
     setup_uop.function_code = 4'(which);
@@ -214,7 +217,7 @@ module string_sequencer
     setup_uop.source_a = ESI;
     setup_uop.source_b = EDI;
     setup_uop.destination = ECX;
-    setup_uop.immediate = 32'(which == SYSTEM_STRING_CHECK ? checked : made);
+    setup_uop.immediate = 32'(given);
   endfunction
 
   // (Quartus takes a function's packed array of structs by a type's name)
@@ -322,11 +325,11 @@ module string_sequencer
     left = elements - index;
     per_pair = 2'd3 - s.size;
     pairs = current.pairs ? left >> per_pair : 13'd0;
-    if (checking) uops[0] = setup_uop(SYSTEM_STRING_CHECK);
+    if (checking) uops[0] = setup_uop(SYSTEM_STRING_CHECK, checked);
     case (phase)
       PHASE_START, PHASE_ELEMENTS:
         if (phase == PHASE_START && repeats && !predicts) begin
-          uops[0] = setup_uop(SYSTEM_STRING_SETUP);
+          uops[0] = setup_uop(SYSTEM_STRING_SETUP, made);
           count = 3'd1;
         end else if (steps && checking) begin   // (the elements follow)
           count = 3'd1;
