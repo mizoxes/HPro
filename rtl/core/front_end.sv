@@ -58,7 +58,8 @@ module front_end
   input  logic [$clog2(RETURNS)-1:0]     flush_return_top,
   input  history_t                       flush_history,          // ... and gshare's history
   input  x87_stack_t                     flush_stack,            // ... and the x87 stack (also at stack_settles)
-  input  logic                           stack_settles,          // the back end's flush, a resteered branch's
+  input  logic                           stack_settles,          // the back end's flush, a resteered branch's;
+                                                                  // an image's tag word committed
   input  logic                           resteer,
   input  logic [31:0]                    resteer_target,
   input  front_state_t                   resteer_state,
@@ -249,6 +250,7 @@ module front_end
   logic [1:0][$clog2(BTB_SETS)-1:0] aligned_set;
   btb_way_t [1:0]        aligned_way;
   code_position_t [1:0]  aligned_code_tail;   // just after its last block's place in the code lines
+  logic                  aligned_long_form;   // the first is an assist's, in its long form
   always_ff @(posedge clk) begin
     if (reset || refetch) aligned <= '0;
     else if (moves) begin
@@ -256,6 +258,7 @@ module front_end
       aligned_window <= found_window;
       aligned_length <= found_length;
       aligned_shape <= found_shape;
+      aligned_long_form <= long_form && found_shape[0].opcode.form != FORM_PREFIX;
       aligned_eip <= found_address;
       aligned_fetched <= found_fetched;
       aligned_set <= found_set;
@@ -272,6 +275,7 @@ module front_end
   logic [1:0]            direction_after;   // ... after each
   x87_stack_t            x87_stack;         // the x87 stack before them
   x87_stack_t [1:0]      x87_stack_after;   // ... after each
+  logic [1:0]            stack_unknown;     // ... unknown after each (FLDENV, FRSTOR: their image's)
   logic [1:0]            x87;               // each is an x87 instruction
   prefixes_t             prefixes;          // the prefixes alone before the first (the aligner pairs no
                                             // instruction after a prefix alone: the second has its own)
@@ -288,8 +292,10 @@ module front_end
   for (d = 0; d < 2; d++) begin : g_decoder
     decoder #(.SEQUENCER(d == 0)) u_decoder (
       .window(aligned_window[d]), .length(aligned_length[d]), .eip(aligned_eip[d]), .shape(aligned_shape[d]),
+      .long_form(d == 0 && aligned_long_form),
       .direction(d == 0 ? direction : direction_after[0]), .identification,
       .x87_stack(d == 0 ? x87_stack : x87_stack_after[0]), .x87_stack_after(x87_stack_after[d]), .x87(x87[d]),
+      .x87_stack_unknown(stack_unknown[d]),
       .prefixes(d == 0 ? prefixes : '0),
       .step(d == 0 ? step : 5'd0), .return_address(returns[return_top]), .fetched(aligned_fetched[d]),
       .uops(decoder_uops[d]), .count(decoder_count[d]), .more(decoder_more[d]), .branch(branch[d]),
@@ -413,12 +419,16 @@ module front_end
   end
   // The x87 stack after a resteer: a branch carries no stack (35 bits in every micro-op), so the decoders' is stale
   // until the branch retires; meanwhile no x87 instruction is decoded (rename waits for that retirement anyway),
-  // and the back end's flush gives them commit's, the branch's own (step4_plan.md M5)
+  // and the back end's flush gives them commit's, the branch's own (step4_plan.md M5). So from FLDENV's or
+  // FRSTOR's first clock, its stack its image's, until its tag word commits (`stack_settles`, which gives them
+  // commit's: M5d4); which may come before its last clock (it waits for none of them; none is paired with it,
+  // a routine counting four: align.sv)
   logic stack_stale;
   always_ff @(posedge clk)
-    if (reset || flush || stack_settles) stack_stale <= 1'b0;
-    else if (resteer) stack_stale <= 1'b1;
-  assign x87_waits = stack_stale && |(aligned & x87);
+    if (reset || flush) stack_stale <= 1'b0;
+    else if (resteer || advance && giving[0] && stack_unknown[0] && step == 5'd0) stack_stale <= 1'b1;
+    else if (stack_settles) stack_stale <= 1'b0;
+  assign x87_waits = stack_stale && |(aligned & x87 & {1'b1, step == 5'd0});
   // a decode redirect decided this clock (turning, or an instruction crossing a turn, fetched again from it): the
   // return stack's top and the history become the program order's after the instructions given, and the arriving
   // block's turn is dropped

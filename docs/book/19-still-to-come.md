@@ -95,6 +95,18 @@ step4_plan.md's "M5 in steps". Built so far:
   small x is z itself, 1 + x never formed. 32 clocks; the Pentium Pro's
   103 and 98. The unit now rounds with OM too, since y log2 x can
   overflow. All eight transcendentals are built.
+- M5d4: the images, FNSTENV, FLDENV, FNSAVE and FRSTOR, 32- and 16-bit
+  (x87_image.sv), sequenced by the first decoder. A stored state word
+  (the status word, the tags, the pointers) is made as its micro-op
+  commits, two at a time, then stored. A loaded one is applied to the
+  state as its load commits. The x87 instructions after FLDENV or
+  FRSTOR wait at decode until its tag word commits, then take commit's
+  stack, while integer instructions go on. FRSTOR loads its registers
+  into fixed names as eight-byte windows, and splices each register from
+  the two windows it lies in; its status word gives slot TOP + i name i.
+  An image not 4-aligned takes the assist, into a long form of dwords.
+  FNSAVE 41 clocks, FRSTOR 19 (the Pentium Pro's 47 and 24). FCS and FDS
+  are kept, 0 until M6's selectors.
 
 The plan:
 - **The stack resolved at decode.** The decoders keep TOP, the value name
@@ -114,7 +126,7 @@ The plan:
   blocks (5 clocks), at the Pentium Pro's latencies (D21); an iterative
   divider and square root (a radix-4 digit a clock), sharing the
   multiplier's normalize and round.
-- **The long operations** (FSAVE and FRSTOR, ...) in microcode; the
+- **The long operations**: the images sequenced by the decoder (M5d4); the
   transcendentals in a unit of their own (a micro-op flow through the
   adder and multiplier can't meet D21). HSoC's rule is that the
   transcendentals are within an ulp of the host's result (D78), and every
@@ -128,7 +140,9 @@ The plan:
 - **Events at retirement**: faults, interrupts, #DB, page misses. Precise by
   construction: an event is taken when its micro-op is the oldest.
 - **Protection**: segment registers with their descriptors, limits and
-  checks; privilege levels; far transfers; HSoC's GDT-only rules.
+  checks; privilege levels; far transfers; HSoC's GDT-only rules. The x87's
+  FCS and FDS take the selectors, and a fault inside an image leaves none
+  of its loaded words applied (M5d4).
 - **Paging** with HSoC's TLBs (a 32-entry 4-way TLB and a 4-entry code TLB)
   and walker. The code cache's tags become physical.
 - **CR and DR registers**, debug breakpoints, and the test registers.

@@ -148,9 +148,8 @@ static unsigned model_flags(uint32_t eflags) {
 }
 
 // the x87's state on the core, as FNSAVE would store it (the model's fpu_t): ST(0) to ST(7) from the stack's
-// names, the tag word from the empty slots and the values' classes, the status word as FNSTSW reads it; FCS and FDS are
-// M6's (the segment registers), so they aren't compared
-struct X87State { uint16_t control, status, tag, fop; uint32_t fip, fdp; uint8_t st[8][10]; };
+// names, the tag word from the empty slots and the values' classes, the status word as FNSTSW reads it
+struct X87State { uint16_t control, status, tag, fop, fcs, fds; uint32_t fip, fdp; uint8_t st[8][10]; };
 // a full register's tag: valid 0, zero 1, special 2 (a denormal, an infinity, a NaN, an unsupported encoding)
 static unsigned tag_of(uint64_t significand, unsigned exponent) {
     return exponent == 0 && significand == 0 ? 1 : exponent == 0 || exponent == 0x7FFF || !(significand >> 63) ? 2 : 0;
@@ -170,6 +169,8 @@ static X87State core_x87(Vcore___024root *root) {
     x.fip = root->core__DOT__architectural_fip;
     x.fdp = root->core__DOT__architectural_fdp;
     x.fop = root->core__DOT__architectural_fop;
+    x.fcs = root->core__DOT__architectural_fcs;
+    x.fds = root->core__DOT__architectural_fds;
     x.tag = 0;
     for (unsigned slot = 0; slot < 8; slot++) {
         unsigned name = (unsigned)(stack >> (8 + 3 * slot) & 7);
@@ -187,12 +188,12 @@ static X87State core_x87(Vcore___024root *root) {
 }
 static bool x87_agrees(const X87State &x, const fpu_t &f) {
     return x.control == f.control && x.status == f.status && x.tag == f.tag && x.fip == f.fip && x.fdp == f.fdp
-        && x.fop == f.fop && memcmp(x.st, f.st, sizeof x.st) == 0;
+        && x.fop == f.fop && x.fcs == f.fcs && x.fds == f.fds && memcmp(x.st, f.st, sizeof x.st) == 0;
 }
 static void print_x87(const char *who, uint16_t control, uint16_t status, uint16_t tag, uint32_t fip, uint16_t fop,
-                      uint32_t fdp, const uint8_t st[8][10]) {
-    fprintf(stderr, "  %s CW %04X SW %04X TW %04X FIP %08X FOP %03X FDP %08X\n       ", who, control, status, tag,
-            fip, fop, fdp);
+                      uint32_t fdp, uint16_t fcs, uint16_t fds, const uint8_t st[8][10]) {
+    fprintf(stderr, "  %s CW %04X SW %04X TW %04X FIP %08X FOP %03X FDP %08X FCS %04X FDS %04X\n       ", who, control,
+            status, tag, fip, fop, fdp, fcs, fds);
     for (int i = 0; i < 8; i++) {
         fprintf(stderr, " %02X%02X:", st[i][9], st[i][8]);
         for (int k = 7; k >= 0; k--) fprintf(stderr, "%02X", st[i][k]);
@@ -453,8 +454,9 @@ int main(int argc, char **argv) {
         X87State x87 = core_x87(root);
         if (!x87_agrees(x87, m.fpu)) {
             fprintf(stderr, "%s: after instruction %lu at %08X, the x87:\n", argv[1], instructions, eip);
-            print_x87("core ", x87.control, x87.status, x87.tag, x87.fip, x87.fop, x87.fdp, x87.st);
-            print_x87("model", m.fpu.control, m.fpu.status, m.fpu.tag, m.fpu.fip, m.fpu.fop, m.fpu.fdp, m.fpu.st);
+            print_x87("core ", x87.control, x87.status, x87.tag, x87.fip, x87.fop, x87.fdp, x87.fcs, x87.fds, x87.st);
+            print_x87("model", m.fpu.control, m.fpu.status, m.fpu.tag, m.fpu.fip, m.fpu.fop, m.fpu.fdp, m.fpu.fcs, m.fpu.fds,
+                      m.fpu.st);
             return 1;
         }
         if (!same) {

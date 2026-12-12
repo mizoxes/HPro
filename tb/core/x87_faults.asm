@@ -7,7 +7,8 @@
 ; unmasked responses: IE, ZE and DE keeping the destination (a load's DE not; DE beside an inexact result
 ; raising neither PE nor C1), OE and UE wrapping a
 ; register's result and keeping a store, PE changing nothing, FLDCW unmasking just before. The status word
-; is stored after each case, and FNCLEX clears ES before any waiting instruction (#MF is M6's).
+; is stored after each case, and FNCLEX clears ES before any waiting instruction (#MF is M6's). Last, a
+; push onto a full register that reads an empty one: the empty read's fault (C1 0).
     mov edi, 2000h                         ; the status words
     mov dword ptr [1100h], 037Fh           ; every exception masked
     mov dword ptr [1104h], 037Eh           ; IM unmasked
@@ -378,4 +379,43 @@ each_mask:
     fldcw word ptr [1100h]
     fstp tbyte ptr [1650h]
     fstp tbyte ptr [165Ah]
+
+    ; a push onto a full register that reads an empty one (FLD ST(i), FXTRACT, FPTAN, FSINCOS): the empty
+    ; read's fault, C1 0 (the host's)
+    mov ecx, 4
+both_faults:
+    fninit
+    fld1
+    fld1
+    fld1
+    fld1
+    fld1
+    fld1
+    fld1
+    fld1
+    ffree st(4)
+    ffree st(0)
+    cmp ecx, 4
+    jne not_fld
+    fld st(4)
+    jmp both_done
+not_fld:
+    cmp ecx, 3
+    jne not_fxtract
+    fxtract
+    jmp both_done
+not_fxtract:
+    cmp ecx, 2
+    jne not_fptan
+    fptan
+    jmp both_done
+not_fptan:
+    fsincos
+both_done:
+    fnstsw ax
+    mov word ptr [edi+100h+2*ecx], ax
+    fnclex
+    dec ecx
+    jnz both_faults
+    fninit
     hlt

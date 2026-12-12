@@ -210,6 +210,15 @@ CASES = [
     ("fyl2x + fld",      "fninit\n    fldpi",                             "fldpi\n    fyl2x",             1, 103),
     ("fyl2xp1 0 + fld",  "fninit\n    fldpi",                             "fldz\n    fyl2xp1",            1, 98),
     ("fyl2xp1 + fld",    "fninit\n    fldpi",                             "fldlg2\n    fyl2xp1",          1, 98),
+    # the images (M5d4): FNSAVE's 141 micro-ops and FRSTOR's 72 at three a clock; FNSTENV and FLDENV, which Agner
+    # leaves out, held to them (their work is FNSAVE's and FRSTOR's, less the registers); and the 16-bit forms
+    ("fnsave",           "fninit\n    mov ebx, 1100h",                    "fnsave [ebx]",               1, 47),
+    ("frstor",           "fninit\n    mov ebx, 1100h\n    fldpi\n    fnsave [ebx]", "frstor [ebx]",     1, 24),
+    ("fnstenv",          "fninit\n    mov ebx, 1100h",                    "fnstenv [ebx]",              1, 47),
+    ("fldenv",           "fninit\n    mov ebx, 1100h\n    fnstenv [ebx]", "fldenv [ebx]",              1, 24),
+    ("fnsave; frstor",   "fninit\n    mov ebx, 1100h\n    fldpi",        "fnsave [ebx]\n    frstor [ebx]", 2, (47 + 24) / 2),
+    ("fnsavew; frstorw", "fninit\n    mov ebx, 1100h\n    fldpi",        "fnsavew [ebx]\n    frstorw [ebx]", 2, (47 + 24) / 2),
+    ("fnstenvw; fldenvw", "fninit\n    mov ebx, 1100h",                  "fnstenvw [ebx]\n    fldenvw [ebx]", 2, (47 + 24) / 2),
     # FBLD and FBSTP (M5d2c): their micro-ops at three a clock (FBLD's 38, FBSTP's 165; FSTP ST(0)'s one), and
     # their chain through memory
     ("fbld + fstp",      "fninit\n    mov ebx, 1100h\n    fldpi\n    fbstp tbyte ptr [ebx]",

@@ -7,7 +7,8 @@
 // instruction's micro-ops over as many clocks as they take (`step`, from
 // 0; `more` while another follows), four a clock, the roles past four in
 // the second, a routine's (FORM_ROUTINE: PUSHA, POPA, ENTER, BT* m, r)
-// from routine.sv, or an assist's long form (an x87 instruction whose
+// from routine.sv, an x87 image's (FNSTENV, FLDENV, FNSAVE, FRSTOR) from
+// x87_image.sv, or an assist's long form (an x87 instruction whose
 // eight-byte access was not 4-aligned, or with a stack fault: align.sv
 // gives it as FORM_ROUTINE; below); the front end holds the instruction
 // meanwhile. An x87 instruction with a stack fault is, until then, one
@@ -60,6 +61,7 @@ module decoder
   input  logic [3:0]       length,       // its length (the aligner's): an immediate ends it
   input  logic [31:0]      eip,          // its first byte's address (after the prefixes passed on)
   input  shape_t           shape,        // its form and count
+  input  logic             long_form,    // ... an assist's, in its long form (an image's: x87_image.sv)
   input  logic             direction,    // DF before it
   input  logic             identification,   // ID (POPF changes it only by a redirect)
   input  x87_stack_t       x87_stack,    // the x87 stack before it (x87_decode.sv)
@@ -73,6 +75,7 @@ module decoder
   output logic             direction_after,
   output x87_stack_t       x87_stack_after,
   output logic             x87,          // an x87 instruction (D8h to DFh)
+  output logic             x87_stack_unknown,   // ... the stack after it its image's (FLDENV, FRSTOR)
   output prefixes_t        prefixes_after,
   output branch_t          branch,       // the instruction's branch (none: no branch)
   output logic             turns,        // fetch must go on elsewhere than it does: at turn_target
@@ -150,6 +153,7 @@ module decoder
   x87_format_t x87_memory_format;
   logic        x87_memory_stores;
   logic        x87_data_pointer;
+  logic        x87_image_loads;
   assign x87 = !two_byte && opcode[7:3] == 5'b11011;
   logic m80;                             // an m80 (FLD, FSTP, FBLD, FBSTP: the significand's format first)
   assign m80 = x87_memory_format == X87_FORMAT_SIGNIFICAND;
@@ -158,9 +162,10 @@ module decoder
                            .fault_second(x87_fault_second), .operation(x87_operation), .second_operation(x87_second), .memory_size(x87_memory_size),
                            .memory_register(x87_memory_register), .memory_format(x87_memory_format), .memory_stores(x87_memory_stores),
                            .data_pointer(x87_data_pointer),
-                           .effect(x87_effect));
+                           .effect(x87_effect), .stack_unknown(x87_image_loads));
   assign known = shape.opcode.known && !(own.lock && form != FORM_PREFIX && !lockable) && !(x87 && !x87_known);
   assign x87_stack_after = x87 && known ? x87_effect.after : x87_stack;
+  assign x87_stack_unknown = x87 && known && x87_image_loads;
   assign locked = known && (own.lock || form == FORM_EXCHANGE);
   logic one_byte_map;                    // (an opcode compare below is the one-byte map's unless it says)
   assign one_byte_map = !two_byte;
@@ -977,8 +982,8 @@ module decoder
     string_instruction.next_eip = eip + 32'(length);
   end
 
-  // the sequencer: a routine's micro-ops (routine.sv, or an x87 long form's); a form past four gives its first
-  // four, then the rest
+  // the sequencer: a routine's micro-ops (routine.sv, x87_image.sv, or an x87 long form's); a form past four
+  // gives its first four, then the rest
   uop_t [UOPS_PER_INSTRUCTION-1:0] routine_uops;
   logic [2:0]  routine_count;
   logic        routine, routine_more, beyond_four;
@@ -993,9 +998,16 @@ module decoder
                        .operation, .bit_offset(gpr(reg_field, full_size)),
                        .frame_size({window[at + 4'd2], window[at + 4'd1]}), .level(window[at + 4'd3][4:0]),
                        .uops(integer_uops), .count(integer_count), .more(integer_more));
-    assign routine_uops = x87 ? long_uops : integer_uops;
-    assign routine_count = x87 ? long_count : integer_count;
-    assign routine_more = x87 ? long_more : integer_more;
+    uop_t [UOPS_PER_INSTRUCTION-1:0] image_uops;
+    logic [2:0]  image_count;
+    logic        image_more, image;
+    assign image = x87 && modrm[7:6] != 2'd3 && opcode[1:0] == 2'b01 && reg_field[2] && !reg_field[0];   // D9, DD /4, /6
+    x87_image u_x87_image (.step, .registers(opcode[2]), .stores(reg_field[1]), .operand16, .long_form,
+                           .modrm_address(address(ADDRESS_MODRM, 32'd0)), .stack(x87_stack),
+                           .uops(image_uops), .count(image_count), .more(image_more));
+    assign routine_uops = image ? image_uops : x87 ? long_uops : integer_uops;
+    assign routine_count = image ? image_count : x87 ? long_count : integer_count;
+    assign routine_more = image ? image_more : x87 ? long_more : integer_more;
   end else begin : g_no_sequencer
     assign routine_uops = '0;
     assign routine_count = 3'd0;

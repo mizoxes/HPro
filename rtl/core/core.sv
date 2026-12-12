@@ -123,22 +123,25 @@ module core
   btb_note_t [WIDTH-1:0]  commit_btb;
   x87_value_t [WIDTH-1:0]  commit_x87_value /* verilator public_flat_rd */;   // (the bench's: a transcendental's)
   x87_effect_t [WIDTH-1:0] commit_x87;
-  logic [WIDTH-1:0]        commit_status_word;
+  logic [WIDTH-1:0]        commit_state_made;
+  x87_state_t [WIDTH-1:0]  commit_x87_state;
   x87_raised_t [WIDTH-1:0] commit_raised /* verilator public_flat_rd */;
   logic [WIDTH-1:0]        commit_kept /* verilator public_flat_rd */;   // an unmasked exception keeps its
                                                                           // instruction's destination (rob.sv)
   logic [WIDTH-1:0]        commit_data_pointer;
   logic [WIDTH-1:0][31:0]  commit_offset;
   // the x87's architectural state (the testbench reads it): the values (the names', then the temporary's), the
-  // stack, the status word's kept bits (TOP is the stack's; ES and B are derived), FIP, FOP and FDP; the control
-  // word is the integer file's (CONTROL). And as the committing micro-ops leave it (the decoders take the stack
-  // at a flush)
+  // stack, the status word's kept bits (TOP is the stack's; ES and B are derived), FIP, FOP, FDP, FCS and FDS
+  // (the selectors: 0 until M6's segments, or an image's); the control word is the integer file's (CONTROL). And
+  // as the committing micro-ops leave it (the decoders take the stack at a flush)
   x87_value_t [8:0] architectural_x87 /* verilator public_flat_rd */;
   x87_stack_t       architectural_stack /* verilator public_flat_rd */, committed_stack;
   logic [15:0]      architectural_status /* verilator public_flat_rd */, committed_status;
   logic [31:0]      architectural_fip /* verilator public_flat_rd */, committed_fip;
   logic [31:0]      architectural_fdp /* verilator public_flat_rd */, committed_fdp;
   logic [10:0]      architectural_fop /* verilator public_flat_rd */, committed_fop;
+  logic [15:0]      architectural_fcs /* verilator public_flat_rd */, committed_fcs;
+  logic [15:0]      architectural_fds /* verilator public_flat_rd */, committed_fds;
   logic             architectural_rounded_up, committed_rounded_up;   // the committing instruction's micro-ops so
                                                                         // far rounded up: its C1 (FBSTP's from its
                                                                         // first, its codes from its last)
@@ -149,14 +152,63 @@ module core
   assign unmasked = |(architectural_status[5:0] & ~architectural[CONTROL][5:0]);
   assign status_word = {unmasked, architectural_status[STATUS_C3], architectural_stack.top,
                         architectural_status[10:8], unmasked, architectural_status[6:0]};
+  // an image's tag word committing (FLDENV's, FRSTOR's: the last of its stack's): the decoders take the stack
+  logic image_settles;
+  always_comb begin
+    image_settles = 1'b0;
+    for (int k = 0; k < WIDTH; k++)
+      if (committing[k] && !commit_state_made[k] && commit_x87_state[k] == STATE_TAG) image_settles = 1'b1;
+  end
+  // the tag word (an image's, hpro_pkg's x87_state_t): each slot's, empty 11, else by its value's class
+  logic [15:0] tag_word;
+  always_comb
+    for (int slot = 0; slot < 8; slot++) begin
+      automatic x87_value_t v = architectural_x87[architectural_stack.names[slot]];
+      tag_word[2 * slot +: 2] = architectural_stack.empty[slot] ? 2'd3
+                              : v.exponent == '0 && v.significand == '0 ? 2'd1
+                              : v.exponent == '0 || v.exponent == 15'h7FFF || !v.significand[63] ? 2'd2 : 2'd0;
+    end
+  // a state word made as it commits (KIND_X87_STATE), as an image's dword: a word's upper half ones (the host's
+  // image), or, into AX (FNSTSW AX's), merged
+  function automatic logic [31:0] state_made(input x87_state_t word, input register_t destination);
+    case (word)
+      STATE_TAG:           state_made = {16'hFFFF, tag_word};
+      STATE_INSTRUCTION:   state_made = architectural_fip;
+      STATE_OPCODE:        state_made = {5'd0, architectural_fop, architectural_fcs};
+      STATE_DATA:          state_made = architectural_fdp;
+      STATE_DATA_SELECTOR: state_made = {16'hFFFF, architectural_fds};
+      default:             state_made = {destination.number == 5'(TEMPORARY) ? 16'hFFFF
+                                         : architectural[destination.number][31:16], status_word};
+    endcase
+  endfunction
   always_comb begin
     {committed_stack, committed_status} = {architectural_stack, architectural_status};
     {committed_fip, committed_fdp, committed_fop} = {architectural_fip, architectural_fdp, architectural_fop};
+    {committed_fcs, committed_fds} = {architectural_fcs, architectural_fds};
     committed_rounded_up = architectural_rounded_up;
     for (int k = 0; k < WIDTH; k++) begin
       if (committing[k]) committed_status[6:0] = committed_status[6:0] | {commit_raised[k].stack_fault, commit_raised[k].exceptions};
       if (committing[k]) committed_rounded_up = committed_rounded_up || commit_raised[k].round_up;
-      if (committing[k] && commit_data_pointer[k]) committed_fdp = commit_offset[k];
+      if (committing[k] && commit_data_pointer[k])     // (M6: FDS the segment's selector)
+        {committed_fdp, committed_fds} = {commit_offset[k], 16'd0};
+      // an image's word, loaded (FLDENV, FRSTOR): the status word's kept bits and TOP (FRSTOR's: slot TOP + i
+      // then holds name i, which its register i is loaded into), the empty slots, the pointers
+      if (committing[k] && !commit_state_made[k])
+        case (commit_x87_state[k])
+          STATE_STATUS, STATE_STATUS_RESTORED: begin
+            committed_status = commit_value[k][15:0] & 16'h477F;
+            committed_stack.top = commit_value[k][13:11];
+            if (commit_x87_state[k] == STATE_STATUS_RESTORED)
+              for (int slot = 0; slot < 8; slot++) committed_stack.names[slot] = 3'(slot) - committed_stack.top;
+          end
+          STATE_TAG:
+            for (int slot = 0; slot < 8; slot++) committed_stack.empty[slot] = &commit_value[k][2 * slot +: 2];
+          STATE_INSTRUCTION:   committed_fip = commit_value[k];
+          STATE_OPCODE:        {committed_fop, committed_fcs} = {commit_value[k][26:16], commit_value[k][15:0]};
+          STATE_DATA:          committed_fdp = commit_value[k];
+          STATE_DATA_SELECTOR: committed_fds = commit_value[k][15:0];
+          default: ;
+        endcase
       if (committing[k] && commit_x87[k].valid) begin
         if (!commit_kept[k]) committed_stack = commit_x87[k].after;
         if (commit_x87[k].action == STATUS_CLEAR) committed_status[6:0] = '0;
@@ -165,10 +217,11 @@ module core
             committed_status[c == 3 ? STATUS_C3 : STATUS_C0 + c] = commit_x87[k].condition[c] || commit_raised[k].condition[c]
                                                                  || c == 1 && committed_rounded_up;
         committed_rounded_up = 1'b0;
-        if (commit_x87[k].pointers) {committed_fip, committed_fop} = {commit_eip[k], commit_x87[k].opcode};
+        if (commit_x87[k].pointers)                      // (M6: FCS the code segment's selector)
+          {committed_fip, committed_fop, committed_fcs} = {commit_eip[k], commit_x87[k].opcode, 16'd0};
         if (commit_x87[k].action == STATUS_INITIALIZE) begin
           committed_status = '0;
-          {committed_fip, committed_fdp, committed_fop} = '0;
+          {committed_fip, committed_fdp, committed_fop, committed_fcs, committed_fds} = '0;
         end
       end
     end
@@ -279,7 +332,7 @@ module core
   front_end #(.READS(WIDTH)) u_front_end (
     .clk, .reset, .flush(flush_fetch), .flush_target, .flush_assist(commit_assist), .flush_direction(committed_direction),
     .flush_identification(committed_identification), .flush_returns(committed_returns),
-    .flush_return_top(committed_return_top), .flush_stack(committed_stack), .stack_settles(flush), .train, .train_set, .train_way, .train_entry, .train_install,
+    .flush_return_top(committed_return_top), .flush_stack(committed_stack), .stack_settles(flush || image_settles), .train, .train_set, .train_way, .train_entry, .train_install,
     .victim_way, .flush_history(committed_history), .gshare_write, .gshare_write_row, .gshare_write_column,
     .gshare_write_counter, .resteer, .resteer_target, .resteer_state,
     .fetch_request, .fetch_block, .fetch_bytes, .fetch_hit, .fetch_miss, .fetch_miss_block,
@@ -502,7 +555,7 @@ module core
                     load: load_a_valid, load_tag: load_a_tag, long_wake: port_long_wake,
                     long_tag: port_long_tag, x87: x87_granted && !x87_granted_long, x87_tag: x87_granted_tag,
                     x87_speculative: x87_granted_speculative, x87_long: x87_long_wake, x87_long_tag: x87_long_wake_tag,
-                    committed: committing[0] && commit_status_word[0], committed_tag: commit_tag[0]};
+                    committed: committing[1:0] & commit_state_made[1:0], committed_tag: commit_tag[1:0]};
 
   // the store-address port
   logic             address_valid;
@@ -682,7 +735,8 @@ module core
   logic [WIDTH-1:0][3:0]  allocate_length, retire_length;
   btb_note_t [WIDTH-1:0]  allocate_btb, retire_btb;
   code_position_t [WIDTH-1:0] allocate_code_tail, retire_code_tail;
-  logic [WIDTH-1:0]       allocate_status_word, retire_status_word;
+  logic [WIDTH-1:0]       allocate_state_made, retire_state_made;
+  x87_state_t [WIDTH-1:0] allocate_x87_state, retire_x87_state;
   logic                   assist;
   logic [31:0]            assist_eip;
   x87_effect_t [WIDTH-1:0] allocate_x87, retire_x87;
@@ -706,7 +760,8 @@ module core
       allocate_length[k] = renamed[k].length;
       allocate_btb[k] = renamed[k].btb;
       allocate_code_tail[k] = renamed[k].front.code_tail;
-      allocate_status_word[k] = renamed[k].kind == KIND_STATUS_WORD;
+      allocate_state_made[k] = renamed[k].kind == KIND_X87_STATE;
+      allocate_x87_state[k] = renamed[k].x87_state;
       allocate_x87[k] = renamed[k].x87;
       allocate_data_pointer[k] = renamed[k].data_pointer;
       allocate_raises[k] = raises_x87(renamed[k]);
@@ -720,7 +775,7 @@ module core
     .allocate(dispatch), .allocate_destination, .allocate_writes_flags, .allocate_writes_decoded_flags, .allocate_eip,
     .allocate_last, .allocate_exits,
     .allocate_load, .allocate_store, .allocate_branch, .allocate_length, .allocate_btb, .allocate_code_tail,
-    .allocate_done(born_done), .allocate_status_word, .allocate_x87, .allocate_data_pointer, .allocate_raises,
+    .allocate_done(born_done), .allocate_state_made, .allocate_x87_state, .allocate_x87, .allocate_data_pointer, .allocate_raises,
     .allocate_assists, .retire_kept,
     .new_tag,
     .room(rob_room),
@@ -742,7 +797,8 @@ module core
     .retire_flags,
     .retire_eip, .retire_redirect, .retire_refetch, .retire_target, .retire_fell_through, .retire_last, .retire_load, .retire_store, .retire_branch,
     .retire_length, .retire_btb, .retire_code_tail, .retire_x87_value, .retire_x87, .retire_raised,
-    .retire_data_pointer, .retire_offset, .retire_status_word, .assist, .assist_eip);
+    .retire_data_pointer, .retire_offset, .retire_state_made, .retire_x87_state, .assist,
+    .assist_eip);
 
   logic [1:0] loads_retiring, stores_retiring;
   always_comb begin
@@ -812,7 +868,8 @@ module core
     commit_code_tail <= retire_code_tail;
     commit_x87_value <= retire_x87_value;
     commit_x87 <= retire_x87;
-    commit_status_word <= retire_status_word;
+    commit_state_made <= retire_state_made;
+    commit_x87_state <= retire_x87_state;
     commit_raised <= retire_raised;
     commit_kept <= retire_kept;
     commit_data_pointer <= retire_data_pointer;
@@ -826,6 +883,7 @@ module core
       architectural_x87 <= '0;
       architectural_stack <= X87_STACK_RESET;
       {architectural_status, architectural_fip, architectural_fdp, architectural_fop} <= '0;
+      {architectural_fcs, architectural_fds} <= '0;
       architectural_rounded_up <= 1'b0;
       architectural_direction <= 1'b0;
       architectural_identification <= 1'b0;
@@ -833,9 +891,9 @@ module core
       for (int k = 0; k < WIDTH; k++) begin
         if (committing[k] && !commit_kept[k] && is_x87_register(commit_destination[k]))
           architectural_x87[4'(commit_destination[k].number - 5'(X87_NAME))] <= commit_x87_value[k];
-        else if (committing[k] && !commit_kept[k] && commit_destination[k].valid)   // (FNSTSW's: the status word, merged)
-          architectural[commit_destination[k].number] <= commit_status_word[k]
-            ? {architectural[commit_destination[k].number][31:16], status_word} : commit_value[k];
+        else if (committing[k] && !commit_kept[k] && commit_destination[k].valid)   // (a state word's: made now)
+          architectural[commit_destination[k].number] <= commit_state_made[k]
+            ? state_made(commit_x87_state[k], commit_destination[k]) : commit_value[k];
         if (committing[k] && commit_writes_flags[k]) architectural_flags <= commit_flags[k];
       end
       architectural_direction <= committed_direction;
@@ -844,6 +902,7 @@ module core
       architectural_history <= committed_history;
       {architectural_stack, architectural_status} <= {committed_stack, committed_status};
       {architectural_fip, architectural_fdp, architectural_fop} <= {committed_fip, committed_fdp, committed_fop};
+      {architectural_fcs, architectural_fds} <= {committed_fcs, committed_fds};
       architectural_rounded_up <= committed_rounded_up && !flush;   // (an assist's: its instruction again)
     end
   end

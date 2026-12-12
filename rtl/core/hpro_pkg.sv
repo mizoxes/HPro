@@ -73,8 +73,9 @@ package hpro_pkg;
     KIND_STORE_ADDRESS,   // a store's address and size into its store queue entry
     KIND_STORE_DATA,      // a store's data (source b, else the immediate) into its store queue entry
     KIND_X87,             // the x87 port's (function: x87_function_t)
-    KIND_STATUS_WORD      // the x87 status word into the destination (FNSTSW), made as it commits: done at
-                          // allocation, it retires first in its clock and wakes its consumers as it commits
+    KIND_X87_STATE        // an x87 state word into the destination (its x87_state: FNSTSW's, an image's), made as it
+                          // commits: done at allocation, it retires first in its clock and wakes its consumers as it
+                          // commits
   } kind_t;
   typedef enum logic [3:0] {CONVERT_CBW, CONVERT_CWDE, CONVERT_CWD, CONVERT_CDQ, CONVERT_ZERO8, CONVERT_ZERO16,
                             CONVERT_SIGN8, CONVERT_SIGN16, CONVERT_BSWAP} convert_t;
@@ -477,7 +478,10 @@ package hpro_pkg;
                                                    // immediate's bit 0)
                             X87_CONSTANT,          // the constant the immediate names (x87_constant_t), rounded
                                                    // by the control word's RC
-                            X87_JOIN,              // a's significand under b's sign and exponent (FLD m80's)
+                            X87_JOIN,              // a's significand under b's sign and exponent (FLD m80's); or,
+                                                   // the immediate's bit 3 set (JOIN_SPLICES), the ten bytes from
+                                                   // byte 2 × its bits 2:1 on of b's significand above a's
+                                                   // (FRSTOR's registers from eight-byte windows: x87_image.sv)
                             X87_ADD,               // a + b (x87_adder.sv: three clocks, rounded by PC and RC)
                             X87_SUBTRACT,          // a - b
                             X87_COMPARE,           // a against b: the condition codes (x87_compare.sv: FCOM)
@@ -499,6 +503,7 @@ package hpro_pkg;
                                                    // register), C3 C2 C0 its bit 1 (a compare's: unordered)
                            } x87_function_t;
 
+  localparam int JOIN_SPLICES = 3;
   typedef enum logic [1:0] {DIVIDER_QUOTIENT,      // a / b (FDIV)
                             DIVIDER_ROOT,          // a's root (FSQRT)
                             DIVIDER_REMAINDER,     // a's partial remainder by b, the quotient truncated (FPREM)
@@ -529,17 +534,26 @@ package hpro_pkg;
                            } x87_constant_t;
   // the status word's bits: B, C3, TOP (13:11), C2, C1, C0, ES, SF, PE, UE, OE, ZE, DE, IE
   localparam int STATUS_C0 = 8, STATUS_C1 = 9, STATUS_C2 = 10, STATUS_C3 = 14;
+  // a word of the x87's state, as an image's header holds them after its control word (step4_plan.md M5d4, in
+  // order: word n is the nth): the status word (TOP from the stack, ES and B derived); the tag word (2 bits a
+  // slot: 00 valid, 01 zero, 10 special, 11 empty; a load takes the empty bits); FIP; FCS with FOP at bits 26:16;
+  // FDP; FDS; and FRSTOR's status word, which also gives the slots the names its registers are loaded into (slot
+  // TOP + i, name i). A KIND_X87_STATE micro-op makes its word as it commits (as the image's dword, core.sv's
+  // state_made); an image's load (FLDENV, FRSTOR) applies its value as it commits
+  typedef enum logic [2:0] {STATE_NONE, STATE_STATUS, STATE_TAG, STATE_INSTRUCTION, STATE_OPCODE, STATE_DATA,
+                            STATE_DATA_SELECTOR, STATE_STATUS_RESTORED} x87_state_t;
   // what an x87 instruction does to the state at retirement, carried by its last micro-op (the ROB keeps it)
   typedef enum logic [1:0] {STATUS_KEEP,
                             STATUS_CLEAR,          // FNCLEX: the exception flags, SF, ES and B cleared
-                            STATUS_INITIALIZE      // FNINIT: the status word and the pointers cleared
+                            STATUS_INITIALIZE      // FNINIT (FNSAVE's after its stores): the status word and the
+                                                   // pointers cleared
                            } status_action_t;
   typedef struct packed {
     logic           valid;               // an x87 instruction's last micro-op: the rest applies
     x87_stack_t     after;               // the stack after the instruction
     logic [3:0]     condition_mask;      // the condition codes it sets, {C3, C2, C1, C0} ...
     logic [3:0]     condition;           // ... to these
-    logic           pointers;            // FIP and FOP take the instruction's (any but a control instruction)
+    logic           pointers;            // FIP, FCS and FOP take the instruction's (any but a control instruction)
     logic [10:0]    opcode;              // ... FOP: the escape's low bits and the ModRM byte
     status_action_t action;
   } x87_effect_t;
@@ -574,14 +588,15 @@ package hpro_pkg;
                                          // fault's, x87_decode.sv)
     x87_format_t  x87_format;            // an x87 load's or store data's format (x87_format_t)
     logic         data_pointer;          // an x87 instruction's memory micro-op (not a control one's): FDP
-                                         // takes its operand's offset as it commits
+                                         // takes its operand's offset as it commits, FDS its segment's selector
+    x87_state_t   x87_state;             // an x87 state micro-op's word, or an image's load's (x87_state_t)
     x87_effect_t  x87;                   // an x87 instruction's effect at retirement (its last micro-op's)
   } uop_t;
 
-  // a micro-op with no work for a port (NOP, FXCH, FINCSTP ...; FNSTSW's value comes at commit): done as it is
+  // a micro-op with no work for a port (NOP, FXCH, FINCSTP ...; an x87 state word comes at commit): done as it is
   // allocated
   function automatic logic done_at_allocation(input uop_t uop);
-    done_at_allocation = uop.kind == KIND_NOP || uop.kind == KIND_STATUS_WORD;
+    done_at_allocation = uop.kind == KIND_NOP || uop.kind == KIND_X87_STATE;
   endfunction
   // a micro-op whose port writes the flags it raises (x87_raised_t) into the ROB: the x87 port's, a converted
   // load's or store data's (the other entries' flags are stale, not read)
@@ -676,7 +691,7 @@ package hpro_pkg;
   // its entries granted, with every entry's tag: a consumer compares its source with the entries' tags
   // (flops, ahead of the grant), so a grant only selects among the compares. The x87 queue's grant wakes its
   // consumers so they execute as its result is written (x87_port.sv), speculatively too, as an integer grant
-  // does; FNSTSW's micro-op wakes its as it commits.
+  // does; an x87 state word's micro-op (two a clock, the first two committing) wakes its as it commits.
   typedef logic [1:0] spec_t;                    // a ready bit's age: [0] 1, [1] 2; none when confirmed
   typedef struct packed {
     logic [INTEGER_ENTRIES-1:0] granted;         // the integer queue's entries granted this clock (not those
@@ -694,8 +709,8 @@ package hpro_pkg;
     logic                       x87_speculative; // ... granted on a ready bit of age 1
     logic                       x87_long;        // the x87 port's long micro-op (x87_long) three clocks from
     tag_t                       x87_long_tag;    // writing, so its consumers execute as it writes
-    logic                       committed;       // FNSTSW's micro-op as it commits (its value is the file's then)
-    tag_t                       committed_tag;
+    logic [1:0]                 committed;       // an x87 state word's micro-op as it commits (its value is the
+    tag_t [1:0]                 committed_tag;   // file's then), the first two committing
   } wakeup_t;
   typedef struct packed {
     logic  woken;                                // a source woken this clock
@@ -705,7 +720,7 @@ package hpro_pkg;
     wakes.woken = w.load && w.load_tag == source;
     wakes.spec = {1'b0, wakes.woken};
     for (int p = 0; p < INTEGER_PORTS; p++) if (w.long_wake[p] && w.long_tag[p] == source) wakes.woken = 1'b1;
-    if (w.committed && w.committed_tag == source) wakes.woken = 1'b1;
+    for (int c = 0; c < 2; c++) if (w.committed[c] && w.committed_tag[c] == source) wakes.woken = 1'b1;
     if (w.x87_long && w.x87_long_tag == source) wakes.woken = 1'b1;
     if (w.x87 && w.x87_tag == source) begin
       wakes.woken = 1'b1;

@@ -447,10 +447,13 @@ def x87():
         return "push 0%Xh\n    fldcw word ptr [esp]\n    pop %s" % (r.choice(X87_CONTROL), r.choice(DATA))
     if k == 24:
         return r.choice(["fnclex", "fwait", "fwait", "fninit"])
-    # (an image: the environment stored and loaded back, or the whole state; both leave every exception masked)
-    # (now and then in the 16-bit format: the W forms, the operand-size prefix)
-    image = r.choice(["fnstenv %s", "fnstenv %s", "fnsave %s"]) % ("[%s%+d]" % (r.choice(["ebx", "esi", "edi", "ebp"]), r.randrange(-8, 8) * 4))
-    return image.replace(" ", "w ", 1) if r.randrange(4) == 0 else image     # (FNSTENVW, FNSAVEW)
+    # (an image: the environment or the whole state stored, which leaves every exception masked, or stored and
+    # loaded straight back, which leaves the state as it was; now and then in the 16-bit format: the W forms, the
+    # operand-size prefix)
+    at = "[%s%+d]" % (r.choice(["ebx", "esi", "edi", "ebp"]), r.randrange(-8, 8) * 4)
+    image = r.choice(["fnstenv{w} {at}", "fnstenv{w} {at}", "fnsave{w} {at}", "fnstenv{w} {at}\n    fldenv{w} {at}",
+                      "fnsave{w} {at}\n    frstor{w} {at}"])
+    return image.format(w="w" if r.randrange(4) == 0 else "", at=at)
 
 # The fast path's x87 (HPro M5b5, `fastx87`): the instructions built so far (M5c's divides and square root,
 # M5d2's remainders, FRNDINT, FSCALE, FXTRACT, FBLD and FBSTP, M5d3's eight transcendentals among them), none

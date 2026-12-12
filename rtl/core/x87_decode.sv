@@ -10,7 +10,8 @@
 // i487's no-ops); M5a2a's, the loads: FLD m32, FLD m64 and FLDCW, a converted
 // load (hpro_pkg's x87_format_t) into the pushed name or the control word;
 // M5a2b's, the stores: FST(P) m32 and m64 (converted),
-// FNSTCW, and FNSTSW m16 (the status word into the temporary, then stored);
+// FNSTCW, and FNSTSW m16 (the status word, KIND_X87_STATE, into the
+// temporary, then stored);
 // M5a3b's: FLD m80 (its significand into the x87 temporary, the sign and
 // exponent into the pushed name, joined: X87_JOIN) and FSTP m80 (the
 // significand stored, then the sign and exponent), their bits as they are;
@@ -31,7 +32,9 @@
 // M5d3's FSIN, FCOS, FSINCOS, FPTAN, FPATAN, F2XM1, FYL2X and FYL2XP1 (the
 // transcendental unit's: FSINCOS two, its cosine pushed first, its sine
 // `second_operation`; FPTAN two, its 1.0 pushed first, its tangent
-// `second_operation`).
+// `second_operation`); M5d4's images, FNSTENV, FLDENV, FNSAVE and FRSTOR
+// (x87_image.sv's micro-ops; FNSAVE's effect FNINIT's, FLDENV's and
+// FRSTOR's none, their loads' state words applied as they commit).
 // The decoder puts a memory form's register, size and format in its
 // load or store micro-ops (m80's: the significand's; the decoder adds the
 // sign and exponent's word). A stack fault (a read of an empty register, a
@@ -62,7 +65,8 @@ module x87_decode
   output x87_format_t memory_format,     // ... its format
   output logic        memory_stores,     // ... a store (else a load)
   output logic        data_pointer,      // ... and whether FDP takes its offset (not a control instruction)
-  output x87_effect_t effect             // (`after`: the stack after it)
+  output x87_effect_t effect,            // (`after`: the stack after it)
+  output logic        stack_unknown      // FLDENV, FRSTOR: the stack after it is its image's (front_end.sv)
 );
   logic [2:0] reg_field, i;
   assign reg_field = modrm[5:3];
@@ -156,9 +160,11 @@ module x87_decode
   assign compare_pops = escape == 3'd6 || escape == 3'd2 ? 2'd2 : 2'(reg_field[0]);
 
   logic      in_set, control;            // control: FIP and FOP stay (the model's control instructions)
+  logic      loads_image;                // FLDENV, FRSTOR: no effect of their own (their loads' state words)
   register_t written;                    // the register a stack fault's response writes (none: a compare's)
   register_t written_second;             // ... and a second one (none: '0)
   logic      overflow;                   // ... a push onto a full register (C1), else a read of an empty one
+                                         // (which comes first when both: the host's)
   x87_stack_t after;
   always_comb begin
     operation = '0;
@@ -172,6 +178,7 @@ module x87_decode
     second_operation = '0;
     overflow = 1'b0;
     control = 1'b0;
+    loads_image = 1'b0;
     effect = '0;
     memory_size = 2'd2;
     memory_register = '0;
@@ -279,10 +286,23 @@ module x87_decode
           memory_register = CONTROL_REGISTER;
           memory_stores = 1'b1;
         end
+        {3'd1, 3'd4}, {3'd5, 3'd4}, {3'd1, 3'd6}: begin   // FLDENV, FRSTOR, FNSTENV (x87_image.sv's micro-ops;
+          in_set = 1'b1;                                  // an image's stack is the loads', applied as they
+          control = 1'b1;                                 // commit: `stack_unknown`)
+          loads_image = !reg_field[1];
+        end
+        {3'd5, 3'd6}: begin                               // FNSAVE: its stores, then FNINIT's state
+          in_set = 1'b1;
+          control = 1'b1;
+          effect.action = STATUS_INITIALIZE;
+          after.top = 3'd0;
+          after.empty = 8'hFF;
+        end
         {3'd5, 3'd7}: begin                               // FNSTSW m16
           in_set = 1'b1;
           control = 1'b1;
-          operation.kind = KIND_STATUS_WORD;
+          operation.kind = KIND_X87_STATE;
+          operation.x87_state = STATE_STATUS;
           operation.size = 2'd1;
           operation.destination = TEMPORARY_REGISTER;
           memory_size = 2'd1;
@@ -308,7 +328,7 @@ module x87_decode
             3'd0: begin                                   // FLD ST(i)
               in_set = 1'b1;
               faults = sti_empty || push_full;
-              {written, overflow} = {new_top, push_full};
+              {written, overflow} = {new_top, push_full && !sti_empty};
               operation.kind = KIND_X87;
               operation.function_code = 4'(X87_MOVE);
               operation.destination = new_top;
@@ -369,7 +389,7 @@ module x87_decode
               end else if (i == 3'd4) begin               // FXTRACT: the significand pushed, then the exponent
                 in_set = 1'b1;                            // into ST(0)'s register (read by both)
                 faults = st0_empty || push_full;
-                {written, overflow} = {new_top, push_full};
+                {written, overflow} = {new_top, push_full && !st0_empty};
                 written_second = st0;
                 operation = arithmetic(X87_EXPONENT, new_top, st0, st0);
                 operation.immediate = 32'(EXPONENT_SIGNIFICAND);
@@ -382,7 +402,7 @@ module x87_decode
               end else if (i == 3'd2) begin               // FPTAN: 1.0 pushed (a special's value; none out of
                 in_set = 1'b1;                            // range: C2), then the tangent into ST(0)'s register
                 faults = st0_empty || push_full;
-                {written, overflow} = {new_top, push_full};
+                {written, overflow} = {new_top, push_full && !st0_empty};
                 written_second = st0;
                 operation = arithmetic(X87_CONSTANT, new_top, '0, st0);
                 operation.immediate = 32'(CONSTANT_TANGENT_ONE);
@@ -461,7 +481,7 @@ module x87_decode
               end else if (i == 3'd3) begin               // FSINCOS: the cosine pushed, then the sine into
                 in_set = 1'b1;                            // ST(0)'s register (read by both)
                 faults = st0_empty || push_full;
-                {written, overflow} = {new_top, push_full};
+                {written, overflow} = {new_top, push_full && !st0_empty};
                 written_second = st0;
                 operation = arithmetic(X87_TRANSCENDENTAL, new_top, '0, st0);
                 operation.immediate = 32'(TRANSCENDENTAL_COSINE);
@@ -537,13 +557,15 @@ module x87_decode
         3'd7: begin                                       // FNSTSW AX
           in_set = modrm == 8'hE0;
           control = 1'b1;
-          operation.kind = KIND_STATUS_WORD;
+          operation.kind = KIND_X87_STATE;
+          operation.x87_state = STATE_STATUS;
           operation.size = 2'd1;
           operation.destination = AX;
         end
         default: ;
       endcase
-    effect.valid = 1'b1;
+    effect.valid = !loads_image;
+    stack_unknown = loads_image;
     effect.after = after;
     effect.pointers = !control;
     effect.opcode = {escape, modrm};

@@ -50,9 +50,11 @@
 // flags each raised (x87_raised_t), and an x87 memory micro-op's operand
 // offset (FDP's: its `data_pointer`), written by the port that finds it.
 // A micro-op with no work for a port is done as it is allocated
-// (hpro_pkg's done_at_allocation); FNSTSW's (KIND_STATUS_WORD), whose value
-// commit makes from the architectural state, retires only first in its
-// clock, so that state is whole when it commits.
+// (hpro_pkg's done_at_allocation); an x87 state word's (KIND_X87_STATE),
+// whose value commit makes from the architectural state, retires only
+// first or second in its clock, after micro-ops of its own instruction (an
+// image's two), so that state is whole when it commits (and its consumers
+// wake: hpro_pkg's wakeup_t).
 module rob
   import hpro_pkg::*;
 #(
@@ -85,7 +87,8 @@ module rob
   input  btb_note_t [WIDTH-1:0]        allocate_btb,           // ... the BTB's entry as fetch found it
   input  code_position_t [WIDTH-1:0]   allocate_code_tail,     // ... its tail in the code lines (front_state_t)
   input  logic [WIDTH-1:0]             allocate_done,          // done as it is allocated (no port's work)
-  input  logic [WIDTH-1:0]             allocate_status_word,   // FNSTSW's (KIND_STATUS_WORD)
+  input  logic [WIDTH-1:0]             allocate_state_made,    // an x87 state word's (KIND_X87_STATE)
+  input  x87_state_t [WIDTH-1:0]       allocate_x87_state,     // ... its word, or an image's load's (uop_t)
   input  x87_effect_t [WIDTH-1:0]      allocate_x87,           // an x87 instruction's effect (uop_t)
   input  logic [WIDTH-1:0]             allocate_data_pointer,  // FDP takes its offset (uop_t)
   input  logic [WIDTH-1:0]             allocate_raises,        // its port writes the flags it raises (raises_x87)
@@ -153,7 +156,8 @@ module rob
   output x87_raised_t [RETIRES-1:0]    retire_raised,
   output logic [RETIRES-1:0]           retire_data_pointer,
   output logic [RETIRES-1:0][31:0]     retire_offset,
-  output logic [RETIRES-1:0]           retire_status_word,
+  output logic [RETIRES-1:0]           retire_state_made,
+  output x87_state_t [RETIRES-1:0]     retire_x87_state,
   output logic                         assist,                 // the oldest not retiring takes the assist
   output logic [31:0]                  assist_eip              // ... its instruction's address
 );
@@ -191,7 +195,8 @@ module rob
     logic [3:0]  length;
     btb_note_t   btb;
     code_position_t code_tail;
-    logic        status_word;
+    logic        state_made;
+    x87_state_t  x87_state;
     logic        data_pointer, raises;
     x87_effect_t x87;
   } allocated_t;
@@ -232,7 +237,8 @@ module rob
       allocated_written[k].length = allocate_length[k];
       allocated_written[k].btb = allocate_btb[k];
       allocated_written[k].code_tail = allocate_code_tail[k];
-      allocated_written[k].status_word = allocate_status_word[k];
+      allocated_written[k].state_made = allocate_state_made[k];
+      allocated_written[k].x87_state = allocate_x87_state[k];
       allocated_written[k].data_pointer = allocate_data_pointer[k];
       allocated_written[k].raises = allocate_raises[k];
       allocated_written[k].x87 = allocate_x87[k];
@@ -318,6 +324,7 @@ module rob
   logic [RETIRES-1:0][ROB_INDEX-1:0] oldest;
   always_comb begin
     logic       going, written, keeps;
+    logic       ended;                               // an instruction ended before, this clock
     logic [5:0] masks, unmasked;
     logic       before_result;                       // an operation's unmasked IE, DE or ZE
     going = !hold;
@@ -328,6 +335,7 @@ module rob
     masks = retired_masks;
     assist = 1'b0;
     assist_eip = '0;
+    ended = 1'b0;
     for (int k = 0; k < RETIRES; k++) begin
       automatic result_t result;
       retire_tag[k] = head + tag_t'(k);
@@ -338,7 +346,8 @@ module rob
         assist_eip = allocated_read[k].eip;
       end
       going = going && valid[oldest[k]] && done[oldest[k]] && !assists[oldest[k]]
-           && !(k > 0 && allocated_read[k].status_word);
+           && !((ended || k > 1) && allocated_read[k].state_made);
+      ended = ended || allocated_read[k].last;
       retire[k] = going;
       retire_last[k] = allocated_read[k].last || redirect[oldest[k]] && allocated_read[k].exits;
       written = written || writes_code[oldest[k]];
@@ -379,7 +388,8 @@ module rob
       retire_x87_value[k] = x87_read[X87_READS + k];
       retire_x87[k] = allocated_read[k].x87;
       retire_data_pointer[k] = allocated_read[k].data_pointer;
-      retire_status_word[k] = allocated_read[k].status_word;
+      retire_state_made[k] = allocated_read[k].state_made;
+      retire_x87_state[k] = allocated_read[k].x87_state;
     end
     retired_masks_next = masks;
   end
