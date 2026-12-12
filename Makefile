@@ -7,7 +7,7 @@ BUILD := build
 
 .PHONY: all test clean
 all: test
-test: host_check model_programs model_random_system hasm_check perf_test core_random core_system core_lock core_string core_predict core_directed
+test: host_check model_programs model_random_system hasm_check perf_test core_random core_system core_lock core_string core_predict core_smc core_directed
 clean:
 	rm -rf $(BUILD)
 
@@ -226,13 +226,22 @@ core_predict: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@for s in $$(seq 0 7); do \
 	  $(BUILD)/core_tb/Vcore $(BUILD)/core_predict/predict.bin $$s > /dev/null || { echo "core_predict: bus seed $$s failed"; exit 1; }; \
 	done; echo "core_predict: the predictor's wrong turns passed on 8 buses"
+# core_smc: tb/core/smc.asm (stores into code in flight: a late address, behind stores that miss, code written
+# into data lines, the string instructions writing code) on 8 buses
+.PHONY: core_smc
+core_smc: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
+	@mkdir -p $(BUILD)/core_smc
+	@$(BUILD)/hasm tb/core/smc.asm -o $(BUILD)/core_smc/smc.bin
+	@for s in $$(seq 0 7); do \
+	  $(BUILD)/core_tb/Vcore $(BUILD)/core_smc/smc.bin $$s > /dev/null || { echo "core_smc: bus seed $$s failed"; exit 1; }; \
+	done; echo "core_smc: stores into code in flight passed on 8 buses"
 # core_directed: HSoC's directed programs in the integer set, each against the model to its end (`jmp $` or
 # HLT) on 4 buses: its tests/cpu ones and h86's (H86_REF's tests/programs, edited by HSoC's tests/h86/adapt.sed
 # as HSoC's cpu_h86 does; both trees read, never written). The rest need M5 (x87) or M6 (system: h86's stack,
 # its IOPL and IF; muldiv, ud: #DE, #UD with no handler; ucode: CLI).
 HSOC ?= $(HOME)/HSoC
 H86_REF ?= $(HOME)/hcore/ref/h86
-DIRECTED_HSOC := fill_race flags_store io lock store_under_install
+DIRECTED_HSOC := fill_race flags_store io lock smc store_under_install
 DIRECTED_H86  := agi alu atomic bits branch loop mdtime mem memstress misc shifts string
 .PHONY: core_directed
 core_directed: $(BUILD)/core_tb/Vcore $(BUILD)/hasm

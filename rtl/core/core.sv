@@ -43,6 +43,11 @@
 // branch's starts fetch again sooner, when it executes (a resteer: the
 // oldest such branch's, from the front end's state it carries), and rename
 // waits for its retirement (M4c1); its flush leaves the front end.
+// Self-modifying code (M4d2, step4_plan.md): a store's lines are compared
+// with the code lines in flight (code_lines.sv) when its address is known;
+// on a match its instruction refetches the next after it retires (a flush).
+// Until a store is written, fetch's blocks of its lines are turned away
+// (the store queue), and its write invalidates them in the code cache.
 module core
   import hpro_pkg::*;
 (
@@ -88,7 +93,7 @@ module core
   logic [WIDTH-1:0][31:0] commit_eip, commit_target;   // (the target: the next instruction's address)
   logic [WIDTH-1:0][31:0] commit_fall_through, commit_jump_target;   // eip + length; a branch's taken target
   logic [WIDTH-1:0]       commit_taken;           // a branch taken (a relative one that didn't fall through)
-  logic [WIDTH-1:0]       commit_redirect;
+  logic [WIDTH-1:0]       commit_redirect, commit_refetch;
   flags_t [WIDTH-1:0]     commit_flags;
   logic [1:0]             loads_committing, stores_committing;   // (the load queue frees, the store queue commits)
   // a redirect committing: everything after it is dropped, and fetch starts again at its target (flush_fetch)
@@ -101,13 +106,14 @@ module core
   logic                   architectural_identification, committed_identification;
   branch_t [WIDTH-1:0]    commit_branch;
   logic [WIDTH-1:0][3:0]  commit_length;
+  code_position_t [WIDTH-1:0] commit_code_tail;
   btb_note_t [WIDTH-1:0]  commit_btb;
   logic [RETURNS-1:0][31:0]   architectural_returns, committed_returns;
   logic [$clog2(RETURNS)-1:0] architectural_return_top, committed_return_top;
   history_t                   architectural_history, committed_history;   // gshare's: a bit a known conditional
   always_comb begin
     flush_target = commit_target[0];
-    for (int k = 1; k < WIDTH; k++) if (commit_redirect[k]) flush_target = commit_target[k];
+    for (int k = 1; k < WIDTH; k++) if (commit_redirect[k] || commit_refetch[k]) flush_target = commit_target[k];
     {committed_identification, committed_direction} = {architectural_identification, architectural_direction};
     for (int k = 0; k < WIDTH; k++)
       if (committing[k] && commit_writes_decoded_flags[k])
@@ -196,6 +202,14 @@ module core
   logic         code_last_valid, code_install;
   logic [31:4]  code_last_line, code_install_line;
   logic [127:0] code_last_bytes, code_install_bytes;
+  logic         fetch_turned_away, fetch_stored;   // (a store in the store queue writes the asked block's line)
+  logic         code_store;                         // a store written: its lines
+  logic [1:0][31:4] code_store_lines;
+  // the code lines in flight (the front end's): the youngest instruction committing's tail there, and a store's
+  // lines (its first byte's, its last's) as its address is known, and whether it writes one
+  code_position_t   committed_tail;
+  logic [1:0][31:4] done_lines;
+  logic             store_writes_code;
   front_end #(.READS(WIDTH)) u_front_end (
     .clk, .reset, .flush(flush_fetch), .flush_target, .flush_direction(committed_direction),
     .flush_identification(committed_identification), .flush_returns(committed_returns),
@@ -203,6 +217,8 @@ module core
     .victim_way, .flush_history(committed_history), .gshare_write, .gshare_write_row, .gshare_write_column,
     .gshare_write_counter, .resteer, .resteer_target, .resteer_state,
     .fetch_request, .fetch_block, .fetch_bytes, .fetch_hit, .fetch_miss, .fetch_miss_block,
+    .retiring(|committing), .retiring_tail(committed_tail), .store_lines(done_lines),
+    .store_writes_code,
     .string_setup(|w_string_setup),
     .string_batch(w_string_setup[1] ? w_string_batch[1] : w_string_batch[0]),
     .string_miss(|w_string_miss), .string_miss_eip(w_string_miss[1] ? w_string_eip[1] : w_string_eip[0]),
@@ -426,6 +442,25 @@ module core
     .load_valid(load_w_valid), .load_tag(load_w_tag), .load_value(load_w_value), .load_failed(load_w_failed),
     .segment_base, .a_valid(address_valid), .a_tag(address_tag), .a_store(address_store), .address(store_address),
     .a_size(store_size), .a_unlocks(store_unlocks));
+  // its done a clock later (M4d2), with whether its lines are code lines in flight (compared from flops)
+  logic             address_done;
+  tag_t             address_done_tag;
+  logic [31:0]      done_address;
+  logic [1:0]       done_size;
+  logic [4:0]       done_last;   // the store's last byte from its line's start (16 or more: the next line)
+  always_ff @(posedge clk) begin
+    address_done <= !reset && !flush && address_valid;
+    address_done_tag <= address_tag;
+    done_address <= store_address;
+    done_size <= store_size;
+  end
+  assign done_last = {1'b0, done_address[3:0]} + (5'd1 << done_size) - 5'd1;
+  assign done_lines[0] = done_address[31:4];
+  assign done_lines[1] = done_address[31:4] + 28'(done_last[4]);
+  always_comb begin
+    committed_tail = commit_code_tail[0];
+    for (int k = 1; k < WIDTH; k++) if (committing[k]) committed_tail = commit_code_tail[k];
+  end
 
   // the store-data port
   logic             data_valid;
@@ -458,7 +493,7 @@ module core
     .blocked, .blocked_on, .blocked_until_written,
     .write(store_write), .write_dword(store_write_dword), .write_lanes(store_write_lanes),
     .write_data(store_write_bytes), .write_unlocks(store_write_unlocks), .write_accepted(store_accepted),
-    .release_head(store_released));
+    .release_head(store_released), .code_line(fetch_block), .code_written(fetch_stored));
 
   load_queue #(.WIDTH(WIDTH), .RETIRES(WIDTH)) u_load_queue (
     .clk, .reset, .flush, .allocate_count(loads_allocated), .allocated(allocated_load), .room(load_room),
@@ -483,6 +518,7 @@ module core
   // ---- the code cache (M4d1: its misses read over the bus by data_memory) ----
   code_cache u_code_cache (
     .clk, .reset, .read(fetch_request), .read_block(fetch_block), .bytes(fetch_bytes), .hit(fetch_hit),
+    .turned_away(fetch_turned_away), .stored(fetch_stored), .invalidate(code_store), .invalidate_lines(code_store_lines),
     .last_valid(code_last_valid), .last_line(code_last_line), .last_bytes(code_last_bytes),
     .install(code_install), .install_line(code_install_line), .install_bytes(code_install_bytes));
 
@@ -494,14 +530,16 @@ module core
     .miss_data(architectural[TEMPORARY]), .fill_ended, .fill_uncached,   // (OUT's data: its move committed)
     .store(store_write), .store_dword(store_write_dword), .store_lanes(store_write_lanes),
     .store_data(store_write_bytes), .store_unlocks(store_write_unlocks), .store_accepted, .store_released, .quiet(data_quiet),
-    .code_miss(fetch_miss), .code_miss_line(fetch_miss_block), .code_last_valid, .code_last_line, .code_last_bytes,
-    .code_install, .code_install_line, .code_install_bytes,
+    .code_miss(fetch_miss && !fetch_turned_away), .code_miss_line(fetch_miss_block), .code_last_valid,
+    .code_last_line, .code_last_bytes, .code_install, .code_install_line, .code_install_bytes, .code_store,
+    .code_store_lines,
     .bus_a, .bus_be_n, .bus_ads_n, .bus_m_io, .bus_d_c, .bus_w_r, .bus_blast_n, .bus_lock_n, .bus_pcd, .bus_d_out, .bus_d_drive,
     .bus_rdy_n, .bus_brdy_n, .bus_ken_n, .bus_d_in, .bus_boff_n);
   assign stores_written = store_head == store_tail && data_quiet;
 
   // ---- the ROB and retirement ----
   logic [WIDTH-1:0]       retire, retire_writes_flags, retire_writes_decoded_flags, retire_redirect, retire_last;
+  logic [WIDTH-1:0]       retire_refetch;
   logic [WIDTH-1:0]       retire_load, retire_store;
   register_t [WIDTH-1:0]  retire_destination;
   logic [WIDTH-1:0][31:0] retire_target;
@@ -512,6 +550,7 @@ module core
   branch_t [WIDTH-1:0]    allocate_branch, retire_branch;
   logic [WIDTH-1:0][3:0]  allocate_length, retire_length;
   btb_note_t [WIDTH-1:0]  allocate_btb, retire_btb;
+  code_position_t [WIDTH-1:0] allocate_code_tail, retire_code_tail;
   logic [WIDTH-1:0][31:0] allocate_eip, retire_value, retire_eip;
   flags_t [WIDTH-1:0]     retire_flags;
   always_comb
@@ -526,22 +565,24 @@ module core
       allocate_branch[k] = renamed[k].branch;
       allocate_length[k] = renamed[k].length;
       allocate_btb[k] = renamed[k].btb;
+      allocate_code_tail[k] = renamed[k].front.code_tail;
       allocate_store[k] = renamed[k].kind == KIND_STORE_DATA || renamed[k].kind == KIND_LOAD && renamed[k].size == 2'd3;
     end
   rob #(.WIDTH(WIDTH), .RETIRES(WIDTH), .PORTS(PORTS), .DONES(2), .READS(READS)) u_rob (
     .clk, .reset, .flush, .hold(flush),
     .allocate(dispatch), .allocate_destination, .allocate_writes_flags, .allocate_writes_decoded_flags, .allocate_eip,
     .allocate_last, .allocate_exits,
-    .allocate_load, .allocate_store, .allocate_branch, .allocate_length, .allocate_btb, .new_tag, .room(rob_room),
+    .allocate_load, .allocate_store, .allocate_branch, .allocate_length, .allocate_btb, .allocate_code_tail, .new_tag, .room(rob_room),
     .complete(w_valid), .complete_tag(w_tag), .complete_value(w_result), .complete_flags(w_flags),
     .complete_redirect(w_redirect), .complete_target(w_target), .complete_fell_through(w_fell_through),
     .load_complete(load_w_valid), .load_complete_tag(load_w_tag), .load_complete_value(load_w_value),
-    .done_complete({data_valid, address_valid}), .done_complete_tag({data_tag, address_tag}),
+    .done_complete({data_valid, address_done}), .done_complete_tag({data_tag, address_done_tag}),
+    .done_writes_code({1'b0, store_writes_code}),
     .read_tag, .read_hit, .read_value, .read_flags,
     .retire, .retire_tag, .retire_destination, .retire_writes_flags, .retire_writes_decoded_flags, .retire_value,
     .retire_flags,
-    .retire_eip, .retire_redirect, .retire_target, .retire_fell_through, .retire_last, .retire_load, .retire_store, .retire_branch,
-    .retire_length, .retire_btb);
+    .retire_eip, .retire_redirect, .retire_refetch, .retire_target, .retire_fell_through, .retire_last, .retire_load, .retire_store, .retire_branch,
+    .retire_length, .retire_btb, .retire_code_tail);
 
   logic [1:0] loads_retiring, stores_retiring;
   always_comb begin
@@ -580,12 +621,16 @@ module core
   always_ff @(posedge clk) begin
     committing <= reset ? '0 : retire;           // (none while a flush holds retirement)
     commit_tag <= retire_tag;
-    flush <= !reset && |(retire & retire_redirect);
-    flush_fetch <= !reset && |(retire & retire_redirect & ~steered_retiring);
+    flush <= !reset && |(retire & (retire_redirect | retire_refetch));
+    flush_fetch <= !reset && |(retire & (retire_redirect & ~steered_retiring | retire_refetch));
     commit_redirect <= retire & retire_redirect;
+    commit_refetch <= retire & retire_refetch;
+    // (a refetch's target: the next instruction, the taken target of a branch it ends with)
     for (int k = 0; k < WIDTH; k++) begin
       commit_fall_through[k] <= retire_eip[k] + 32'(retire_length[k]);
-      commit_target[k] <= retire_fell_through[k] ? retire_eip[k] + 32'(retire_length[k]) : retire_target[k];
+      commit_target[k] <= retire_fell_through[k] || retire_refetch[k] && !retire_redirect[k]
+                          && retire_branch[k] == BRANCH_NONE ? retire_eip[k] + 32'(retire_length[k])
+                                                             : retire_target[k];
     end
     commit_jump_target <= retire_target;
     commit_taken <= ~retire_fell_through;
@@ -601,6 +646,7 @@ module core
     commit_branch <= retire_branch;
     commit_length <= retire_length;
     commit_btb <= retire_btb;
+    commit_code_tail <= retire_code_tail;
     if (reset) begin
       architectural_return_top <= '0;
       architectural_history <= '0;

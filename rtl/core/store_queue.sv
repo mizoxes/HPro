@@ -26,6 +26,9 @@
 // has its address, as of the clock before (stale is safe: an address once
 // known stays known, and a store allocated since is younger than every load
 // waiting; a position past the tail is never so).
+// Fetch's block is turned away while a store with its address writes the
+// block's line (M4d2), until the store is freed: its write has invalidated
+// the line in the code cache by then.
 // A flush drops every store not committed.
 module store_queue
   import hpro_pkg::*;
@@ -81,7 +84,10 @@ module store_queue
   output logic [63:0]                  write_data,
   output logic                         write_unlocks,
   input  logic                         write_accepted,    // it is sent this clock
-  input  logic                         release_head       // the oldest store is written: it is freed
+  input  logic                         release_head,      // the oldest store is written: it is freed
+  // fetch's block: a store with its address writes its line
+  input  logic [31:4]                  code_line,
+  output logic                         code_written
 );
   localparam int INDEX = $clog2(STORE_ENTRIES);
   logic [STORE_ENTRIES-1:0]   valid, wrap, address_known, data_known, unlocks, wide;
@@ -183,6 +189,17 @@ module store_queue
   assign write_lanes = lanes[next_sent];
   assign write_data = store_data[next_sent] << {offset[next_sent], 3'd0};
   assign write_unlocks = unlocks[next_sent];
+
+  // a store's bytes in its dword's line, or in the next line (its next dword's lanes, its dword the line's last)
+  logic [31:4] code_line_before;
+  assign code_line_before = code_line - 28'd1;
+  always_comb begin
+    code_written = 1'b0;
+    for (int s = 0; s < STORE_ENTRIES; s++)
+      code_written |= valid[s] && address_known[s]
+                    && (dword[s][31:4] == code_line && lanes[s][3:0] != '0
+                        || dword[s][31:4] == code_line_before && dword[s][3:2] == 2'd3 && lanes[s][7:4] != '0);
+  end
 
   always_ff @(posedge clk) begin
     room <= reset || store_position_t'(tail_next - head_next) <= store_position_t'(STORE_ENTRIES - WIDTH);

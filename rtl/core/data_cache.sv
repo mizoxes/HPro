@@ -68,6 +68,8 @@ module data_cache (
   input  logic              write_buffer_tight,  // (no room for a store and the one in S1)
   output logic              store_accepted,      // it enters S0 this clock
   output logic              store_released,      // the oldest store accepted leaves S2
+  output logic              store_writing,       // a store is in S1 (written, pushed or parked): its lines
+  output logic [1:0][31:4]  store_writing_lines,
   // the store in S1's bytes in lines not here, or a dirty line leaving: to the write buffer
   output logic              push,
   output logic [29:0]       push_dword,
@@ -239,6 +241,9 @@ module data_cache (
     s1_data <= s0_data;
     s1_unlocks <= store_unlocks && !rerun;    // (a rerun is never a locked store's: it never parks)
   end
+
+  assign store_writing = s1_store;
+  assign store_writing_lines = {s1_line1, s1_line0};
 
   // S1: its sets' tags (with the last edge's write, which their read missed: the same set, as S0 found it), and
   // each bank's ways holding its line

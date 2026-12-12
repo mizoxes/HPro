@@ -370,6 +370,7 @@ module string_sequencer
     endcase
     for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) begin
       uops[k].eip = s.eip;
+      uops[k].length = 4'(s.next_eip - s.eip);
       uops[k].last = ends && 3'(k) == count - 3'd1;
     end
   end

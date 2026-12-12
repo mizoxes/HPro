@@ -1,8 +1,8 @@
 `include "predecode.svh"
 // fetch_queue: fetch (step4_plan.md). Asks the code cache for one
 // aligned 16-byte block at a time (the answer comes the next clock: a block
-// that missed is asked for again, M4d1, and whatever was asked for
-// meanwhile is dropped; its line is read over the bus meanwhile) and
+// that missed is asked for again, M4d1, nothing else asked for in the
+// clock it misses; its line is read over the bus meanwhile) and
 // keeps the bytes in a ring of four blocks (so it runs up to three ahead of
 // the head's: two let the aligner run dry on long instructions, as a block
 // asked for when the head leaves its quarter is aligned two clocks later),
@@ -50,6 +50,7 @@ module fetch_queue (
   input  logic          fetch_hit,            // ... there
   output logic          fetch_miss,
   output logic [31:4]   fetch_miss_block,
+  input  logic          hold,                 // ask for none (the code lines in flight are full, M4d2)
   // the aligner
   output logic [63:0][7:0]  bytes,            // the ring
   // [66h passed on][byte]:
@@ -89,6 +90,7 @@ module fetch_queue (
   // stack's)
   output logic              writing,
   output logic [1:0]        writing_quarter,
+  output logic [31:4]       writing_block,
   output logic [3:0]        history_shift,
   output logic              history_taken,
   output logic              turn_call,
@@ -120,6 +122,7 @@ module fetch_queue (
   assign fetch_miss = in_flight && !fetch_hit && !dropping && !redirect && !reset;
   assign fetch_miss_block = in_flight_block;
   assign writing_quarter = quarter;
+  assign writing_block = in_flight_block;
 
   // the arriving block's prediction: its ways that hit at or after the stream's start (one crossing out: any
   // start), and the first of them predicted taken; none in a block a turn was carried into. Each way's place
@@ -163,8 +166,10 @@ module fetch_queue (
   assign turn_return_address = {in_flight_block + 28'(ways[turn_way].crosses), ways[turn_way].last} + 32'd1;
   assign newest = quarter - 2'd1;
   assign available = tail - head;
-  // a block is asked for when it will fit with the one in flight (unless that is dropped)
-  assign fetch_request = !reset && !redirect && (available + (in_flight && !dropping ? 7'd16 : 7'd0) <= 7'd48);
+  // a block is asked for when it will fit with the one in flight (unless that is dropped); none as a block
+  // misses (it would be dropped: the block that missed is asked for next)
+  assign fetch_request = !reset && !redirect && !hold && !fetch_miss
+                      && (available + (in_flight && !dropping ? 7'd16 : 7'd0) <= 7'd48);
   assign fetch_block = next_block;
 
   // the arriving block, predecoded; the instructions from the newest block's last five bytes and the
@@ -241,7 +246,7 @@ module fetch_queue (
       in_flight_block <= next_block;
       in_flight_skip <= skip;
       in_flight_history <= history;
-      dropping <= (turn && !ways[turn_way].crosses || fetch_miss) && fetch_request;
+      dropping <= turn && !ways[turn_way].crosses && fetch_request;
       // the next block asked for: a missed block's again (a carried turn's block that missed is asked for again,
       // then the target); a turn's target; when a turn is carried, the block it crosses into, then the target;
       // else the block after

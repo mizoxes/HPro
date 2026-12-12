@@ -877,13 +877,13 @@ module decoder
                 | when(known && !routine && clock_roles[k] == ROLE_ADJUST, adjust_uop)
                 | when(known && !routine && clock_roles[k] == ROLE_BRANCH, branch_uop);
       placed[k].eip = own.eip;
+      placed[k].length = 4'(next_eip - own.eip);
       placed[k].last = !more && 3'(k) == count - 3'd1;
       if (placed[k].kind == KIND_BRANCH || placed[k].kind == KIND_LOOP || placed[k].kind == KIND_JUMP) begin
         placed[k].branch = placed[k].kind == KIND_JUMP ? (calls ? BRANCH_INDIRECT_CALL
                                                           : form == FORM_RETURN ? BRANCH_RETURN : BRANCH_INDIRECT)
                          : placed[k].kind == KIND_LOOP || placed[k].conditional ? BRANCH_CONDITIONAL
                          : opcode == 8'hE8 ? BRANCH_CALL : BRANCH_JUMP;
-        placed[k].length = 4'(next_eip - own.eip);
       end
       if (locked && placed[k].kind == KIND_LOAD) placed[k].function_code[1:0] = 2'(LOAD_LOCKED);
       if (locked && placed[k].kind == KIND_STORE_ADDRESS) placed[k].function_code[STORE_UNLOCKS] = 1'b1;

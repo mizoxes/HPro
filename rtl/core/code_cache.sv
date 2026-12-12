@@ -4,8 +4,10 @@
 // way w's line of set s at {w, s}): the bytes then come from the RAM's register, with no choice of way behind
 // it on fetch's arrival path. A line KEN# didn't make cacheable is served from the bus interface's last code
 // line instead. A line goes into its set's first invalid way, else the ways in turn (the data cache's
-// choice), unless the set has it already; in an install's clock nothing hits (the read may be of the way
-// being written).
+// choice), unless the set has it already. A block is turned away (neither hit nor missed: fetch asks again)
+// in an install's clock (the read may be of the way being written), and while a store in the store queue
+// writes its line (M4d2: until the store is written, when the data cache's write invalidates the line
+// here, the bus interface's last code line too, so the next read has the store's bytes).
 module code_cache (
   input  logic          clk,
   input  logic          reset,
@@ -14,6 +16,11 @@ module code_cache (
   input  logic [31:4]   read_block,
   output logic [127:0]  bytes,
   output logic          hit,
+  output logic          turned_away,          // ... or turned away (not a miss)
+  input  logic          stored,               // (asking) a store in the store queue writes the block's line
+  // a store written into the data cache: its lines (its first byte's, its last's) invalidated
+  input  logic          invalidate,
+  input  logic [1:0][31:4] invalidate_lines,
   // the bus interface's last code line (until its next code read starts), and a line it read to install
   input  logic          last_valid,
   input  logic [31:4]   last_line,
@@ -50,12 +57,14 @@ module code_cache (
   logic         from_last;                       // the block is the bus interface's last code line
   logic [127:0] last_copy;
   always_ff @(posedge clk) begin
-    hit <= !reset && read && !install && (|way_hit || last_valid && last_line == read_block);
+    turned_away <= install || stored;
+    hit <= !reset && read && !install && !stored && (|way_hit || last_valid && last_line == read_block);
     from_last <= !(|way_hit);
     last_copy <= last_bytes;
   end
 
-  // an install: its way (the first invalid, else the next in turn), unless its set has the line
+  // an install: its way (the first invalid, else the next in turn), unless its set has the line, or a store
+  // written now invalidates it
   set_t            install_set;
   logic [WAYS-1:0] install_present;
   way_t            victim, turn;
@@ -67,15 +76,29 @@ module code_cache (
     for (int w = 0; w < WAYS; w++)
       install_present[w] = valid[w][install_set] && tags[w][install_set] == tag_of(install_line);
   end
-  assign installing = install && !(|install_present);
+  assign installing = install && !(|install_present)
+                    && !(invalidate && (invalidate_lines[0] == install_line || invalidate_lines[1] == install_line));
+  // the ways a store's lines are in
+  set_t [1:0]           written_set;
+  logic [1:0][WAYS-1:0] written;
+  always_comb
+    for (int l = 0; l < 2; l++) begin
+      written_set[l] = set_of(invalidate_lines[l]);
+      for (int w = 0; w < WAYS; w++)
+        written[l][w] = invalidate && tags[w][written_set[l]] == tag_of(invalidate_lines[l]);
+    end
   always_ff @(posedge clk) begin
     if (installing) tags[victim][install_set] <= tag_of(install_line);
     if (reset) begin
       valid <= '0;
       turn <= '0;
-    end else if (installing) begin
-      valid[victim][install_set] <= 1'b1;
-      turn <= turn + 2'd1;
+    end else begin
+      if (installing) begin
+        valid[victim][install_set] <= 1'b1;
+        turn <= turn + 2'd1;
+      end
+      for (int l = 0; l < 2; l++)
+        for (int w = 0; w < WAYS; w++) if (written[l][w]) valid[w][written_set[l]] <= 1'b0;
     end
   end
 

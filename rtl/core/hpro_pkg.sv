@@ -6,6 +6,8 @@ package hpro_pkg;
 
   localparam int ROB_ENTRIES = 32;
   localparam int RETURNS = 8;            // the return stack's entries (spec §4)
+  localparam int CODE_LINES = 32;        // the code lines in flight listed (code_lines.sv, M4d2)
+  typedef logic [$clog2(CODE_LINES):0] code_position_t;   // a place in that list, with its wrap bit
   localparam int ROB_INDEX   = $clog2(ROB_ENTRIES);
   localparam int INTEGER_PORTS = 2;      // the integer units: port 0 with the shifter
   localparam int INTEGER_ENTRIES = 12;   // the integer queue (8 let a load's consumers fill it: 8 SCAS 10.7
@@ -139,12 +141,15 @@ package hpro_pkg;
     btb_note_t   note;
   } fetched_t;
   // the front end's state in program order (front_end.sv): gshare's history and the return stack's top as the
-  // instructions before leave them (their branches as predicted), and DF. A branch's micro-op carries it from
-  // before its instruction, so that fetch can start again after the branch when it executes (front_after)
+  // instructions before leave them (their branches as predicted), DF, and the code lines' tail just after the
+  // instruction's last block's place (code_lines.sv: a resteer drops the lines listed after it, and retirement
+  // moves the list's head to just before it). A branch's micro-op carries it from before its instruction, so
+  // that fetch can start again after the branch when it executes (front_after)
   typedef struct packed {
     history_t                   history;
     logic [$clog2(RETURNS)-1:0] return_top;
     logic                       direction;
+    code_position_t             code_tail;
   } front_state_t;
   typedef enum logic [3:0] {LOOP_NE, LOOP_E, LOOP_ANY, LOOP_JECXZ} loop_t;   // (LOOPNE E0, LOOPE E1, LOOP E2, JECXZ E3)
 
@@ -352,7 +357,7 @@ package hpro_pkg;
     btb_note_t    btb;                   // ... the BTB's entry for it, as fetch found it
     front_state_t front;                 // ... the front end's state before its instruction
     logic         predicted_taken;       // a branch (KIND_BRANCH, KIND_LOOP): fetch went on at its target
-    logic [3:0]   length;                // a branch's instruction's length from `eip` (its fall-through's offset)
+    logic [3:0]   length;                // its instruction's length (the next instruction's offset from `eip`)
     logic [31:0]  eip;                   // the instruction's first byte (the ROB keeps it)
     logic         last;                  // the instruction's last micro-op
     logic         exits;                 // ... or, when it redirects, its last (a REPE's or REPNE's exit)

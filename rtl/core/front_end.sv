@@ -76,6 +76,12 @@ module front_end
   input  logic                           fetch_hit,
   output logic                           fetch_miss,
   output logic [31:4]                    fetch_miss_block,
+  // the code lines in flight (code_lines.sv, M4d2): the youngest instruction retiring's tail there, and a store's
+  // lines (its first byte's, its last's) compared with them
+  input  logic                           retiring,
+  input  code_position_t                 retiring_tail,
+  input  logic [1:0][31:4]               store_lines,
+  output logic                           store_writes_code,
   // a REP string's batch, as an integer port writes its setup, and a predicted batch found wrong
   // (string_sequencer.sv)
   input  logic                           string_setup,
@@ -138,8 +144,22 @@ module front_end
   logic [31:0]       turn_return_address;
   logic [RETURNS-1:0][31:0] returns;        // the return stack: return_top its newest
   logic [$clog2(RETURNS)-1:0] return_top;
+  // the lines of the blocks fetch writes into the ring, until retirement passes them (fetch waits while they
+  // are full); each quarter's place there. A resteer or a decode redirect cuts them back to just after its
+  // instruction's last block (a decode redirect at an instruction crossing a turn: just after its first block,
+  // fetched again)
+  logic                     code_lines_full;
+  logic [31:4]              arriving_block;
+  code_position_t           code_place, decode_cut_tail;
+  code_position_t [3:0]     ring_places;
+  code_lines u_code_lines (
+    .clk, .reset, .flush, .cut(resteer || decode_redirect),
+    .cut_tail(resteer ? resteer_state.code_tail : decode_cut_tail), .write(arriving),
+    .write_line(arriving_block), .place(code_place), .full(code_lines_full), .retiring, .retiring_tail,
+    .store_lines, .written(store_writes_code));
+  always_ff @(posedge clk) if (arriving) ring_places[arriving_quarter] <= code_place;
   fetch_queue u_fetch (.clk, .reset, .fetch_request, .fetch_block, .fetch_bytes, .fetch_hit, .fetch_miss,
-                       .fetch_miss_block, .bytes(ring_bytes),
+                       .fetch_miss_block, .hold(code_lines_full), .bytes(ring_bytes),
                        .lengths(ring_lengths), .ends(ring_ends), .wraps(ring_wraps), .shapes(ring_shapes),
                        .blocks(ring_blocks), .head(ring_head), .available, .tail(ring_tail), .next_head,
                        .redirect(refetch),
@@ -150,7 +170,7 @@ module front_end
                        .jump_kind(ring_jump_kind), .jump_crosses(ring_jump_crosses), .starts(ring_starts),
                        .entry_hit(ring_entry_hit), .entry_last(ring_entry_last), .entry_crosses(ring_entry_crosses),
                        .rows(ring_rows), .histories(ring_histories),
-                       .writing(arriving), .writing_quarter(arriving_quarter), .history_shift, .history_taken, .turn_call,
+                       .writing(arriving), .writing_quarter(arriving_quarter), .writing_block(arriving_block), .history_shift, .history_taken, .turn_call,
                        .turn_return, .turn_return_address);
 
   // decode moves on when the micro-op queue has room for four micro-ops; the aligned instructions with it,
@@ -214,6 +234,7 @@ module front_end
   fetched_t [1:0]        aligned_fetched;
   logic [1:0][$clog2(BTB_SETS)-1:0] aligned_set;
   btb_way_t [1:0]        aligned_way;
+  code_position_t [1:0]  aligned_code_tail;   // just after its last block's place in the code lines
   always_ff @(posedge clk) begin
     if (reset || refetch) aligned <= '0;
     else if (moves) begin
@@ -225,6 +246,7 @@ module front_end
       aligned_fetched <= found_fetched;
       aligned_set <= found_set;
       aligned_way <= found_way;
+      for (int i = 0; i < 2; i++) aligned_code_tail[i] <= ring_places[found_last[i][5:4]] + 1'b1;
     end
   end
 
@@ -280,6 +302,8 @@ module front_end
       decode_redirect <= |turning || moves && crossing;
       decode_target <= turning[0] ? (string_first.valid ? string_first.next_eip : turn_target[0])
                      : turning[1] ? turn_target[1] : found_address[0];
+      decode_cut_tail <= turning[0] ? aligned_code_tail[0] : turning[1] ? aligned_code_tail[1]
+                       : ring_places[found_at[0][5:4]] + 1'b1;
       clearing <= turning[0] ? string_first.valid || stale[0] : turning[1] ? stale[1] : 1'b1;
       clear_set <= turning[0] ? aligned_set[0] : turning[1] ? aligned_set[1]
                  : ring_blocks[ring_head[5:4]][$clog2(BTB_SETS)+3:4]
@@ -320,16 +344,20 @@ module front_end
   end
   assign hold = aligned[0] && more[0];
   // the program order's state before each instruction given (its micro-ops are given it), and after them (an
-  // instruction's branch is its only micro-op that moves it)
+  // instruction's branch is its only micro-op that moves it); the code lines' tail is the instruction's own
   history_t                   order_history;
   logic [$clog2(RETURNS)-1:0] order_top;
   front_state_t               order_after;
   front_state_t [1:0]         front_before;
   always_comb begin
-    order_after = {order_history, order_top, direction};   // (front_state_t's fields in order)
+    order_after.history = order_history;
+    order_after.return_top = order_top;
+    order_after.direction = direction;
+    order_after.code_tail = '0;
     for (int i = 0; i < 2; i++) begin
       front_before[i] = order_after;
       front_before[i].direction = i == 0 ? direction : direction_after[0];
+      front_before[i].code_tail = aligned_code_tail[i];
       for (int k = 0; k < SLOTS; k++)
         if (giving[i] && 3'(k) < count[i])
           order_after = front_after(order_after, decoding[i][k], decoding[i][k].predicted_taken);

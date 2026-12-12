@@ -15,13 +15,18 @@
 // data (their stores are committed), and write DF, and which end their
 // instructions (the last, or one marked `exits` that redirects: a REPE's
 // exit; a REP's check that redirects to the instruction itself ends none),
-// and, for the predictor, each branch's kind, length and BTB note. The
-// results, the fields given at allocation and the targets are kept in block
+// and each one's instruction's length (a refetch's next instruction; for
+// the predictor, a branch's fall-through), and each branch's kind and BTB
+// note. The results, the fields given at allocation and the targets are kept in block
 // RAM (multiport_ram), read a clock ahead: an operand's read with the tag
 // given the clock before (its micro-op's grant), retirement's with the
 // entries the next head names; a word written at that edge is taken from the
 // writes, kept a clock (`passed`). The bits retirement's choice reads
 // (valid, done, redirect) are flops.
+// A store-address micro-op found writing a code line in flight (M4d2: its
+// done says so) makes its instruction refetch: retirement stops after the
+// instruction's last micro-op (`retire_refetch`), as after a redirect, and
+// fetch starts again at the next instruction (core.sv).
 module rob
   import hpro_pkg::*;
 #(
@@ -48,6 +53,7 @@ module rob
   input  branch_t [WIDTH-1:0]          allocate_branch,        // an instruction's branch (uop_t)
   input  logic [WIDTH-1:0][3:0]        allocate_length,        // ... its instruction's length
   input  btb_note_t [WIDTH-1:0]        allocate_btb,           // ... the BTB's entry as fetch found it
+  input  code_position_t [WIDTH-1:0]   allocate_code_tail,     // ... its tail in the code lines (front_state_t)
   output tag_t [WIDTH-1:0]             new_tag,       // the tags the allocations take
   output logic                         room,          // WIDTH entries are free (a flop)
   // completion
@@ -64,6 +70,7 @@ module rob
   input  logic [31:0]                  load_complete_value,
   input  logic [DONES-1:0]             done_complete,
   input  tag_t [DONES-1:0]             done_complete_tag,
+  input  logic [DONES-1:0]             done_writes_code,       // ... its store writes a code line in flight
   // operand reads, a clock ahead: a hit is the value in the ROB, else it is in the architectural file
   input  tag_t [READS-1:0]             read_tag,      // the tags read next clock
   output logic [READS-1:0]             read_hit,
@@ -79,6 +86,7 @@ module rob
   output flags_t [RETIRES-1:0]         retire_flags,
   output logic [RETIRES-1:0][31:0]     retire_eip,
   output logic [RETIRES-1:0]           retire_redirect,
+  output logic [RETIRES-1:0]           retire_refetch,         // an instruction's last, whose store wrote code
   output logic [RETIRES-1:0][31:0]     retire_target,
   output logic [RETIRES-1:0]           retire_fell_through,
   output logic [RETIRES-1:0]           retire_last,
@@ -86,9 +94,12 @@ module rob
   output logic [RETIRES-1:0]           retire_store,
   output branch_t [RETIRES-1:0]        retire_branch,
   output logic [RETIRES-1:0][3:0]      retire_length,
-  output btb_note_t [RETIRES-1:0]      retire_btb
+  output btb_note_t [RETIRES-1:0]      retire_btb,
+  output code_position_t [RETIRES-1:0] retire_code_tail
 );
-  logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, fell_through;
+  logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, fell_through, writes_code;
+  logic                         code_written;   // a micro-op retired of the instruction retiring wrote code
+  logic                         code_written_next;
   tag_t                         head, tail;   // positions with the wrap bit
   tag_t                         head_next;    // ... head's next clock
   logic [RETIRES-1:0]           released;     // last clock's retirements, cleared now
@@ -117,6 +128,7 @@ module rob
     branch_t     branch;
     logic [3:0]  length;
     btb_note_t   btb;
+    code_position_t code_tail;
   } allocated_t;
   localparam int RESULT_READS = READS + RETIRES;
   logic [PORTS:0]                          result_write;
@@ -154,6 +166,7 @@ module rob
       allocated_written[k].branch = allocate_branch[k];
       allocated_written[k].length = allocate_length[k];
       allocated_written[k].btb = allocate_btb[k];
+      allocated_written[k].code_tail = allocate_code_tail[k];
     end
   end
   multiport_ram #(.WORDS(ROB_ENTRIES), .WIDTH($bits(result_t)), .WRITES(PORTS + 1), .READS(RESULT_READS)) u_results (
@@ -196,11 +209,13 @@ module rob
       read_flags[r] = result.flags;
     end
 
-  // retirement: each of the oldest entries in turn while they are done, none after a redirect
+  // retirement: each of the oldest entries in turn while they are done, none after a redirect or a refetch
   logic [RETIRES-1:0][ROB_INDEX-1:0] oldest;
   always_comb begin
-    logic going;
+    logic going, written;
     going = !hold;
+    written = code_written;
+    code_written_next = code_written;
     for (int k = 0; k < RETIRES; k++) begin
       automatic result_t result;
       retire_tag[k] = head + tag_t'(k);
@@ -208,7 +223,12 @@ module rob
       result = result_of(result_read[READS + k], oldest[k]);
       going = going && valid[oldest[k]] && done[oldest[k]];
       retire[k] = going;
-      going = going && !redirect[oldest[k]];
+      retire_last[k] = allocated_read[k].last || redirect[oldest[k]] && allocated_read[k].exits;
+      written = written || writes_code[oldest[k]];
+      retire_refetch[k] = written && retire_last[k];
+      if (retire_last[k]) written = 1'b0;
+      if (going) code_written_next = written;
+      going = going && !redirect[oldest[k]] && !retire_refetch[k];
       retire_destination[k] = allocated_read[k].destination;
       retire_writes_flags[k] = allocated_read[k].writes_flags;
       retire_writes_decoded_flags[k] = allocated_read[k].writes_decoded_flags;
@@ -218,12 +238,12 @@ module rob
       retire_redirect[k] = redirect[oldest[k]];
       retire_target[k] = target_of(target_read[k], oldest[k]);
       retire_fell_through[k] = fell_through[oldest[k]];
-      retire_last[k] = allocated_read[k].last || redirect[oldest[k]] && allocated_read[k].exits;
       retire_load[k] = allocated_read[k].load;
       retire_store[k] = allocated_read[k].store;
       retire_branch[k] = allocated_read[k].branch;
       retire_length[k] = allocated_read[k].length;
       retire_btb[k] = allocated_read[k].btb;
+      retire_code_tail[k] = allocated_read[k].code_tail;
     end
   end
   // how many bits are set (of up to eight)
@@ -260,6 +280,7 @@ module rob
 
   always_ff @(posedge clk) begin
     room <= reset || flush || used_at_most[room_limit];
+    code_written <= !(reset || flush) && code_written_next;
     if (reset || flush) begin
       valid <= '0;
       head <= '0;
@@ -274,7 +295,11 @@ module rob
         end
       end
       if (load_complete) done[loading] <= 1'b1;
-      for (int p = 0; p < DONES; p++) if (done_complete[p]) done[finishing[p]] <= 1'b1;
+      for (int p = 0; p < DONES; p++)
+        if (done_complete[p]) begin
+          done[finishing[p]] <= 1'b1;
+          writes_code[finishing[p]] <= done_writes_code[p];
+        end
       for (int k = 0; k < RETIRES; k++)
         if (released[k]) valid[released_entry[k]] <= 1'b0;
       released <= retire;
@@ -286,6 +311,7 @@ module rob
           wrap[allocating[k]] <= new_tag[k][ROB_INDEX];
           done[allocating[k]] <= 1'b0;
           redirect[allocating[k]] <= 1'b0;
+          writes_code[allocating[k]] <= 1'b0;
         end
       tail <= tail + count(8'(allocate));
     end
