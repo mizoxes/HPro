@@ -65,6 +65,7 @@ module decoder
   output logic             more,         // another clock follows (the instruction stays)
   output logic             direction_after,
   output prefixes_t        prefixes_after,
+  output branch_t          branch,       // the instruction's branch (none: no branch)
   output logic             turns,        // fetch must go on elsewhere than it does: at turn_target
   output logic             stale,        // what fetch predicted is wrong (its entry to be cleared)
   output logic [31:0]      turn_target,
@@ -901,6 +902,7 @@ module decoder
     branch_kind = BRANCH_NONE;
     for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) if (3'(k) < count && placed[k].branch != BRANCH_NONE) branch_kind = placed[k].branch;
   end
+  assign branch = branch_kind;
   assign backward = relative_target < own.eip;
   assign direct = branch_kind == BRANCH_CONDITIONAL || branch_kind == BRANCH_JUMP || branch_kind == BRANCH_CALL;
   assign stale = fetched.jumped && !more && (branch_kind != fetched.kind || direct && relative_target != fetched.target);

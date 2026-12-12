@@ -291,6 +291,19 @@ module string_sequencer
     stepping_size = 4'(n);
   end
 
+  // the elements that fit in a clock's four slots after the check's (first), at `size` micro-ops an element; and
+  // the slots `given` elements fill (tables, not a divider and a multiplier: in the decode clock's path)
+  function automatic logic [2:0] elements_fitting(input logic first, input logic [2:0] size);
+    case (size)
+      3'd1:    elements_fitting = first ? 3'd3 : 3'd4;
+      3'd2:    elements_fitting = first ? 3'd1 : 3'd2;
+      default: elements_fitting = 3'd1;
+    endcase
+  endfunction
+  function automatic logic [2:0] slots(input logic [2:0] given, input logic [2:0] size);
+    slots = size == 3'd1 ? given : size == 3'd2 ? given << 1 : (given << 1) + given;
+  endfunction
+
   // this clock's micro-ops
   logic        ends;                     // the instruction's last clock
   logic [12:0] taken;                    // elements given this clock (batched)
@@ -305,7 +318,7 @@ module string_sequencer
     ends = 1'b0;
     taken = 13'd0;
     first = int'(checking);
-    fit = 13'((4 - first) / int'(batched_size));
+    fit = 13'(elements_fitting(checking, batched_size));
     left = elements - index;
     per_pair = 2'd3 - s.size;
     pairs = current.pairs ? left >> per_pair : 13'd0;
@@ -341,7 +354,7 @@ module string_sequencer
               for (int k = 0; k < 3; k++)
                 if (3'(k) < batched_size) uops[first + e * int'(batched_size) + k] = element[k];
             end
-          count = 3'(13'(first) + taken * 13'(batched_size));
+          count = 3'(first) + slots(taken[2:0], batched_size);   // (taken: at most fit, four)
         end
       PHASE_UPDATES: begin                 // (SCAS's or CMPS's batch of none: ECX moves by 0, the last)
         count = 3'd0;

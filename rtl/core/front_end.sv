@@ -237,6 +237,7 @@ module front_end
   logic [1:0][2:0]       decoder_count, count;   // each one's micro-ops this clock
   logic [1:0]            decoder_more, more;     // ... and another clock follows (the first's: the sequencer's)
   logic [4:0]            step;              // the first's clock within it
+  branch_t [1:0]         branch;            // each one's branch
   logic [1:0]            turns, stale;      // each one turns fetch (its prediction stale or not fetch's)
   logic [1:0][31:0]      turn_target;
   genvar d;
@@ -246,7 +247,7 @@ module front_end
       .window(aligned_window[d]), .length(aligned_length[d]), .eip(aligned_eip[d]), .shape(aligned_shape[d]),
       .direction(d == 0 ? direction : direction_after[0]), .identification, .prefixes(d == 0 ? prefixes : '0),
       .step(d == 0 ? step : 5'd0), .return_address(returns[return_top]), .fetched(aligned_fetched[d]),
-      .uops(decoder_uops[d]), .count(decoder_count[d]), .more(decoder_more[d]),
+      .uops(decoder_uops[d]), .count(decoder_count[d]), .more(decoder_more[d]), .branch(branch[d]),
       .direction_after(direction_after[d]), .prefixes_after(prefixes_after[d]), .turns(turns[d]), .stale(stale[d]),
       .turn_target(turn_target[d]),
       .string_instruction(string_instruction[d]));
@@ -362,8 +363,27 @@ module front_end
   logic redirecting;
   assign redirecting = advance && (|turning || moves && crossing) && !decode_redirect;
   // the return stack: the calls and returns given that fetch didn't turn at (in order: a redirect's, all of them,
-  // at their places in program order), then the arriving block's turn (younger), unless a redirect drops it
+  // at their places in program order), then the arriving block's turn (younger), unless a redirect drops it.
+  // An instruction has one branch at most (a string none), so the stack moves once an instruction, by the
+  // decoder's kind, off the micro-op slots (a string's count comes late); a redirect's places are the program
+  // order's (front_before[i].return_top, from order_top and the first's move)
+  logic [1:0] pushes, pops;
+  always_comb
+    for (int i = 0; i < 2; i++) begin
+      automatic branch_t kind = i == 0 && string_first.valid ? BRANCH_NONE : branch[i];
+      pushes[i] = giving[i] && calls_kind(kind);
+      pops[i] = giving[i] && kind == BRANCH_RETURN;
+    end
+  // a decoded call's push is written the clock after (`pending`: its place and address, from flops: the decode
+  // is a long path), before that clock's own writes (younger). Nothing on the right path reads the entry
+  // meanwhile: after a redirect that clock refetches (nothing decodes or arrives), and without one the push is an
+  // indirect call's that fetch went on past (the instructions after it are the wrong path until it executes). A
+  // restart drops it (a flush's stack is commit's; a resteer's branch is older than anything decoding)
+  logic [1:0]                       pending;
+  logic [1:0][$clog2(RETURNS)-1:0]  pending_at;
+  logic [1:0][31:0]                 pending_address;
   always_ff @(posedge clk) begin
+    pending <= '0;
     if (reset) return_top <= '0;
     else if (flush) {returns, return_top} <= {flush_returns, flush_return_top};
     else if (resteer) begin
@@ -373,16 +393,20 @@ module front_end
     end
     else begin
       automatic logic [$clog2(RETURNS)-1:0] top = return_top;
+      for (int i = 0; i < 2; i++) if (pending[i]) returns[pending_at[i]] <= pending_address[i];
       if (advance)
         for (int i = 0; i < 2; i++)
-          for (int k = 0; k < SLOTS; k++)
-            if (giving[i] && 3'(k) < count[i] && (redirecting || !(aligned_fetched[i].jumped && !stale[i]))) begin
-              automatic logic [$clog2(RETURNS)-1:0] at = redirecting ? front_before[i].return_top : top;
-              if (calls_kind(decoding[i][k].branch)) begin
-                top = at + 1'b1;
-                returns[top] <= decoding[i][k].eip + 32'(decoding[i][k].length);
-              end else if (decoding[i][k].branch == BRANCH_RETURN) top = at - 1'b1;
-            end
+          if (redirecting || !(aligned_fetched[i].jumped && !stale[i])) begin
+            automatic logic [$clog2(RETURNS)-1:0] at = !redirecting ? top
+                                                     : i == 0 ? order_top
+                                                     : order_top + $clog2(RETURNS)'(pushes[0]) - $clog2(RETURNS)'(pops[0]);
+            if (pushes[i]) begin
+              top = at + 1'b1;
+              pending[i] <= 1'b1;
+              pending_at[i] <= top;
+              pending_address[i] <= aligned_eip[i] + 32'(aligned_length[i]);   // (the byte after it)
+            end else if (pops[i]) top = at - 1'b1;
+          end
       if (redirecting) top = order_after.return_top;
       else if (arriving && turn_call) begin
         top = top + 1'b1;

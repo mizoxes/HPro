@@ -114,32 +114,41 @@ module fetch_queue (
   assign writing_quarter = quarter;
 
   // the arriving block's prediction: its ways that hit at or after the stream's start (one crossing out: any
-  // start), and the first of them predicted taken; none in a block a turn was carried into
-  logic [hpro_pkg::BTB_WAYS-1:0] hit, taken, conditional;
+  // start), and the first of them predicted taken; none in a block a turn was carried into. Each way's place
+  // (its branch's last byte, one crossing out after all) is compared with every other's side by side
+  // (`earlier`; `ahead` puts the lower way first among equals), so the first taken is an AND, not a chain
+  // through the ways
+  localparam int WAYS = hpro_pkg::BTB_WAYS;
+  logic [WAYS-1:0] hit, taken, conditional;
+  logic [WAYS-1:0][WAYS-1:0] earlier, ahead;  // [e][f]: way e's branch comes before way f's
+  logic [WAYS-1:0] first_taken;               // one-hot: the turn's way
   logic        turn;
   hpro_pkg::btb_way_t turn_way;
   logic [31:0] turn_target;
   always_comb begin
-    turn = 1'b0;
-    turn_way = '0;
-    for (int e = 0; e < hpro_pkg::BTB_WAYS; e++) begin
+    for (int e = 0; e < WAYS; e++) begin
       hit[e] = !carry.valid && ways[e].kind != hpro_pkg::BRANCH_NONE
                && ways[e].tag == in_flight_block[31:hpro_pkg::BTB_TAG] && (ways[e].crosses || ways[e].last >= in_flight_skip);
       conditional[e] = hit[e] && ways[e].kind == hpro_pkg::BRANCH_CONDITIONAL;
       taken[e] = hit[e] && (!conditional[e] || counters[ways[e].last ^ in_flight_history[3:0]][1]);
-      if (taken[e] && (!turn || {ways[e].crosses, ways[e].last} < {ways[turn_way].crosses, ways[turn_way].last}))
-      begin
-        turn = 1'b1;
-        turn_way = hpro_pkg::btb_way_t'(e);
+      for (int f = 0; f < WAYS; f++) begin
+        earlier[e][f] = {ways[e].crosses, ways[e].last} < {ways[f].crosses, ways[f].last};
+        ahead[e][f] = earlier[e][f] || e < f && {ways[e].crosses, ways[e].last} == {ways[f].crosses, ways[f].last};
       end
     end
-    turn = turn && writing;
+    turn_way = '0;
+    for (int e = 0; e < WAYS; e++) begin
+      first_taken[e] = taken[e];
+      for (int f = 0; f < WAYS; f++) if (f != e && taken[f] && !ahead[e][f]) first_taken[e] = 1'b0;
+      if (first_taken[e]) turn_way = hpro_pkg::btb_way_t'(e);
+    end
+    turn = |first_taken && writing;
     turn_target = ways[turn_way].kind == hpro_pkg::BRANCH_RETURN ? return_address : ways[turn_way].target;
-    history_taken = turn && conditional[turn_way];
+    // the history: a zero for each conditional before the turn (all of them without one), a one for its own
+    history_taken = turn && |(first_taken & conditional);
     history_shift = 4'(history_taken);
-    for (int e = 0; e < hpro_pkg::BTB_WAYS; e++)
-      if (conditional[e] && (!turn || {ways[e].crosses, ways[e].last} < {ways[turn_way].crosses, ways[turn_way].last}))
-        history_shift = history_shift + 4'd1;
+    for (int e = 0; e < WAYS; e++)
+      if (conditional[e] && (!turn || |(first_taken & earlier[e]))) history_shift = history_shift + 4'd1;
   end
   assign turn_call = turn && hpro_pkg::calls_kind(ways[turn_way].kind);
   assign turn_return = turn && ways[turn_way].kind == hpro_pkg::BRANCH_RETURN;
