@@ -88,13 +88,14 @@ module load_port
   output logic [31:2]                    m_next_dword,
   output logic [31:2]                    m_previous_dword,
   output logic [1:0]                     m_size,
+  output logic                           m_converts,
   output store_position_t                m_store,
   output load_index_t                    m_load,
   input  logic                           forward,          // a store's bytes
   input  logic [STORE_ENTRIES-1:0]       forward_store,    // ... whose
   // the store's bytes in the write stage, at the load's first byte
   output logic [STORE_ENTRIES-1:0]       w_forward_store,
-  input  logic [31:0]                    forward_data,
+  input  logic [63:0]                    forward_data,
   input  logic                           blocked,
   input  store_position_t                blocked_on,       // the store it waits for
   input  logic                           blocked_until_written,   // ... to be written (else for its data)
@@ -230,7 +231,7 @@ module load_port
   assign data_read_at_head = a_at_head;
   logic m_at_head;
   load_function_t m_function;
-  logic           m_converts, m_data_pointer;
+  logic           m_data_pointer;
   logic [31:0]    m_segment_base;
   register_t      m_merged;
   logic           m_merged_in_rob;
@@ -303,7 +304,7 @@ module load_port
   // into AH-BH at bits 15:8; FLDCW's control word, its defined bits kept (the host's x87 keeps these)
   assign w_bytes = w_memory;
   logic [63:0] loaded;
-  assign loaded = w_forward ? {32'd0, forward_data} : w_memory >> {w_address[1:0], 3'd0};
+  assign loaded = w_forward ? forward_data : w_memory >> {w_address[1:0], 3'd0};
   always_comb
     case (w_size)
       2'd0:    w_value = w_merged.high_byte ? {w_merge_base[31:16], loaded[7:0], w_merge_base[7:0]}

@@ -292,6 +292,8 @@ package hpro_pkg;
   } x87_raised_t;
   localparam int X87_IE = 0, X87_DE = 1, X87_ZE = 2, X87_OE = 3, X87_UE = 4, X87_PE = 5;
   localparam int STORE_UNLOCKS = 0;      // a store address's function bit 0: the locked instruction's store
+  localparam int STORE_CONVERTS = 3;     // a store data's function bit 3: the x87's FST m32 or m64 (by size), its
+                                         // value source a, converted and rounded by the control word, source b
   function automatic logic is_port(input load_function_t load_function);   // IN, OUT: an I/O cycle at a port
     is_port = load_function == LOAD_IN || load_function == LOAD_OUT;
   endfunction
@@ -443,9 +445,10 @@ package hpro_pkg;
     done_at_allocation = uop.kind == KIND_NOP || uop.kind == KIND_STATUS_WORD;
   endfunction
   // a micro-op whose port writes the flags it raises (x87_raised_t) into the ROB: the x87 port's, a converted
-  // load's (the other entries' flags are stale, not read)
+  // load's or store data's (the other entries' flags are stale, not read)
   function automatic logic raises_x87(input uop_t uop);
-    raises_x87 = uop.kind == KIND_X87 || uop.kind == KIND_LOAD && uop.function_code[LOAD_CONVERTS];
+    raises_x87 = uop.kind == KIND_X87 || uop.kind == KIND_LOAD && uop.function_code[LOAD_CONVERTS]
+              || uop.kind == KIND_STORE_DATA && uop.function_code[STORE_CONVERTS];
   endfunction
   // an x87 micro-op that reads the control word (its third source): one that rounds
   function automatic logic reads_control(input uop_t uop);

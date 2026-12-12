@@ -7,7 +7,8 @@ to run at all, come before the speed-up of recovering rename at the branch.
 
 Quake's renderer, math and sound mixing are floating point. The plan
 (step4_plan.md, "M5 in steps"; M5a1, the register forms that move values,
-and M5a2a, the loads FLD m32, FLD m64 and FLDCW, are built) is:
+and M5a2, the loads and stores of m32 and m64 with FLDCW, FNSTCW and
+FNSTSW m16, are built) is:
 - **The stack resolved at decode.** The decoders keep TOP, the value name
   each slot holds, and which slots are empty, in program order. Eight value
   names are renamed with the control word; the status word's flags are
@@ -17,7 +18,9 @@ and M5a2a, the loads FLD m32, FLD m64 and FLDCW, are built) is:
 - **Conversions in the memory ports**, as the Pentium Pro has them: a load
   of m32 or m64 is converted to the register format in the load port's
   write stage, its consumer granted on the load's early wakeup (3 clocks,
-  as an integer load's); FST's rounding goes in the store data port.
+  as an integer load's); FST's rounding is in the store data port, and an
+  eight-byte store is forwarded to FLD m64, so a value through memory takes
+  the Pentium Pro's 2 clocks an instruction.
 - **An x87 queue** of 6 entries and one issue port.
 - **Units**: a pipelined adder (3 clocks) and a pipelined multiplier on DSP
   blocks (5 clocks), at the Pentium Pro's latencies (D21); an iterative

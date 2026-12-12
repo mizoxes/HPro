@@ -46,7 +46,9 @@ module x87_port
   input  logic [31:0]                    load_value,
   input  x87_value_t                     load_x87_value,
   input  logic                           load_failed,
-  // the write stage
+  // the execute stage (FST's store data takes its result next clock: store_data_port.sv), the write stage
+  output logic                           e_valid,
+  output tag_t                           e_tag,
   output logic                           w_valid,
   output tag_t                           w_tag,
   output x87_value_t                     w_result
@@ -58,9 +60,7 @@ module x87_port
     if (in_rob && w_valid && w_tag == source) x87_operand = w_result;
     if (in_rob && load_valid && load_tag == source) x87_operand = load_x87_value;
   endfunction
-  logic                     e_valid;
   uop_t                     e_uop;
-  tag_t                     e_tag;
   x87_value_t [1:0]         e_operand;
   logic [1:0]               e_in_rob;
   tag_t [1:0]               e_source;

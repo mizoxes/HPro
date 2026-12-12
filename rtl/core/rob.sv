@@ -46,7 +46,8 @@ module rob
   parameter int READS   = 6,                  // operand reads by tag
   parameter int X87_READS = 2,                // x87 operand reads by tag
   parameter int X87_WRITES = 2,               // x87 results: [0] the x87 port's, [1] the load port's
-  parameter int OFFSET_WRITES = 1             // operand offsets: the load port's (M5a2b: the store address port's)
+  parameter int RAISE_WRITES = 3,             // raised flags: the x87 port's, the load port's, the store data port's
+  parameter int OFFSET_WRITES = 2             // operand offsets: the load port's, the store address port's
 ) (
   input  logic                         clk,
   input  logic                         reset,
@@ -91,7 +92,9 @@ module rob
   input  logic [X87_WRITES-1:0]        x87_complete,           // an x87 result (the load's done by load_complete)
   input  tag_t [X87_WRITES-1:0]        x87_complete_tag,
   input  x87_value_t [X87_WRITES-1:0]  x87_complete_value,
-  input  x87_raised_t [X87_WRITES-1:0] x87_complete_raised,    // ... and the flags it raised
+  input  logic [RAISE_WRITES-1:0]      raise,                  // the flags a micro-op raised (raises_x87)
+  input  tag_t [RAISE_WRITES-1:0]      raise_tag,
+  input  x87_raised_t [RAISE_WRITES-1:0] raised,
   input  logic [OFFSET_WRITES-1:0]     offset_write,           // an x87 memory micro-op's operand offset
   input  tag_t [OFFSET_WRITES-1:0]     offset_tag,
   input  logic [OFFSET_WRITES-1:0][31:0] offset,
@@ -224,19 +227,21 @@ module rob
   logic [X87_RESULT_READS-1:0][ROB_INDEX-1:0] x87_address;
   x87_value_t [X87_RESULT_READS-1:0]         x87_read;
   logic [X87_WRITES-1:0][ROB_INDEX-1:0]      x87_completing;
+  logic [RAISE_WRITES-1:0][ROB_INDEX-1:0]    raise_entry;
   logic [OFFSET_WRITES-1:0][ROB_INDEX-1:0]   offset_entry;
   always_comb begin
     for (int r = 0; r < X87_READS; r++) x87_address[r] = entry(x87_read_tag[r]);
     for (int k = 0; k < RETIRES; k++) x87_address[X87_READS + k] = next_oldest[k];
     for (int w = 0; w < X87_WRITES; w++) x87_completing[w] = entry(x87_complete_tag[w]);
+    for (int w = 0; w < RAISE_WRITES; w++) raise_entry[w] = entry(raise_tag[w]);
     for (int w = 0; w < OFFSET_WRITES; w++) offset_entry[w] = entry(offset_tag[w]);
   end
   current_ram #(.WORDS(ROB_ENTRIES), .WIDTH($bits(x87_value_t)), .WRITES(X87_WRITES), .READS(X87_RESULT_READS))
     u_x87 (.clk, .reset, .write(x87_complete), .write_address(x87_completing), .write_data(x87_complete_value),
            .read_address(x87_address), .read_data(x87_read));
   x87_raised_t [RETIRES-1:0] raised_read;
-  current_ram #(.WORDS(ROB_ENTRIES), .WIDTH($bits(x87_raised_t)), .WRITES(X87_WRITES), .READS(RETIRES)) u_raised (
-    .clk, .reset, .write(x87_complete), .write_address(x87_completing), .write_data(x87_complete_raised),
+  current_ram #(.WORDS(ROB_ENTRIES), .WIDTH($bits(x87_raised_t)), .WRITES(RAISE_WRITES), .READS(RETIRES)) u_raised (
+    .clk, .reset, .write(raise), .write_address(raise_entry), .write_data(raised),
     .read_address(next_oldest), .read_data(raised_read));
   current_ram #(.WORDS(ROB_ENTRIES), .WIDTH(32), .WRITES(OFFSET_WRITES), .READS(RETIRES)) u_offsets (
     .clk, .reset, .write(offset_write), .write_address(offset_entry), .write_data(offset),

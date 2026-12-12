@@ -126,6 +126,9 @@ CASES = [
     ("fabs; fchs",       "fninit\n    fld1",                             "fabs\n    fchs",             2, 1.5),
     ("fld st; fstp st(1)", "fninit\n    fld1",                           "fld st(0)\n    fstp st(1)",  2, 1),
     ("fchs; 2 fxch",     "fninit\n    fld1\n    fld1",                  "fchs\n    fxch st(1)\n    fxch st(1)", 3, 2 / 3),
+    # M5a2: through memory, FST forwarded to FLD, as MOV m,r to MOV r,m (the P6's 2 each)
+    ("fstp m32; fld m32", "fninit\n    fld1\n    mov ebx, 1100h",     "fstp dword ptr [ebx]\n    fld dword ptr [ebx]", 2, 2),
+    ("fstp m64; fld m64", "fninit\n    fld1\n    mov ebx, 1100h",     "fstp qword ptr [ebx]\n    fld qword ptr [ebx]", 2, 2),
 ]
 N = 64
 

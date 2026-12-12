@@ -6,17 +6,18 @@
 // head) when the cache releases it, its bytes in the cache's arrays (or on
 // their way to memory).
 // An access is kept as its dword and the byte lanes it covers in that dword
-// and the next (at most four bytes, so at most two dwords; or a fast
-// string's eight, aligned: hpro_pkg's size 3, whose data comes from its copy
-// load, `copy`).
+// and the next (at most four bytes, so at most two dwords; or eight, from a
+// 4-aligned address, hpro_pkg's size 3: a fast string's, whose data comes
+// from its copy load, `copy`, or FST m64's).
 // A load searches the stores older than it (those before its store
 // position) for the youngest that overlaps it: when that store covers the
 // load and has its data, the load takes the store's bytes; otherwise the load
 // is blocked until the store's data arrives or, if the store already has it
-// (an overlap it doesn't cover), until the store is written. Neither an
-// eight-byte store's bytes nor any store's go to a copy load: an eight-byte
-// one's are only ever written (a load waiting for its data, which a copy
-// load gives, is freed by its write, as every load waiting on a store is). For speed, the
+// (an overlap it doesn't cover), until the store is written. No store's
+// bytes go to a copy load, and an eight-byte store's go only to an
+// eight-byte load (FLD m64's) that it covers: a narrower load waits for its
+// write (a load waiting for its data, which a copy load gives, is freed by
+// its write, as every load waiting on a store is). For speed, the
 // entries' ages are compared ahead of the search (from flops) and the
 // youngest is picked one-hot; the load takes the store's bytes a clock later
 // (a second port, given the pick). The bytes are the same then: an entry's
@@ -67,13 +68,14 @@ module store_queue
   input  logic [31:2]                  load_next_dword,
   input  logic [31:2]                  load_previous_dword,
   input  logic [1:0]                   load_size,
+  input  logic                         load_converts,     // the x87's converted load (hpro_pkg's)
   input  store_position_t              load_store,
   output logic                         forward,           // the load's bytes are a store's
   output logic [STORE_ENTRIES-1:0]     forward_store,     // ... whose: one-hot
   // the forwarded bytes a clock later: from the store picked, at the load's first byte
   input  logic [STORE_ENTRIES-1:0]     forwarding_store,
   input  logic [1:0]                   forwarding_offset, // the load's address bits 1:0
-  output logic [31:0]                  forward_data,
+  output logic [63:0]                  forward_data,
   output logic                         blocked,           // the load must wait for a store
   output store_position_t              blocked_on,
   output logic                         blocked_until_written,   // ... to be written (else for its data)
@@ -168,7 +170,8 @@ module store_queue
       if (youngest[s]) blocked_on = blocked_on | {wrap[s], INDEX'(s)};
     end
     forward_store = youngest;
-    forward = |(youngest & covers & data_known & ~wide) && load_size != 2'd3;
+    forward = |(youngest & covers & data_known & (load_size == 2'd3 ? wide : ~wide))
+           && !copies(load_size, load_converts);
     blocked = |overlaps && !forward;
     blocked_until_written = |(youngest & data_known);
   end
@@ -177,7 +180,7 @@ module store_queue
   always_comb begin
     forward_data = '0;
     for (int s = 0; s < STORE_ENTRIES; s++)
-      if (forwarding_store[s]) forward_data = forward_data | 32'(store_data[s] >> {forwarding_offset - offset[s], 3'd0});
+      if (forwarding_store[s]) forward_data = forward_data | store_data[s] >> {forwarding_offset - offset[s], 3'd0};
   end
 
   // the oldest store not sent

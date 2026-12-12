@@ -2,22 +2,27 @@
 // each:
 //   read    the data: its register (as an integer port reads; and, as
 //           there, cancelled when granted speculatively by a failure), a high
-//           byte moved down, or the immediate;
+//           byte moved down, or the immediate; FST's (STORE_CONVERTS), the
+//           x87 value, source a, as the x87 port reads it, and the control
+//           word, its register;
 //   data    a register whose producer was in an integer port's finishing
-//           stage at read takes its result from the write stage; written
-//           into the store's queue entry; the micro-op is done.
+//           stage at read takes its result from the write stage, an x87
+//           value whose producer was in the x87 port's execute stage takes
+//           it from that port's write stage; FST's value converted
+//           (x87_store_convert.sv) with the flags it raises; written into the
+//           store's queue entry; the micro-op is done.
 module store_data_port
   import hpro_pkg::*;
 (
   input  logic                           clk,
   input  logic                           reset,
   input  logic                           flush,
-  // the micro-op granted last clock, and its source (b)
+  // the micro-op granted last clock, and its sources {b, a}
   input  logic                           issue_valid,
   input  uop_t                           issue_uop,
   input  tag_t                           issue_tag,
-  input  logic                           issue_in_rob,
-  input  tag_t                           issue_source,
+  input  logic [1:0]                     issue_in_rob,
+  input  tag_t [1:0]                     issue_source,
   input  store_position_t                issue_store,      // its store queue entry
   input  logic                           issue_speculative, // granted on a ready bit of age 1
   // the ROB's answer for its source, the architectural file, the integer finishing and write stages
@@ -33,22 +38,45 @@ module store_data_port
   input  logic                           load_valid,
   input  tag_t                           load_tag,
   input  logic [31:0]                         load_value,
+  input  x87_value_t                     load_x87_value,
   input  logic                           load_failed,
+  // FST's value: the ROB's answer for a, the x87 file, the x87 port's execute and write stages
+  input  logic                           x87_read_hit,
+  input  x87_value_t                     x87_read_value,
+  input  x87_value_t [8:0]               x87_file,
+  input  logic                           x87_e_valid,
+  input  tag_t                           x87_e_tag,
+  input  logic                           x87_w_valid,
+  input  tag_t                           x87_w_tag,
+  input  x87_value_t                     x87_w_result,
   // the data stage: the store queue's write, and the ROB's completion
   output logic                           d_valid,
   output tag_t                           d_tag,
   output store_position_t                d_store,
-  output logic [63:0]                    data      // (a fast string's eight bytes: the element repeated)
+  output logic [63:0]                    data,     // (a fast string's eight bytes: the element repeated)
+  output logic                           d_converts,   // FST's: ...
+  output x87_raised_t                    d_raised      // ... the flags it raises
 );
   logic [31:0]              register_read, d_data;    // the data as read
   logic                     d_high_byte;
   logic                     d_wide;              // eight bytes
   logic [1:0]               d_element;           // ... of elements of this size
   logic [INTEGER_PORTS-1:0] d_bypass;
-  assign register_read = register_value(issue_uop.source_b, issue_in_rob, read_hit, read_value,
+  assign register_read = register_value(issue_uop.source_b, issue_in_rob[1], read_hit, read_value,
                                         architectural[issue_uop.source_b.number],
-                                        producer_in(issue_in_rob, issue_source, all_w_valid, all_w_tag), all_w_result,
-                                        load_producer(issue_in_rob, issue_source, load_valid, load_tag), load_value);
+                                        producer_in(issue_in_rob[1], issue_source[1], all_w_valid, all_w_tag),
+                                        all_w_result,
+                                        load_producer(issue_in_rob[1], issue_source[1], load_valid, load_tag),
+                                        load_value);
+  // FST's value as read (x87_port.sv's operand read), and whether its producer is in the x87 port's execute stage
+  x87_value_t x87_read, d_x87;
+  logic       d_x87_bypass;
+  always_comb begin
+    x87_read = issue_in_rob[0] && x87_read_hit ? x87_read_value
+             : x87_file[4'(issue_uop.source_a.number - 5'(X87_NAME))];
+    if (issue_in_rob[0] && x87_w_valid && x87_w_tag == issue_source[0]) x87_read = x87_w_result;
+    if (issue_in_rob[0] && load_valid && load_tag == issue_source[0]) x87_read = load_x87_value;
+  end
   always_ff @(posedge clk) begin
     d_valid <= !reset && !flush && issue_valid && !(issue_speculative && load_failed);
     d_tag <= issue_tag;
@@ -58,10 +86,17 @@ module store_data_port
     d_high_byte <= issue_uop.source_b.high_byte;
     d_wide <= issue_uop.size == 2'd3;
     d_element <= issue_uop.function_code[1:0];
-    d_bypass <= producer_in(issue_in_rob, issue_source, all_finishing_valid, all_finishing_tag);
+    d_bypass <= producer_in(issue_in_rob[1], issue_source[1], all_finishing_valid, all_finishing_tag);
+    d_converts <= issue_uop.function_code[STORE_CONVERTS];
+    d_x87 <= x87_read;
+    d_x87_bypass <= issue_in_rob[0] && x87_e_valid && x87_e_tag == issue_source[0];
   end
   logic [31:0] value, repeated;
   assign value = bypassed(d_data, d_bypass, d_high_byte, all_w_result);
   assign repeated = d_element == 2'd0 ? {4{value[7:0]}} : d_element == 2'd1 ? {2{value[15:0]}} : value;
-  assign data = d_wide ? {repeated, repeated} : {32'd0, value};
+  // FST's: the value converted, rounded by the control word's RC
+  logic [63:0] stored;
+  x87_store_convert u_convert (.value(d_x87_bypass ? x87_w_result : d_x87), .m64(d_wide),
+                               .rounding(value[11:10]), .stored, .raised(d_raised));
+  assign data = d_converts ? stored : d_wide ? {repeated, repeated} : {32'd0, value};
 endmodule

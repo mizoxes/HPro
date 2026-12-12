@@ -7,7 +7,8 @@
 //           stage),
 //           written with the size (and whether it is a locked
 //           instruction's, the unlocking write) into the store's queue
-//           entry; the micro-op is done.
+//           entry; the micro-op is done. An x87 store's (data_pointer)
+//           gives its segment's base too, for its offset (FDP's).
 module store_address_port
   import hpro_pkg::*;
 (
@@ -43,7 +44,9 @@ module store_address_port
   output store_position_t                a_store,
   output logic [31:0]                    address,
   output logic [1:0]                     a_size,
-  output logic                           a_unlocks         // a locked instruction's store
+  output logic                           a_unlocks,        // a locked instruction's store
+  output logic                           a_data_pointer,
+  output logic [31:0]                    a_segment_base
 );
   uop_t             a_uop;
   logic [31:0]      a_base, a_index;
@@ -65,7 +68,9 @@ module store_address_port
   end
   assign a_size = a_uop.size;
   assign a_unlocks = a_uop.function_code[STORE_UNLOCKS];
-  address_unit u_address (.segment_base(segment_base[a_uop.segment]), .base(bypassed(a_base, a_bypass[0], 1'b0, all_w_result)),
+  assign a_data_pointer = a_uop.data_pointer;
+  assign a_segment_base = segment_base[a_uop.segment];
+  address_unit u_address (.segment_base(a_segment_base), .base(bypassed(a_base, a_bypass[0], 1'b0, all_w_result)),
                           .index(bypassed(a_index, a_bypass[1], 1'b0, all_w_result)), .scale(a_uop.scale),
                           .displacement(a_uop.immediate), .linear(address));
 endmodule

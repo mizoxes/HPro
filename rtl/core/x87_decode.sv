@@ -8,8 +8,11 @@
 // move values, the constants, FCHS, FABS, FXCH, FNOP, FINCSTP, FDECSTP,
 // FFREE, FST(P) ST(i), FNCLEX, FNINIT, FNSTSW AX, and DB E0, E1, E4 (the
 // i487's no-ops); M5a2a's, the loads: FLD m32, FLD m64 and FLDCW, a converted
-// load (hpro_pkg's LOAD_CONVERTS) into the pushed name or the control word,
-// whose register and size the decoder puts in its load micro-op. A stack fault (a read of an empty register, a push onto a
+// load (hpro_pkg's LOAD_CONVERTS) into the pushed name or the control word;
+// M5a2b's, the stores: FST(P) m32 and m64 (converted: STORE_CONVERTS),
+// FNSTCW, and FNSTSW m16 (the status word into the temporary, then stored).
+// The decoder puts a memory form's register, size and conversion in its
+// load or store micro-ops. A stack fault (a read of an empty register, a push onto a
 // full one) is known here, from the state, and is outside the set until the
 // long path (M5d). Combinational.
 module x87_decode
@@ -21,7 +24,8 @@ module x87_decode
   output logic        known,             // in the set, and no stack fault
   output uop_t        operation,
   output logic [1:0]  memory_size,       // a memory form's operand: its size (hpro_pkg's)
-  output register_t   memory_register,   // ... the register its load writes
+  output register_t   memory_register,   // ... the register its load writes or its store stores
+  output logic        memory_converts,   // ... converted (hpro_pkg's LOAD_CONVERTS, STORE_CONVERTS)
   output logic        data_pointer,      // ... and whether FDP takes its offset (not a control instruction)
   output x87_effect_t effect             // (`after`: the stack after it)
 );
@@ -49,6 +53,7 @@ module x87_decode
 
   localparam register_t AX = '{valid: 1'b1, number: 5'd0, high_byte: 1'b0};
   localparam register_t CONTROL_REGISTER = '{valid: 1'b1, number: 5'(CONTROL), high_byte: 1'b0};
+  localparam register_t TEMPORARY_REGISTER = '{valid: 1'b1, number: 5'(TEMPORARY), high_byte: 1'b0};
 
   logic in_set, faults, control;         // control: FIP and FOP stay (the model's control instructions)
   x87_stack_t after;
@@ -63,6 +68,7 @@ module x87_decode
     effect = '0;
     memory_size = 2'd2;
     memory_register = '0;
+    memory_converts = 1'b0;
     if (modrm[7:6] != 2'd3)
       case ({escape, reg_field})
         {3'd1, 3'd0}, {3'd5, 3'd0}: begin                // FLD m32, FLD m64
@@ -70,6 +76,7 @@ module x87_decode
           faults = push_full;
           memory_size = escape[2] ? 2'd3 : 2'd2;
           memory_register = new_top;
+          memory_converts = 1'b1;
           after.top = pushed;
           after.empty[pushed] = 1'b0;
           effect.condition_mask[1] = 1'b1;
@@ -79,6 +86,34 @@ module x87_decode
           control = 1'b1;
           memory_size = 2'd1;
           memory_register = CONTROL_REGISTER;
+          memory_converts = 1'b1;
+        end
+        {3'd1, 3'd2}, {3'd1, 3'd3}, {3'd5, 3'd2}, {3'd5, 3'd3}: begin   // FST(P) m32, FST(P) m64
+          in_set = 1'b1;
+          faults = st0_empty;
+          memory_size = escape[2] ? 2'd3 : 2'd2;
+          memory_register = st0;
+          memory_converts = 1'b1;
+          if (reg_field[0]) begin
+            after.empty[slot(3'd0)] = 1'b1;
+            after.top = stack_before.top + 3'd1;
+          end
+          effect.condition_mask[1] = 1'b1;
+        end
+        {3'd1, 3'd7}: begin                               // FNSTCW
+          in_set = 1'b1;
+          control = 1'b1;
+          memory_size = 2'd1;
+          memory_register = CONTROL_REGISTER;
+        end
+        {3'd5, 3'd7}: begin                               // FNSTSW m16
+          in_set = 1'b1;
+          control = 1'b1;
+          operation.kind = KIND_STATUS_WORD;
+          operation.size = 2'd1;
+          operation.destination = TEMPORARY_REGISTER;
+          memory_size = 2'd1;
+          memory_register = TEMPORARY_REGISTER;
         end
         default: ;
       endcase

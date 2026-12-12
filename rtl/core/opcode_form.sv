@@ -93,6 +93,9 @@ module opcode_form
           if (memory)
             case ({opcode[2:0], reg_field})
               {3'd1, 3'd0}, {3'd5, 3'd0}, {3'd1, 3'd5}: form = FORM_LOAD;   // FLD m32, FLD m64, FLDCW
+              {3'd1, 3'd2}, {3'd1, 3'd3}, {3'd5, 3'd2}, {3'd5, 3'd3},     // FST(P) m32, FST(P) m64,
+              {3'd1, 3'd7}: form = FORM_STORE;                             // FNSTCW
+              {3'd5, 3'd7}: form = FORM_OPERATION_STORE;                   // FNSTSW m16
               default: known = 1'b0;
             endcase                                  // the x87's register forms (M5a1: the set
                                                                        // within them is x87_decode's)

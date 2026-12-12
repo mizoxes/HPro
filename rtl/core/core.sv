@@ -447,7 +447,8 @@ module core
   logic [31:0]      load_w_offset;
   load_index_t      load_w_load;
   logic [31:2]      m_next_dword, m_previous_dword;
-  logic [31:0]      forward_data;
+  logic [63:0]      forward_data;
+  logic             m_converts;
   logic [STORE_ENTRIES-1:0] forward_store, forwarding_store;
   // (the ROB is read a clock ahead: with the grants' tags, the retry's merged register's)
   assign read_tag[LOAD_READ +: 2] = memory_grant_source[0][1:0];
@@ -464,7 +465,7 @@ module core
     .all_w_result(w_result),
     .segment_base, .a_valid(load_a_valid), .a_tag(load_a_tag),
     .data_read_dword, .data_read_next_dword, .data_read_at_head, .data_read_bytes, .data_read_hit, .data_read_held,
-    .m_valid, .m_tag, .m_address, .m_next_dword, .m_previous_dword, .m_size, .m_store, .m_load, .forward, .forward_store, .w_forward_store(forwarding_store),
+    .m_valid, .m_tag, .m_address, .m_next_dword, .m_previous_dword, .m_size, .m_converts, .m_store, .m_load, .forward, .forward_store, .w_forward_store(forwarding_store),
     .forward_data, .blocked, .blocked_on, .blocked_until_written,
     .w_valid(load_w_valid), .w_tag(load_w_tag), .w_value(load_w_value), .w_bytes(load_w_bytes),
     .w_converts(load_w_converts), .w_x87_value(load_w_x87_value), .w_raised(load_w_raised),
@@ -489,6 +490,8 @@ module core
   logic [31:0]      store_address;
   logic [1:0]       store_size;
   logic             store_unlocks;
+  logic             address_data_pointer;
+  logic [31:0]      address_segment_base;
   assign read_tag[ADDRESS_READ +: 2] = memory_grant_source[1][1:0];
   store_address_port u_store_address_port (
     .clk, .reset, .flush, .issue_valid(memory_issue_valid[1]), .issue_uop(memory_issue_uop[1]),
@@ -500,17 +503,22 @@ module core
     .all_w_result(w_result),
     .load_valid(load_w_valid), .load_tag(load_w_tag), .load_value(load_w_value), .load_failed(load_w_failed),
     .segment_base, .a_valid(address_valid), .a_tag(address_tag), .a_store(address_store), .address(store_address),
-    .a_size(store_size), .a_unlocks(store_unlocks));
+    .a_size(store_size), .a_unlocks(store_unlocks), .a_data_pointer(address_data_pointer),
+    .a_segment_base(address_segment_base));
   // its done a clock later (M4d2), with whether its lines are code lines in flight (compared from flops)
   logic             address_done;
   tag_t             address_done_tag;
   logic [31:0]      done_address;
+  logic             done_data_pointer;           // an x87 store's: its offset, FDP's
+  logic [31:0]      done_segment_base;
   logic [1:0]       done_size;
   logic [4:0]       done_last;   // the store's last byte from its line's start (16 or more: the next line)
   always_ff @(posedge clk) begin
     address_done <= !reset && !flush && address_valid;
     address_done_tag <= address_tag;
     done_address <= store_address;
+    done_data_pointer <= !reset && !flush && address_valid && address_data_pointer;
+    done_segment_base <= address_segment_base;
     done_size <= store_size;
   end
   assign done_last = {1'b0, done_address[3:0]} + (5'd1 << done_size) - 5'd1;
@@ -521,32 +529,39 @@ module core
     for (int k = 1; k < WIDTH; k++) if (committing[k]) committed_tail = commit_code_tail[k];
   end
 
+  // the x87 port's signals (the store data port reads its results too)
+  logic             x87_granted, x87_granted_speculative, x87_issue_valid, x87_issue_speculative, x87_w_valid;
+  tag_t             x87_granted_tag, x87_issue_tag, x87_e_tag, x87_w_tag;
+  logic             x87_e_valid;
+  tag_t [2:0]       x87_grant_source, x87_issue_source;
+  uop_t             x87_issue_uop;
+  logic [2:0]       x87_issue_in_rob;
+  logic [2:0]       x87_read_hit;              // (the x87 port's a and b, the store data's a)
+  x87_value_t [2:0] x87_read_value;
+  x87_value_t       x87_w_result;
   // the store-data port
   logic             data_valid;
   tag_t             data_tag;
   store_position_t  data_store;
   logic [63:0]      store_data;
+  logic             data_converts;
+  x87_raised_t      data_raised;
   assign read_tag[DATA_READ] = memory_grant_source[2][1];
   store_data_port u_store_data_port (
     .clk, .reset, .flush, .issue_valid(memory_issue_valid[2]), .issue_uop(memory_issue_uop[2]),
-    .issue_tag(memory_issue_tag[2]), .issue_in_rob(memory_issue_in_rob[2][1]),
-    .issue_source(memory_issue_source[2][1]), .issue_store(memory_issue_store[2]),
+    .issue_tag(memory_issue_tag[2]), .issue_in_rob(memory_issue_in_rob[2][1:0]),
+    .issue_source(memory_issue_source[2][1:0]), .issue_store(memory_issue_store[2]),
     .issue_speculative(memory_issue_speculative[2]),
     .read_hit(read_hit[DATA_READ]), .read_value(read_value[DATA_READ]), .architectural,
     .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid), .all_w_tag(w_tag),
     .all_w_result(w_result),
-    .load_valid(load_w_valid), .load_tag(load_w_tag), .load_value(load_w_value), .load_failed(load_w_failed),
-    .d_valid(data_valid), .d_tag(data_tag), .d_store(data_store), .data(store_data));
+    .load_valid(load_w_valid), .load_tag(load_w_tag), .load_value(load_w_value), .load_x87_value(load_w_x87_value),
+    .load_failed(load_w_failed), .x87_read_hit(x87_read_hit[2]), .x87_read_value(x87_read_value[2]),
+    .x87_file(architectural_x87), .x87_e_valid, .x87_e_tag, .x87_w_valid, .x87_w_tag, .x87_w_result,
+    .d_valid(data_valid), .d_tag(data_tag), .d_store(data_store), .data(store_data), .d_converts(data_converts),
+    .d_raised(data_raised));
 
   // ---- the x87 queue and port ----
-  logic             x87_granted, x87_granted_speculative, x87_issue_valid, x87_issue_speculative, x87_w_valid;
-  tag_t             x87_granted_tag, x87_issue_tag, x87_w_tag;
-  tag_t [2:0]       x87_grant_source, x87_issue_source;
-  uop_t             x87_issue_uop;
-  logic [2:0]       x87_issue_in_rob;
-  logic [1:0]       x87_read_hit;
-  x87_value_t [1:0] x87_read_value;
-  x87_value_t       x87_w_result;
   x87_queue #(.WIDTH(WIDTH)) u_x87_queue (
     .clk, .reset, .flush, .write(dispatch & x87_uop), .write_uop(renamed), .write_tag(new_tag),
     .write_in_rob(in_rob), .write_waiting(waiting), .write_woken_now(woken_now), .write_woken_spec(woken_spec),
@@ -559,12 +574,12 @@ module core
   x87_port u_x87_port (
     .clk, .reset, .flush, .issue_valid(x87_issue_valid), .issue_uop(x87_issue_uop), .issue_tag(x87_issue_tag),
     .issue_in_rob(x87_issue_in_rob), .issue_source(x87_issue_source), .issue_speculative(x87_issue_speculative),
-    .x87_read_hit, .x87_read_value,
+    .x87_read_hit(x87_read_hit[1:0]), .x87_read_value(x87_read_value[1:0]),
     .x87_file(architectural_x87), .read_hit(read_hit[CONTROL_READ]), .read_value(read_value[CONTROL_READ]),
     .architectural, .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid),
     .all_w_tag(w_tag), .all_w_result(w_result), .load_valid(load_w_valid), .load_tag(load_w_tag),
     .load_value(load_w_value), .load_x87_value(load_w_x87_value), .load_failed(load_w_failed),
-    .w_valid(x87_w_valid), .w_tag(x87_w_tag), .w_result(x87_w_result));
+    .e_valid(x87_e_valid), .e_tag(x87_e_tag), .w_valid(x87_w_valid), .w_tag(x87_w_tag), .w_result(x87_w_result));
 
   // ---- the store queue and the load queue ----
   store_queue #(.WIDTH(WIDTH), .RETIRES(WIDTH)) u_store_queue (
@@ -575,7 +590,7 @@ module core
     .copy(load_w_valid && copies(load_w_size, load_w_converts)), .copy_store(load_w_store - store_position_t'(1)),
     .copy_data(load_w_bytes),
     .commit_count(stores_committing), .head(store_head), .addressed_before(stores_addressed_before),
-    .load_address(m_address), .load_next_dword(m_next_dword), .load_previous_dword(m_previous_dword), .load_size(m_size), .load_store(m_store),
+    .load_address(m_address), .load_next_dword(m_next_dword), .load_previous_dword(m_previous_dword), .load_size(m_size), .load_converts(m_converts), .load_store(m_store),
     .forward, .forward_store, .forwarding_store, .forwarding_offset(load_w_address[1:0]), .forward_data,
     .blocked, .blocked_on, .blocked_until_written,
     .write(store_write), .write_dword(store_write_dword), .write_lanes(store_write_lanes),
@@ -666,8 +681,8 @@ module core
       allocate_store[k] = renamed[k].kind == KIND_STORE_DATA
                        || renamed[k].kind == KIND_LOAD && copies(renamed[k].size, renamed[k].function_code[LOAD_CONVERTS]);
     end
-  rob #(.WIDTH(WIDTH), .RETIRES(WIDTH), .PORTS(PORTS), .DONES(2), .READS(READS), .X87_READS(2), .X87_WRITES(2),
-        .OFFSET_WRITES(1)) u_rob (
+  rob #(.WIDTH(WIDTH), .RETIRES(WIDTH), .PORTS(PORTS), .DONES(2), .READS(READS), .X87_READS(3), .X87_WRITES(2),
+        .RAISE_WRITES(3), .OFFSET_WRITES(2)) u_rob (
     .clk, .reset, .flush, .hold(flush),
     .allocate(dispatch), .allocate_destination, .allocate_writes_flags, .allocate_writes_decoded_flags, .allocate_eip,
     .allocate_last, .allocate_exits,
@@ -681,10 +696,13 @@ module core
     .done_complete({data_valid, address_done}), .done_complete_tag({data_tag, address_done_tag}),
     .done_writes_code({1'b0, store_writes_code}),
     .x87_complete({load_w_valid && load_w_converts, x87_w_valid}), .x87_complete_tag({load_w_tag, x87_w_tag}),
-    .x87_complete_value({load_w_x87_value, x87_w_result}), .x87_complete_raised({load_w_raised, x87_raised_t'(0)}),
-    .offset_write(load_w_offset_write), .offset_tag(load_w_tag), .offset(load_w_offset),
+    .x87_complete_value({load_w_x87_value, x87_w_result}),
+    .raise({data_valid && data_converts, load_w_valid && load_w_converts, x87_w_valid}),
+    .raise_tag({data_tag, load_w_tag, x87_w_tag}), .raised({data_raised, load_w_raised, x87_raised_t'(0)}),
+    .offset_write({done_data_pointer, load_w_offset_write}), .offset_tag({address_done_tag, load_w_tag}),
+    .offset({done_address - done_segment_base, load_w_offset}),
     .read_tag, .read_hit, .read_value, .read_flags,
-    .x87_read_tag(x87_grant_source[1:0]), .x87_read_hit, .x87_read_value,
+    .x87_read_tag({memory_grant_source[2][0], x87_grant_source[1:0]}), .x87_read_hit, .x87_read_value,
     .retire, .retire_tag, .retire_destination, .retire_writes_flags, .retire_writes_decoded_flags, .retire_value,
     .retire_flags,
     .retire_eip, .retire_redirect, .retire_refetch, .retire_target, .retire_fell_through, .retire_last, .retire_load, .retire_store, .retire_branch,
