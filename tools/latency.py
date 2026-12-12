@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """latency.py: each instruction's latency on the core against the Pentium Pro's (D3, D21: no instruction
 slower). An instruction's latency is measured as a dependency chain of it, run on tb/core with the fastest
-bus: the clocks of a chain of 3N links less those of N, over 2N (what the program does around the chain
-cancels). The Pentium Pro's latencies are Agner Fog's (~/hcore/docs/ref/p6-timings-agner.txt, the load's
+bus, warm: a chain run twice in a loop less once (its second pass: the code in the code cache, as Agner's
+figures are, M4d1), with 3N links less with N, over 2N (what the program does around the chain cancels). The Pentium Pro's latencies are Agner Fog's (~/hcore/docs/ref/p6-timings-agner.txt, the load's
 from his manual); where his row is blank or missing, the chain of the instruction's micro-ops, by the counts in
 Intel's Optimization Manual (242816-003, Appendix C: XADD r, r 4, CMPXCHG r, r microcoded). The string
 instructions are throughput, a link setting its pointers (and count) first: without REP, the P6 decodes one a
@@ -182,15 +182,18 @@ def branch_run(name, prologue, parts, copies, iterations, routine="", head=""):
         sys.exit("latency: %s failed on the core:\n%s%s" % (name, run.stdout, run.stderr))
     return int(found.group(1)), int(found.group(2)), int(found.group(3))
 
-def clocks(name, prologue, link, length):
+def clocks(name, prologue, link, length, passes):
+    """the clocks of a chain of `length` links run `passes` times in a loop (counted in memory: POPAD writes
+    every register)"""
     path = "%s/chain" % work
     with open(path + ".asm", "w") as f:
         f.write("_start:\n    mov eax, 0\n    mov esp, 1FF0h\n")
         if prologue:
             f.write("    %s\n" % prologue)
+        f.write("    mov dword ptr [1F00h], %d\ntop:\n" % passes)
         for _ in range(length):
             f.write("    %s\n" % link)
-        f.write("    jmp $\n")
+        f.write("    dec dword ptr [1F00h]\n    jnz top\n    jmp $\n")
     subprocess.run([hasm, path + ".asm", "-o", path + ".bin"], check=True)
     run = subprocess.run([vcore, path + ".bin", "0"], capture_output=True, text=True)
     found = re.search(r"passed \(\d+ instructions, (\d+) clocks", run.stdout)
@@ -201,7 +204,8 @@ def clocks(name, prologue, link, length):
 slower = flushing = 0
 print("%-18s %8s %12s" % ("instruction", "HPro", "Pentium Pro"))
 for name, prologue, link, instructions, p6 in CASES:
-    each = (clocks(name, prologue, link, 3 * N) - clocks(name, prologue, link, N)) / (2 * N * instructions)
+    warm = lambda length: clocks(name, prologue, link, length, 2) - clocks(name, prologue, link, length, 1)
+    each = (warm(3 * N) - warm(N)) / (2 * N * instructions)
     over = each > p6 + 0.05
     slower += over
     print("%-18s %8.2f %12g%s" % (name, each, p6, "   SLOWER" if over else ""))

@@ -1,6 +1,6 @@
 // tb/core/bus_slave.h: memory and ports behind the i486 bus, for tb/core
 // (from HSoC's tb/cpu/bus_slave.h, cut to what the core drives so far:
-// memory reads and writes, I/O reads and writes, locked sequences; no
+// memory reads and writes, code reads, I/O reads and writes, locked sequences; no
 // HOLD, AHOLD or EADS#). An I/O read of a port's byte adds one to it (as the testbench's
 // model's IN does), so a port read twice, or read early, shows in the
 // ports' compare. Each transfer waits 0 to
@@ -96,7 +96,8 @@ struct BusSlave {
         if (boff_left > 0) { ken = false; core.bus_ken_n = 1; return 0; }
         if (!core.bus_ads_n) {                      // T1: a cycle starts
             if (active) return error("ADS# inside a cycle");
-            if (!core.bus_d_c) return error("a cycle that isn't a data or I/O cycle");
+            if (!core.bus_d_c && !(core.bus_m_io && !core.bus_w_r))
+                return error("a cycle that isn't a data, code or I/O cycle");
             active = true;
             dword = core.bus_a; first = dword;
             write = core.bus_w_r;

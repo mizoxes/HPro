@@ -48,11 +48,7 @@ module core
 (
   input  logic             clk,
   input  logic             reset,
-  // instruction memory: a block asked for in one clock is answered in the next
-  output logic             fetch_request,
-  output logic [31:4]      fetch_block,
-  input  logic [127:0]     fetch_bytes,
-  // the i486 bus, for data (active-low pins as levels: 0 asserted)
+  // the i486 bus (active-low pins as levels: 0 asserted)
   output logic [29:0]      bus_a,            // A31-A2
   output logic [3:0]       bus_be_n,
   output logic             bus_ads_n,
@@ -193,13 +189,21 @@ module core
   tag_t         steered;
   logic [31:0]  resteer_target;
   front_state_t resteer_state;
+  // fetch's reads of the code cache, and the code lines the bus brings it
+  logic         fetch_request, fetch_hit, fetch_miss;
+  logic [31:4]  fetch_block, fetch_miss_block;
+  logic [127:0] fetch_bytes;
+  logic         code_last_valid, code_install;
+  logic [31:4]  code_last_line, code_install_line;
+  logic [127:0] code_last_bytes, code_install_bytes;
   front_end #(.READS(WIDTH)) u_front_end (
     .clk, .reset, .flush(flush_fetch), .flush_target, .flush_direction(committed_direction),
     .flush_identification(committed_identification), .flush_returns(committed_returns),
     .flush_return_top(committed_return_top), .train, .train_set, .train_way, .train_entry, .train_install,
     .victim_way, .flush_history(committed_history), .gshare_write, .gshare_write_row, .gshare_write_column,
     .gshare_write_counter, .resteer, .resteer_target, .resteer_state,
-    .fetch_request, .fetch_block, .fetch_bytes, .string_setup(|w_string_setup),
+    .fetch_request, .fetch_block, .fetch_bytes, .fetch_hit, .fetch_miss, .fetch_miss_block,
+    .string_setup(|w_string_setup),
     .string_batch(w_string_setup[1] ? w_string_batch[1] : w_string_batch[0]),
     .string_miss(|w_string_miss), .string_miss_eip(w_string_miss[1] ? w_string_eip[1] : w_string_eip[0]),
     .head_valid(uop_valid), .head_uop(renamed), .read_count(dispatched));
@@ -476,6 +480,12 @@ module core
   logic [31:2] store_write_dword;
   logic [7:0]  store_write_lanes;
   logic [63:0] store_write_bytes;
+  // ---- the code cache (M4d1: its misses read over the bus by data_memory) ----
+  code_cache u_code_cache (
+    .clk, .reset, .read(fetch_request), .read_block(fetch_block), .bytes(fetch_bytes), .hit(fetch_hit),
+    .last_valid(code_last_valid), .last_line(code_last_line), .last_bytes(code_last_bytes),
+    .install(code_install), .install_line(code_install_line), .install_bytes(code_install_bytes));
+
   data_memory u_data_memory (
     .clk, .reset, .read_dword(data_read_dword), .read_next_dword(data_read_next_dword),
     .read_at_head(data_read_at_head), .read_bytes(data_read_bytes), .read_hit(data_read_hit), .read_held(data_read_held),
@@ -484,6 +494,8 @@ module core
     .miss_data(architectural[TEMPORARY]), .fill_ended, .fill_uncached,   // (OUT's data: its move committed)
     .store(store_write), .store_dword(store_write_dword), .store_lanes(store_write_lanes),
     .store_data(store_write_bytes), .store_unlocks(store_write_unlocks), .store_accepted, .store_released, .quiet(data_quiet),
+    .code_miss(fetch_miss), .code_miss_line(fetch_miss_block), .code_last_valid, .code_last_line, .code_last_bytes,
+    .code_install, .code_install_line, .code_install_bytes,
     .bus_a, .bus_be_n, .bus_ads_n, .bus_m_io, .bus_d_c, .bus_w_r, .bus_blast_n, .bus_lock_n, .bus_pcd, .bus_d_out, .bus_d_drive,
     .bus_rdy_n, .bus_brdy_n, .bus_ken_n, .bus_d_in, .bus_boff_n);
   assign stores_written = store_head == store_tail && data_quiet;

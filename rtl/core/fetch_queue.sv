@@ -1,6 +1,8 @@
 `include "predecode.svh"
-// fetch_queue: fetch for milestones M1-M2 (step4_plan.md). Asks memory for one
-// aligned 16-byte block at a time (the answer comes the next clock) and
+// fetch_queue: fetch (step4_plan.md). Asks the code cache for one
+// aligned 16-byte block at a time (the answer comes the next clock: a block
+// that missed is asked for again, M4d1, and whatever was asked for
+// meanwhile is dropped; its line is read over the bus meanwhile) and
 // keeps the bytes in a ring of four blocks (so it runs up to three ahead of
 // the head's: two let the aligner run dry on long instructions, as a block
 // asked for when the head leaves its quarter is aligned two clocks later),
@@ -40,10 +42,14 @@
 module fetch_queue (
   input  logic          clk,
   input  logic          reset,
-  // memory: a block asked for in one clock is answered in the next
+  // the code cache: a block asked for in one clock is answered in the next; a miss of a block wanted (its line
+  // to be read: the block in flight's)
   output logic          fetch_request,
   output logic [31:4]   fetch_block,
   input  logic [127:0]  fetch_bytes,          // the block asked for in the previous clock, byte 0 lowest
+  input  logic          fetch_hit,            // ... there
+  output logic          fetch_miss,
+  output logic [31:4]   fetch_miss_block,
   // the aligner
   output logic [63:0][7:0]  bytes,            // the ring
   // [66h passed on][byte]:
@@ -110,7 +116,9 @@ module fetch_queue (
   logic [LOOKAHEAD-1:0][PD-1:0] tail_predecoded;   // the newest block's last bytes, predecoded
 
   assign quarter = tail[5:4];
-  assign writing = in_flight && !dropping && !redirect && !reset;
+  assign writing = in_flight && fetch_hit && !dropping && !redirect && !reset;
+  assign fetch_miss = in_flight && !fetch_hit && !dropping && !redirect && !reset;
+  assign fetch_miss_block = in_flight_block;
   assign writing_quarter = quarter;
 
   // the arriving block's prediction: its ways that hit at or after the stream's start (one crossing out: any
@@ -233,15 +241,20 @@ module fetch_queue (
       in_flight_block <= next_block;
       in_flight_skip <= skip;
       in_flight_history <= history;
-      dropping <= turn && !ways[turn_way].crosses && fetch_request;
-      // the next block asked for: a turn's target; when a turn is carried, the block it crosses into, then the
-      // target; else the block after
+      dropping <= (turn && !ways[turn_way].crosses || fetch_miss) && fetch_request;
+      // the next block asked for: a missed block's again (a carried turn's block that missed is asked for again,
+      // then the target); a turn's target; when a turn is carried, the block it crosses into, then the target;
+      // else the block after
       if (turn && ways[turn_way].crosses)
         carry <= '{valid: 1'b1, asked: fetch_request, last: ways[turn_way].last, target: turn_target,
                    way: turn_way, kind: ways[turn_way].kind};
+      else if (carry.valid && fetch_miss) carry.asked <= 1'b0;
       else if (carry.valid && !carry.asked && fetch_request) carry.asked <= 1'b1;
       else if (carry.valid && writing) carry.valid <= 1'b0;
-      if (turn && !ways[turn_way].crosses || fetch_request && (turn || carry.valid && !carry.asked)) begin
+      if (fetch_miss) begin
+        next_block <= in_flight_block;
+        skip <= in_flight_skip;
+      end else if (turn && !ways[turn_way].crosses || fetch_request && (turn || carry.valid && !carry.asked)) begin
         next_block <= (turn ? turn_target[31:4] : carry.target[31:4]);
         skip <= turn ? turn_target[3:0] : carry.target[3:0];
       end else if (fetch_request) begin

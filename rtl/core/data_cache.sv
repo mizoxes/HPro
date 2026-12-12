@@ -38,8 +38,13 @@
 //   S2 the store is released (not when it parked): the store queue frees it
 //      now, as a load that read the arrays before its write still finds it
 //      there; the install has ended (loads waiting for a line try again).
-// No operation enters S0 in the clock after an install's (that read would
-// miss the tags written at the install's S1 edge). A store's tag write (its
+// A flush (M4d1: a code read's line, so the bus has every byte stored into
+// it; M6's snoops and WBINVD) runs as an install whose way is the one
+// holding its line, if any: a dirty line leaves as an install's victim does,
+// and the way's tag is written invalid. (Its caller asks only while no head
+// access is held: the leaving line's read takes the load's port.)
+// No operation enters S0 in the clock after an install's or a flush's (that
+// read would miss the tags written at its S1 edge). A store's tag write (its
 // dirty bits) at one S1 edge is passed to the next S1, whose read missed it
 // (the two sets compared a clock ahead, in S0 and S1).
 // The stores written into the arrays, and the lines installs replace, are
@@ -81,6 +86,11 @@ module data_cache (
   input  logic              install_cancelled,   // (read in S1)
   output logic              install_accepted,    // it enters S0 this clock
   output logic              install_ended,       // it leaves S2 (written at the last edge, or left out)
+  // a line to write back if dirty and drop (held until it has ended)
+  input  logic              flush,
+  input  logic [31:4]       flush_line,
+  output logic              flush_accepted,      // it enters S0 this clock
+  output logic              flush_ended,         // it leaves S2 (its line gone, or never here)
   output logic              busy                 // an operation in S1 or S2
 );
   localparam int WAYS = 4, SETS = 256;
@@ -168,6 +178,8 @@ module data_cache (
 
   // ---- the write pipeline ----
   logic        s1_store, s1_install, s2_store, s2_install;
+  logic        s1_flush, s2_flush, s1_op, s2_op;   // (an install or a flush)
+  logic        s0_flush;                         // a flush enters S0
   logic [31:4] s0_line0, s0_line1, s1_line0, s1_line1;
   logic [31:2] s1_dword;
   logic [7:0]  s1_lanes;
@@ -179,7 +191,8 @@ module data_cache (
   typedef enum logic [2:0] {LEAVING_NONE, LEAVING_READ, LEAVING_CAPTURE, LEAVING_LOW, LEAVING_HIGH,
                             LEAVING_SAVED} leaving_t;
   leaving_t    leaving;
-  logic        redo, again;                      // the install runs again (entering S0), and is that one
+  logic        leaving_flush;                    // ... before a flush, not an install
+  logic        redo, again;                      // the install or flush runs again (entering S0), and is that one
   // a store parked for its line (and the one behind it): none; asking for it; its fill taken (until its install
   // ends); to run again, the first, then the second
   typedef enum logic [1:0] {PARKED_NONE, PARKED_ASKING, PARKED_FILLING, PARKED_READY} parked_t;
@@ -192,25 +205,33 @@ module data_cache (
   logic [31:2] s0_dword;
   logic [7:0]  s0_lanes;
   logic [63:0] s0_data;
-  assign redo = leaving == LEAVING_SAVED && !s1_install && !s2_install;
-  assign install_accepted = install && !s1_install && leaving == LEAVING_NONE;
-  assign rerun = parked == PARKED_READY && !install && !s1_install && !write_buffer_tight && leaving == LEAVING_NONE;
-  assign store_accepted = store && !install && !s1_install && !write_buffer_tight && leaving == LEAVING_NONE
+  assign s1_op = s1_install || s1_flush;
+  assign s2_op = s2_install || s2_flush;
+  assign redo = leaving == LEAVING_SAVED && !s1_op && !s2_op;
+  assign install_accepted = install && !s1_op && leaving == LEAVING_NONE;
+  assign flush_accepted = flush && !install && !s1_op && leaving == LEAVING_NONE;
+  assign rerun = parked == PARKED_READY && !install && !flush && !s1_op && !write_buffer_tight
+              && leaving == LEAVING_NONE;
+  assign store_accepted = store && !install && !flush && !s1_op && !write_buffer_tight && leaving == LEAVING_NONE
                        && parked == PARKED_NONE;
-  // S0: a store's lines are its dword's and the next dword's (an install's, its line twice)
+  // S0: a store's lines are its dword's and the next dword's (an install's or a flush's, its line twice)
   assign s0_dword = rerun ? parked_dword[rerun_second] : store_dword;
   assign s0_lanes = rerun ? parked_lanes[rerun_second] : store_lanes;
   assign s0_data = rerun ? parked_data[rerun_second] : store_data;
-  assign s0_line0 = install || redo ? install_line : s0_dword[31:4];
-  assign s0_line1 = install || redo ? install_line : s0_dword[31:4] + 28'(s0_dword[3:2] == 2'd3);
+  assign s0_flush = redo ? leaving_flush : !install && flush;
+  assign s0_line0 = install || flush || redo ? (s0_flush ? flush_line : install_line) : s0_dword[31:4];
+  assign s0_line1 = install || flush || redo ? (s0_flush ? flush_line : install_line)
+                                             : s0_dword[31:4] + 28'(s0_dword[3:2] == 2'd3);
   always_comb for (int k = 0; k < 2; k++) pipe_set[k] = set_of(in_bank(1'(k), s0_line0, s0_line1));
   always_ff @(posedge clk) begin
     s1_store <= !reset && (store_accepted || rerun);
     s1_rerun <= rerun;
-    s1_install <= !reset && (install_accepted || redo);
+    s1_install <= !reset && (install_accepted || redo && !leaving_flush);
+    s1_flush <= !reset && (flush_accepted || redo && leaving_flush);
     again <= redo;
     s2_store <= !reset && s1_store;
     s2_install <= !reset && s1_install;
+    s2_flush <= !reset && s1_flush;
     s1_line0 <= s0_line0;
     s1_line1 <= s0_line1;
     s1_dword <= s0_dword;
@@ -260,21 +281,25 @@ module data_cache (
   function automatic logic [3:0] dwords_of(input logic [15:0] bytes);
     for (int j = 0; j < 4; j++) dwords_of[j] = |bytes[4 * j +: 4];
   endfunction
-  // an install's way: the first invalid, else the next in turn; it waits while that way's line is dirty
-  logic             install_bank, present, wanted, dirty_victim, installing;
+  // an install's way: the first invalid, else the next in turn (a flush's: the one holding its line); it waits
+  // while that way's line is dirty
+  logic             op_bank, present, wanted, found, dirty_victim, installing, dropping;
   logic [WAYS-1:0]  victim;
   tag_word_t        victim_tag;
   always_comb begin
-    install_bank = install_line[4];
-    present = |way_hit[install_bank];
+    op_bank = s1_line0[4];
+    present = |way_hit[op_bank];
     victim = WAYS'(1) << turn;
-    for (int v = WAYS - 1; v >= 0; v--) if (!s1_tag[install_bank][v].valid) victim = WAYS'(1) << v;
+    for (int v = WAYS - 1; v >= 0; v--) if (!s1_tag[op_bank][v].valid) victim = WAYS'(1) << v;
+    if (s1_flush) victim = way_hit[op_bank];
     victim_tag = '0;
-    for (int v = 0; v < WAYS; v++) if (victim[v]) victim_tag = s1_tag[install_bank][v];
+    for (int v = 0; v < WAYS; v++) if (victim[v]) victim_tag = s1_tag[op_bank][v];
   end
   assign wanted = s1_install && !present && !install_cancelled;
+  assign found = s1_flush && present;
   assign dirty_victim = victim_tag.valid && victim_tag.dirty != 4'd0;
   assign installing = wanted && (again || !dirty_victim);
+  assign dropping = found && (again || !dirty_victim);
   // a store with a line not here: parked (pushing nothing), unless it runs again or that line's page gave an
   // uncacheable line (then those bytes go to the write buffer; each line's page looked up in S0)
   logic [1:0]       line_hit;                    // the store's first line, its second
@@ -330,12 +355,12 @@ module data_cache (
   always_comb
     for (int k = 0; k < 2; k++) begin
       for (int v = 0; v < WAYS; v++) begin
-        tag_write[k][v] = installing && install_bank == 1'(k) && victim[v]
+        tag_write[k][v] = (installing || dropping) && op_bank == 1'(k) && victim[v]
                        || s1_store && way_hit[k][v] && store_bytes[k] != '0;
-        data_write[k][v] = tag_write[k][v];
+        data_write[k][v] = tag_write[k][v] && !s1_flush;
         new_tag[k][v].spare = '0;
-        new_tag[k][v].dirty = s1_install ? 4'd0 : s1_tag[k][v].dirty | dwords_of(store_bytes[k]);
-        new_tag[k][v].valid = 1'b1;
+        new_tag[k][v].dirty = s1_op ? 4'd0 : s1_tag[k][v].dirty | dwords_of(store_bytes[k]);
+        new_tag[k][v].valid = !s1_flush;
         new_tag[k][v].tag = s1_install ? tag_of(install_line) : s1_tag[k][v].tag;
       end
       write_bytes[k] = s1_install ? '1 : store_bytes[k];
@@ -357,7 +382,7 @@ module data_cache (
     if (reset) leaving <= LEAVING_NONE;
     else
       case (leaving)
-        LEAVING_NONE: if (wanted && !again && dirty_victim) leaving <= LEAVING_READ;
+        LEAVING_NONE: if ((wanted || found) && !again && dirty_victim) leaving <= LEAVING_READ;
         LEAVING_READ: leaving <= LEAVING_CAPTURE;
         LEAVING_CAPTURE: leaving <= LEAVING_LOW;
         LEAVING_LOW: if (!write_buffer_tight) leaving <= LEAVING_HIGH;
@@ -365,10 +390,11 @@ module data_cache (
         default: if (redo) leaving <= LEAVING_NONE;     // LEAVING_SAVED
       endcase
     if (leaving == LEAVING_NONE) begin
-      leaving_bank <= install_bank;
-      leaving_set <= write_set[install_bank];
+      leaving_flush <= s1_flush;
+      leaving_bank <= op_bank;
+      leaving_set <= write_set[op_bank];
       leaving_way <= victim;
-      leaving_tags <= s1_tag[install_bank];
+      leaving_tags <= s1_tag[op_bank];
     end
     if (leaving == LEAVING_READ)
       for (int v = 0; v < WAYS; v++)
@@ -412,16 +438,17 @@ module data_cache (
   assign cached_data = s1_data;
   logic        evicted /* verilator public_flat_rd */;
   logic [31:4] evicted_line /* verilator public_flat_rd */;
-  assign evicted = installing && victim_tag.valid;
-  assign evicted_line = {victim_tag.tag, write_set[install_bank], install_bank};
+  assign evicted = (installing || dropping) && victim_tag.valid;
+  assign evicted_line = {victim_tag.tag, write_set[op_bank], op_bank};
 
-  // S2 (a store that parked is not released; an install that waits for its leaving line has not ended)
+  // S2 (a store that parked is not released; an install or a flush that waits for its leaving line has not ended)
   logic s2_parked, s2_waits;
   always_ff @(posedge clk) begin
     s2_parked <= parks;
-    s2_waits <= wanted && !again && dirty_victim;
+    s2_waits <= (wanted || found) && !again && dirty_victim;
   end
   assign store_released = s2_store && !s2_parked;
   assign install_ended = s2_install && !s2_waits;
-  assign busy = s1_store || s1_install || s2_store || s2_install || leaving != LEAVING_NONE || parked != PARKED_NONE;
+  assign flush_ended = s2_flush && !s2_waits;
+  assign busy = s1_store || s1_op || s2_store || s2_op || leaving != LEAVING_NONE || parked != PARKED_NONE;
 endmodule

@@ -69,10 +69,13 @@ module front_end
   input  logic [GSHARE_ROW-1:0]          gshare_write_row,
   input  logic [3:0]                     gshare_write_column,
   input  logic [1:0]                     gshare_write_counter,
-  // instruction memory: a block asked for in one clock is answered in the next
+  // the code cache: a block asked for in one clock is answered in the next; a miss of a block wanted
   output logic                           fetch_request,
   output logic [31:4]                    fetch_block,
   input  logic [127:0]                   fetch_bytes,
+  input  logic                           fetch_hit,
+  output logic                           fetch_miss,
+  output logic [31:4]                    fetch_miss_block,
   // a REP string's batch, as an integer port writes its setup, and a predicted batch found wrong
   // (string_sequencer.sv)
   input  logic                           string_setup,
@@ -135,7 +138,8 @@ module front_end
   logic [31:0]       turn_return_address;
   logic [RETURNS-1:0][31:0] returns;        // the return stack: return_top its newest
   logic [$clog2(RETURNS)-1:0] return_top;
-  fetch_queue u_fetch (.clk, .reset, .fetch_request, .fetch_block, .fetch_bytes, .bytes(ring_bytes),
+  fetch_queue u_fetch (.clk, .reset, .fetch_request, .fetch_block, .fetch_bytes, .fetch_hit, .fetch_miss,
+                       .fetch_miss_block, .bytes(ring_bytes),
                        .lengths(ring_lengths), .ends(ring_ends), .wraps(ring_wraps), .shapes(ring_shapes),
                        .blocks(ring_blocks), .head(ring_head), .available, .tail(ring_tail), .next_head,
                        .redirect(refetch),

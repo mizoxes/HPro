@@ -4,9 +4,8 @@
 // instruction retired (an instruction's micro-ops may retire over two
 // clocks). The program is a flat binary at address 0 that ends at `jmp $`
 // (tools/random_program.py) or HLT (h86's programs; HLT itself is M6's: the
-// bench ends before it). The core fetches from its own copy of the
-// memory, a block answered the clock after it is asked for, and reads and
-// writes data through the i486 bus, behind which the same copy is
+// bench ends before it). The core reads its code and reads and writes
+// its data through the i486 bus, behind which is a copy of the memory
 // (bus_slave.h); the model has a copy of its own. So with the 64 K ports:
 // the bus slave's and the model's, each a byte a port, a read adding one to
 // it. The data cache is write-back (D22): memory as the program sees it is
@@ -179,8 +178,6 @@ int main(int argc, char **argv) {
             return 1;
         }
         core.eval();
-        bool fetching = core.fetch_request;
-        uint32_t block = core.fetch_block;
         unsigned retired = core.retired, last = core.retired_last;   // (in order: 0, 1, 3 or 7)
         uint32_t eips[3] = {core.retired_eip[0], core.retired_eip[1], core.retired_eip[2]};
         uint32_t values[3] = {root->core__DOT__commit_value[0], root->core__DOT__commit_value[1],
@@ -192,8 +189,6 @@ int main(int argc, char **argv) {
         core.clk = 1;
         core.eval();
         clocks++;
-        if (fetching)
-            for (int w = 0; w < 4; w++) core.fetch_bytes[w] = read_bytes(core_memory, block * 16 + w * 4, 4);
 
         if (draining) {
             if (!core.stores_written) {

@@ -12,8 +12,11 @@
 // cycles, held until its retry reads them here in place of the cache's
 // (M2c), but for a line the cache has (D22: it may be dirty there).
 // A locked instruction's read is its head access with LOCK#, released by
-// its store's write (D69). Not yet: code reads (fetch has its own memory
-// until M4), special cycles, INTA, HOLD, AHOLD and EADS# (M6).
+// its store's write (D69). A code cache miss (M4d1) is read as the bus
+// interface's code read, one line at a time, after the data cache has
+// written back and dropped the line if it held it dirty (so the bus has
+// every byte stored into it; the read starts with the write buffer empty).
+// Not yet: special cycles, INTA, HOLD, AHOLD and EADS# (M6).
 module data_memory (
   input  logic         clk,
   input  logic         reset,
@@ -47,6 +50,16 @@ module data_memory (
   output logic         store_accepted,
   output logic         store_released,
   output logic         quiet,                // no store in the write pipeline or the write buffer
+  // the code cache's misses: a line fetch wants (asked again while fetch wants it); the bus interface's last
+  // code line (until its next code read starts), and a line it read to install
+  input  logic         code_miss,
+  input  logic [31:4]  code_miss_line,
+  output logic         code_last_valid,
+  output logic [31:4]  code_last_line,
+  output logic [127:0] code_last_bytes,
+  output logic         code_install,
+  output logic [31:4]  code_install_line,
+  output logic [127:0] code_install_bytes,
   // the bus pins (active-low pins as levels: 0 asserted)
   output logic [29:0]  bus_a,                // A31-A2
   output logic [3:0]   bus_be_n,
@@ -84,11 +97,31 @@ module data_memory (
     for (int k = 0; k < 2; k++)
       head_bytes[32 * k +: 32] = read_hit[k] && !held_port ? cache_bytes[32 * k +: 32] : held_bytes[32 * k +: 32];
   assign read_bytes = read_held ? head_bytes : cache_bytes;
+  // a code miss: its line flushed from the data cache (asked while no head access is held: the flush may
+  // take the load's port), then read; the misses meanwhile are dropped (fetch asks again)
+  typedef enum logic [1:0] {CODE_IDLE, CODE_FLUSH, CODE_FLUSHING, CODE_READ} code_state_t;
+  code_state_t  code_state;
+  logic [31:4]  code_wanted;
+  logic         flush_accepted, flush_ended;
+  always_ff @(posedge clk)
+    if (reset) code_state <= CODE_IDLE;
+    else
+      case (code_state)
+        CODE_IDLE: if (code_miss) begin
+          code_wanted <= code_miss_line;
+          code_state <= CODE_FLUSH;
+        end
+        CODE_FLUSH: if (flush_accepted) code_state <= CODE_FLUSHING;
+        CODE_FLUSHING: if (flush_ended) code_state <= CODE_READ;
+        default: if (code_last_valid && code_last_line == code_wanted) code_state <= CODE_IDLE;   // CODE_READ
+      endcase
+
   data_cache u_cache (
     .clk, .reset, .read_dword, .read_next_dword, .read_bytes(cache_bytes), .read_hit,
     .store, .store_dword, .store_lanes, .store_data, .store_unlocks, .write_buffer_tight(tight), .store_accepted, .store_released,
     .push, .push_dword, .push_lanes, .push_data, .push_unlock, .asking, .asked_line, .asked_taken(store_miss), .uncacheable,
     .install, .install_line, .install_bytes, .install_cancelled, .install_accepted, .install_ended,
+    .flush(code_state == CODE_FLUSH && !held), .flush_line(code_wanted), .flush_accepted, .flush_ended,
     .busy(cache_busy));
 
   // the parked store's line, taken by the fill buffer when it is idle and no load misses
@@ -131,7 +164,7 @@ module data_memory (
     .held, .held_bytes, .held_port, .held_taken(read_held), .ended(fill_ended), .ended_uncached(fill_uncached),
     .uncacheable);
 
-  // HSoC's bus interface, its other requesters idle
+  // HSoC's bus interface, its other requesters idle (M6's)
   /* verilator lint_off PINCONNECTEMPTY */
   biu u_biu (
     .clk, .rst(reset),
@@ -145,14 +178,14 @@ module data_memory (
     .dread_accept(read_accepted), .dread_done(read_done),
     .io_req(io_request), .io_write, .io_dword(read_request_dword), .io_be(io_lanes), .io_data, .io_accept(io_accepted),
     .io_done,
-    .cread_req(1'b0), .cread_line('0), .cread_pcd(1'b0), .cread_pwt(1'b0),
+    .cread_req(code_state == CODE_READ), .cread_line(code_wanted), .cread_pcd(1'b0), .cread_pwt(1'b0),
     .store_go(1'b0), .store_line('0), .store_cs('0), .store_paged(1'b0), .store_way_hit('0), .store_frames('0),
-    .store_bit11(1'b0), .code_valid(), .code_line(), .code_bytes(),
+    .store_bit11(1'b0), .code_valid(code_last_valid), .code_line(code_last_line), .code_bytes(code_last_bytes),
     .xfer(transfer), .xfer_dword(transfer_dword), .xfer_data(transfer_data), .xfer_code(), .xfer_io(),
-    .line_first, .line_last, .line_cacheable, .fb_idle(fill_idle), .install_code(),
+    .line_first, .line_last, .line_cacheable, .fb_idle(fill_idle), .install_code(code_install),
     .special_req(1'b0), .unpaged_pcd(1'b0), .unpaged_pwt(1'b0), .special_be('0), .special_accept(),
     .special_done(), .inta_req(1'b0), .inta_accept(), .inta_done(), .inta_vector(), .code_dropped(),
-    .install_line(), .install_bytes(),
+    .install_line(code_install_line), .install_bytes(code_install_bytes),
     .a(bus_a), .be_n(bus_be_n), .ads_n(bus_ads_n), .m_io(bus_m_io), .d_c(bus_d_c), .w_r(bus_w_r),
     .blast_n(bus_blast_n), .lock_n(bus_lock_n), .pcd(bus_pcd), .pwt(), .d_out(bus_d_out), .d_drive(bus_d_drive),
     .rdy_n(bus_rdy_n), .brdy_n(bus_brdy_n), .ken_n(bus_ken_n), .d_in(bus_d_in),
