@@ -11,7 +11,8 @@
 //           an integer port's: the control word): a one-clock one, or the
 //           adder's (x87_adder.sv: this clock and two more, a long one);
 //   write   the result into its ROB entry, and to its consumers' read and
-//           execute stages, and the flags it raised (the adder's).
+//           execute stages, and the flags it raised (the adder's; a
+//           compare's or FXAM's, with its condition codes: x87_compare.sv).
 // A one-clock micro-op wakes its consumers as it is granted (the x87
 // queue's), a long one in its first execute stage (once its read is not
 // cancelled), so a dependent one executes as its producer writes; a load's
@@ -137,9 +138,18 @@ module x87_port
       4'(X87_ABSOLUTE):    result.sign = 1'b0;
       4'(X87_CONSTANT):    result = '{1'b0, constant.exponent, constant.truncated + 64'(rounds_up)};
       4'(X87_JOIN):        result.significand = operand[0].significand;
-      default: ;                             // X87_MOVE
+      default: ;                             // X87_MOVE; the compares (no value)
     endcase
   end
+  // the compares and FXAM: their condition codes and flags
+  x87_raised_t compared;
+  x87_compare u_compare (.a(operand[0]), .b(e_uop.function_code == 4'(X87_TEST) ? '0 : operand[1]),
+                         .unordered_quiet(e_uop.function_code == 4'(X87_COMPARE_UNORDERED)),
+                         .examine(e_uop.function_code == 4'(X87_EXAMINE)), .empty(e_uop.immediate[0]),
+                         .raised(compared));
+  logic compares;
+  assign compares = e_uop.function_code == 4'(X87_COMPARE) || e_uop.function_code == 4'(X87_COMPARE_UNORDERED)
+                 || e_uop.function_code == 4'(X87_TEST) || e_uop.function_code == 4'(X87_EXAMINE);
 
   // the adder: its operands now, its result two clocks later (a long micro-op's second and third stages)
   logic        e_long;
@@ -166,6 +176,6 @@ module x87_port
     w_valid <= !reset && !flush && finishing_valid;
     w_tag <= finishing_tag;
     w_result <= e3_valid ? sum : result;
-    w_raised <= e3_valid ? sum_raised : '0;
+    w_raised <= e3_valid ? sum_raised : compares ? compared : '0;
   end
 endmodule

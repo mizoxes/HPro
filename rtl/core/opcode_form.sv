@@ -94,7 +94,9 @@ module opcode_form
             case ({opcode[2:0], reg_field})
               {3'd1, 3'd0}, {3'd5, 3'd0}, {3'd1, 3'd5}: form = FORM_LOAD;   // FLD m32, FLD m64, FLDCW
               {3'd0, 3'd0}, {3'd0, 3'd4}, {3'd0, 3'd5},                   // FADD, FSUB, FSUBR m32, m64
-              {3'd4, 3'd0}, {3'd4, 3'd4}, {3'd4, 3'd5}: form = FORM_LOAD_OPERATION;
+              {3'd4, 3'd0}, {3'd4, 3'd4}, {3'd4, 3'd5},
+              {3'd0, 3'd2}, {3'd0, 3'd3},                                 // FCOM, FCOMP m32, m64
+              {3'd4, 3'd2}, {3'd4, 3'd3}: form = FORM_LOAD_OPERATION;
               {3'd1, 3'd2}, {3'd1, 3'd3}, {3'd5, 3'd2}, {3'd5, 3'd3},     // FST(P) m32, FST(P) m64,
               {3'd1, 3'd7}: form = FORM_STORE;                             // FNSTCW
               {3'd5, 3'd7}: form = FORM_OPERATION_STORE;                   // FNSTSW m16

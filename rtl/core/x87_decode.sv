@@ -16,7 +16,9 @@
 // significand stored, then the sign and exponent), their bits as they are;
 // M5b2's: FADD, FSUB and FSUBR, their popping forms and m32 and m64 (the
 // operand loaded into the x87 temporary first), FSUBR as FSUB with its
-// operands swapped.
+// operands swapped; M5b3's compares: FCOM, FCOMP (D8, DC's aliases, m32,
+// m64), FCOMPP, FUCOM, FUCOMP, FUCOMPP, FTST and FXAM (an empty ST(0) is
+// the decoder's to say), setting all four condition codes.
 // The decoder puts a memory form's register, size and format in its
 // load or store micro-ops (m80's: the significand's; the decoder adds the
 // sign and exponent's word). A stack fault (a read of an empty register, a push onto a
@@ -77,6 +79,23 @@ module x87_decode
   endfunction
   logic fsubr;                           // /5 (D8's, DC's memory forms): the operand less ST(0)
   assign fsubr = reg_field == 3'd5;
+  // a compare's or FXAM's micro-op: ST(0) against b, the condition codes its result
+  function automatic uop_t compare(input x87_function_t which, input register_t second);
+    compare = '0;
+    compare.kind = KIND_X87;
+    compare.size = 2'd2;
+    compare.function_code = 4'(which);
+    compare.source_a = st0;
+    compare.source_b = second;
+  endfunction
+  // the register compares: FCOM, FCOMP ST(i) (D8 D0-DF; DC's the same), FUCOM, FUCOMP ST(i) (DD E0-EF), and
+  // FCOMPP (DE D9), FUCOMPP (DA E9) against ST(1) (their i), popping twice
+  logic       register_compare;
+  logic [1:0] compare_pops;
+  assign register_compare = (escape == 3'd0 || escape == 3'd4) && reg_field[2:1] == 2'b01
+                         || escape == 3'd5 && reg_field[2:1] == 2'b10
+                         || escape == 3'd6 && modrm == 8'hD9 || escape == 3'd2 && modrm == 8'hE9;
+  assign compare_pops = escape == 3'd6 || escape == 3'd2 ? 2'd2 : 2'(reg_field[0]);
 
   logic in_set, faults, control;         // control: FIP and FOP stay (the model's control instructions)
   x87_stack_t after;
@@ -115,6 +134,19 @@ module x87_decode
           memory_register = X87_TEMPORARY_REGISTER;
           memory_format = escape[2] ? X87_FORMAT_DOUBLE : X87_FORMAT_SINGLE;
           effect.condition_mask[1] = 1'b1;
+        end
+        {3'd0, 3'd2}, {3'd0, 3'd3}, {3'd4, 3'd2}, {3'd4, 3'd3}: begin   // FCOM, FCOMP m32, m64
+          in_set = 1'b1;
+          faults = st0_empty;
+          operation = compare(X87_COMPARE, X87_TEMPORARY_REGISTER);
+          memory_size = escape[2] ? 2'd3 : 2'd2;
+          memory_register = X87_TEMPORARY_REGISTER;
+          memory_format = escape[2] ? X87_FORMAT_DOUBLE : X87_FORMAT_SINGLE;
+          if (reg_field[0]) begin
+            after.empty[slot(3'd0)] = 1'b1;
+            after.top = stack_before.top + 3'd1;
+          end
+          effect.condition_mask = 4'b1111;
         end
         {3'd3, 3'd5}: begin                               // FLD m80
           in_set = 1'b1;
@@ -181,7 +213,17 @@ module x87_decode
         end
         default: ;
       endcase
-    else
+    else if (register_compare) begin
+      in_set = 1'b1;
+      faults = st0_empty || sti_empty;
+      operation = compare(escape == 3'd0 || escape == 3'd4 ? X87_COMPARE : X87_COMPARE_UNORDERED, sti);
+      if (compare_pops != 2'd0) begin
+        after.empty[slot(3'd0)] = 1'b1;
+        after.empty[slot(3'd1)] = compare_pops == 2'd2 || stack_before.empty[slot(3'd1)];
+        after.top = stack_before.top + 3'(compare_pops);
+      end
+      effect.condition_mask = 4'b1111;
+    end else
       case (escape)
         3'd1:
           case (reg_field)
@@ -204,15 +246,22 @@ module x87_decode
               effect.condition_mask[1] = 1'b1;
             end
             3'd2: in_set = i == 3'd0;                     // FNOP
-            3'd4: begin                                   // FCHS, FABS
-              in_set = i == 3'd0 || i == 3'd1;
-              faults = st0_empty;
-              operation.kind = KIND_X87;
-              operation.function_code = i[0] ? 4'(X87_ABSOLUTE) : 4'(X87_CHANGE_SIGN);
-              operation.destination = st0;
-              operation.source_b = st0;
-              effect.condition_mask[1] = 1'b1;
-            end
+            3'd4:
+              if (i == 3'd4 || i == 3'd5) begin           // FTST, FXAM (an empty ST(0) examined: no fault)
+                in_set = 1'b1;
+                faults = i == 3'd4 && st0_empty;
+                operation = compare(i[0] ? X87_EXAMINE : X87_TEST, '0);
+                operation.immediate[0] = st0_empty;
+                effect.condition_mask = 4'b1111;
+              end else begin                              // FCHS, FABS
+                in_set = i == 3'd0 || i == 3'd1;
+                faults = st0_empty;
+                operation.kind = KIND_X87;
+                operation.function_code = i[0] ? 4'(X87_ABSOLUTE) : 4'(X87_CHANGE_SIGN);
+                operation.destination = st0;
+                operation.source_b = st0;
+                effect.condition_mask[1] = 1'b1;
+              end
             3'd5: begin                                   // FLD1 FLDL2T FLDL2E FLDPI FLDLG2 FLDLN2 FLDZ
               in_set = i != 3'd7;
               faults = push_full;

@@ -311,8 +311,10 @@ package hpro_pkg;
     endcase
   endfunction
   // the flags an x87 micro-op's execution raises, ORed into the status word as it commits: the exceptions
-  // (the status word's bits 5:0: PE UE OE ZE DE IE) and C1's round-up (an instruction that rounds sets C1 to it)
+  // (the status word's bits 5:0: PE UE OE ZE DE IE), C1's round-up (an instruction that rounds sets C1 to it),
+  // and the condition codes a compare or FXAM finds, {C3, C2, C1, C0} (ORed with its decoded ones)
   typedef struct packed {
+    logic [3:0] condition;
     logic       round_up;
     logic [5:0] exceptions;
   } x87_raised_t;
@@ -415,7 +417,11 @@ package hpro_pkg;
                                                    // by the control word's RC
                             X87_JOIN,              // a's significand under b's sign and exponent (FLD m80's)
                             X87_ADD,               // a + b (x87_adder.sv: three clocks, rounded by PC and RC)
-                            X87_SUBTRACT           // a - b
+                            X87_SUBTRACT,          // a - b
+                            X87_COMPARE,           // a against b: the condition codes (x87_compare.sv: FCOM)
+                            X87_COMPARE_UNORDERED, // ... FUCOM's (a QNaN raises no IE)
+                            X87_TEST,              // a against zero (FTST)
+                            X87_EXAMINE            // a's class (FXAM; the immediate's bit 0: a is empty)
                            } x87_function_t;
 
   typedef enum logic [2:0] {CONSTANT_ONE, CONSTANT_L2T, CONSTANT_L2E, CONSTANT_PI, CONSTANT_LG2, CONSTANT_LN2,

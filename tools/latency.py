@@ -143,6 +143,10 @@ CASES = [
     ("fsub m64",         "fninit\n    fld1\n    mov ebx, 1100h\n    mov dword ptr [ebx+4], 3FF00000h",
                                                                            "fsub qword ptr [ebx]",       1, 3),
     ("fadd; fchs",       "fninit\n    fld1\n    fld1",                  "fadd st, st(1)\n    fchs",   2, 2.5),
+    # M5b3: the compares (Agner's FCOM, FTST 1, no register written: throughput, one a clock); with FNSTSW AX
+    # the chain is through EAX (FNSTSW merges AX into it: Agner's 7; AND 1), FCOM beside it
+    ("fcom st(1)",       "fninit\n    fld1\n    fldz",                  "fcom st(1)",                 1, 1),
+    ("fcom; fnstsw ax",  "fninit\n    fld1\n    fldz",                  "fcom st(1)\n    fnstsw ax\n    and eax, 0", 3, 8 / 3),
 ]
 N = 64
 

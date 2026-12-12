@@ -150,8 +150,9 @@ module core
         committed_stack = commit_x87[k].after;
         if (commit_x87[k].action == STATUS_CLEAR) committed_status[6:0] = '0;
         for (int c = 0; c < 4; c++)
-          if (commit_x87[k].condition_mask[c]) committed_status[c == 3 ? STATUS_C3 : STATUS_C0 + c] = commit_x87[k].condition[c];
-        if (commit_x87[k].condition_mask[1]) committed_status[STATUS_C1] = commit_x87[k].condition[1] || commit_raised[k].round_up;
+          if (commit_x87[k].condition_mask[c])
+            committed_status[c == 3 ? STATUS_C3 : STATUS_C0 + c] = commit_x87[k].condition[c] || commit_raised[k].condition[c]
+                                                                 || c == 1 && commit_raised[k].round_up;
         if (commit_x87[k].pointers) {committed_fip, committed_fop} = {commit_eip[k], commit_x87[k].opcode};
         if (commit_x87[k].action == STATUS_INITIALIZE) begin
           committed_status = '0;

@@ -14,6 +14,9 @@ step4_plan.md's "M5 in steps". Built so far:
   4-aligned its long form;
 - M5b1 and M5b2: the adder, with FADD, FSUB and FSUBR in every form, 3
   clocks as the Pentium Pro's.
+- M5b3a: the compares (FCOM, FUCOM and their popping forms, FTST) and
+  FXAM, one clock, their condition codes computed in the port and set at
+  retirement.
 
 The plan:
 - **The stack resolved at decode.** The decoders keep TOP, the value name
