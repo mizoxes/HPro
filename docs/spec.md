@@ -1,26 +1,26 @@
 # HPro specification, draft 0.2
 
-Status: draft (2026-12-09). Decisions are in `decisions.md`; a **Proposed**
+Status: draft (2026-12-09; the board D23, 2026-12-12). Decisions are in `decisions.md`; a **Proposed**
 one changes only by a logged decision. Sections marked *(from the
 performance model)* are filled in step 3 (D9).
 
 HPro is an out-of-order CPU with exactly HSoC's ISA and behaviour (D1),
-built to run Quake as fast as possible on the DE10-Nano (D2).
+built to run Quake as fast as possible on the Kria KV260 (D2, D23).
 
 ## 1. Requirements
 
 1. **The ISA and behaviour** (D1): HSoC's, restated in §2 so this document
    stands alone. HSoC's C model (`~/HSoC/model/`) is the reference.
 2. **Performance** (D2): Quake 1 `timedemo demo1` as fast as possible on
-   the DE10-Nano: clocks per frame (frames 5–80) times the Fmax Quartus
+   the Kria KV260 (D23): clocks per frame (frames 5–80) times the Fmax Vivado
    reaches, on Quake built with id's x86 assembly (D12); HSoC's C-only
    build is a second check. Baseline: HSoC in order, 8.79 M clocks a frame
    (frames 2–80), 11.4 fps at 100 MHz, on paged Quake with zero-wait memory
    (HSoC commit 1672635, D12).
 3. **Latency floor** (D3): no instruction slower than on the Pentium Pro
    (Intel Architecture Optimization Manual, 242816).
-4. **Area** (D2): the CPU and the board fit the Cyclone V 5CSEBA6 (about
-   42k ALMs; Quartus confirms the figures).
+4. **Area** (D2, D23): the CPU and the board fit the KV260's XCK26 (about
+   117k LUTs; Vivado confirms the figures).
 5. **Correctness:** every instruction and every fault as §2 says, in every
    sequence, interrupted or not, in lockstep with the model.
 6. **Clean by construction:** one mechanism per problem; no patches; no
@@ -82,7 +82,7 @@ undefined flags and results the model fixes (D21).
 From the brief and what HSoC, hcpu and h86 cost. For an out-of-order core:
 
 1. **The whole CPU is the timing judge from the first module**, in FO4 on
-   every change and in Quartus at milestones (D4). The loops to watch:
+   every change and in the FPGA tool (Vivado, D23) at milestones (D4). The loops to watch:
    wakeup/select, rename with its dependence checks, retirement, a load's
    speculative wakeup, the flush on a mispredict, and (D3) the dependent
    ALU operation back to back.
@@ -117,8 +117,8 @@ From the brief and what HSoC, hcpu and h86 cost. For an out-of-order core:
     blocks; descriptive names and a comment on every port, parameter and
     signal (no `a`, `b`, `s`, `ctl`); the least logic that does the job;
     a reader new to the design can follow a module from its header.
-11. **FPGA-aware, not FPGA-specific:** structures map onto the Cyclone V's
-    M10K blocks, MLABs and DSP blocks where that saves ALMs, behind small
+11. **FPGA-aware, not FPGA-specific:** structures map onto the FPGA's
+    block RAMs, distributed RAMs and DSP blocks where that saves logic, behind small
     wrapper modules so the FO4 flow still synthesizes the same design.
 
 ## 4. The microarchitecture
@@ -144,8 +144,9 @@ D12).
 
 ## 5. Caches, memory, bus
 
-HSoC's i486 bus and chipset (D6), the MiSTer SDRAM board through HSoC's MC
-(D5). KEN# marks what may be cached; an uncached access or I/O goes out
+HSoC's i486 bus and chipset (D6); memory is the KV260's DDR4 behind the
+processing system's AXI ports (D23, over D5's MiSTer SDRAM board through
+HSoC's MC). KEN# marks what may be cached; an uncached access or I/O goes out
 only from the oldest instruction.
 
 - **Data cache:** 32 KB, 4-way, 16-byte lines, write-back with a dirty bit
@@ -153,8 +154,9 @@ only from the oldest instruction.
   store a clock (D22, over D17's write-through). HSoC's 8-entry write
   buffer takes the dirty dwords of a line leaving, and the stores to the
   last four pages that gave a line KEN# didn't make cacheable.
-- **No L2** for now: reconsidered if the core's clock outruns the SDRAM's
-  (the model: an L2 of 256 KB gains 2.8 %).
+- **No L2** for now: reconsidered with the KV260's memory, where a miss
+  costs more than the model's (the model: an L2 of 256 KB gains 2.8 %; in
+  UltraRAM, to be measured at M7).
 - **TLBs:** HSoC's (a 32-entry 4-way TLB and a 4-entry code TLB, D13).
 
 ## 6. Verification
@@ -178,6 +180,6 @@ only from the oldest instruction.
 | | |
 |---|---|
 | timing | Yosys/ABC, osu035 cells, the whole CPU: `map -r` to compare changes, the average of several normal runs to report |
-| FPGA | Quartus Prime Lite for the 5CSEBA6: Fmax, ALMs, M10K and DSP blocks, at milestones |
+| FPGA | Vivado for the KV260's XCK26 (D23): Fmax, LUTs, block RAMs and DSP blocks, at milestones (Quartus for the Cyclone V parts until 2026-12-12) |
 | area | transistors from the synthesized gates, beside the FPGA figures |
-| Quake | clocks per frame over frames 5–80, and fps at the Quartus Fmax |
+| Quake | clocks per frame over frames 5–80, and fps at the Vivado Fmax |
