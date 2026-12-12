@@ -52,8 +52,9 @@
 // Until a store is written, fetch's blocks of its lines are turned away
 // (the store queue), and its write invalidates them in the code cache.
 // An assist (M5a3c: an x87 instruction's eight-byte access not 4-aligned;
-// M5d1: a stack fault) flushes before its instruction, which is fetched
-// again and decoded in its long form (rob.sv, align.sv, decoder.sv). An x87
+// M5d1: a stack fault) flushes before its micro-op (its instruction's first
+// but FBSTP's), and the instruction is fetched again and decoded in its long
+// form (rob.sv, align.sv, decoder.sv). An x87
 // instruction whose unmasked exception keeps its destination (rob.sv)
 // commits its flags and condition codes alone: no value, no change of the
 // stack, no store; and the next is fetched again.
@@ -137,6 +138,9 @@ module core
   logic [31:0]      architectural_fip /* verilator public_flat_rd */, committed_fip;
   logic [31:0]      architectural_fdp /* verilator public_flat_rd */, committed_fdp;
   logic [10:0]      architectural_fop /* verilator public_flat_rd */, committed_fop;
+  logic             architectural_rounded_up, committed_rounded_up;   // the committing instruction's micro-ops so
+                                                                        // far rounded up: its C1 (FBSTP's from its
+                                                                        // first, its codes from its last)
   // the architectural status word (FNSTSW's value as it commits): TOP from the stack, and ES and B set while an
   // exception flag is set whose mask bit is clear (the host's x87 derives them so: FLDCW can raise them)
   logic [15:0] status_word /* verilator public_flat_rd */;
@@ -147,8 +151,10 @@ module core
   always_comb begin
     {committed_stack, committed_status} = {architectural_stack, architectural_status};
     {committed_fip, committed_fdp, committed_fop} = {architectural_fip, architectural_fdp, architectural_fop};
+    committed_rounded_up = architectural_rounded_up;
     for (int k = 0; k < WIDTH; k++) begin
       if (committing[k]) committed_status[6:0] = committed_status[6:0] | {commit_raised[k].stack_fault, commit_raised[k].exceptions};
+      if (committing[k]) committed_rounded_up = committed_rounded_up || commit_raised[k].round_up;
       if (committing[k] && commit_data_pointer[k]) committed_fdp = commit_offset[k];
       if (committing[k] && commit_x87[k].valid) begin
         if (!commit_kept[k]) committed_stack = commit_x87[k].after;
@@ -156,7 +162,8 @@ module core
         for (int c = 0; c < 4; c++)
           if (commit_x87[k].condition_mask[c] && !(commit_raised[k].codes_kept && (c == 0 || c == 3)))
             committed_status[c == 3 ? STATUS_C3 : STATUS_C0 + c] = commit_x87[k].condition[c] || commit_raised[k].condition[c]
-                                                                 || c == 1 && commit_raised[k].round_up;
+                                                                 || c == 1 && committed_rounded_up;
+        committed_rounded_up = 1'b0;
         if (commit_x87[k].pointers) {committed_fip, committed_fop} = {commit_eip[k], commit_x87[k].opcode};
         if (commit_x87[k].action == STATUS_INITIALIZE) begin
           committed_status = '0;
@@ -549,7 +556,7 @@ module core
   logic             x87_granted, x87_granted_speculative, x87_issue_valid, x87_issue_speculative, x87_w_valid;
   tag_t             x87_granted_tag, x87_issue_tag, x87_finishing_tag, x87_long_wake_tag, x87_w_tag;
   logic             x87_finishing_valid, x87_long_wake, x87_granted_long;
-  logic             x87_divider_busy, x87_divider_claim;
+  logic             x87_iterative_busy, x87_iterative_claim;
   x87_raised_t      x87_w_raised;
   tag_t [2:0]       x87_grant_source, x87_issue_source;
   uop_t             x87_issue_uop;
@@ -584,7 +591,7 @@ module core
     .clk, .reset, .flush, .write(dispatch & x87_uop), .write_uop(renamed), .write_tag(new_tag),
     .write_in_rob(in_rob), .write_waiting(waiting), .write_woken_now(woken_now), .write_woken_spec(woken_spec),
     .write_source(source_tag), .room(x87_room), .wakeup, .load_failed(load_w_failed),
-    .divider_busy(x87_divider_busy), .divider_claim(x87_divider_claim), .granted(x87_granted), .granted_long(x87_granted_long), .granted_tag(x87_granted_tag), .granted_speculative(x87_granted_speculative),
+    .iterative_busy(x87_iterative_busy), .iterative_claim(x87_iterative_claim), .granted(x87_granted), .granted_long(x87_granted_long), .granted_tag(x87_granted_tag), .granted_speculative(x87_granted_speculative),
     .grant_source(x87_grant_source), .issue_valid(x87_issue_valid), .issue_uop(x87_issue_uop),
     .issue_tag(x87_issue_tag), .issue_in_rob(x87_issue_in_rob), .issue_source(x87_issue_source),
     .issue_speculative(x87_issue_speculative));
@@ -597,7 +604,7 @@ module core
     .architectural, .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid),
     .all_w_tag(w_tag), .all_w_result(w_result), .load_valid(load_w_valid), .load_tag(load_w_tag),
     .load_value(load_w_value), .load_x87_value(load_w_x87_value), .load_failed(load_w_failed),
-    .divider_busy(x87_divider_busy), .divider_claim(x87_divider_claim),
+    .iterative_busy(x87_iterative_busy), .iterative_claim(x87_iterative_claim),
     .long_wake(x87_long_wake), .long_wake_tag(x87_long_wake_tag), .finishing_valid(x87_finishing_valid),
     .finishing_tag(x87_finishing_tag), .w_valid(x87_w_valid), .w_tag(x87_w_tag), .w_result(x87_w_result),
     .w_raised(x87_w_raised));
@@ -818,6 +825,7 @@ module core
       architectural_x87 <= '0;
       architectural_stack <= X87_STACK_RESET;
       {architectural_status, architectural_fip, architectural_fdp, architectural_fop} <= '0;
+      architectural_rounded_up <= 1'b0;
       architectural_direction <= 1'b0;
       architectural_identification <= 1'b0;
     end else begin
@@ -835,6 +843,7 @@ module core
       architectural_history <= committed_history;
       {architectural_stack, architectural_status} <= {committed_stack, committed_status};
       {architectural_fip, architectural_fdp, architectural_fop} <= {committed_fip, committed_fdp, committed_fop};
+      architectural_rounded_up <= committed_rounded_up && !flush;   // (an assist's: its instruction again)
     end
   end
 

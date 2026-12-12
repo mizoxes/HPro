@@ -453,17 +453,17 @@ def x87():
     return image.replace(" ", "w ", 1) if r.randrange(4) == 0 else image     # (FNSTENVW, FNSAVEW)
 
 # The fast path's x87 (HPro M5b5, `fastx87`): the instructions built so far (M5c's divides and square root,
-# M5d2's remainders, FRNDINT, FSCALE and FXTRACT among them), none that takes the long path (M5d's: the rest, the images, BCD, and any stack
-# fault). Each pass starts
+# M5d2's remainders, FRNDINT, FSCALE, FXTRACT, FBLD and FBSTP among them), none that takes the long path (M5d's:
+# the rest, the images, and any stack fault). Each pass starts
 # from FNINIT, and the stack is followed here (which slots are empty), so no instruction overflows the
 # stack or reads an empty register.
 FAST_MEMORY_ARITH = ["fadd", "fmul", "fcom", "fcomp", "fsub", "fsubr", "fdiv", "fdivr"]
 FAST_REGISTER_ARITH = ["fadd", "fmul", "fsub", "fsubr", "fdiv", "fdivr"]
 FAST_LOADS = ["fld dword ptr %s", "fld qword ptr %s", "fld tbyte ptr %s", "fild word ptr %s", "fild dword ptr %s",
-              "fild qword ptr %s"]
+              "fild qword ptr %s", "fbld tbyte ptr %s"]
 FAST_STORES = ["fst dword ptr %s", "fst qword ptr %s", "fstp dword ptr %s", "fstp qword ptr %s",
                "fstp tbyte ptr %s", "fist word ptr %s", "fist dword ptr %s", "fistp word ptr %s",
-               "fistp dword ptr %s", "fistp qword ptr %s"]
+               "fistp dword ptr %s", "fistp qword ptr %s", "fbstp tbyte ptr %s"]
 fast_top, fast_empty = 0, [True] * 8                  # the stack: TOP, and each physical slot's emptiness
 
 def fast_x87():

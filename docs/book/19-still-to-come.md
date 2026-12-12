@@ -48,6 +48,9 @@ step4_plan.md's "M5 in steps". Built so far:
   (x87_exponent.sv), three clocks in the adder's stages. FXTRACT is two
   micro-ops: the significand into the pushed register, then the exponent
   into ST(0)'s.
+- M5d2c: FBLD and FBSTP in the BCD unit (x87_bcd.sv), beside the divider
+  in the port's iterative slot: FBLD three digits a clock, FBSTP two bits
+  a clock by the double dabble.
 
 The plan:
 - **The stack resolved at decode.** The decoders keep TOP, the value name

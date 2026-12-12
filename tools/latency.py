@@ -186,6 +186,12 @@ CASES = [
     ("fscale",           "fninit\n    fldlg2\n    fldpi",                "fscale",                     1, 18.7),
     ("fxtract + fstp",   "fninit\n    fldpi",                             "fxtract\n    fstp st(0)",   1, 5.33),
     ("fprem1 D < 0",     "fninit\n    fldpi\n    fld1",                  "fprem1",                     1, 11),
+    # FBLD and FBSTP (M5d2c): their micro-ops at three a clock (FBLD's 38, FBSTP's 165; FSTP ST(0)'s one), and
+    # their chain through memory
+    ("fbld + fstp",      "fninit\n    mov ebx, 1100h\n    fldpi\n    fbstp tbyte ptr [ebx]",
+                                                                           "fbld tbyte ptr [ebx]\n    fstp st(0)", 1, 13),
+    ("fbstp + fld",      "fninit\n    mov ebx, 1100h\n    fldpi",          "fld st(0)\n    fbstp tbyte ptr [ebx]", 1, 55.3),
+    ("fbstp m80; fbld m80", "fninit\n    mov ebx, 1100h\n    fldpi",      "fbstp tbyte ptr [ebx]\n    fbld tbyte ptr [ebx]", 2, (55 + 12.7) / 2),
     ("fprem D 20 + fadd", "fninit\n    mov ebx, 1100h\n    mov dword ptr [ebx], 200000h\n    mov dword ptr [ebx+4], 0\n    fild qword ptr [ebx]\n    fldpi\n    fild qword ptr [ebx]",
                                                                            "fprem\n    fadd st, st(2)", 1, 21),
     ("fprem1 D 20 + fadd", "fninit\n    mov ebx, 1100h\n    mov dword ptr [ebx], 200000h\n    mov dword ptr [ebx+4], 0\n    fild qword ptr [ebx]\n    fldpi\n    fild qword ptr [ebx]",

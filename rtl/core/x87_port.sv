@@ -11,17 +11,20 @@
 //           an integer port's: the control word): a one-clock one, or a
 //           long one's: the adder's (x87_adder.sv: this clock and two
 //           more), the exponent unit's (x87_exponent.sv: as the adder's),
-//           the multiplier's (x87_multiplier.sv: this and four) or the
-//           divider's (x87_divider.sv: its clocks by its operands and PC,
-//           one micro-op at a time, its write claimed seven clocks ahead);
+//           the multiplier's (x87_multiplier.sv: this and four), or an
+//           iterative unit's, the divider's (x87_divider.sv: its clocks by
+//           its operands and PC) or the BCD unit's (x87_bcd.sv): one
+//           micro-op at a time in the two, its write claimed seven clocks
+//           ahead;
 //   write   the result into its ROB entry, and to its consumers' read and
 //           execute stages, and the flags it raised (the adder's, the
-//           exponent unit's, the multiplier's or the divider's; a compare's or FXAM's, with its
+//           exponent unit's, the multiplier's, the divider's or the BCD
+//           unit's; a compare's or FXAM's, with its
 //           condition codes: x87_compare.sv; a stack fault's: IE, SF and
 //           its condition codes, with the indefinite).
 // A one-clock micro-op wakes its consumers as it is granted (the x87
 // queue's), a long one three clocks before it writes (its first execute
-// stage the adder's, its third the multiplier's, the divider's count; its
+// stage the adder's, its third the multiplier's, an iterative unit's count; its
 // read not cancelled),
 // so a dependent one executes as its producer writes; a load's consumer is
 // granted on the load's early wakeup, to read its value from the load's
@@ -58,10 +61,10 @@ module x87_port
   input  logic [31:0]                    load_value,
   input  x87_value_t                     load_x87_value,
   input  logic                           load_failed,
-  // the divider: taken (a divide or root granted now would start, two clocks on, before it is free),
-  // claiming its write seven clocks on
-  output logic                           divider_busy,
-  output logic                           divider_claim,
+  // the iterative units: taken (an iterative micro-op granted now would start, two clocks on, before both are
+  // free), one claiming its write seven clocks on
+  output logic                           iterative_busy,
+  output logic                           iterative_claim,
   // the long micro-op three clocks from writing (its consumers woken); the stage that writes next clock
   // (FST's store data takes its result then: store_data_port.sv); the write stage
   output logic                           long_wake,
@@ -211,40 +214,48 @@ module x87_port
     stage_multiplies <= {stage_multiplies[4:2], e_multiplies};
     stage_exponent <= {stage_exponent[4:2], e_uop.function_code == 4'(X87_EXPONENT)};
   end
-  // the divider: one micro-op at a time, its tag kept from its start
-  logic        divider_busy_now, divider_waking, quotient_finishing;
-  tag_t        divider_tag;
-  x87_value_t  quotient;
-  x87_raised_t quotient_raised;
-  x87_divider u_divider (.clk, .reset, .flush, .start(e_valid && e_iterative), .a(operand[0]), .b(operand[1]),
-                         .operation(x87_divider_operation_t'(e_uop.immediate[1:0])), .denormal_operand,
+  // the iterative units, the divider and the BCD unit: one micro-op at a time in the two, its tag kept from its
+  // start
+  logic        e_divides, divider_busy, divider_claim, divider_waking, quotient_finishing;
+  logic        bcd_busy, bcd_claim, bcd_waking, converted_finishing;
+  tag_t        iterative_tag;
+  x87_value_t  quotient, converted;
+  x87_raised_t quotient_raised, converted_raised;
+  assign e_divides = e_uop.function_code == 4'(X87_DIVIDER);
+  x87_divider u_divider (.clk, .reset, .flush, .start(e_valid && e_iterative && e_divides), .a(operand[0]),
+                         .b(operand[1]), .operation(x87_divider_operation_t'(e_uop.immediate[1:0])), .denormal_operand,
                          .precision(control[9:8]), .rounding, .overflow_masked(control[3]),
-                         .underflow_masked(control[4]), .busy(divider_busy_now), .claim(divider_claim),
+                         .underflow_masked(control[4]), .busy(divider_busy), .claim(divider_claim),
                          .waking(divider_waking), .finishing(quotient_finishing), .result(quotient),
                          .raised(quotient_raised));
-  always_ff @(posedge clk) if (e_valid && e_iterative) divider_tag <= e_tag;
-  assign divider_busy = issue_valid && x87_iterative(issue_uop) || e_valid && e_iterative || divider_busy_now;
+  x87_bcd u_bcd (.clk, .reset, .flush, .start(e_valid && e_iterative && !e_divides), .a(operand[0]), .b(operand[1]),
+                 .operation(x87_bcd_operation_t'(e_uop.immediate[0])), .rounding, .busy(bcd_busy), .claim(bcd_claim),
+                 .waking(bcd_waking), .finishing(converted_finishing), .result(converted), .raised(converted_raised));
+  always_ff @(posedge clk) if (e_valid && e_iterative) iterative_tag <= e_tag;
+  assign iterative_busy = issue_valid && x87_iterative(issue_uop) || e_valid && e_iterative || divider_busy || bcd_busy;
+  assign iterative_claim = divider_claim || bcd_claim;
 
   logic sum_finishing, adjusted_finishing, product_finishing;
   assign sum_finishing = stage_valid[3] && !stage_multiplies[3] && !stage_exponent[3];
   assign adjusted_finishing = stage_valid[3] && stage_exponent[3];
   assign product_finishing = stage_valid[5];
   assign long_wake = e_valid && e_long && !e_multiplies && !e_iterative || stage_valid[3] && stage_multiplies[3]
-                  || divider_waking;
-  assign long_wake_tag = divider_waking ? divider_tag : stage_valid[3] && stage_multiplies[3] ? stage_tag[3] : e_tag;
+                  || divider_waking || bcd_waking;
+  assign long_wake_tag = divider_waking || bcd_waking ? iterative_tag
+                       : stage_valid[3] && stage_multiplies[3] ? stage_tag[3] : e_tag;
   assign finishing_valid = e_valid && !e_long || sum_finishing || adjusted_finishing || product_finishing
-                        || quotient_finishing;
+                        || quotient_finishing || converted_finishing;
   assign finishing_tag = sum_finishing || adjusted_finishing ? stage_tag[3] : product_finishing ? stage_tag[5]
-                       : quotient_finishing ? divider_tag : e_tag;
+                       : quotient_finishing || converted_finishing ? iterative_tag : e_tag;
 
   // ---- write ----
   always_ff @(posedge clk) begin
     w_valid <= !reset && !flush && finishing_valid;
     w_tag <= finishing_tag;
     w_result <= sum_finishing ? sum : adjusted_finishing ? adjusted : product_finishing ? product
-              : quotient_finishing ? quotient : result;
+              : quotient_finishing ? quotient : converted_finishing ? converted : result;
     w_raised <= sum_finishing ? sum_raised : adjusted_finishing ? adjusted_raised : product_finishing ? product_raised
-              : quotient_finishing ? quotient_raised : compares ? compared
+              : quotient_finishing ? quotient_raised : converted_finishing ? converted_raised : compares ? compared
               : e_uop.function_code == 4'(X87_STACK_FAULT) ? faulted : '0;
   end
 endmodule

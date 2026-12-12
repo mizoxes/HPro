@@ -10,10 +10,11 @@
 // before entry j (the memory queue's way). A micro-op writes its latency
 // (hpro_pkg's x87_latency: 1, the adder's 3, the multiplier's 5) and two
 // clocks after its grant, so one is granted only if no micro-op granted
-// before writes in that clock, nor the divider has claimed it (`writes`:
-// the port's one write stage reserved). A divide or root (x87_iterative)
-// is granted only while the divider is free, and reserves nothing: the
-// divider claims its write seven clocks ahead. A long one's consumers are
+// before writes in that clock, nor an iterative unit has claimed it
+// (`writes`: the port's one write stage reserved). An iterative micro-op
+// (x87_iterative: the divider's, the BCD unit's) is granted only while
+// both are free, and reserves nothing: its unit claims its write seven
+// clocks ahead. A long one's consumers are
 // woken by the port, not at its grant.
 module x87_queue
   import hpro_pkg::*;
@@ -37,9 +38,10 @@ module x87_queue
   // every wakeup of this clock
   input  wakeup_t                      wakeup,
   input  logic                         load_failed,       // the load that woke two clocks ago is blocked
-  // the divider (x87_divider.sv): taken by a micro-op granted before; claiming its write seven clocks on
-  input  logic                         divider_busy,
-  input  logic                         divider_claim,
+  // the iterative units (x87_divider.sv, x87_bcd.sv): taken by a micro-op granted before; one claiming its
+  // write seven clocks on
+  input  logic                         iterative_busy,
+  input  logic                         iterative_claim,
   // the micro-op granted this clock: its tag (a one-clock one wakes its consumers: granted_long says it is
   // not), whether on a ready bit of age 1, and its sources (the ROB is read with them, for its read next clock)
   output logic                         granted,
@@ -68,7 +70,7 @@ module x87_queue
   logic [ENTRIES-1:0]               young;          // a source's bit has age 2 (from the ages: a flop)
   logic [ENTRIES-1:0][2:0]          latency;        // x87_latency
   logic [ENTRIES-1:0]               iterative;      // x87_iterative
-  logic [3:0]                       writes;         // writes[j]: a micro-op granted before, or the divider,
+  logic [3:0]                       writes;         // writes[j]: a micro-op granted before, or an iterative unit,
                                                     // writes j clocks after one of latency 1 granted now would
   tag_t                             source [ENTRIES][SOURCES];
   logic [ENTRIES-1:0][ENTRIES-1:0]  older;
@@ -87,13 +89,13 @@ module x87_queue
 
   // select: the oldest entry whose sources are ready (not one whose bit the failure clears)
   logic [ENTRIES-1:0] request, grant, speculative;
-  logic [4:0]         reserved;               // (four on: only the divider's claim, made this clock)
-  assign reserved = {divider_claim, writes};
+  logic [4:0]         reserved;               // (four on: only an iterative unit's claim, made this clock)
+  assign reserved = {iterative_claim, writes};
   always_comb begin
     for (int i = 0; i < ENTRIES; i++) begin
       speculative[i] = spec[i][0][0] || spec[i][1][0] || spec[i][2][0];
       request[i] = valid[i] && &ready[i] && !(load_failed && young[i])
-                && (iterative[i] ? !divider_busy : !reserved[latency[i] - 3'd1]);
+                && (iterative[i] ? !iterative_busy : !reserved[latency[i] - 3'd1]);
     end
     for (int i = 0; i < ENTRIES; i++) begin
       grant[i] = request[i];

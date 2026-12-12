@@ -151,8 +151,8 @@ module decoder
   logic        x87_memory_stores;
   logic        x87_data_pointer;
   assign x87 = !two_byte && opcode[7:3] == 5'b11011;
-  logic escape_m80;                      // DB: m80's (FLD, FSTP), its only eight-byte accesses (the assist's)
-  assign escape_m80 = opcode[2:0] == 3'd3;
+  logic m80;                             // an m80 (FLD, FSTP, FBLD, FBSTP: the significand's format first)
+  assign m80 = x87_memory_format == X87_FORMAT_SIGNIFICAND;
   x87_decode u_x87_decode (.escape(opcode[2:0]), .modrm, .stack_before(x87_stack), .known(x87_known),
                            .faults(x87_faults), .fault_operation(x87_fault_operation),
                            .fault_second(x87_fault_second), .operation(x87_operation), .second_operation(x87_second), .memory_size(x87_memory_size),
@@ -803,6 +803,8 @@ module decoder
   uop_t exponent_load, exponent_store_address, exponent_store_data, pre_uop, post_uop;
   uop_t low_load, high_load, low_store_address, low_store_data, high_store_address, high_store_data;
   uop_t [UOPS_PER_INSTRUCTION-1:0] long_uops;
+  uop_t       leading;                   // a long form's operation before its accesses (a fault's, FBSTP's)
+  assign leading = x87_faults ? x87_fault_operation : operation;
   logic [2:0] long_count;
   logic       long_more;
   always_comb begin
@@ -854,13 +856,14 @@ module decoder
     exponent_store_data.source_b = store_data_uop.source_b;
     exponent_store_data.scale = 2'd0;
     exponent_store_data.x87_format = X87_FORMAT_SIGN_EXPONENT;
-    pre_uop = form == FORM_LOAD_PRE_OPERATION ? exponent_load : form == FORM_TWO_STORES ? exponent_store_address : pre;
-    post_uop = form == FORM_TWO_STORES ? exponent_store_data : post;
+    pre_uop = form == FORM_LOAD_PRE_OPERATION ? exponent_load
+            : form == FORM_TWO_STORES || form == FORM_OPERATION_TWO_STORES ? exponent_store_address : pre;
+    post_uop = form == FORM_TWO_STORES || form == FORM_OPERATION_TWO_STORES ? exponent_store_data : post;
     // an assist's long form, of dwords (step4_plan.md M5a3c): a load's low dword into the temporary, its high
     // one merged with it (hpro_pkg's x87_format_t), so the eight bytes arrive whole; a store's data a dword of
     // its piece each. FLD m64 and FILD m64 2 micro-ops; FADD m64 and the like 3 (the operation after); FST(P)
-    // m64 and FISTP m64 4; FLD m80 4 (the word and the join after); FSTP m80 6 (the word's store in a second
-    // clock)
+    // m64 and FISTP m64 4; FLD m80 and FBLD 4 (the word, then the join or conversion); FSTP m80 6 (the word's
+    // store in a second clock); FBSTP 7 (its conversion first: below)
     low_load = load_uop;
     low_load.size = 2'd2;
     low_load.destination = TEMPORARY_REGISTER;
@@ -885,13 +888,13 @@ module decoder
     long_more = 1'b0;
     if (!x87_memory_stores) begin                  // FLD m64, an operation's m64, FLD m80
       long_uops = {operation, exponent_load, high_load, low_load};
-      if (!escape_m80) begin
+      if (!m80) begin
         long_uops[2] = operation;
         long_count = operation.kind == KIND_X87 ? 3'd3 : 3'd2;
       end
     end else if (step == 5'd0) begin               // FST(P) m64, FSTP m80
       long_uops = {high_store_data, high_store_address, low_store_data, low_store_address};
-      long_more = escape_m80;
+      long_more = m80;
     end else begin                                 // FSTP m80's word
       long_uops[0] = exponent_store_address;
       long_uops[1] = exponent_store_data;
@@ -899,25 +902,26 @@ module decoder
     end
     // a stack fault's long form (x87_decode.sv): the indefinite written (FXCH of two empty registers: both), a
     // load's operand read into the temporary first (its address FDP's), a store's from the x87 temporary
-    // after (eight bytes or ten in dwords, the second clock's from the high one's data)
-    if (x87_faults) begin
+    // after (eight bytes or ten in dwords, the second clock's from the high one's data); FBSTP's as its m80
+    // store's, its operation first
+    if (x87_faults || x87_memory_stores && operation.kind == KIND_X87) begin
       long_uops = '0;
       long_more = 1'b0;
       if (!memory) begin
-        long_uops[1:0] = {x87_fault_second, x87_fault_operation};
+        long_uops[1:0] = {x87_fault_second, leading};
         long_count = x87_fault_second.kind == KIND_X87 ? 3'd2 : 3'd1;
       end else if (!x87_memory_stores) begin
-        long_uops[1:0] = {x87_fault_operation, load_uop};
+        long_uops[1:0] = {leading, load_uop};
         long_count = 3'd2;
       end else if (x87_memory_size != 2'd3) begin
-        long_uops[2:0] = {store_data_uop, store_address_uop, x87_fault_operation};
+        long_uops[2:0] = {store_data_uop, store_address_uop, leading};
         long_count = 3'd3;
       end else if (step == 5'd0) begin
-        long_uops = {high_store_address, low_store_data, low_store_address, x87_fault_operation};
+        long_uops = {high_store_address, low_store_data, low_store_address, leading};
         long_more = 1'b1;
       end else begin
         long_uops[2:0] = {exponent_store_data, exponent_store_address, high_store_data};
-        long_count = escape_m80 ? 3'd3 : 3'd1;
+        long_count = m80 ? 3'd3 : 3'd1;
       end
     end
     adjust_uop = '0;

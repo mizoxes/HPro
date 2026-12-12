@@ -28,9 +28,10 @@
 // instruction's last micro-op (`retire_refetch`), as after a redirect, and
 // fetch starts again at the next instruction (core.sv). A micro-op done
 // with `assists` (an eight-byte x87 access not 4-aligned: its instruction's
-// first; or one allocated so: a stack fault's, x87_decode.sv) is not
-// retired: retirement stops before it (`assist`), and fetch starts again at
-// its instruction, which is decoded in its long form.
+// first, or FBSTP's after its conversion, which runs again; or one allocated
+// so: a stack fault's, x87_decode.sv) is not retired: retirement stops
+// before it (`assist`), and fetch starts again at its instruction, which is
+// decoded in its long form.
 // An x87 micro-op whose unmasked exception keeps its instruction's
 // destination (step4_plan.md M5d1; the control word's masks as retirement
 // leaves them, `retired_masks`, from the micro-ops writing CONTROL): IE, DE

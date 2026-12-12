@@ -25,7 +25,9 @@
 // in the arithmetic forms' places (/1); M5c2's FDIV, FDIVR, their popping
 // forms, FIDIV and FIDIVR (/6, /7), and FSQRT; M5d2's FPREM and FPREM1 (the
 // divider's), FRNDINT, FSCALE and FXTRACT (the exponent unit's: FXTRACT
-// two micro-ops, `second_operation` its exponent's).
+// two micro-ops, `second_operation` its exponent's), FBLD and FBSTP (the
+// BCD unit's: FBLD loaded as FLD m80, converted in place of the join;
+// FBSTP converted into the x87 temporary, stored from it as FSTP m80).
 // The decoder puts a memory form's register, size and format in its
 // load or store micro-ops (m80's: the significand's; the decoder adds the
 // sign and exponent's word). A stack fault (a read of an empty register, a
@@ -213,15 +215,12 @@ module x87_decode
           end
           effect.condition_mask = 4'b1111;
         end
-        {3'd3, 3'd5}: begin                               // FLD m80
+        {3'd3, 3'd5}, {3'd7, 3'd4}: begin                 // FLD m80, FBLD
           in_set = 1'b1;
           faults = push_full;
           {written, overflow} = {new_top, 1'b1};
-          operation.kind = KIND_X87;
-          operation.function_code = 4'(X87_JOIN);
-          operation.destination = new_top;
-          operation.source_a = X87_TEMPORARY_REGISTER;
-          operation.source_b = new_top;
+          operation = arithmetic(escape[2] ? X87_BCD : X87_JOIN, new_top, X87_TEMPORARY_REGISTER, new_top);
+          operation.immediate = 32'(BCD_LOAD);
           memory_size = 2'd3;
           memory_register = X87_TEMPORARY_REGISTER;
           memory_format = X87_FORMAT_SIGNIFICAND;
@@ -229,12 +228,16 @@ module x87_decode
           after.empty[pushed] = 1'b0;
           effect.condition_mask[1] = 1'b1;
         end
-        {3'd3, 3'd7}: begin                               // FSTP m80
+        {3'd3, 3'd7}, {3'd7, 3'd6}: begin                 // FSTP m80, FBSTP
           in_set = 1'b1;
           faults = st0_empty;
           written = X87_TEMPORARY_REGISTER;
+          if (escape[2]) begin
+            operation = arithmetic(X87_BCD, X87_TEMPORARY_REGISTER, st0, st0);
+            operation.immediate = 32'(BCD_STORE);
+          end
           memory_size = 2'd3;
-          memory_register = st0;
+          memory_register = escape[2] ? X87_TEMPORARY_REGISTER : st0;
           memory_format = X87_FORMAT_SIGNIFICAND;
           memory_stores = 1'b1;
           after.empty[slot(3'd0)] = 1'b1;

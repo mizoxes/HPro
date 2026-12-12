@@ -99,8 +99,9 @@ module opcode_form
               {3'b??1, 3'd2}, {3'b??1, 3'd3}, {3'd7, 3'd7},               // FST(P), FIST(P); FISTP m64;
               {3'd1, 3'd7}: form = FORM_STORE;                             // FNSTCW
               {3'd5, 3'd7}: form = FORM_OPERATION_STORE;                   // FNSTSW m16
-              {3'd3, 3'd5}: form = FORM_LOAD_PRE_OPERATION;                // FLD m80
+              {3'd3, 3'd5}, {3'd7, 3'd4}: form = FORM_LOAD_PRE_OPERATION;  // FLD m80, FBLD
               {3'd3, 3'd7}: form = FORM_TWO_STORES;                        // FSTP m80
+              {3'd7, 3'd6}: form = FORM_OPERATION_TWO_STORES;              // FBSTP
               default: known = 1'b0;
             endcase                                  // the x87's register forms (M5a1: the set
                                                                        // within them is x87_decode's)

@@ -204,6 +204,7 @@ package hpro_pkg;
                              // word (pre) into the pushed name, joined
     FORM_TWO_STORES,         // FSTP m80: the significand's eight bytes stored, then the sign and exponent's word
                              // (pre and post: its address and data)
+    FORM_OPERATION_TWO_STORES,   // FBSTP: the operation into the x87 temporary, then stored as FSTP m80's
     FORM_STRING              // MOVS, CMPS, STOS, LODS, SCAS, INS, OUTS: string_sequencer.sv's (count four: alone)
   } form_t;
   typedef struct packed {
@@ -254,6 +255,9 @@ package hpro_pkg;
       FORM_PREFIX:            form_sequence = '{3'd0, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_LOAD}};
       FORM_LOAD_PRE_OPERATION: form_sequence = '{3'd3, '0, '{ROLE_LOAD, ROLE_OPERATION, ROLE_PRE, ROLE_LOAD}};
       FORM_TWO_STORES:        form_sequence = '{3'd4, '0, '{ROLE_POST, ROLE_PRE, ROLE_STORE_DATA, ROLE_STORE_ADDRESS}};
+      FORM_OPERATION_TWO_STORES:
+        form_sequence = '{3'd5, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_POST},
+                                '{ROLE_PRE, ROLE_STORE_DATA, ROLE_STORE_ADDRESS, ROLE_OPERATION}};
       FORM_LOAD_PRE_OPERATION_STORE:
         form_sequence = '{3'd5, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_STORE_DATA},
                                 '{ROLE_STORE_ADDRESS, ROLE_OPERATION, ROLE_PRE, ROLE_LOAD}};
@@ -446,6 +450,8 @@ package hpro_pkg;
                                                    // operands and PC
                             X87_EXPONENT,          // x87_exponent.sv's operation the immediate names
                                                    // (x87_exponent_operation_t): three clocks
+                            X87_BCD,               // x87_bcd.sv's operation the immediate names
+                                                   // (x87_bcd_operation_t): one at a time, as the divider's
                             X87_STACK_FAULT        // a stack fault's masked response: the indefinite, IE, SF, C1
                                                    // the immediate's bit 0 (an overflow: a push onto a full
                                                    // register), C3 C2 C0 its bit 1 (a compare's: unordered)
@@ -461,6 +467,10 @@ package hpro_pkg;
                             EXPONENT_SIGNIFICAND,  // a's significand (FXTRACT's pushed value)
                             EXPONENT_EXPONENT      // a's exponent (FXTRACT's other)
                            } x87_exponent_operation_t;
+  typedef enum logic [0:0] {BCD_LOAD,              // a's significand and b's exponent byte, 18 digits, into an
+                                                   // integer under b's sign (FBLD's)
+                            BCD_STORE              // a rounded to an integer, into 18 digits (FBSTP's)
+                           } x87_bcd_operation_t;
   typedef enum logic [2:0] {CONSTANT_ONE, CONSTANT_L2T, CONSTANT_L2E, CONSTANT_PI, CONSTANT_LG2, CONSTANT_LN2,
                             CONSTANT_ZERO} x87_constant_t;   // (D9 E8 to EE, in order)
   // the status word's bits: B, C3, TOP (13:11), C2, C1, C0, ES, SF, PE, UE, OE, ZE, DE, IE
@@ -527,7 +537,7 @@ package hpro_pkg;
   // an x87 micro-op of the adder's (three clocks: it wakes its consumers two clocks after its grant)
   // an x87 micro-op's latency: the clocks from its grant to its consumer's (the adder's 3, the multiplier's 5,
   // else 1); a long one's (more than 1) consumers are woken by the port, three clocks before it writes. The
-  // divider's (x87_iterative) is known only in the port: it claims its write there
+  // divider's and the BCD unit's (x87_iterative) are known only in the port: they claim their writes there
   function automatic logic [2:0] x87_latency(input uop_t uop);
     if (uop.kind != KIND_X87) x87_latency = 3'd1;
     else
@@ -539,7 +549,7 @@ package hpro_pkg;
   endfunction
   function automatic logic x87_iterative(input uop_t uop);
     x87_iterative = uop.kind == KIND_X87
-                 && uop.function_code == 4'(X87_DIVIDER);
+                 && (uop.function_code == 4'(X87_DIVIDER) || uop.function_code == 4'(X87_BCD));
   endfunction
   function automatic logic x87_long(input uop_t uop);
     x87_long = x87_latency(uop) != 3'd1 || x87_iterative(uop);
