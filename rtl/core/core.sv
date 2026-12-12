@@ -121,11 +121,12 @@ module core
   logic [WIDTH-1:0][3:0]  commit_length;
   code_position_t [WIDTH-1:0] commit_code_tail;
   btb_note_t [WIDTH-1:0]  commit_btb;
-  x87_value_t [WIDTH-1:0]  commit_x87_value;
+  x87_value_t [WIDTH-1:0]  commit_x87_value /* verilator public_flat_rd */;   // (the bench's: a transcendental's)
   x87_effect_t [WIDTH-1:0] commit_x87;
   logic [WIDTH-1:0]        commit_status_word;
-  x87_raised_t [WIDTH-1:0] commit_raised;
-  logic [WIDTH-1:0]        commit_kept;      // an unmasked exception keeps its instruction's destination (rob.sv)
+  x87_raised_t [WIDTH-1:0] commit_raised /* verilator public_flat_rd */;
+  logic [WIDTH-1:0]        commit_kept /* verilator public_flat_rd */;   // an unmasked exception keeps its
+                                                                          // instruction's destination (rob.sv)
   logic [WIDTH-1:0]        commit_data_pointer;
   logic [WIDTH-1:0][31:0]  commit_offset;
   // the x87's architectural state (the testbench reads it): the values (the names', then the temporary's), the

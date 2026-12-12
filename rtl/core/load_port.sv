@@ -324,9 +324,10 @@ module load_port
 
   // an x87 load (a single, size 2, or a double, size 3) into the register format, exactly: a normal number's
   // exponent rebiased, its integer bit made explicit; a denormal normalized (DE), by its fraction's leading
-  // zeros; an infinity or NaN given the register's top exponent, an SNaN quieted (IE). An integer's (a word,
+  // zeros; an infinity or NaN given the register's top exponent, an SNaN quieted (IE; an operation's operand's
+  // as it is, hpro_pkg's x87_format_t). An integer's (a word,
   // dword or qword, by the size; a merged one a qword) magnitude normalized by its leading zeros, raising none
-  logic        double, sign, exponent_zero, exponent_ones;
+  logic        double, operand, sign, exponent_zero, exponent_ones;   // (operand: an operation's, *_OPERAND)
   logic [10:0] exponent;
   logic [63:0] fraction;                 // the fraction's bits from the top
   logic [5:0]  zeros;                    // ... its leading zeros (a denormal's)
@@ -335,6 +336,7 @@ module load_port
   assign x87_loaded = w_merged.valid ? {loaded[31:0], w_merge_base} : loaded;
   assign w_assists = w_size == 2'd3 && w_address[1:0] != 2'd0;
   assign double = w_format == X87_FORMAT_DOUBLE || w_format == X87_FORMAT_DOUBLE_OPERAND;
+  assign operand = w_format == X87_FORMAT_SINGLE_OPERAND || w_format == X87_FORMAT_DOUBLE_OPERAND;
   assign sign = double ? x87_loaded[63] : x87_loaded[31];
   assign exponent = double ? x87_loaded[62:52] : {3'd0, x87_loaded[30:23]};
   assign fraction = double ? {x87_loaded[51:0], 12'd0} : {x87_loaded[22:0], 41'd0};
@@ -359,9 +361,9 @@ module load_port
   end
   always_comb begin
     w_raised = '0;
-    if (exponent_ones) begin
-      w_x87_value = '{sign, 15'h7FFF, {1'b1, fraction[63:1]}};
-      if (fraction != '0) begin
+    if (exponent_ones) begin                          // (an operation's SNaN as it is: the operation's to raise IE
+      w_x87_value = '{sign, 15'h7FFF, {1'b1, fraction[63:1]}};   // for and to choose by, a QNaN over it)
+      if (fraction != '0 && !operand) begin
         w_x87_value.significand[62] = 1'b1;
         w_raised.exceptions[X87_IE] = !fraction[63];
       end
@@ -380,8 +382,7 @@ module load_port
       X87_FORMAT_SIGN_EXPONENT: w_x87_value = '{loaded[15], loaded[14:0], 64'd0};
       default: ;
     endcase
-    if (w_format == X87_FORMAT_SINGLE_OPERAND || w_format == X87_FORMAT_DOUBLE_OPERAND)
-      w_raised.exceptions[X87_DE] = 1'b0;                 // (the operation's to raise)
+    if (operand) w_raised.exceptions[X87_DE] = 1'b0;     // (the operation's to raise)
     else if (w_format != X87_FORMAT_SINGLE && w_format != X87_FORMAT_DOUBLE) w_raised = '0;
   end
 endmodule

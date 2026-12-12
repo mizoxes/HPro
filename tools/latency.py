@@ -186,6 +186,14 @@ CASES = [
     ("fscale",           "fninit\n    fldlg2\n    fldpi",                "fscale",                     1, 18.7),
     ("fxtract + fstp",   "fninit\n    fldpi",                             "fxtract\n    fstp st(0)",   1, 5.33),
     ("fprem1 D < 0",     "fninit\n    fldpi\n    fld1",                  "fprem1",                     1, 11),
+    # FSIN, FCOS, FSINCOS (M5d3a): the Pentium Pro's by operand (step4_plan.md M5d3: zero 22, FSINCOS's 29; any
+    # other operand 82), chains of the general ones through their results
+    ("fsin 0",           "fninit\n    fldz",                              "fsin",                       1, 22),
+    ("fsin",             "fninit\n    fld1",                              "fsin",                       1, 82),
+    ("fcos 0 + fsub",    "fninit\n    fldz",                              "fcos\n    fsub st, st(0)",   1, 22 + 3),
+    ("fcos",             "fninit\n    fld1",                              "fcos",                       1, 82),
+    ("fsincos 0 + fstp", "fninit\n    fldz",                              "fsincos\n    fstp st(0)",    1, 29),
+    ("fsincos + fstp",   "fninit\n    fld1",                              "fsincos\n    fstp st(0)",    1, 82),
     # FBLD and FBSTP (M5d2c): their micro-ops at three a clock (FBLD's 38, FBSTP's 165; FSTP ST(0)'s one), and
     # their chain through memory
     ("fbld + fstp",      "fninit\n    mov ebx, 1100h\n    fldpi\n    fbstp tbyte ptr [ebx]",

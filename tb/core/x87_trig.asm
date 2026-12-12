@@ -1,0 +1,156 @@
+; x87_trig: M5d3a's FSIN, FCOS and FSINCOS (step4_plan.md M5d3) against the model at every retirement, the results
+; within an ulp (D78: the bench copies the core's into the model): each on values of every class under each RC
+; (zeros, denormals, a pseudo-denormal, tiny values, values below pi/4 and up to 2^62, near multiples of pi/2,
+; 2^63 and past it: C2, nothing changed; infinities, NaNs, an unnormal), the status word kept in memory beside
+; each; IE unmasked (kept: ST(0) as it was); back to back, and into adds and multiplies; one-clock operations
+; beside the unit at every clock (its claimed write); the stack faults (C3 and
+; C0 kept, FPREM's too): an empty ST(0), FSINCOS onto a full stack.
+    fninit
+    mov ebp, 0                             ; RC in bits 11:10
+each_control:
+    mov eax, ebp
+    shl eax, 10
+    or eax, 037Fh
+    mov dword ptr [1100h], eax
+    fldcw word ptr [1100h]
+    mov esi, OFFSET values
+    mov edi, ebp
+    imul edi, edi, 600h
+    add edi, 2000h
+    mov ecx, 17
+each_value:
+    fnclex
+    fld tbyte ptr [esi]
+    fld st(0)
+    fsin
+    fnstsw word ptr [edi]
+    fstp tbyte ptr [edi+2]
+    fld st(0)
+    fcos
+    fnstsw word ptr [edi+12]
+    fstp tbyte ptr [edi+14]
+    fsincos
+    fnstsw word ptr [edi+24]
+    fstp tbyte ptr [edi+26]
+    fninit
+    fldcw word ptr [1100h]
+    add esi, 12
+    add edi, 36
+    dec ecx
+    jnz each_value
+    inc ebp
+    cmp ebp, 4
+    jnz each_control
+    fninit
+
+    ; IE unmasked: kept, ST(0) as it was
+    mov dword ptr [1104h], 037Eh
+    fldcw word ptr [1104h]
+    fld tbyte ptr [values+168]             ; +infinity
+    fsin
+    fnstsw word ptr [2A00h]
+    fnclex
+    fstp tbyte ptr [2A02h]
+    fninit
+
+    ; back to back, into adds and multiplies
+    fldpi
+    fld1
+    mov ecx, 8
+chain:
+    fadd st, st(1)
+    fsin
+    fld st(0)
+    fcos
+    fmul st, st(1)
+    fsincos
+    faddp st(1), st
+    fstp st(1)
+    fmul st, st(0)
+    dec ecx
+    jnz chain
+    fstp tbyte ptr [2A10h]
+    fninit
+
+    ; the write the unit claims: one-clock operations on another register (FXCH renames at allocation) ready at
+    ; every clock while FSIN and FSINCOS run, one of them in the claimed clock
+    fldpi
+    fld1
+    mov ecx, 4
+beside_unit:
+    fsin
+    fxch st(1)
+    mov edx, 12
+one_clock:
+    fchs
+    fchs
+    fchs
+    dec edx
+    jnz one_clock
+    fxch st(1)
+    fsincos
+    fxch st(2)
+    mov edx, 12
+one_clock_again:
+    fabs
+    fchs
+    fabs
+    dec edx
+    jnz one_clock_again
+    fxch st(2)
+    fstp st(0)
+    dec ecx
+    jnz beside_unit
+    fstp tbyte ptr [2A50h]
+    fstp tbyte ptr [2A5Ah]
+    fninit
+
+    ; the stack faults (C3 and C0 kept: set first by an unordered compare, a QNaN's)
+    fld tbyte ptr [values+180]
+    fcomp st(0)
+    fsin                                   ; ST(0) empty
+    fnstsw word ptr [2A20h]
+    fninit
+    fld tbyte ptr [values+180]
+    fcomp st(0)
+    fld1
+    fprem                                  ; ST(1) empty
+    fnstsw word ptr [2A40h]
+    fstp tbyte ptr [2A42h]
+    fninit
+    fsincos                                ; ST(0) empty: both the indefinite
+    fnstsw word ptr [2A22h]
+    fninit
+    fld1
+    fld1
+    fld1
+    fld1
+    fld1
+    fld1
+    fld1
+    fldpi
+    fsincos                                ; onto a full stack
+    fnstsw word ptr [2A24h]
+    fstp tbyte ptr [2A26h]
+    fstp tbyte ptr [2A30h]
+    hlt
+
+    ALIGN 4
+values:                                    ; m80s (the significand's dwords, the sign and exponent)
+    dd 0, 0, 0                             ; +0
+    dd 0, 0, 8000h                         ; -0
+    dd 5, 0, 0                             ; a denormal
+    dd 0, 80000000h, 8000h                 ; -(a pseudo-denormal)
+    dd 0, 80000000h, 3FD7h                 ; 2^-40
+    dd 12345678h, 9ABCDEF0h, 3FFEh         ; 0.6...
+    dd 2168C234h, 0C90FDAA2h, 3FFEh        ; pi/4 (its 64 bits)
+    dd 0, 80000000h, 3FFFh                 ; 1
+    dd 2168C234h, 0C90FDAA2h, 3FFFh        ; pi/2 (its 64 bits)
+    dd 2168C235h, 0C90FDAA2h, 0C000h       ; -pi
+    dd 89ABCDEFh, 0F0000000h, 401Fh        ; near 2^32
+    dd 0FFFFFFFFh, 0FFFFFFFFh, 403Dh       ; just below 2^63
+    dd 0, 80000000h, 403Eh                 ; 2^63: C2
+    dd 0, 0C0000000h, 0C044h               ; past it: C2
+    dd 0, 80000000h, 7FFFh                 ; +infinity: IE
+    dd 1, 0C0000000h, 7FFFh                ; a QNaN
+    dd 0, 0, 3FFFh                         ; an unnormal: IE

@@ -13,13 +13,13 @@
 //           more), the exponent unit's (x87_exponent.sv: as the adder's),
 //           the multiplier's (x87_multiplier.sv: this and four), or an
 //           iterative unit's, the divider's (x87_divider.sv: its clocks by
-//           its operands and PC) or the BCD unit's (x87_bcd.sv): one
-//           micro-op at a time in the two, its write claimed seven clocks
-//           ahead;
+//           its operands and PC), the BCD unit's (x87_bcd.sv) or the
+//           transcendental unit's (x87_transcendental.sv): one micro-op at
+//           a time in the three, its write claimed seven clocks ahead;
 //   write   the result into its ROB entry, and to its consumers' read and
 //           execute stages, and the flags it raised (the adder's, the
-//           exponent unit's, the multiplier's, the divider's or the BCD
-//           unit's; a compare's or FXAM's, with its
+//           exponent unit's, the multiplier's, the divider's, the BCD
+//           unit's or the transcendental unit's; a compare's or FXAM's, with its
 //           condition codes: x87_compare.sv; a stack fault's: IE, SF and
 //           its condition codes, with the indefinite).
 // A one-clock micro-op wakes its consumers as it is granted (the x87
@@ -61,7 +61,7 @@ module x87_port
   input  logic [31:0]                    load_value,
   input  x87_value_t                     load_x87_value,
   input  logic                           load_failed,
-  // the iterative units: taken (an iterative micro-op granted now would start, two clocks on, before both are
+  // the iterative units: taken (an iterative micro-op granted now would start, two clocks on, before all are
   // free), one claiming its write seven clocks on
   output logic                           iterative_busy,
   output logic                           iterative_claim,
@@ -149,8 +149,7 @@ module x87_port
   always_comb begin
     result = operand[1];
     case (e_uop.function_code)
-      4'(X87_CHANGE_SIGN): result.sign = !operand[1].sign;
-      4'(X87_ABSOLUTE):    result.sign = 1'b0;
+      4'(X87_SIGN):        result.sign = !e_uop.immediate[0] && !operand[1].sign;
       4'(X87_CONSTANT):    result = '{1'b0, constant.exponent, constant.truncated + 64'(rounds_up)};
       4'(X87_JOIN):        result.significand = operand[0].significand;
       4'(X87_STACK_FAULT): result = X87_INDEFINITE;
@@ -172,13 +171,15 @@ module x87_port
                          .unordered_quiet(e_uop.function_code == 4'(X87_COMPARE_UNORDERED)),
                          .examine(e_uop.function_code == 4'(X87_EXAMINE)), .empty(e_uop.immediate[0]),
                          .raised(compared));
-  // a stack fault's flags: IE and SF; C1 an overflow's, C3 C2 C0 111 for a compare (unordered), else 000
+  // a stack fault's flags: IE and SF; C1 an overflow's, C3 C2 C0 111 for a compare (unordered), else C2 0 and
+  // C3 and C0 kept (the host's)
   x87_raised_t faulted;
   always_comb begin
     faulted = '0;
     faulted.exceptions[X87_IE] = 1'b1;
     faulted.stack_fault = 1'b1;
     faulted.condition = {{2{e_uop.immediate[1]}}, e_uop.immediate[0], e_uop.immediate[1]};   // ({C3, C2, C1, C0})
+    faulted.codes_kept = !e_uop.immediate[1];
   end
   logic compares;
   assign compares = e_uop.function_code == 4'(X87_COMPARE) || e_uop.function_code == 4'(X87_COMPARE_UNORDERED)
@@ -214,48 +215,58 @@ module x87_port
     stage_multiplies <= {stage_multiplies[4:2], e_multiplies};
     stage_exponent <= {stage_exponent[4:2], e_uop.function_code == 4'(X87_EXPONENT)};
   end
-  // the iterative units, the divider and the BCD unit: one micro-op at a time in the two, its tag kept from its
-  // start
+  // the iterative units, the divider, the BCD unit and the transcendental unit: one micro-op at a time in the
+  // three, its tag kept from its start
   logic        e_divides, divider_busy, divider_claim, divider_waking, quotient_finishing;
-  logic        bcd_busy, bcd_claim, bcd_waking, converted_finishing;
+  logic        e_converts, bcd_busy, bcd_claim, bcd_waking, converted_finishing;
+  logic        e_evaluates, function_busy, function_claim, function_waking, evaluated_finishing;
   tag_t        iterative_tag;
-  x87_value_t  quotient, converted;
-  x87_raised_t quotient_raised, converted_raised;
+  x87_value_t  quotient, converted, evaluated;
+  x87_raised_t quotient_raised, converted_raised, evaluated_raised;
   assign e_divides = e_uop.function_code == 4'(X87_DIVIDER);
+  assign e_converts = e_uop.function_code == 4'(X87_BCD);
+  assign e_evaluates = e_uop.function_code == 4'(X87_TRANSCENDENTAL);
   x87_divider u_divider (.clk, .reset, .flush, .start(e_valid && e_iterative && e_divides), .a(operand[0]),
                          .b(operand[1]), .operation(x87_divider_operation_t'(e_uop.immediate[1:0])), .denormal_operand,
                          .precision(control[9:8]), .rounding, .overflow_masked(control[3]),
                          .underflow_masked(control[4]), .busy(divider_busy), .claim(divider_claim),
                          .waking(divider_waking), .finishing(quotient_finishing), .result(quotient),
                          .raised(quotient_raised));
-  x87_bcd u_bcd (.clk, .reset, .flush, .start(e_valid && e_iterative && !e_divides), .a(operand[0]), .b(operand[1]),
+  x87_bcd u_bcd (.clk, .reset, .flush, .start(e_valid && e_iterative && e_converts), .a(operand[0]), .b(operand[1]),
                  .operation(x87_bcd_operation_t'(e_uop.immediate[0])), .rounding, .busy(bcd_busy), .claim(bcd_claim),
                  .waking(bcd_waking), .finishing(converted_finishing), .result(converted), .raised(converted_raised));
+  x87_transcendental u_transcendental (.clk, .reset, .flush, .start(e_valid && e_iterative && e_evaluates),
+    .a(operand[1]), .operation(x87_transcendental_operation_t'(e_uop.immediate[2:0])), .rounding,
+    .busy(function_busy), .claim(function_claim), .waking(function_waking), .finishing(evaluated_finishing),
+    .result(evaluated), .raised(evaluated_raised));
   always_ff @(posedge clk) if (e_valid && e_iterative) iterative_tag <= e_tag;
-  assign iterative_busy = issue_valid && x87_iterative(issue_uop) || e_valid && e_iterative || divider_busy || bcd_busy;
-  assign iterative_claim = divider_claim || bcd_claim;
+  assign iterative_busy = issue_valid && x87_iterative(issue_uop) || e_valid && e_iterative || divider_busy || bcd_busy
+                       || function_busy;
+  assign iterative_claim = divider_claim || bcd_claim || function_claim;
 
   logic sum_finishing, adjusted_finishing, product_finishing;
   assign sum_finishing = stage_valid[3] && !stage_multiplies[3] && !stage_exponent[3];
   assign adjusted_finishing = stage_valid[3] && stage_exponent[3];
   assign product_finishing = stage_valid[5];
   assign long_wake = e_valid && e_long && !e_multiplies && !e_iterative || stage_valid[3] && stage_multiplies[3]
-                  || divider_waking || bcd_waking;
-  assign long_wake_tag = divider_waking || bcd_waking ? iterative_tag
+                  || divider_waking || bcd_waking || function_waking;
+  assign long_wake_tag = divider_waking || bcd_waking || function_waking ? iterative_tag
                        : stage_valid[3] && stage_multiplies[3] ? stage_tag[3] : e_tag;
   assign finishing_valid = e_valid && !e_long || sum_finishing || adjusted_finishing || product_finishing
-                        || quotient_finishing || converted_finishing;
+                        || quotient_finishing || converted_finishing || evaluated_finishing;
   assign finishing_tag = sum_finishing || adjusted_finishing ? stage_tag[3] : product_finishing ? stage_tag[5]
-                       : quotient_finishing || converted_finishing ? iterative_tag : e_tag;
+                       : quotient_finishing || converted_finishing || evaluated_finishing ? iterative_tag : e_tag;
 
   // ---- write ----
   always_ff @(posedge clk) begin
     w_valid <= !reset && !flush && finishing_valid;
     w_tag <= finishing_tag;
     w_result <= sum_finishing ? sum : adjusted_finishing ? adjusted : product_finishing ? product
-              : quotient_finishing ? quotient : converted_finishing ? converted : result;
+              : quotient_finishing ? quotient : converted_finishing ? converted : evaluated_finishing ? evaluated
+              : result;
     w_raised <= sum_finishing ? sum_raised : adjusted_finishing ? adjusted_raised : product_finishing ? product_raised
-              : quotient_finishing ? quotient_raised : converted_finishing ? converted_raised : compares ? compared
+              : quotient_finishing ? quotient_raised : converted_finishing ? converted_raised
+              : evaluated_finishing ? evaluated_raised : compares ? compared
               : e_uop.function_code == 4'(X87_STACK_FAULT) ? faulted : '0;
   end
 endmodule

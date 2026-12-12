@@ -1,0 +1,48 @@
+/* x87_tables: the transcendental unit's tables and constants (step4_plan.md M5d3), written as
+ * rtl/core/x87_tables.svh from quadmath's 113-bit values: each a fixed-point value of TABLE_BITS bits whose lsb is
+ * 2^-FRACTION_BITS, truncated (`make x87_tables` checks the file is what this writes).
+ *   SINE_TABLE[k], COSINE_TABLE[k]   sin and cos of k/512, k = 0 to 402 (k/512 up to pi/4, rounded)
+ *   ONE_SIXTH, ONE_HALF, ONE_24TH, ONE_120TH   the series' coefficients
+ *   HALF_PI                          the x87's pi/2: truncated to 66 bits, as a 66-bit integer (lsb 2^-65)
+ *   HALF_PI_RECIPROCAL               1 / HALF_PI to 72 bits, truncated, as an integer (lsb 2^-72) */
+#include <stdio.h>
+#include <stdint.h>
+#include <quadmath.h>
+#define FRACTION_BITS 82
+#define TABLE_BITS 84
+static void fixed(const char *name, __float128 v) {   /* v in [0, 2): its bits above 2^-FRACTION_BITS */
+    __float128 scaled = floorq(ldexpq(v, FRACTION_BITS));
+    uint64_t high = (uint64_t)floorq(ldexpq(scaled, -64)), low = (uint64_t)(scaled - ldexpq((__float128)high, 64));
+    printf("%s%d'h%05llX_%016llX", name, TABLE_BITS, (unsigned long long)high, (unsigned long long)low);
+}
+static void table(const char *name, int sine) {
+    printf("  localparam logic [%d:0] %s [0:402] = '{\n", TABLE_BITS - 1, name);
+    for (int k = 0; k <= 402; k++) {
+        __float128 x = (__float128)k / 512;
+        fixed("    ", sine ? sinq(x) : cosq(x));
+        printf(k < 402 ? ",\n" : "};\n");
+    }
+}
+int main(void) {
+    printf("// x87_tables.svh: the transcendental unit's tables and constants, written by tools/x87_tables.c (quadmath):\n"
+           "// fixed-point values, %d bits, the lsb 2^-%d, truncated. Not edited by hand.\n", TABLE_BITS, FRACTION_BITS);
+    table("SINE_TABLE", 1);
+    table("COSINE_TABLE", 0);
+    const char *names[4] = {"ONE_SIXTH", "ONE_HALF", "ONE_24TH", "ONE_120TH"};
+    __float128 values[4] = {(__float128)1 / 6, 0.5Q, (__float128)1 / 24, (__float128)1 / 120};
+    for (int i = 0; i < 4; i++) {
+        printf("  localparam logic [%d:0] %s = ", TABLE_BITS - 1, names[i]);
+        fixed("", values[i]);
+        printf(";\n");
+    }
+    /* pi/2 truncated to 66 bits: C90FDAA2 2168C234 and the next two bits (C4C6..: 11) */
+    __float128 half_pi = floorq(ldexpq(M_PI_2q, 65));
+    printf("  localparam logic [65:0] HALF_PI = 66'h%01llX_%016llX;\n", (unsigned long long)floorq(ldexpq(half_pi, -64)),
+           (unsigned long long)(half_pi - ldexpq(floorq(ldexpq(half_pi, -64)), 64)));
+    /* 1 / that pi/2, to 72 bits (2/pi's leading bit is 2^-1: lsb 2^-72) */
+    __float128 reciprocal = floorq(ldexpq(1 / ldexpq(half_pi, -65), 72));
+    printf("  localparam logic [71:0] HALF_PI_RECIPROCAL = 72'h%02llX_%016llX;\n",
+           (unsigned long long)floorq(ldexpq(reciprocal, -64)),
+           (unsigned long long)(reciprocal - ldexpq(floorq(ldexpq(reciprocal, -64)), 64)));
+    return 0;
+}

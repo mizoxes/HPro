@@ -18,6 +18,12 @@
 // core's RDTSC retired with (EAX's and EDX's micro-ops, as they retire),
 // checked to be a sample of the core's counter taken since the previous one
 // (HSoC's check).
+// A transcendental instruction's results (D78) are accepted within an ulp of
+// the model's, and each of a general operand's must be the truth rounded by
+// RC, with C1 its direction where that is known (x87_truth.h): the results
+// its micro-ops commit are then copied into the model's registers, and its C1
+// into the model's status word, so the two stay in step (HSoC's testbench
+// copies them so).
 //
 // usage: Vcore PROGRAM.bin [BUS_SEED [TSC]]   (exit 0 when the core reaches the end in step with the model; the
 // seed chooses the bus's waits, bursts and BOFF#: 0, the default, is the fastest bus; TSC, the counter after
@@ -32,6 +38,7 @@
 #include <vector>
 extern "C" {
 #include "../../model/model.h"
+#include "x87_truth.h"
 }
 
 static const size_t MEMORY_BYTES = 1 << 20;   // HSoC's directed programs reach 42000h
@@ -88,6 +95,37 @@ static bool is_repeated_string(uint32_t address) {
     bool lock, repeat;
     uint8_t byte = (uint8_t)read_bytes(model_memory, past_prefixes(address, lock, repeat), 1);
     return repeat && ((byte >= 0x6C && byte <= 0x6F) || (byte >= 0xA4 && byte <= 0xA7) || (byte >= 0xAA && byte <= 0xAF));
+}
+
+// a transcendental instruction (D9 F0-F3, F9, FB, FE, FF: F2XM1, FYL2X, FPTAN, FPATAN, FYL2XP1, FSINCOS, FSIN,
+// FCOS), its results within an ulp of the host's (D78): its second byte, else 0
+static uint32_t transcendental(uint32_t address) {
+    bool lock, repeat;
+    uint32_t at = past_prefixes(address, lock, repeat);
+    uint32_t modrm = read_bytes(model_memory, at + 1, 1);
+    bool is = read_bytes(model_memory, at, 1) == 0xD9 && (modrm <= 0xF3 && modrm >= 0xF0 || modrm == 0xF9 ||
+                                                          modrm == 0xFB || modrm == 0xFE || modrm == 0xFF);
+    return is ? modrm : 0;
+}
+// the truth each of a transcendental's results must round, in the order its micro-ops commit them: FSIN's, FCOS's,
+// FSINCOS's cosine and sine; none for an operand not a normal number below 2^63 (C1 is the first's)
+static std::vector<truth_function> truths(uint32_t modrm, reg80 x) {
+    int e = (x.se & 0x7FFF) - 16383;
+    if (!(x.m >> 63) || (x.se & 0x7FFF) == 0 || (x.se & 0x7FFF) == 0x7FFF || e >= 63) return {};
+    if (modrm == 0xFE) return {TRUTH_SINE};
+    if (modrm == 0xFF) return {TRUTH_COSINE};
+    if (modrm == 0xFB) return {TRUTH_COSINE, TRUTH_SINE};
+    return {};
+}
+// two x87 values' distance in ulps (the same sign; else past any tolerance)
+static uint64_t ulps(const uint8_t x[10], const uint8_t y[10]) {
+    if ((x[9] ^ y[9]) >> 7) return ~0ull;
+    auto ordinal = [](const uint8_t v[10]) {
+        uint64_t m; memcpy(&m, v, 8);
+        return (__int128)((v[9] & 0x7F) << 8 | v[8]) << 63 | (m & ~(1ull << 63));
+    };
+    __int128 d = ordinal(x) - ordinal(y);
+    return (uint64_t)(d < 0 ? -d : d);
 }
 
 // the model's status flags in the core's order, {OF, SF, ZF, AF, PF, CF}
@@ -190,6 +228,10 @@ int main(int argc, char **argv) {
     unsigned long refetches = 0;                   // ... that start fetch again (not resteered when they executed)
     std::vector<size_t> stored;                    // the bytes stored since the model's last step
     uint64_t rdtsc_value = 0, last_tsc = 0;        // the retiring RDTSC's EDX:EAX; the last one's
+    std::vector<std::vector<uint8_t>> results;     // the x87 values the retiring instruction's micro-ops wrote
+    bool c1 = false, kept = false, faulted = false;   // ... its C1 (a round-up, a stack fault's overflow); whether
+                                                      // it was kept (an unmasked exception's: it wrote nothing);
+                                                      // whether it was a stack fault (its values the indefinite)
     bool draining = false;                         // at the end: until the last stores are written
     unsigned long drained = 0;
     for (;;) {
@@ -234,6 +276,10 @@ int main(int argc, char **argv) {
         uint32_t values[3] = {root->core__DOT__commit_value[0], root->core__DOT__commit_value[1],
                               root->core__DOT__commit_value[2]};
         uint32_t destinations = root->core__DOT__commit_destination;   // three register_t: {valid, number[4:0], high_byte}
+        uint32_t x87_values[8];                                         // three x87_value_t, 80 bits each
+        memcpy(x87_values, root->core__DOT__commit_x87_value.data(), sizeof x87_values);
+        uint64_t raised = root->core__DOT__commit_raised;              // three x87_raised_t, 14 bits each
+        unsigned commit_kept = root->core__DOT__commit_kept;
         bool unknown = core.decode_unknown;
         flushes += root->core__DOT__flush;
         refetches += root->core__DOT__flush_fetch;
@@ -289,6 +335,15 @@ int main(int argc, char **argv) {
                 if (number == 0) rdtsc_value = (rdtsc_value & ~0xFFFFFFFFull) | values[k];
                 if (number == 2) rdtsc_value = (rdtsc_value & 0xFFFFFFFFull) | (uint64_t)values[k] << 32;
             }
+            unsigned destination = destinations >> (7 * k) & 0x7F;
+            if (destination >> 6 && (destination >> 1 & 31) >= 11 && (destination >> 1 & 31) <= 18) {   // a value name's
+                std::vector<uint8_t> value(10);
+                for (int b = 0; b < 80; b++) value[b / 8] |= (uint8_t)((x87_values[(80 * k + b) / 32] >> ((80 * k + b) % 32) & 1) << (b % 8));
+                results.push_back(value);
+            }
+            c1 = c1 || (raised >> (14 * k + 6) & 1) || (raised >> (14 * k + 8) & 1);   // (round_up, condition[1])
+            kept = kept || (commit_kept >> k & 1);
+            faulted = faulted || (raised >> (14 * k + 11) & 1);
             whole = last >> k & 1;
             if (!whole) continue;
             eip = eips[k];
@@ -310,6 +365,9 @@ int main(int argc, char **argv) {
             }
             if (is_locked(eip)) locked++;
             bool repeated = is_repeated_string(eip);
+            reg80 operand;                                 // (a transcendental's, and its RC)
+            memcpy(&operand, m.fpu.st[0], 10);
+            int rc = m.fpu.control >> 10 & 3;
             do
                 if (model_step(&m) != STEP_OK) {
                     fprintf(stderr, "%s: the model faulted at %08X\n", argv[1], eip);
@@ -317,6 +375,37 @@ int main(int argc, char **argv) {
                 }
             while (repeated && m.eip == eip);
             instructions++;
+            // a transcendental: its values within an ulp, the truth rounded by RC, copied into the model (in order:
+            // FSINCOS's and FPTAN's pushed value first, so ST(0), then ST(1)); C1 the core's
+            if (uint32_t modrm = transcendental(eip); modrm && !kept) {
+                std::vector<truth_function> functions = faulted ? std::vector<truth_function>() : truths(modrm, operand);
+                for (size_t r = 0; r < results.size(); r++) {
+                    uint8_t *st = m.fpu.st[r];
+                    bool up_known, up;
+                    reg80 result;
+                    memcpy(&result, results[r].data(), 10);
+                    if (r < functions.size() && (!rounds_truth(result, truth(operand, functions[r]), rc, up_known, up)
+                                                 || (r == 0 && up_known && c1 != up))) {
+                        fprintf(stderr, "%s: instruction %lu at %08X: its result ST(%zu) %04X:%016llX (C1 %d) is not the "
+                                "truth rounded by RC %d\n", argv[1], instructions, eip, r, result.se,
+                                (unsigned long long)result.m, c1, rc);
+                        return 1;
+                    }
+                    if (memcmp(st, results[r].data(), 10) != 0 && ulps(st, results[r].data()) > 1) {
+                        fprintf(stderr, "%s: instruction %lu at %08X: its result ST(%zu) more than an ulp from the model's:"
+                                " core %02X%02X:", argv[1], instructions, eip, r, results[r][9], results[r][8]);
+                        for (int b = 7; b >= 0; b--) fprintf(stderr, "%02X", results[r][b]);
+                        fprintf(stderr, ", model %02X%02X:", st[9], st[8]);
+                        for (int b = 7; b >= 0; b--) fprintf(stderr, "%02X", st[b]);
+                        fprintf(stderr, "\n");
+                        return 1;
+                    }
+                    memcpy(st, results[r].data(), 10);
+                }
+                m.fpu.status = (uint16_t)((m.fpu.status & ~(1 << 9)) | c1 << 9);
+            }
+            results.clear();
+            c1 = kept = faulted = false;
         }
         if (!whole) continue;
         bool same = model_flags(m.eflags) == core.flags && (m.eflags >> 10 & 1) == core.direction

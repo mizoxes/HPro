@@ -38,7 +38,9 @@
 // or ZE, a load's IE alone (its DE loads), a store's data's IE, OE or UE.
 // It and the rest of its instruction retire `retire_kept` (commit writes
 // none of their values, nor the stack's change, nor their stores), and the
-// instruction refetches the next, as a code write's does.
+// instruction refetches the next, as a code write's does; so does one that
+// raises `unchanged` (a trigonometric instruction out of range: its C2
+// alone).
 // The x87's results (80 bits, step4_plan.md M5) are kept beside the others
 // in a RAM of their own, written by the x87 port and the load port, read by
 // the x87 port's operands and by retirement; and, read by retirement, the
@@ -338,7 +340,8 @@ module rob
       written = written || writes_code[oldest[k]];
       retire_raised[k] = allocated_read[k].raises ? raised_read[k] : '0;
       unmasked = retire_raised[k].exceptions & ~masks;
-      keeps = keeps || (allocated_read[k].store ? unmasked[X87_IE] || unmasked[X87_OE] || unmasked[X87_UE]
+      keeps = keeps || retire_raised[k].unchanged
+                    || (allocated_read[k].store ? unmasked[X87_IE] || unmasked[X87_OE] || unmasked[X87_UE]
                     : allocated_read[k].load ? unmasked[X87_IE]
                     : unmasked[X87_IE] || unmasked[X87_DE] || unmasked[X87_ZE]);
       retire_kept[k] = keeps;

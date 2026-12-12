@@ -4,7 +4,8 @@
 ; of either sign, infinities, NaNs, near overflow and underflow); chains of dependent additions; one-clock
 ; micro-ops beside them (the write stage the adder's take); FST of a sum (from the adder's last stage); FADD
 ; straight after FLDCW; FADD m32 straight after the store of its operand; an m64 operand not 4-aligned (the
-; assist); m32 and m64 denormal operands beside each class (DE but beside a NaN).
+; assist); m32 and m64 denormal operands beside each class (DE but beside a NaN); m32 and m64 SNaNs beside a
+; QNaN (the QNaN) and a number.
     fninit
     mov ebp, 0                             ; the control word: PC in bits 9:8, RC in 11:10
 each_control:
@@ -133,6 +134,31 @@ each_beside:
     add esi, 12
     dec ecx
     jnz each_beside
+
+    ; an m32 or m64 SNaN beside a QNaN whose significand is smaller than the SNaN's quieted: IE and the QNaN (the
+    ; host's: the operation quiets the SNaN, its load leaves it); beside a number: IE and the SNaN quieted
+    mov dword ptr [1520h], 7F800001h       ; a single SNaN
+    mov dword ptr [1524h], 1               ; a double SNaN
+    mov dword ptr [1528h], 7FF00000h
+    fninit
+    fldz
+    fdiv st, st(0)                         ; the indefinite, a QNaN
+    fnclex
+    fld st(0)
+    fadd dword ptr [1520h]
+    fnstsw word ptr [1700h]
+    fstp tbyte ptr [1702h]
+    fnclex
+    fld st(0)
+    fdiv qword ptr [1524h]
+    fnstsw word ptr [170Ch]
+    fstp tbyte ptr [170Eh]
+    fnclex
+    fld1
+    fmul dword ptr [1520h]
+    fnstsw word ptr [1718h]
+    fstp tbyte ptr [171Ah]
+    fninit
     hlt
 beside:                                    ; m80s: 1.5, infinity, zero, a QNaN
     dd 0, 0C0000000h, 3FFFh

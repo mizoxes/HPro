@@ -7,7 +7,7 @@ BUILD := build
 
 .PHONY: all test clean
 all: test
-test: host_check model_programs model_random_system hasm_check perf_test core_random core_system core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_integer core_x87_multiplier core_x87_divider core_x87_exponent core_x87_bcd core_directed
+test: host_check model_programs model_random_system hasm_check perf_test core_random core_system core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_integer core_x87_multiplier core_x87_divider core_x87_exponent core_x87_bcd core_x87_transcendental core_directed
 clean:
 	rm -rf $(BUILD)
 
@@ -178,9 +178,11 @@ CORE_LIBRARY := rtl/lib/block_ram.sv rtl/lib/multiplier.sv rtl/lib/multiport_ram
 CORE_SOURCES := $(CORE_PACKAGES) $(filter-out $(CORE_PACKAGES),$(wildcard rtl/core/*.sv)) $(CORE_LIBRARY)
 CORE_SEEDS   ?= 200
 CORE_MODES   ?= reg memory cache io full fastx87
-$(BUILD)/core_tb/Vcore: $(CORE_SOURCES) rtl/core/predecode.svh tb/core/tb.cpp tb/core/bus_slave.h $(BUILD)/model/libmodel.a
+$(BUILD)/core_tb/Vcore: $(CORE_SOURCES) rtl/core/predecode.svh rtl/core/x87_tables.svh tb/core/tb.cpp tb/core/bus_slave.h \
+                        tb/core/x87_truth.h $(BUILD)/model/libmodel.a
 	verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
-	  -Irtl/core --top-module core -Mdir $(BUILD)/core_tb $(CORE_SOURCES) tb/core/tb.cpp $(abspath $(BUILD)/model/libmodel.a)
+	  -Irtl/core --top-module core -Mdir $(BUILD)/core_tb $(CORE_SOURCES) tb/core/tb.cpp $(abspath $(BUILD)/model/libmodel.a) \
+	  -LDFLAGS -lquadmath
 .PHONY: core_random
 core_random: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@mkdir -p $(BUILD)/core_random
@@ -274,6 +276,23 @@ core_x87_divider: rtl/core/x87_divider.sv $(X87_ROUNDING) rtl/core/hpro_pkg.sv t
 	  || { cat $(BUILD)/core_x87_divider.log; exit 1; }
 	@$(BUILD)/core_x87_divider/Vx87_divider 1000000 > $(BUILD)/core_x87_divider.out; status=$$?; \
 	  sed 's/^/core_x87_divider: /' $(BUILD)/core_x87_divider.out; exit $$status
+# core_x87_transcendental: x87_transcendental.sv against the host's x87 on a million transcendentals, within an
+# ulp, and against the truth (quadmath) rounded by RC (tb/core/x87_transcendental.cpp); its tables are what
+# tools/x87_tables.c writes
+.PHONY: core_x87_transcendental x87_tables
+x87_tables:
+	@mkdir -p $(BUILD)
+	@gcc -O1 -Wall -o $(BUILD)/x87_tables tools/x87_tables.c -lquadmath
+	@$(BUILD)/x87_tables | cmp -s - rtl/core/x87_tables.svh \
+	  || { echo "x87_tables: rtl/core/x87_tables.svh is not what tools/x87_tables.c writes"; exit 1; }
+core_x87_transcendental: x87_tables rtl/core/x87_transcendental.sv rtl/core/x87_fixed_multiply.sv rtl/core/hpro_pkg.sv \
+                         tb/core/x87_transcendental.cpp tb/core/x87_truth.h
+	@verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Irtl/core \
+	  --top-module x87_transcendental -Mdir $(BUILD)/core_x87_transcendental rtl/core/hpro_pkg.sv \
+	  rtl/core/x87_fixed_multiply.sv rtl/core/x87_transcendental.sv tb/core/x87_transcendental.cpp -LDFLAGS -lquadmath \
+	  > $(BUILD)/core_x87_transcendental.log 2>&1 || { cat $(BUILD)/core_x87_transcendental.log; exit 1; }
+	@$(BUILD)/core_x87_transcendental/Vx87_transcendental 1000000 > $(BUILD)/core_x87_transcendental.out; status=$$?; \
+	  sed 's/^/core_x87_transcendental: /' $(BUILD)/core_x87_transcendental.out; exit $$status
 # core_x87_bcd: x87_bcd.sv against the host's x87 on a million FBLD and FBSTP (tb/core/x87_bcd.cpp)
 .PHONY: core_x87_bcd
 core_x87_bcd: rtl/core/x87_bcd.sv rtl/core/x87_store_integer.sv rtl/core/hpro_pkg.sv tb/core/x87_bcd.cpp

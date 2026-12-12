@@ -51,6 +51,16 @@ step4_plan.md's "M5 in steps". Built so far:
 - M5d2c: FBLD and FBSTP in the BCD unit (x87_bcd.sv), beside the divider
   in the port's iterative slot: FBLD three digits a clock, FBSTP two bits
   a clock by the double dabble.
+- M5d3a: FSIN, FCOS and FSINCOS in the transcendental unit
+  (x87_transcendental.sv), the iterative slot's third. It reduces x by
+  pi/2 without a division (the quotient from x times 1/P, one correction
+  step), then evaluates sine and cosine at once in fixed point: a table
+  point every 2^-9 and short series in the rest, six multipliers wide.
+  The result is rounded once by RC, within an ulp of the host's (D78), 23
+  clocks from the start for any |x| below 2^63 (the Pentium Pro's 82 and
+  more). FSINCOS is two micro-ops, the cosine pushed and then the sine.
+  An operand at or past 2^63 sets C2 and changes nothing, retired as an
+  unmasked exception's instruction is.
 
 The plan:
 - **The stack resolved at decode.** The decoders keep TOP, the value name
@@ -70,9 +80,11 @@ The plan:
   blocks (5 clocks), at the Pentium Pro's latencies (D21); an iterative
   divider and square root (a radix-4 digit a clock), sharing the
   multiplier's normalize and round.
-- **The long operations** (transcendentals, FSAVE and FRSTOR, ...) in
-  microcode. HSoC's rule is that the transcendentals are within an ulp of
-  the host's result (D78), and every other result is bit-exact.
+- **The long operations** (FSAVE and FRSTOR, ...) in microcode; the
+  transcendentals in a unit of their own (a micro-op flow through the
+  adder and multiplier can't meet D21). HSoC's rule is that the
+  transcendentals are within an ulp of the host's result (D78), and every
+  other result is bit-exact.
 - **Verification**: HSoC's model runs every x87 instruction on the host's own
   x87, so every result, rounding and condition code is checked exactly. The
   x87 random programs and HSoC's x87 directed tests come over.

@@ -453,10 +453,10 @@ def x87():
     return image.replace(" ", "w ", 1) if r.randrange(4) == 0 else image     # (FNSTENVW, FNSAVEW)
 
 # The fast path's x87 (HPro M5b5, `fastx87`): the instructions built so far (M5c's divides and square root,
-# M5d2's remainders, FRNDINT, FSCALE, FXTRACT, FBLD and FBSTP among them), none that takes the long path (M5d's:
-# the rest, the images, and any stack fault). Each pass starts
+# M5d2's remainders, FRNDINT, FSCALE, FXTRACT, FBLD and FBSTP, M5d3's FSIN, FCOS and FSINCOS among them), none
+# that takes the long path (M5d's: the rest, the images, and the stack faults). Each pass starts
 # from FNINIT, and the stack is followed here (which slots are empty), so no instruction overflows the
-# stack or reads an empty register.
+# stack or reads an empty register, but after an FSINCOS out of range (past 2^63), which pushes nothing.
 FAST_MEMORY_ARITH = ["fadd", "fmul", "fcom", "fcomp", "fsub", "fsubr", "fdiv", "fdivr"]
 FAST_REGISTER_ARITH = ["fadd", "fmul", "fsub", "fsubr", "fdiv", "fdivr"]
 FAST_LOADS = ["fld dword ptr %s", "fld qword ptr %s", "fld tbyte ptr %s", "fild word ptr %s", "fild dword ptr %s",
@@ -520,8 +520,8 @@ def fast_x87():
         if k == 9 and full(0):
             if room and r.randrange(4) == 0:
                 push()
-                return "fxtract"
-            return r.choice(["fchs", "fabs", "ftst", "fsqrt", "frndint"])
+                return r.choice(["fxtract", "fsincos"])
+            return r.choice(["fchs", "fabs", "ftst", "fsqrt", "frndint", "fsin", "fcos"])
         if k == 10:
             text = r.choice(["fxam", "fnop", "fdecstp", "fincstp", "ffree st(%d)" % i])
             if text == "fdecstp":

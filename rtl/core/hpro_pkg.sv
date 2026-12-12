@@ -290,7 +290,8 @@ package hpro_pkg;
   // an x87 load's or store data's format: none (an ordinary access); a single (m32) or a double (m64), converted
   // to or from the register format (a store's rounded by the control word, its source b; its value is source a);
   // the same as an operation's operand (_OPERAND: FADD m32 and the like), whose load raises no DE: the operation
-  // does, its micro-op carrying the format (beside a NaN it raises none, as the x87);
+  // does, its micro-op carrying the format (beside a NaN it raises none, as the x87); nor IE, an SNaN loaded as
+  // it is (the operation raises IE, and gives a QNaN beside it over it, the host's);
   // an integer (the access's size: m16, m32 or m64), the same (FILD, FIST); FLDCW's control word (m16, its
   // defined bits kept); m80's pieces, as they are: the significand (eight bytes) and the sign and exponent (a
   // word); a load's piece is the register value's, its other bits zero. An eight-byte access not 4-aligned takes
@@ -331,8 +332,10 @@ package hpro_pkg;
   // (the status word's bits 5:0: PE UE OE ZE DE IE) and SF (a stack fault, bit 6), C1's round-up (an
   // instruction that rounds sets C1 to it), and the condition codes a compare, FXAM, a remainder or a stack
   // fault finds, {C3, C2, C1, C0} (ORed with its decoded ones), but for C3 and C0 when they are kept (a
-  // remainder's NaN result: the host's)
+  // remainder's NaN result, a stack fault but a compare's: the host's); and `unchanged`, an instruction that writes nothing, its codes alone (a
+  // trigonometric one out of range: C2), kept as an unmasked exception's (rob.sv)
   typedef struct packed {
+    logic       unchanged;
     logic       codes_kept;
     logic       stack_fault;
     logic [3:0] condition;
@@ -433,8 +436,8 @@ package hpro_pkg;
                                              empty: 8'hFF};
   // the x87 port's operations (function_code)
   typedef enum logic [3:0] {X87_MOVE,              // b as it is (FLD ST(i), FST(P) ST(i))
-                            X87_CHANGE_SIGN,       // b, its sign flipped (FCHS)
-                            X87_ABSOLUTE,          // b, its sign cleared (FABS)
+                            X87_SIGN,              // b, its sign flipped (FCHS), or cleared (FABS: the
+                                                   // immediate's bit 0)
                             X87_CONSTANT,          // the constant the immediate names (x87_constant_t), rounded
                                                    // by the control word's RC
                             X87_JOIN,              // a's significand under b's sign and exponent (FLD m80's)
@@ -452,6 +455,8 @@ package hpro_pkg;
                                                    // (x87_exponent_operation_t): three clocks
                             X87_BCD,               // x87_bcd.sv's operation the immediate names
                                                    // (x87_bcd_operation_t): one at a time, as the divider's
+                            X87_TRANSCENDENTAL,    // x87_transcendental.sv's operation the immediate names
+                                                   // (x87_transcendental_operation_t): as the divider's
                             X87_STACK_FAULT        // a stack fault's masked response: the indefinite, IE, SF, C1
                                                    // the immediate's bit 0 (an overflow: a push onto a full
                                                    // register), C3 C2 C0 its bit 1 (a compare's: unordered)
@@ -471,6 +476,11 @@ package hpro_pkg;
                                                    // integer under b's sign (FBLD's)
                             BCD_STORE              // a rounded to an integer, into 18 digits (FBSTP's)
                            } x87_bcd_operation_t;
+  typedef enum logic [2:0] {TRANSCENDENTAL_SINE,          // sin a (FSIN)
+                            TRANSCENDENTAL_COSINE,        // cos a (FCOS, FSINCOS's first)
+                            TRANSCENDENTAL_SINCOS_SINE    // sin a, its round-up not raised (FSINCOS's second:
+                                                          // its C1 is the cosine's, the host's)
+                           } x87_transcendental_operation_t;
   typedef enum logic [2:0] {CONSTANT_ONE, CONSTANT_L2T, CONSTANT_L2E, CONSTANT_PI, CONSTANT_LG2, CONSTANT_LN2,
                             CONSTANT_ZERO} x87_constant_t;   // (D9 E8 to EE, in order)
   // the status word's bits: B, C3, TOP (13:11), C2, C1, C0, ES, SF, PE, UE, OE, ZE, DE, IE
@@ -537,7 +547,8 @@ package hpro_pkg;
   // an x87 micro-op of the adder's (three clocks: it wakes its consumers two clocks after its grant)
   // an x87 micro-op's latency: the clocks from its grant to its consumer's (the adder's 3, the multiplier's 5,
   // else 1); a long one's (more than 1) consumers are woken by the port, three clocks before it writes. The
-  // divider's and the BCD unit's (x87_iterative) are known only in the port: they claim their writes there
+  // iterative units' (x87_iterative: the divider's, the BCD unit's, the transcendental unit's) are known only in
+  // the port: they claim their writes there
   function automatic logic [2:0] x87_latency(input uop_t uop);
     if (uop.kind != KIND_X87) x87_latency = 3'd1;
     else
@@ -549,7 +560,8 @@ package hpro_pkg;
   endfunction
   function automatic logic x87_iterative(input uop_t uop);
     x87_iterative = uop.kind == KIND_X87
-                 && (uop.function_code == 4'(X87_DIVIDER) || uop.function_code == 4'(X87_BCD));
+                 && (uop.function_code == 4'(X87_DIVIDER) || uop.function_code == 4'(X87_BCD)
+                     || uop.function_code == 4'(X87_TRANSCENDENTAL));
   endfunction
   function automatic logic x87_long(input uop_t uop);
     x87_long = x87_latency(uop) != 3'd1 || x87_iterative(uop);

@@ -27,7 +27,9 @@
 // divider's), FRNDINT, FSCALE and FXTRACT (the exponent unit's: FXTRACT
 // two micro-ops, `second_operation` its exponent's), FBLD and FBSTP (the
 // BCD unit's: FBLD loaded as FLD m80, converted in place of the join;
-// FBSTP converted into the x87 temporary, stored from it as FSTP m80).
+// FBSTP converted into the x87 temporary, stored from it as FSTP m80);
+// M5d3's FSIN, FCOS and FSINCOS (the transcendental unit's: FSINCOS two,
+// its cosine pushed first, its sine `second_operation`).
 // The decoder puts a memory form's register, size and format in its
 // load or store micro-ops (m80's: the significand's; the decoder adds the
 // sign and exponent's word). A stack fault (a read of an empty register, a
@@ -48,9 +50,11 @@ module x87_decode
   output logic        known,             // in the set
   output logic        faults,            // ... with a stack fault: the masked response (its long form):
   output uop_t        fault_operation,   // ... the indefinite where it writes, IE, SF
-  output uop_t        fault_second,      // ... and a second register it writes (FXCH of two empty, FXTRACT)
+  output uop_t        fault_second,      // ... and a second register it writes (FXCH of two empty, FXTRACT,
+                                         // FSINCOS)
   output uop_t        operation,
-  output uop_t        second_operation,  // a second operation (FXTRACT's exponent: its form's post)
+  output uop_t        second_operation,  // a second operation (FXTRACT's exponent, FSINCOS's sine: its form's
+                                         // post)
   output logic [1:0]  memory_size,       // a memory form's operand: its size (hpro_pkg's)
   output register_t   memory_register,   // ... the register its load writes or its store stores
   output x87_format_t memory_format,     // ... its format
@@ -335,10 +339,8 @@ module x87_decode
                 faults = st0_empty;
                 written = st0;
                 after.empty[slot(3'd0)] = 1'b0;
-                operation.kind = KIND_X87;
-                operation.function_code = i[0] ? 4'(X87_ABSOLUTE) : 4'(X87_CHANGE_SIGN);
-                operation.destination = st0;
-                operation.source_b = st0;
+                operation = arithmetic(X87_SIGN, st0, '0, st0);
+                operation.immediate[0] = i[0];            // (FABS: the sign cleared)
                 effect.condition_mask[1] = 1'b1;
               end
             3'd5: begin                                   // FLD1 FLDL2T FLDL2E FLDPI FLDLG2 FLDLN2 FLDZ
@@ -405,6 +407,27 @@ module x87_decode
                 operation = arithmetic(X87_EXPONENT, st0, st0, st1);
                 operation.immediate = i[0] ? 32'(EXPONENT_SCALE) : 32'(EXPONENT_ROUND);
                 effect.condition_mask[1] = 1'b1;
+              end else if (i == 3'd6 || i == 3'd7) begin  // FSIN, FCOS (out of range: C2, unchanged)
+                in_set = 1'b1;
+                faults = st0_empty;
+                written = st0;
+                after.empty[slot(3'd0)] = 1'b0;
+                operation = arithmetic(X87_TRANSCENDENTAL, st0, '0, st0);
+                operation.immediate = i[0] ? 32'(TRANSCENDENTAL_COSINE) : 32'(TRANSCENDENTAL_SINE);
+                effect.condition_mask = 4'b0110;
+              end else if (i == 3'd3) begin               // FSINCOS: the cosine pushed, then the sine into
+                in_set = 1'b1;                            // ST(0)'s register (read by both)
+                faults = st0_empty || push_full;
+                {written, overflow} = {new_top, push_full};
+                written_second = st0;
+                operation = arithmetic(X87_TRANSCENDENTAL, new_top, '0, st0);
+                operation.immediate = 32'(TRANSCENDENTAL_COSINE);
+                second_operation = arithmetic(X87_TRANSCENDENTAL, st0, '0, st0);
+                second_operation.immediate = 32'(TRANSCENDENTAL_SINCOS_SINE);   // (C1 the cosine's)
+                after.top = pushed;
+                after.empty[pushed] = 1'b0;
+                after.empty[slot(3'd0)] = 1'b0;
+                effect.condition_mask = 4'b0110;
               end
             default: ;
           endcase
