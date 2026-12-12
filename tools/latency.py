@@ -129,6 +129,10 @@ CASES = [
     # M5a2: through memory, FST forwarded to FLD, as MOV m,r to MOV r,m (the P6's 2 each)
     ("fstp m32; fld m32", "fninit\n    fld1\n    mov ebx, 1100h",     "fstp dword ptr [ebx]\n    fld dword ptr [ebx]", 2, 2),
     ("fstp m64; fld m64", "fninit\n    fld1\n    mov ebx, 1100h",     "fstp qword ptr [ebx]\n    fld qword ptr [ebx]", 2, 2),
+    # M5a3: m80 the same way. Agner gives no latency for FSTP m80 (p0 2, p3 2, p4 2) or FLD m80 (p0 2, p2 2): their
+    # chain, by those micro-ops, is m64's pair (4) with a p0 micro-op before the store data (the piece made), the
+    # second piece a clock behind the first (one p4, one p2) and a p0 micro-op after the loads (the value joined)
+    ("fstp m80; fld m80", "fninit\n    fld1\n    mov ebx, 1100h",     "fstp tbyte ptr [ebx]\n    fld tbyte ptr [ebx]", 2, (4 + 1 + 1 + 1) / 2),
 ]
 N = 64
 

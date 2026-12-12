@@ -2,14 +2,15 @@
 // each:
 //   read    the data: its register (as an integer port reads; and, as
 //           there, cancelled when granted speculatively by a failure), a high
-//           byte moved down, or the immediate; FST's (its x87 format), the
-//           x87 value, source a, as the x87 port reads it, and the control
-//           word, its register;
+//           byte moved down, or the immediate; an x87 store's (its x87
+//           format), the x87 value, source a, as the x87 port reads it, and
+//           the control word, its register;
 //   data    a register whose producer was in an integer port's finishing
 //           stage at read takes its result from the write stage, an x87
 //           value whose producer was in the x87 port's execute stage takes
 //           it from that port's write stage; FST's value converted
-//           (x87_store_convert.sv) with the flags it raises; written into the
+//           (x87_store_convert.sv) with the flags it raises, or FSTP m80's
+//           piece of it as it is (raising none); written into the
 //           store's queue entry; the micro-op is done.
 module store_data_port
   import hpro_pkg::*;
@@ -54,14 +55,14 @@ module store_data_port
   output tag_t                           d_tag,
   output store_position_t                d_store,
   output logic [63:0]                    data,     // (a fast string's eight bytes: the element repeated)
-  output logic                           d_converts,   // FST's (a single or a double): ...
+  output logic                           d_x87_store,  // an x87 store's (its format not none): ...
   output x87_raised_t                    d_raised      // ... the flags it raises
 );
   logic [31:0]              register_read, d_data;    // the data as read
   logic                     d_high_byte;
   logic                     d_wide;              // eight bytes
   logic [1:0]               d_element;           // ... of elements of this size
-  logic                     d_double;            // FST m64's
+  x87_format_t              d_format;
   logic [INTEGER_PORTS-1:0] d_bypass;
   assign register_read = register_value(issue_uop.source_b, issue_in_rob[1], read_hit, read_value,
                                         architectural[issue_uop.source_b.number],
@@ -88,17 +89,27 @@ module store_data_port
     d_wide <= issue_uop.size == 2'd3;
     d_element <= issue_uop.function_code[1:0];
     d_bypass <= producer_in(issue_in_rob[1], issue_source[1], all_finishing_valid, all_finishing_tag);
-    d_converts <= issue_uop.x87_format != X87_FORMAT_NONE;
-    d_double <= issue_uop.x87_format == X87_FORMAT_DOUBLE;
+    d_format <= issue_uop.x87_format;
     d_x87 <= x87_read;
     d_x87_bypass <= issue_in_rob[0] && x87_e_valid && x87_e_tag == issue_source[0];
   end
   logic [31:0] value, repeated;
   assign value = bypassed(d_data, d_bypass, d_high_byte, all_w_result);
   assign repeated = d_element == 2'd0 ? {4{value[7:0]}} : d_element == 2'd1 ? {2{value[15:0]}} : value;
-  // FST's: the value converted, rounded by the control word's RC
-  logic [63:0] stored;
-  x87_store_convert u_convert (.value(d_x87_bypass ? x87_w_result : d_x87), .m64(d_double),
-                               .rounding(value[11:10]), .stored, .raised(d_raised));
-  assign data = d_converts ? stored : d_wide ? {repeated, repeated} : {32'd0, value};
+  // an x87 store's: FST's value converted, rounded by the control word's RC; FSTP m80's piece
+  x87_value_t  x87_value;
+  logic [63:0] converted;
+  x87_raised_t converted_raised;
+  assign x87_value = d_x87_bypass ? x87_w_result : d_x87;
+  x87_store_convert u_convert (.value(x87_value), .m64(d_format == X87_FORMAT_DOUBLE), .rounding(value[11:10]),
+                               .stored(converted), .raised(converted_raised));
+  assign d_x87_store = d_format != X87_FORMAT_NONE;
+  assign d_raised = d_format == X87_FORMAT_SINGLE || d_format == X87_FORMAT_DOUBLE ? converted_raised : '0;
+  always_comb
+    case (d_format)
+      X87_FORMAT_NONE:          data = d_wide ? {repeated, repeated} : {32'd0, value};
+      X87_FORMAT_SIGNIFICAND:   data = x87_value.significand;
+      X87_FORMAT_SIGN_EXPONENT: data = {48'd0, x87_value.sign, x87_value.exponent};
+      default:                  data = converted;
+    endcase
 endmodule

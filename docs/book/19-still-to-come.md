@@ -7,8 +7,9 @@ to run at all, come before the speed-up of recovering rename at the branch.
 
 Quake's renderer, math and sound mixing are floating point. The plan
 (step4_plan.md, "M5 in steps"; M5a1, the register forms that move values,
-and M5a2, the loads and stores of m32 and m64 with FLDCW, FNSTCW and
-FNSTSW m16, are built) is:
+M5a2, the loads and stores of m32 and m64 with FLDCW, FNSTCW and
+FNSTSW m16, and M5a3b, FLD m80 and FSTP m80, are built; an m64 or m80 not
+4-aligned waits for M5a3c's assist) is:
 - **The stack resolved at decode.** The decoders keep TOP, the value name
   each slot holds, and which slots are empty, in program order. Eight value
   names are renamed with the control word; the status word's flags are

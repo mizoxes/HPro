@@ -545,7 +545,7 @@ module core
   tag_t             data_tag;
   store_position_t  data_store;
   logic [63:0]      store_data;
-  logic             data_converts;
+  logic             data_x87_store;
   x87_raised_t      data_raised;
   assign read_tag[DATA_READ] = memory_grant_source[2][1];
   store_data_port u_store_data_port (
@@ -559,7 +559,7 @@ module core
     .load_valid(load_w_valid), .load_tag(load_w_tag), .load_value(load_w_value), .load_x87_value(load_w_x87_value),
     .load_failed(load_w_failed), .x87_read_hit(x87_read_hit[2]), .x87_read_value(x87_read_value[2]),
     .x87_file(architectural_x87), .x87_e_valid, .x87_e_tag, .x87_w_valid, .x87_w_tag, .x87_w_result,
-    .d_valid(data_valid), .d_tag(data_tag), .d_store(data_store), .data(store_data), .d_converts(data_converts),
+    .d_valid(data_valid), .d_tag(data_tag), .d_store(data_store), .data(store_data), .d_x87_store(data_x87_store),
     .d_raised(data_raised));
 
   // ---- the x87 queue and port ----
@@ -698,7 +698,7 @@ module core
     .done_writes_code({1'b0, store_writes_code}),
     .x87_complete({load_w_valid && load_w_format != X87_FORMAT_NONE, x87_w_valid}), .x87_complete_tag({load_w_tag, x87_w_tag}),
     .x87_complete_value({load_w_x87_value, x87_w_result}),
-    .raise({data_valid && data_converts, load_w_valid && load_w_format != X87_FORMAT_NONE, x87_w_valid}),
+    .raise({data_valid && data_x87_store, load_w_valid && load_w_format != X87_FORMAT_NONE, x87_w_valid}),
     .raise_tag({data_tag, load_w_tag, x87_w_tag}), .raised({data_raised, load_w_raised, x87_raised_t'(0)}),
     .offset_write({done_data_pointer, load_w_offset_write}), .offset_tag({address_done_tag, load_w_tag}),
     .offset({done_address - done_segment_base, load_w_offset}),

@@ -127,6 +127,7 @@ module x87_port
       4'(X87_CHANGE_SIGN): result.sign = !operand[1].sign;
       4'(X87_ABSOLUTE):    result.sign = 1'b0;
       4'(X87_CONSTANT):    result = '{1'b0, constant.exponent, constant.truncated + 64'(rounds_up)};
+      4'(X87_JOIN):        result.significand = operand[0].significand;
       default: ;                             // X87_MOVE
     endcase
   end

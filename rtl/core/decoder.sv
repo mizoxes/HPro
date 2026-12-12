@@ -21,7 +21,9 @@
 //                  OUT's eAX into the temporary, which the port write takes,
 //                  XADD's), its second half (MUL's high half, DIV's
 //                  remainder: into eDX; CMPXCHG's destination), or what it
-//                  needs first (CMPXCHG's compare, SHLD by CL's count);
+//                  needs first (CMPXCHG's compare, SHLD by CL's count); an
+//                  m80's second access, the sign and exponent's word (FLD
+//                  m80's load; FSTP m80's store address and data);
 //   operation      the instruction's own;
 //   store address  to memory (the ModRM's address, below ESP, a moffs);
 //   store data     a register, an immediate, the temporary, or CALL's
@@ -787,6 +789,7 @@ module decoder
 
   // each role's micro-op whole
   uop_t load_uop, store_address_uop, store_data_uop, adjust_uop, branch_uop, unknown_uop;
+  uop_t exponent_load, exponent_store_address, exponent_store_data, pre_uop, post_uop;
   always_comb begin
     load_uop = address(load_address, 32'd0);
     load_uop.kind = KIND_LOAD;
@@ -818,6 +821,25 @@ module decoder
       store_data_uop.use_immediate = 1'b0;
       store_data_uop.x87_format = x87_memory_format;
     end
+    // m80's second access: the sign and exponent's word, eight bytes on (FDP is the first's)
+    exponent_load = load_uop;
+    exponent_load.immediate = load_uop.immediate + 32'd8;
+    exponent_load.size = 2'd1;
+    exponent_load.destination = x87_operation.destination;
+    exponent_load.x87_format = X87_FORMAT_SIGN_EXPONENT;
+    exponent_load.data_pointer = 1'b0;
+    exponent_store_address = store_address_uop;
+    exponent_store_address.immediate = store_address_uop.immediate + 32'd8;
+    exponent_store_address.size = 2'd1;
+    exponent_store_address.data_pointer = 1'b0;
+    exponent_store_data = exponent_store_address;
+    exponent_store_data.kind = KIND_STORE_DATA;
+    exponent_store_data.source_a = store_data_uop.source_a;
+    exponent_store_data.source_b = store_data_uop.source_b;
+    exponent_store_data.scale = 2'd0;
+    exponent_store_data.x87_format = X87_FORMAT_SIGN_EXPONENT;
+    pre_uop = form == FORM_LOAD_PRE_OPERATION ? exponent_load : form == FORM_TWO_STORES ? exponent_store_address : pre;
+    post_uop = form == FORM_TWO_STORES ? exponent_store_data : post;
     adjust_uop = '0;
     adjust_uop.kind = KIND_LEA;
     adjust_uop.size = 2'd2;
@@ -904,9 +926,9 @@ module decoder
       placed[k] = when(!known && k == 0, unknown_uop)
                 | when(known && routine, routine_uops[k])
                 | when(known && !routine && clock_roles[k] == ROLE_LOAD, load_uop)
-                | when(known && !routine && clock_roles[k] == ROLE_PRE, pre)
+                | when(known && !routine && clock_roles[k] == ROLE_PRE, pre_uop)
                 | when(known && !routine && clock_roles[k] == ROLE_OPERATION, operation)
-                | when(known && !routine && clock_roles[k] == ROLE_POST, post)
+                | when(known && !routine && clock_roles[k] == ROLE_POST, post_uop)
                 | when(known && !routine && clock_roles[k] == ROLE_STORE_ADDRESS, store_address_uop)
                 | when(known && !routine && clock_roles[k] == ROLE_STORE_DATA, store_data_uop)
                 | when(known && !routine && clock_roles[k] == ROLE_ADJUST, adjust_uop)

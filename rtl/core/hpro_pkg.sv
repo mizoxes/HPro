@@ -168,7 +168,7 @@ package hpro_pkg;
   // micro-ops are routine.sv's, over as many clocks as it takes.
   typedef enum logic [2:0] {ROLE_LOAD, ROLE_PRE, ROLE_OPERATION, ROLE_POST, ROLE_STORE_ADDRESS, ROLE_STORE_DATA,
                             ROLE_ADJUST, ROLE_BRANCH} role_t;
-  typedef enum logic [4:0] {
+  typedef enum logic [5:0] {
     FORM_OPERATION,          // the operation (an unknown instruction's: the one micro-op that stops rename)
     FORM_LOAD,               // a load into its register, a narrow one merged (MOV r, m; IN; OUT)
     FORM_LOAD_OPERATION,     // a load into the temporary, the operation on it
@@ -200,6 +200,10 @@ package hpro_pkg;
     FORM_PRE_CALL,           // CALL ESP: ESP into the temporary first
     FORM_ROUTINE,            // PUSHA, POPA, ENTER, BT* m, r: routine.sv's (its count: four, so it is alone)
     FORM_EXCHANGE,           // XCHG m, r: the load into the temporary, the register stored, the temporary moved
+    FORM_LOAD_PRE_OPERATION, // FLD m80: the significand loaded into the x87 temporary, the sign and exponent's
+                             // word (pre) into the pushed name, joined
+    FORM_TWO_STORES,         // FSTP m80: the significand's eight bytes stored, then the sign and exponent's word
+                             // (pre and post: its address and data)
     FORM_STRING              // MOVS, CMPS, STOS, LODS, SCAS, INS, OUTS: string_sequencer.sv's (count four: alone)
   } form_t;
   typedef struct packed {
@@ -248,6 +252,8 @@ package hpro_pkg;
       FORM_CALL:              form_sequence = '{3'd4, '0, '{ROLE_BRANCH, ROLE_ADJUST, ROLE_STORE_DATA, ROLE_STORE_ADDRESS}};
       FORM_RETURN:            form_sequence = '{3'd3, '0, '{ROLE_LOAD, ROLE_BRANCH, ROLE_ADJUST, ROLE_LOAD}};
       FORM_PREFIX:            form_sequence = '{3'd0, '0, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_LOAD}};
+      FORM_LOAD_PRE_OPERATION: form_sequence = '{3'd3, '0, '{ROLE_LOAD, ROLE_OPERATION, ROLE_PRE, ROLE_LOAD}};
+      FORM_TWO_STORES:        form_sequence = '{3'd4, '0, '{ROLE_POST, ROLE_PRE, ROLE_STORE_DATA, ROLE_STORE_ADDRESS}};
       FORM_LOAD_PRE_OPERATION_STORE:
         form_sequence = '{3'd5, '{ROLE_LOAD, ROLE_LOAD, ROLE_LOAD, ROLE_STORE_DATA},
                                 '{ROLE_STORE_ADDRESS, ROLE_OPERATION, ROLE_PRE, ROLE_LOAD}};
@@ -279,9 +285,10 @@ package hpro_pkg;
   localparam int LOAD_MERGES = 2;        // function bit 2: the load merges into its register (reads_destination)
   // an x87 load's or store data's format: none (an ordinary access); a single (m32) or a double (m64), converted
   // to or from the register format (a store's rounded by the control word, its source b; its value is source a);
-  // FLDCW's control word (m16, its defined bits kept)
-  typedef enum logic [3:0] {X87_FORMAT_NONE, X87_FORMAT_SINGLE, X87_FORMAT_DOUBLE, X87_FORMAT_CONTROL_WORD
-                           } x87_format_t;
+  // FLDCW's control word (m16, its defined bits kept); m80's pieces, as they are: the significand (eight bytes)
+  // and the sign and exponent (a word); a load's piece is the register value's, its other bits zero
+  typedef enum logic [3:0] {X87_FORMAT_NONE, X87_FORMAT_SINGLE, X87_FORMAT_DOUBLE, X87_FORMAT_CONTROL_WORD,
+                            X87_FORMAT_SIGNIFICAND, X87_FORMAT_SIGN_EXPONENT} x87_format_t;
   // a fast string's copy load: eight bytes, not the x87's (its bytes go to the store after it)
   function automatic logic copies(input logic [1:0] size, input x87_format_t format);
     copies = size == 2'd3 && format == X87_FORMAT_NONE;
@@ -387,8 +394,10 @@ package hpro_pkg;
   typedef enum logic [3:0] {X87_MOVE,              // b as it is (FLD ST(i), FST(P) ST(i))
                             X87_CHANGE_SIGN,       // b, its sign flipped (FCHS)
                             X87_ABSOLUTE,          // b, its sign cleared (FABS)
-                            X87_CONSTANT           // the constant the immediate names (x87_constant_t), rounded
-                           } x87_function_t;       // by the control word's RC
+                            X87_CONSTANT,          // the constant the immediate names (x87_constant_t), rounded
+                                                   // by the control word's RC
+                            X87_JOIN               // a's significand under b's sign and exponent (FLD m80's)
+                           } x87_function_t;
   typedef enum logic [2:0] {CONSTANT_ONE, CONSTANT_L2T, CONSTANT_L2E, CONSTANT_PI, CONSTANT_LG2, CONSTANT_LN2,
                             CONSTANT_ZERO} x87_constant_t;   // (D9 E8 to EE, in order)
   // the status word's bits: B, C3, TOP (13:11), C2, C1, C0, ES, SF, PE, UE, OE, ZE, DE, IE

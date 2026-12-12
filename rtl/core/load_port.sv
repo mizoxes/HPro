@@ -351,6 +351,12 @@ module load_port
         w_raised.exceptions[X87_DE] = 1'b1;
       end
     end else w_x87_value = '{sign, bias + 15'(exponent), {1'b1, fraction[63:1]}};
-    if (w_format == X87_FORMAT_CONTROL_WORD) w_raised = '0;   // (FLDCW's raises none)
+    // m80's pieces as they are, raising none (the host's FLD m80); FLDCW's raises none
+    case (w_format)
+      X87_FORMAT_SIGNIFICAND:   w_x87_value = '{1'b0, 15'd0, loaded};
+      X87_FORMAT_SIGN_EXPONENT: w_x87_value = '{loaded[15], loaded[14:0], 64'd0};
+      default: ;
+    endcase
+    if (w_format != X87_FORMAT_SINGLE && w_format != X87_FORMAT_DOUBLE) w_raised = '0;
   end
 endmodule

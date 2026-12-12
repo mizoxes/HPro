@@ -10,9 +10,13 @@
 // i487's no-ops); M5a2a's, the loads: FLD m32, FLD m64 and FLDCW, a converted
 // load (hpro_pkg's x87_format_t) into the pushed name or the control word;
 // M5a2b's, the stores: FST(P) m32 and m64 (converted),
-// FNSTCW, and FNSTSW m16 (the status word into the temporary, then stored).
+// FNSTCW, and FNSTSW m16 (the status word into the temporary, then stored);
+// M5a3b's: FLD m80 (its significand into the x87 temporary, the sign and
+// exponent into the pushed name, joined: X87_JOIN) and FSTP m80 (the
+// significand stored, then the sign and exponent), their bits as they are.
 // The decoder puts a memory form's register, size and format in its
-// load or store micro-ops. A stack fault (a read of an empty register, a push onto a
+// load or store micro-ops (m80's: the significand's; the decoder adds the
+// sign and exponent's word). A stack fault (a read of an empty register, a push onto a
 // full one) is known here, from the state, and is outside the set until the
 // long path (M5d). Combinational.
 module x87_decode
@@ -54,6 +58,7 @@ module x87_decode
   localparam register_t AX = '{valid: 1'b1, number: 5'd0, high_byte: 1'b0};
   localparam register_t CONTROL_REGISTER = '{valid: 1'b1, number: 5'(CONTROL), high_byte: 1'b0};
   localparam register_t TEMPORARY_REGISTER = '{valid: 1'b1, number: 5'(TEMPORARY), high_byte: 1'b0};
+  localparam register_t X87_TEMPORARY_REGISTER = '{valid: 1'b1, number: 5'(X87_TEMPORARY), high_byte: 1'b0};
 
   logic in_set, faults, control;         // control: FIP and FOP stay (the model's control instructions)
   x87_stack_t after;
@@ -79,6 +84,31 @@ module x87_decode
           memory_format = escape[2] ? X87_FORMAT_DOUBLE : X87_FORMAT_SINGLE;
           after.top = pushed;
           after.empty[pushed] = 1'b0;
+          effect.condition_mask[1] = 1'b1;
+        end
+        {3'd3, 3'd5}: begin                               // FLD m80
+          in_set = 1'b1;
+          faults = push_full;
+          operation.kind = KIND_X87;
+          operation.function_code = 4'(X87_JOIN);
+          operation.destination = new_top;
+          operation.source_a = X87_TEMPORARY_REGISTER;
+          operation.source_b = new_top;
+          memory_size = 2'd3;
+          memory_register = X87_TEMPORARY_REGISTER;
+          memory_format = X87_FORMAT_SIGNIFICAND;
+          after.top = pushed;
+          after.empty[pushed] = 1'b0;
+          effect.condition_mask[1] = 1'b1;
+        end
+        {3'd3, 3'd7}: begin                               // FSTP m80
+          in_set = 1'b1;
+          faults = st0_empty;
+          memory_size = 2'd3;
+          memory_register = st0;
+          memory_format = X87_FORMAT_SIGNIFICAND;
+          after.empty[slot(3'd0)] = 1'b1;
+          after.top = stack_before.top + 3'd1;
           effect.condition_mask[1] = 1'b1;
         end
         {3'd1, 3'd5}: begin                               // FLDCW
