@@ -7,7 +7,7 @@ BUILD := build
 
 .PHONY: all test clean
 all: test
-test: host_check model_programs model_random_system hasm_check perf_test core_random core_system core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_integer core_x87_multiplier core_directed
+test: host_check model_programs model_random_system hasm_check perf_test core_random core_system core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_integer core_x87_multiplier core_x87_divider core_directed
 clean:
 	rm -rf $(BUILD)
 
@@ -245,6 +245,7 @@ core_x87: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	    $(BUILD)/core_tb/Vcore $(BUILD)/core_x87/p.bin $$s > /dev/null || { echo "core_x87: $$p bus seed $$s failed"; exit 1; }; \
 	  done; \
 	done; echo "core_x87: the x87 programs passed on 8 buses"
+X87_ROUNDING := rtl/core/x87_normalize.sv rtl/core/x87_round.sv   # (the multiplier's and the divider's)
 # core_x87_convert: x87_store_convert.sv against the host's x87 on a million values (tb/core/x87_store_convert.cpp)
 .PHONY: core_x87_convert
 core_x87_convert: rtl/core/x87_store_convert.sv rtl/core/hpro_pkg.sv tb/core/x87_store_convert.cpp
@@ -257,13 +258,22 @@ core_x87_convert: rtl/core/x87_store_convert.sv rtl/core/hpro_pkg.sv tb/core/x87
 # core_x87_multiplier: x87_multiplier.sv (combinational) against the host's x87 on a million operand pairs
 # (tb/core/x87_multiplier.cpp)
 .PHONY: core_x87_multiplier
-core_x87_multiplier: rtl/core/x87_multiplier.sv rtl/core/hpro_pkg.sv tb/core/x87_multiplier.cpp
+core_x87_multiplier: rtl/core/x87_multiplier.sv $(X87_ROUNDING) rtl/core/hpro_pkg.sv tb/core/x87_multiplier.cpp
 	@verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
 	  --top-module x87_multiplier -GPIPELINED=0 -Mdir $(BUILD)/core_x87_multiplier rtl/core/hpro_pkg.sv \
-	  rtl/core/x87_multiplier.sv tb/core/x87_multiplier.cpp > $(BUILD)/core_x87_multiplier.log 2>&1 \
+	  rtl/core/x87_multiplier.sv $(X87_ROUNDING) tb/core/x87_multiplier.cpp > $(BUILD)/core_x87_multiplier.log 2>&1 \
 	  || { cat $(BUILD)/core_x87_multiplier.log; exit 1; }
 	@$(BUILD)/core_x87_multiplier/Vx87_multiplier 1000000 > $(BUILD)/core_x87_multiplier.out; status=$$?; \
 	  sed 's/^/core_x87_multiplier: /' $(BUILD)/core_x87_multiplier.out; exit $$status
+# core_x87_divider: x87_divider.sv against the host's x87 on a million divides and roots (tb/core/x87_divider.cpp)
+.PHONY: core_x87_divider
+core_x87_divider: rtl/core/x87_divider.sv $(X87_ROUNDING) rtl/core/hpro_pkg.sv tb/core/x87_divider.cpp
+	@verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
+	  --top-module x87_divider -Mdir $(BUILD)/core_x87_divider rtl/core/hpro_pkg.sv \
+	  rtl/core/x87_divider.sv $(X87_ROUNDING) tb/core/x87_divider.cpp > $(BUILD)/core_x87_divider.log 2>&1 \
+	  || { cat $(BUILD)/core_x87_divider.log; exit 1; }
+	@$(BUILD)/core_x87_divider/Vx87_divider 1000000 > $(BUILD)/core_x87_divider.out; status=$$?; \
+	  sed 's/^/core_x87_divider: /' $(BUILD)/core_x87_divider.out; exit $$status
 # core_x87_integer: x87_store_integer.sv against the host's x87 on a million values (tb/core/x87_store_integer.cpp)
 .PHONY: core_x87_integer
 core_x87_integer: rtl/core/x87_store_integer.sv rtl/core/hpro_pkg.sv tb/core/x87_store_integer.cpp

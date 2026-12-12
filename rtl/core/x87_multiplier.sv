@@ -12,13 +12,9 @@
 //              second a flop a DSP cascade takes in);
 //   normalize  the product's leading zeros shifted out as far as exponent 1
 //              allows, or a product below it shifted right to exponent 1
-//              (the bits shifted out ORed into the lowest: sticky);
-//   round      at the precision control's last bit by RC, a carry out of
-//              the significand moving the exponent up (C1: the round-up);
-//              an overflow (the exponent past 7FFEh) is infinity or the
-//              largest at the precision, by RC (OE, PE); a result tiny
-//              after rounding with its exponent unbounded (below 2^-16382)
-//              and inexact raises UE.
+//              (x87_normalize.sv);
+//   round      at the precision control's last bit by RC (x87_round.sv:
+//              C1 the round-up, overflow, tininess after rounding).
 module x87_multiplier
   import hpro_pkg::*;
 #(
@@ -111,95 +107,30 @@ module x87_multiplier
   assign multiplied.unpacked = unpacked_q;
   assign multiplied.product = 128'(unpacked_q.x) * 128'(unpacked_q.y);
 
-  // ---- normalize: the top bit to 127, the exponent no lower than 1 ----
+  // ---- normalize: the top bit to 127, the exponent no lower than 1 (x87_normalize.sv) ----
   typedef struct packed {
     unpacked_t          unpacked;
-    logic [127:0]       normalized;        // (below exponent 1: its integer bit 0, the lowest bit sticky)
-    logic signed [17:0] exponent;          // at least 1
-    logic signed [17:0] unbounded;         // the exponent normalized with no lower bound (tininess)
+    logic [127:0]       normalized;
+    logic signed [17:0] exponent, unbounded;
   } normalized_t;
   normalized_t normalized, normalized_q;
-  always_comb begin
-    unpacked_t    u;
-    logic [127:0] p;
-    logic signed [17:0] zeros;             // the product's leading zeros
-    logic signed [17:0] room;              // how far the top bit may move up to stay at exponent 1 or above
-    logic [255:0] shifted;                 // the product shifted right, and the bits shifted out below it
-    u = product_q.unpacked;
-    p = product_q.product;
-    zeros = 18'sd127;
-    for (int i = 0; i < 128; i++) if (p[i]) zeros = 18'(127 - i);
-    room = u.top_exponent - 18'sd1;
-    shifted = {p, 128'd0} >> (-room > 18'sd128 ? 9'd128 : 9'(-room));   // (128: every bit below, sticky)
-    normalized.unpacked = u;
-    normalized.unbounded = u.top_exponent - zeros;
-    if (room >= zeros) begin
-      normalized.normalized = p << zeros[6:0];
-      normalized.exponent = normalized.unbounded;
-    end else if (room >= 0) begin
-      normalized.normalized = p << room[6:0];
-      normalized.exponent = 18'sd1;
-    end else begin
-      normalized.normalized = shifted[255:128] | 128'(shifted[127:0] != '0);
-      normalized.exponent = 18'sd1;
-    end
-  end
+  assign normalized.unpacked = product_q.unpacked;
+  x87_normalize u_normalize (.value(product_q.product), .top_exponent(product_q.unpacked.top_exponent),
+                             .normalized(normalized.normalized), .exponent(normalized.exponent),
+                             .unbounded(normalized.unbounded));
 
-  // ---- round: at the precision's last bit (64 bits' is bit 64, 53's bit 75, 24's bit 104) ----
-  unpacked_t          u;
-  logic [127:0]       n;
-  logic signed [17:0] exponent;
+  // ---- round (x87_round.sv): DE beside, a special operand's result instead ----
+  unpacked_t   u;
+  x87_value_t  rounded;
+  x87_raised_t rounded_raised;
   assign u = normalized_q.unpacked;
-  assign n = normalized_q.normalized;
-  assign exponent = normalized_q.exponent;
-  logic [127:0] last_bit, below;
-  logic         guard, rest, inexact, up;
+  x87_round u_round (.sign(u.sign), .normalized(normalized_q.normalized), .exponent(normalized_q.exponent),
+                     .unbounded(normalized_q.unbounded), .precision(u.precision), .rounding(u.rounding),
+                     .result(rounded), .raised(rounded_raised));
   always_comb begin
-    case (u.precision)
-      2'd0:    last_bit = 128'd1 << 104;
-      2'd2:    last_bit = 128'd1 << 75;
-      default: last_bit = 128'd1 << 64;
-    endcase
-    below = last_bit - 128'd1;
-    guard = |(n & (last_bit >> 1));
-    rest = |(n & (below >> 1));
-    inexact = guard || rest;
-    up = x87_round_up(u.rounding, u.sign, |(n & last_bit), guard, rest);
-  end
-  logic [128:0]       rounded;             // with the carry out of the integer bit
-  logic signed [17:0] rounded_exponent;
-  logic [63:0]        significand;
-  assign rounded = {1'b0, n & ~below} + (up ? {1'b0, last_bit} : '0);
-  assign rounded_exponent = rounded[128] ? exponent + 18'sd1 : exponent;
-  assign significand = rounded[128] ? 64'h8000_0000_0000_0000 : rounded[127:64];
-  // tiny after rounding, the exponent unbounded: below exponent 0 always; at exponent 0 (the normalized
-  // value is n's bits one place up) unless rounding there carries out of the significand
-  logic carries, tiny;
-  always_comb begin
-    logic [127:0] up_one;                  // n one place up: the value normalized at exponent 0 (its sticky bit kept)
-    up_one = n << 1;
-    carries = (up_one | below) == '1
-           && x87_round_up(u.rounding, u.sign, 1'b1, |(up_one & (last_bit >> 1)), |(up_one & (below >> 1)));
-    tiny = normalized_q.unbounded < 18'sd0 || normalized_q.unbounded == 18'sd0 && !carries;
-  end
-  logic        overflow;
-  logic [63:0] largest;                    // the largest significand at the precision
-  assign overflow = rounded_exponent > 18'sh7FFE;
-  assign largest = ~(below[127:64]);
-  always_comb begin
-    result = '{u.sign, rounded_exponent[14:0], significand};
-    if (!significand[63]) result.exponent = '0;
-    raised = '0;
+    result = rounded;
+    raised = rounded_raised;
     raised.exceptions[X87_DE] = u.denormal;
-    raised.exceptions[X87_PE] = inexact;
-    raised.exceptions[X87_UE] = tiny && inexact;
-    raised.round_up = up;
-    if (overflow) begin
-      raised.exceptions[X87_OE] = 1'b1;
-      raised.exceptions[X87_PE] = 1'b1;
-      raised.round_up = x87_round_up(u.rounding, u.sign, 1'b0, 1'b1, 1'b1);   // (toward infinity: C1)
-      result = raised.round_up ? '{u.sign, 15'h7FFF, 64'h8000_0000_0000_0000} : '{u.sign, 15'h7FFE, largest};
-    end
     if (u.special) begin
       result = u.special_result;
       raised = u.special_raised;
