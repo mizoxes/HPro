@@ -1,13 +1,14 @@
-; x87_trig: M5d3a's FSIN, FCOS and FSINCOS, M5d3b's FPTAN, M5d3c's FPATAN and M5d3d's F2XM1 (step4_plan.md
-; M5d3) against the model at every retirement, the results within an ulp (D78: the bench copies the core's into
-; the model) and the truth rounded by RC: each on values of every class under each RC (zeros, denormals, a
-; pseudo-denormal, tiny values, values below pi/4 and up to 2^62, near multiples of pi/2, 2^63 and past it: C2,
-; nothing changed; infinities, NaNs, an unnormal; FPATAN of every pair of them; F2XM1 of its own, about +-1 and
-; inside), the status word kept in memory beside each; IE
+; x87_trig: M5d3a's FSIN, FCOS and FSINCOS, M5d3b's FPTAN, M5d3c's FPATAN and M5d3d's F2XM1, FYL2X and
+; FYL2XP1 (step4_plan.md M5d3) against the model at every retirement, the results within an ulp (D78: the bench
+; copies the core's into the model) and the truth rounded by RC: each on values of every class under each RC
+; (zeros, denormals, a pseudo-denormal, tiny values, values below pi/4 and up to 2^62, near multiples of pi/2,
+; 2^63 and past it: C2, nothing changed; infinities, NaNs, an unnormal; FPATAN and FYL2X of every pair of them;
+; F2XM1 of its own, about +-1 and inside, and FYL2XP1 of them by each value), the status word kept in memory
+; beside each; ZE, OE and UE unmasked (the logarithms'); IE
 ; unmasked (kept: the registers as they were); a denormal with UM unmasked (wrapped) and DM (kept); back to back,
 ; and into adds and multiplies; one-clock operations beside the unit at every clock (its claimed write); the stack
-; faults (C3 and C0 kept, FPREM's too; FPATAN's and F2XM1's C2 too): an empty ST(0) or ST(1), FSINCOS and FPTAN
-; onto a full stack.
+; faults (C3 and C0 kept, FPREM's too; FPATAN's, F2XM1's and FYL2X's C2 too): an empty ST(0) or ST(1), FSINCOS
+; and FPTAN onto a full stack.
     fninit
     mov ebp, 0                             ; RC in bits 11:10
 each_control:
@@ -114,6 +115,96 @@ power_value:
     inc ebp
     cmp ebp, 4
     jnz power_control
+    fninit
+
+    ; FYL2X of every pair of the values, FYL2XP1 of each value by each of F2XM1's, y over x, under each RC
+    mov ebp, 0
+log_control:
+    mov eax, ebp
+    shl eax, 10
+    or eax, 037Fh
+    mov dword ptr [1100h], eax
+    fldcw word ptr [1100h]
+    mov edi, ebp
+    imul edi, edi, 3000h
+    add edi, 13000h
+    mov esi, OFFSET values                 ; y
+    mov ecx, 18
+log_y:
+    mov ebx, OFFSET values                 ; FYL2X's x
+    mov edx, 18
+log_x:
+    fnclex
+    fld tbyte ptr [esi]
+    fld tbyte ptr [ebx]
+    fyl2x
+    fnstsw word ptr [edi]
+    fstp tbyte ptr [edi+2]
+    add ebx, 12
+    add edi, 12
+    dec edx
+    jnz log_x
+    mov ebx, OFFSET powers                 ; FYL2XP1's x
+    mov edx, 24
+log_plus_one_x:
+    fnclex
+    fld tbyte ptr [esi]
+    fld tbyte ptr [ebx]
+    fyl2xp1
+    fnstsw word ptr [edi]
+    fstp tbyte ptr [edi+2]
+    add ebx, 12
+    add edi, 12
+    dec edx
+    jnz log_plus_one_x
+    add esi, 12
+    dec ecx
+    jnz log_y
+    inc ebp
+    cmp ebp, 4
+    jnz log_control
+    fninit
+
+    ; the logarithms' ZE, OE and UE unmasked (kept; wrapped), and OE masked (infinity)
+    mov dword ptr [1110h], 037Bh
+    fldcw word ptr [1110h]
+    fld1
+    fldz
+    fyl2x                                  ; 1 log2 0, ZE unmasked: kept
+    fnstsw word ptr [2BE0h]
+    fnclex
+    fstp tbyte ptr [2BE2h]
+    fstp tbyte ptr [2BECh]
+    fninit
+    fld tbyte ptr [logs]                   ; the largest y
+    fld tbyte ptr [logs+12]                ; 2^1000
+    fyl2x                                  ; OE masked: infinity
+    fnstsw word ptr [2BF0h]
+    fstp tbyte ptr [2BF2h]
+    fnclex
+    mov dword ptr [1114h], 0377h
+    fldcw word ptr [1114h]
+    fld tbyte ptr [logs]
+    fld tbyte ptr [logs+12]
+    fyl2x                                  ; OE unmasked: wrapped
+    fnstsw word ptr [2C00h]
+    fnclex
+    fstp tbyte ptr [2C02h]
+    fninit
+    mov dword ptr [1118h], 036Fh
+    fldcw word ptr [1118h]
+    fld tbyte ptr [logs+24]                ; the smallest normal y
+    fld tbyte ptr [logs+36]                ; 1 + 2^-10
+    fyl2x                                  ; UE unmasked: wrapped
+    fnstsw word ptr [2C10h]
+    fnclex
+    fstp tbyte ptr [2C12h]
+    fld tbyte ptr [logs+24]
+    fld tbyte ptr [powers+48]              ; 2^-70: FYL2XP1's
+    fyl2xp1
+    fnstsw word ptr [2C1Ch]
+    fnclex
+    fstp tbyte ptr [2C1Eh]
     fninit
 
     ; IE unmasked: kept, ST(0) as it was
@@ -248,6 +339,16 @@ chain:
     fsin
     f2xm1
     faddp st(1), st
+    fld st(0)
+    fld st(0)
+    fabs
+    fyl2x
+    fld1
+    fld st(1)
+    fsin
+    fyl2xp1
+    faddp st(1), st
+    faddp st(1), st
     dec ecx
     jnz chain
     fstp tbyte ptr [2A10h]
@@ -366,6 +467,19 @@ one_clock_arctangent:
     fnstsw word ptr [2BD0h]
     fstp tbyte ptr [2BD2h]
     fninit
+    fld tbyte ptr [values+180]
+    fcomp st(0)
+    fld1
+    fyl2x                                  ; ST(1) empty: the indefinite, popped; C3, C2 and C0 kept
+    fnstsw word ptr [2C20h]
+    fstp tbyte ptr [2C22h]
+    fninit
+    fld tbyte ptr [values+180]
+    fcomp st(0)
+    fyl2xp1                                ; both empty
+    fnstsw word ptr [2C2Ch]
+    fstp tbyte ptr [2C2Eh]
+    fninit
     fld1
     fld1
     fld1
@@ -438,3 +552,8 @@ powers:                                    ; F2XM1's m80s
     dd 1, 80000000h, 7FFFh                 ; an SNaN: IE, quieted
     dd 0, 0, 3FFFh                         ; an unnormal: IE
     dd 0, 80000000h, 0BFF5h                ; -2^-10: k 0 (its half up)
+logs:                                      ; the logarithms' m80s
+    dd 0FFFFFFFFh, 0FFFFFFFFh, 7FFEh       ; the largest normal
+    dd 0, 80000000h, 43E7h                 ; 2^1000
+    dd 0, 80000000h, 0001h                 ; the smallest normal
+    dd 0, 80200000h, 3FFFh                 ; 1 + 2^-10

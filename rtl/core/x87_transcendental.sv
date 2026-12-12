@@ -6,6 +6,7 @@
 //   sine, cosine, tangent    x87_trigonometric.sv (FSIN, FCOS, FSINCOS, FPTAN)
 //   arctangent               x87_arctangent.sv (FPATAN)
 //   exponential              x87_exponential.sv (F2XM1)
+//   logarithm                x87_logarithm.sv (FYL2X, FYL2XP1)
 // At the start the function says whether its operands are special (their
 // result and flags then, in LEAST clocks) and by which clock its value is
 // ready (its DONE). The bank is six 84-bit multiplies, pipelined
@@ -15,12 +16,14 @@
 // rounded the next (x87_normalize.sv, x87_round.sv) once at 64 bits by RC
 // whatever PC, its bits below taken as never all 0 but where the function
 // says it is exact (PE all the same, the host's; a tiny result
-// denormal with UE, or with UE unmasked wrapped; C1 its round-up, but for
-// FSINCOS's sine: the host's C1 is its cosine's; DE beside a denormal
-// operand). One micro-op at a time, as the divider (the x87 port's
+// denormal with UE, or with UE unmasked wrapped; a huge one, the
+// logarithms', infinite with OE, or with OE unmasked wrapped; C1 its
+// round-up, but for FSINCOS's sine: the host's C1 is its cosine's; DE
+// beside a denormal operand). One micro-op at a time, as the divider (the x87 port's
 // iterative slot): started in the port's first execute stage, the result
 // after a fixed count of clocks by the function (the sine and cosine 23,
-// the tangent 41, the arctangent 35, the exponential 24, a special 7), its write claimed seven
+// the tangent 41, the arctangent 35, the exponential 24, the logarithms
+// 32, a special 7), its write claimed seven
 // clocks ahead (`claim`), its consumers woken three ahead (`waking`).
 module x87_transcendental
   import hpro_pkg::*;
@@ -32,9 +35,10 @@ module x87_transcendental
   input  logic                          flush,      // the micro-op dropped
   input  logic                          start,      // its operands now
   input  x87_value_t                    x,          // the operand (FPATAN's ST(0))
-  input  x87_value_t                    y,          // FPATAN's ST(1)
+  input  x87_value_t                    y,          // FPATAN's, FYL2X's and FYL2XP1's ST(1)
   input  x87_transcendental_operation_t operation,
   input  logic [1:0]                    rounding,   // the control word's RC
+  input  logic                          overflow_masked,    // ... OM
   input  logic                          underflow_masked,   // ... UM
   output logic                          busy,       // a micro-op started now would come before this one finished
   output logic                          claim,      // it writes seven clocks from now
@@ -58,12 +62,16 @@ module x87_transcendental
     logic               negative;
     logic               exact;                       // (nothing below the magnitude)
   } function_t;
-  localparam int TRIGONOMETRIC = 0, ARCTANGENT = 1, EXPONENTIAL = 2;   // (the functions, by their module)
+  localparam int TRIGONOMETRIC = 0, ARCTANGENT = 1, EXPONENTIAL = 2, LOGARITHM = 3;   // (the functions, by module)
   function automatic logic [1:0] function_of(input x87_transcendental_operation_t op);
-    function_of = op == TRANSCENDENTAL_ARCTANGENT ? 2'(ARCTANGENT) : op == TRANSCENDENTAL_EXPONENTIAL ? 2'(EXPONENTIAL)
-                : 2'(TRIGONOMETRIC);
+    case (op)
+      TRANSCENDENTAL_ARCTANGENT:                                   function_of = 2'(ARCTANGENT);
+      TRANSCENDENTAL_EXPONENTIAL:                                  function_of = 2'(EXPONENTIAL);
+      TRANSCENDENTAL_LOGARITHM, TRANSCENDENTAL_LOGARITHM_PLUS_ONE: function_of = 2'(LOGARITHM);
+      default:                                                     function_of = 2'(TRIGONOMETRIC);
+    endcase
   endfunction
-  function_t [2:0]  functions;
+  function_t [3:0]  functions;
   function_t        chosen, running_function;
   x87_fixed_t [5:0] product;
   logic [5:0]       elapsed;                         // clocks since the start
@@ -87,6 +95,13 @@ module x87_transcendental
     .factor_a(functions[EXPONENTIAL].factor_a), .factor_b(functions[EXPONENTIAL].factor_b),
     .magnitude(functions[EXPONENTIAL].magnitude), .scale(functions[EXPONENTIAL].scale),
     .negative(functions[EXPONENTIAL].negative), .exact(functions[EXPONENTIAL].exact));
+  x87_logarithm #(.MULTIPLY_STAGES(M)) u_logarithm (.clk, .start, .elapsed, .y, .x,
+    .plus_one(operation == TRANSCENDENTAL_LOGARITHM_PLUS_ONE),
+    .special(functions[LOGARITHM].special), .special_result(functions[LOGARITHM].special_result),
+    .special_raised(functions[LOGARITHM].special_raised), .done(functions[LOGARITHM].done), .product,
+    .factor_a(functions[LOGARITHM].factor_a), .factor_b(functions[LOGARITHM].factor_b),
+    .magnitude(functions[LOGARITHM].magnitude), .scale(functions[LOGARITHM].scale),
+    .negative(functions[LOGARITHM].negative), .exact(functions[LOGARITHM].exact));
   assign chosen = functions[function_of(operation)];
 
   // ---- the state ----
@@ -105,7 +120,7 @@ module x87_transcendental
     logic        reports;                            // its round-up raised (C1)
     logic        denormal;                           // a denormal operand (DE)
     logic [1:0]  rounding;
-    logic        underflow_masked;
+    logic        overflow_masked, underflow_masked;
   } started_t;
   started_t s;
   always_ff @(posedge clk) begin
@@ -116,8 +131,8 @@ module x87_transcendental
       to_write <= chosen.special ? 6'(LEAST) : chosen.done + 6'd2;
       s <= '{operation, chosen.special, chosen.special_result, chosen.special_raised, chosen.done + 6'd1,
              operation != TRANSCENDENTAL_SINCOS_SINE,
-             x87_class_of(x).denormal || operation == TRANSCENDENTAL_ARCTANGENT && x87_class_of(y).denormal,
-             rounding, underflow_masked};
+             x87_class_of(x).denormal || function_of(operation) inside {2'(ARCTANGENT), 2'(LOGARITHM)} && x87_class_of(y).denormal,
+             rounding, overflow_masked, underflow_masked};
     end else if (running) begin
       elapsed <= elapsed + 6'd1;
       to_write <= to_write - 6'd1;
@@ -154,7 +169,7 @@ module x87_transcendental
   x87_raised_t rounded_raised;
   x87_round u_round (.sign(normalized_q.sign), .normalized(normalized_q.normalized), .exponent(normalized_q.exponent),
                      .unbounded(normalized_q.unbounded), .precision(2'd3), .rounding(s.rounding),
-                     .overflow_masked(1'b1), .underflow_masked(s.underflow_masked),
+                     .overflow_masked(s.overflow_masked), .underflow_masked(s.underflow_masked),
                      .result(rounded), .raised(rounded_raised));
   always_comb begin
     result = s.special ? s.special_result : rounded;
@@ -162,7 +177,8 @@ module x87_transcendental
     if (!s.special) begin
       raised.round_up = rounded_raised.round_up && s.reports;
       raised.exceptions[X87_DE] = s.denormal;
-      raised.exceptions[X87_PE] = 1'b1;                // (an exact value's too: the host's)
+      raised.exceptions[X87_PE] = 1'b1;                // (an exact value's too: the host's, and so UE for a
+      raised.exceptions[X87_UE] = rounded_raised.exceptions[X87_UE] || rounded.exponent == '0;   // denormal one)
     end
   end
 endmodule

@@ -425,6 +425,7 @@ package hpro_pkg;
   } x87_value_t;
   typedef logic signed [83:0] x87_fixed_t;   // the transcendental unit's fixed point: its lsb 2^-82 (to +-2^1)
   localparam x87_value_t X87_INDEFINITE = '{1'b1, 15'h7FFF, 64'hC000_0000_0000_0000};   // the QNaN an invalid operation gives
+  localparam x87_value_t X87_ONE = '{1'b0, 15'h3FFF, 64'h8000_0000_0000_0000};
   // an x87 value's class (an operand's, for the specials)
   typedef struct packed {
     logic zero, denormal, infinity, nan, signaling, unsupported;
@@ -518,7 +519,9 @@ package hpro_pkg;
                                                           // its C1 is the cosine's, the host's)
                             TRANSCENDENTAL_TANGENT,       // tan a (FPTAN's second)
                             TRANSCENDENTAL_ARCTANGENT,    // atan(y / x) of the quadrant, y ST(1), x ST(0) (FPATAN)
-                            TRANSCENDENTAL_EXPONENTIAL    // 2^x - 1 (F2XM1)
+                            TRANSCENDENTAL_EXPONENTIAL,   // 2^x - 1 (F2XM1)
+                            TRANSCENDENTAL_LOGARITHM,     // y log2 x, y ST(1), x ST(0) (FYL2X)
+                            TRANSCENDENTAL_LOGARITHM_PLUS_ONE   // y log2(1 + x), y ST(1), x ST(0) (FYL2XP1)
                            } x87_transcendental_operation_t;
   typedef enum logic [2:0] {CONSTANT_ONE, CONSTANT_L2T, CONSTANT_L2E, CONSTANT_PI, CONSTANT_LG2, CONSTANT_LN2,
                             CONSTANT_ZERO,         // (D9 E8 to EE, in order)

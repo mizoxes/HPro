@@ -88,6 +88,13 @@ step4_plan.md's "M5 in steps". Built so far:
   every bit. 24 clocks; the Pentium Pro's 66. A function may now say its
   value is exact (F2XM1 of +-1), so the rounding leaves it alone, as the
   host does.
+- M5d3d3: FYL2X and FYL2XP1 (x87_logarithm.sv). The argument (x, or
+  1 + x) is 2^E m; m near 1 times a short reciprocal from a table gives
+  an exact z near 0, and log2 is E + a table's log + a series in z,
+  then times y in the bank. Near log 0, z's significand leads; FYL2XP1's
+  small x is z itself, 1 + x never formed. 32 clocks; the Pentium Pro's
+  103 and 98. The unit now rounds with OM too, since y log2 x can
+  overflow. All eight transcendentals are built.
 
 The plan:
 - **The stack resolved at decode.** The decoders keep TOP, the value name

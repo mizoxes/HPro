@@ -102,11 +102,11 @@ module x87_trigonometric
       special_raised.exceptions[X87_IE] = x_class.signaling;
       special_result.significand[62] = 1'b1;
     end else if (x_class.zero) begin
-      if (!sine) special_result = '{1'b0, 15'h3FFF, 64'h8000_0000_0000_0000};
+      if (!sine) special_result = X87_ONE;
     end else if (x_class.denormal || tiny_argument) begin
       special_raised.exceptions[X87_DE] = x_class.denormal;
       special_raised.exceptions[X87_PE] = 1'b1;
-      if (!sine) special_result = '{1'b0, 15'h3FFF, 64'h8000_0000_0000_0000};
+      if (!sine) special_result = X87_ONE;
       else if (x_class.denormal && x.significand[63]) special_result.exponent = 15'd1;
       else if (x_class.denormal) begin
         special_raised.exceptions[X87_UE] = 1'b1;

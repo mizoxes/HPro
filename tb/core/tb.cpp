@@ -108,14 +108,19 @@ static uint32_t transcendental(uint32_t address) {
     return is ? modrm : 0;
 }
 // the truths a transcendental's results must round, in the order its micro-ops commit them (FSIN's, FCOS's,
-// FSINCOS's cosine and sine, FPTAN's 1.0, exact, and tangent, FPATAN's of y = ST(1) over x = ST(0), F2XM1's),
-// and the result whose rounding is C1; none for an operand not a normal number below 2^63 (FPATAN's and
-// F2XM1's: special)
+// FSINCOS's cosine and sine, FPTAN's 1.0, exact, and tangent, FPATAN's of y = ST(1) over x = ST(0), F2XM1's,
+// FYL2X's and FYL2XP1's of y = ST(1) and x = ST(0)), and the result whose rounding is C1; none for an operand not
+// a normal number below 2^63 (FPATAN's, F2XM1's and the logarithms': special)
 struct Truths { std::vector<int> functions; size_t c1_result; };   // (a truth_function, or EXACT)
 enum { EXACT = -1 };
 static Truths truths(uint32_t modrm, reg80 x, reg80 y) {
     if (modrm == 0xF3) return arctangent_special(y, x) ? Truths{{}, 0} : Truths{{TRUTH_ARCTANGENT}, 0};
     if (modrm == 0xF0) return exponential_special(x) ? Truths{{}, 0} : Truths{{TRUTH_EXPONENTIAL}, 0};
+    if (modrm == 0xF1 || modrm == 0xF9) {
+        bool plus_one = modrm == 0xF9;
+        return logarithm_special(y, x, plus_one) ? Truths{{}, 0}
+             : Truths{{plus_one ? TRUTH_LOGARITHM_PLUS_ONE : TRUTH_LOGARITHM}, 0};
+    }
     int e = (x.se & 0x7FFF) - 16383;
     if (!(x.m >> 63) || (x.se & 0x7FFF) == 0 || (x.se & 0x7FFF) == 0x7FFF || e >= 63) return {{}, 0};
     if (modrm == 0xFE) return {{TRUTH_SINE}, 0};

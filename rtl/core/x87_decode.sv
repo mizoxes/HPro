@@ -28,9 +28,10 @@
 // two micro-ops, `second_operation` its exponent's), FBLD and FBSTP (the
 // BCD unit's: FBLD loaded as FLD m80, converted in place of the join;
 // FBSTP converted into the x87 temporary, stored from it as FSTP m80);
-// M5d3's FSIN, FCOS, FSINCOS, FPTAN, FPATAN and F2XM1 (the transcendental unit's:
-// FSINCOS two, its cosine pushed first, its sine `second_operation`; FPTAN
-// two, its 1.0 pushed first, its tangent `second_operation`).
+// M5d3's FSIN, FCOS, FSINCOS, FPTAN, FPATAN, F2XM1, FYL2X and FYL2XP1 (the
+// transcendental unit's: FSINCOS two, its cosine pushed first, its sine
+// `second_operation`; FPTAN two, its 1.0 pushed first, its tangent
+// `second_operation`).
 // The decoder puts a memory form's register, size and format in its
 // load or store micro-ops (m80's: the significand's; the decoder adds the
 // sign and exponent's word). A stack fault (a read of an empty register, a
@@ -391,12 +392,12 @@ module x87_decode
                 after.empty[pushed] = 1'b0;
                 after.empty[slot(3'd0)] = 1'b0;
                 effect.condition_mask = 4'b0110;
-              end else if (i == 3'd3) begin               // FPATAN: atan(ST(1) / ST(0)) into ST(1), popped
-                in_set = 1'b1;
+              end else if (i == 3'd3 || i == 3'd1) begin  // FPATAN, FYL2X: atan(ST(1) / ST(0)), ST(1) log2 ST(0)
+                in_set = 1'b1;                            // into ST(1), popped
                 faults = st0_empty || st1_empty;
                 written = st1;
                 operation = arithmetic(X87_TRANSCENDENTAL, st1, st1, st0);
-                operation.immediate = 32'(TRANSCENDENTAL_ARCTANGENT);
+                operation.immediate = i[1] ? 32'(TRANSCENDENTAL_ARCTANGENT) : 32'(TRANSCENDENTAL_LOGARITHM);
                 after.empty[slot(3'd0)] = 1'b1;
                 after.empty[slot(3'd1)] = 1'b0;
                 after.top = stack_before.top + 3'd1;
@@ -422,6 +423,16 @@ module x87_decode
                 after.empty[slot(3'd0)] = 1'b0;
                 operation = arithmetic(X87_DIVIDER, st0, st0, st0);
                 operation.immediate = 32'(DIVIDER_ROOT);
+                effect.condition_mask[1] = 1'b1;
+              end else if (i == 3'd1) begin               // FYL2XP1: ST(1) log2(1 + ST(0)) into ST(1), popped
+                in_set = 1'b1;
+                faults = st0_empty || st1_empty;
+                written = st1;
+                operation = arithmetic(X87_TRANSCENDENTAL, st1, st1, st0);
+                operation.immediate = 32'(TRANSCENDENTAL_LOGARITHM_PLUS_ONE);
+                after.empty[slot(3'd0)] = 1'b1;
+                after.empty[slot(3'd1)] = 1'b0;
+                after.top = stack_before.top + 3'd1;
                 effect.condition_mask[1] = 1'b1;
               end else if (i == 3'd0) begin               // FPREM
                 in_set = 1'b1;

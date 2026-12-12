@@ -204,6 +204,12 @@ CASES = [
     # F2XM1 (M5d3d): 66 for every operand; its chain through ST(0) (from log10 2: in (0, 1), 2^x - 1 below x)
     ("f2xm1 0",          "fninit\n    fldz",                              "f2xm1",                      1, 66),
     ("f2xm1",            "fninit\n    fldlg2",                            "f2xm1",                      1, 66),
+    # FYL2X, FYL2XP1 (M5d3d): 103 and 98 for every operand; their chain through ST(1), x pushed again before each
+    # (y log2 1 is 0 and y log2(1 + 0) too: the unit's specials)
+    ("fyl2x 1 + fld",    "fninit\n    fldpi",                             "fld1\n    fyl2x",              1, 103),
+    ("fyl2x + fld",      "fninit\n    fldpi",                             "fldpi\n    fyl2x",             1, 103),
+    ("fyl2xp1 0 + fld",  "fninit\n    fldpi",                             "fldz\n    fyl2xp1",            1, 98),
+    ("fyl2xp1 + fld",    "fninit\n    fldpi",                             "fldlg2\n    fyl2xp1",          1, 98),
     # FBLD and FBSTP (M5d2c): their micro-ops at three a clock (FBLD's 38, FBSTP's 165; FSTP ST(0)'s one), and
     # their chain through memory
     ("fbld + fstp",      "fninit\n    mov ebx, 1100h\n    fldpi\n    fbstp tbyte ptr [ebx]",
