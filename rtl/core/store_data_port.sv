@@ -10,7 +10,8 @@
 //           value whose producer was in the x87 port's execute stage takes
 //           it from that port's write stage; FST's value converted
 //           (x87_store_convert.sv) with the flags it raises, or FSTP m80's
-//           piece of it as it is (raising none); written into the
+//           piece of it as it is (raising none), or a dword of either (an
+//           assist's long form); written into the
 //           store's queue entry; the micro-op is done.
 module store_data_port
   import hpro_pkg::*;
@@ -101,15 +102,23 @@ module store_data_port
   logic [63:0] converted;
   x87_raised_t converted_raised;
   assign x87_value = d_x87_bypass ? x87_w_result : d_x87;
-  x87_store_convert u_convert (.value(x87_value), .m64(d_format == X87_FORMAT_DOUBLE), .rounding(value[11:10]),
+  logic        double, converts;
+  assign double = d_format == X87_FORMAT_DOUBLE || d_format == X87_FORMAT_DOUBLE_LOW
+               || d_format == X87_FORMAT_DOUBLE_HIGH;
+  assign converts = double || d_format == X87_FORMAT_SINGLE;
+  x87_store_convert u_convert (.value(x87_value), .m64(double), .rounding(value[11:10]),
                                .stored(converted), .raised(converted_raised));
   assign d_x87_store = d_format != X87_FORMAT_NONE;
-  assign d_raised = d_format == X87_FORMAT_SINGLE || d_format == X87_FORMAT_DOUBLE ? converted_raised : '0;
+  assign d_raised = converts ? converted_raised : '0;
   always_comb
     case (d_format)
       X87_FORMAT_NONE:          data = d_wide ? {repeated, repeated} : {32'd0, value};
       X87_FORMAT_SIGNIFICAND:   data = x87_value.significand;
       X87_FORMAT_SIGN_EXPONENT: data = {48'd0, x87_value.sign, x87_value.exponent};
+      X87_FORMAT_DOUBLE_LOW:    data = {32'd0, converted[31:0]};
+      X87_FORMAT_DOUBLE_HIGH:   data = {32'd0, converted[63:32]};
+      X87_FORMAT_SIGNIFICAND_LOW:  data = {32'd0, x87_value.significand[31:0]};
+      X87_FORMAT_SIGNIFICAND_HIGH: data = {32'd0, x87_value.significand[63:32]};
       default:                  data = converted;
     endcase
 endmodule

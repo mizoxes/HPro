@@ -12,8 +12,9 @@
 //          second's) into the micro-op queue, whose head rename reads.
 // The stages move together, when the queue has room for four. A restart
 // empties them all and fetch starts again at its target: a flush (a
-// redirect at retirement, from commit's state) or a resteer (a branch that
-// went where fetch didn't, as it executes, from the state it carries).
+// redirect at retirement, from commit's state; or an assist's, whose
+// instruction is decoded in its long form: align.sv) or a resteer (a branch
+// that went where fetch didn't, as it executes, from the state it carries).
 // That state is the front end's in program order (hpro_pkg's
 // front_state_t): the history and the return stack's top as the
 // instructions decoded leave them (their branches as predicted), and DF;
@@ -50,6 +51,7 @@ module front_end
   input  logic                           reset,
   input  logic                           flush,
   input  logic [31:0]                    flush_target,
+  input  logic                           flush_assist,      // ... an assist's: its instruction long (align.sv)
   input  logic                           flush_direction,   // the committed DF
   input  logic                           flush_identification,   // ... and ID
   input  logic [RETURNS-1:0][31:0]       flush_returns,          // ... and the return stack
@@ -194,8 +196,14 @@ module front_end
   assign moves = advance && !hold;
   // a 66h alone passed on to the next instruction (ahead66): kept by a prefix alone, dropped by any other
   logic             ahead66;
+  // an assist's flush: its instruction, the first found but a prefix alone, is given alone in its long form
+  // (align.sv) until it moves on
+  logic             long_form;
+  always_ff @(posedge clk)
+    if (reset || restart) long_form <= flush && flush_assist;
+    else if (moves && found[0] && found_shape[0].opcode.form != FORM_PREFIX) long_form <= 1'b0;
   align u_align (.bytes(ring_bytes), .lengths(ring_lengths), .ends(ring_ends), .wraps(ring_wraps),
-                 .shapes(ring_shapes), .blocks(ring_blocks), .head(ring_head), .available, .take(moves), .ahead66,
+                 .shapes(ring_shapes), .blocks(ring_blocks), .head(ring_head), .available, .take(moves), .ahead66, .long_form,
                  .tail(ring_tail), .jumps(ring_jumps), .jump_from(ring_jump_from), .starts(ring_starts),
                  .valid(found), .window(found_window), .length(found_length), .shape(found_shape),
                  .address(found_address), .at(found_at), .last(found_last), .jumped(found_jumped), .crossing, .next_head);

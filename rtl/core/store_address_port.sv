@@ -8,7 +8,10 @@
 //           written with the size (and whether it is a locked
 //           instruction's, the unlocking write) into the store's queue
 //           entry; the micro-op is done. An x87 store's (data_pointer)
-//           gives its segment's base too, for its offset (FDP's).
+//           gives its segment's base too, for its offset (FDP's); an
+//           eight-byte one not 4-aligned (a fast string's are aligned) is
+//           done to take the assist (its long form stores dwords:
+//           decoder.sv).
 module store_address_port
   import hpro_pkg::*;
 (
@@ -46,7 +49,8 @@ module store_address_port
   output logic [1:0]                     a_size,
   output logic                           a_unlocks,        // a locked instruction's store
   output logic                           a_data_pointer,
-  output logic [31:0]                    a_segment_base
+  output logic [31:0]                    a_segment_base,
+  output logic                           a_assists         // eight bytes not 4-aligned: the assist
 );
   uop_t             a_uop;
   logic [31:0]      a_base, a_index;
@@ -70,6 +74,7 @@ module store_address_port
   assign a_unlocks = a_uop.function_code[STORE_UNLOCKS];
   assign a_data_pointer = a_uop.data_pointer;
   assign a_segment_base = segment_base[a_uop.segment];
+  assign a_assists = a_uop.size == 2'd3 && address[1:0] != 2'd0;
   address_unit u_address (.segment_base(a_segment_base), .base(bypassed(a_base, a_bypass[0], 1'b0, all_w_result)),
                           .index(bypassed(a_index, a_bypass[1], 1'b0, all_w_result)), .scale(a_uop.scale),
                           .displacement(a_uop.immediate), .linear(address));

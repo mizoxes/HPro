@@ -17,7 +17,8 @@
 //           that isn't there);
 //   write   the value, at the size (a store's bytes read now), zero-extended
 //           or merged into the destination's old value, or in the x87's
-//           format (hpro_pkg's x87_format_t), into its ROB entry, and to its
+//           format (hpro_pkg's x87_format_t; an assist's long form's high
+//           dword with the temporary's low), into its ROB entry, and to its
 //           consumers' read stages; or, blocked (a failure
 //           for its consumers), the load is written into its load queue entry
 //           to wait (and a miss asks for its line).
@@ -32,6 +33,9 @@
 // instruction's load (LOAD_LOCKED: its read with LOCK#, D69), never hit and
 // never take a store's bytes: they are blocked at once, to wait for the
 // head. (At the head every older store is written: the search finds none.)
+// An eight-byte load not 4-aligned (an x87 one: a fast string's are
+// aligned) is done with its instruction to take the assist (`w_assists`):
+// it is fetched again in its long form, of dwords (decoder.sv).
 module load_port
   import hpro_pkg::*;
 (
@@ -107,6 +111,7 @@ module load_port
   output x87_format_t                    w_format,         // the x87's load:
   output x87_value_t                     w_x87_value,      // ... an x87 value (FLDCW's: in w_value)
   output x87_raised_t                    w_raised,         // ... and the flags it raises
+  output logic                           w_assists,        // eight bytes not 4-aligned: the assist
   output logic                           w_offset_write,   // an x87 memory micro-op's first pass (blocked or
   output logic [31:0]                    w_offset,         // not): its operand's offset, for FDP
   output logic                           w_blocked,
@@ -158,7 +163,7 @@ module load_port
   register_t merged;
   logic      merged_in_rob;
   tag_t      merged_source;
-  assign merged = r_retry ? r_retry_merged : reads_destination(issue_uop) ? issue_uop.destination : '0;
+  assign merged = r_retry ? r_retry_merged : reads_destination(issue_uop) ? merged_register(issue_uop) : '0;
   assign merged_in_rob = r_retry ? r_retry_merged_in_rob : issue_in_rob[2];
   assign merged_source = r_retry ? r_retry_merged_source : issue_source[2];
 
@@ -325,10 +330,13 @@ module load_port
   logic [63:0] fraction;                 // the fraction's bits from the top
   logic [5:0]  zeros;                    // ... its leading zeros (a denormal's)
   logic [14:0] bias;                     // the register format's exponent for the format's exponent field of 0
+  logic [63:0] x87_loaded;               // (an assist's high dword: its low dword the merged temporary)
+  assign x87_loaded = w_merged.valid ? {loaded[31:0], w_merge_base} : loaded;
+  assign w_assists = w_size == 2'd3 && w_address[1:0] != 2'd0;
   assign double = w_format == X87_FORMAT_DOUBLE;
-  assign sign = double ? loaded[63] : loaded[31];
-  assign exponent = double ? loaded[62:52] : {3'd0, loaded[30:23]};
-  assign fraction = double ? {loaded[51:0], 12'd0} : {loaded[22:0], 41'd0};
+  assign sign = double ? x87_loaded[63] : x87_loaded[31];
+  assign exponent = double ? x87_loaded[62:52] : {3'd0, x87_loaded[30:23]};
+  assign fraction = double ? {x87_loaded[51:0], 12'd0} : {x87_loaded[22:0], 41'd0};
   assign exponent_zero = exponent == '0;
   assign exponent_ones = double ? exponent == 11'h7FF : exponent[7:0] == 8'hFF;
   assign bias = double ? 15'd15360 : 15'd16256;   // 16383 - 1023, 16383 - 127
@@ -353,7 +361,7 @@ module load_port
     end else w_x87_value = '{sign, bias + 15'(exponent), {1'b1, fraction[63:1]}};
     // m80's pieces as they are, raising none (the host's FLD m80); FLDCW's raises none
     case (w_format)
-      X87_FORMAT_SIGNIFICAND:   w_x87_value = '{1'b0, 15'd0, loaded};
+      X87_FORMAT_SIGNIFICAND:   w_x87_value = '{1'b0, 15'd0, x87_loaded};
       X87_FORMAT_SIGN_EXPONENT: w_x87_value = '{loaded[15], loaded[14:0], 64'd0};
       default: ;
     endcase

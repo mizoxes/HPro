@@ -18,6 +18,9 @@
 // with it; one crossing from a quarter that jumps into the next is not
 // given (`crossing`: those bytes are the target's, so the entry is stale).
 // An instruction's address is its ring quarter's block and its offset.
+// After an assist's flush (`long_form`), the first instruction but a prefix
+// alone is the assisted one: it goes alone, its form FORM_ROUTINE (count
+// four), and its decoder gives its long form (decoder.sv).
 // Combinational.
 module align (
   input  logic [63:0][7:0]      bytes,         // the fetch ring (four blocks)
@@ -31,6 +34,7 @@ module align (
   input  logic [6:0]            available,     // bytes from the head
   input  logic                  take,          // the instructions found move on this clock
   input  logic                  ahead66,       // a prefix alone before the head left a 66h
+  input  logic                  long_form,     // the first, unless a prefix alone, is an assist's: alone, long
   input  logic [6:0]            tail,          // past the newest byte, with its wrap bit
   input  logic [3:0]            jumps,         // each quarter's jump: there is one
   input  logic [3:0][5:0]       jump_from,     // ... where it is (the position after its branch)
@@ -62,7 +66,15 @@ module align (
   assign second_length = lengths[0][second];
   assign after_first = available - 7'(first_length);
   assign length = {second_length, first_length};
-  assign shape = {shapes[0][second], shapes[ahead66][first]};
+  logic assisted;                              // the first is the assist's
+  assign assisted = long_form && !alone;
+  always_comb begin
+    shape = {shapes[0][second], shapes[ahead66][first]};
+    if (assisted) begin
+      shape[0].opcode.form = hpro_pkg::FORM_ROUTINE;
+      shape[0].opcode.count = 3'd4;
+    end
+  end
   assign window[0] = from(bytes, first);
   assign window[1] = from(bytes, second);
   assign address[0] = {blocks[first[5:4]], first[3:0]};
@@ -95,7 +107,7 @@ module align (
   logic first_whole, second_whole;
   assign first_whole = first_length != 4'd0 && 7'(first_length) <= available && !crossing
                        && (!jumping[0] || ready[0]);
-  assign second_whole = first_whole && !alone && !jumping[0] && second_length != 4'd0
+  assign second_whole = first_whole && !alone && !assisted && !jumping[0] && second_length != 4'd0
                         && 7'(second_length) <= after_first && (!jumping[1] || ready[1])
                         && !(jumps[second[5:4]] && second_end[5:4] == second[5:4] + 2'd1 && !jumping[1])
                         && (shapes[ahead66][first].opcode.form == hpro_pkg::FORM_STRING

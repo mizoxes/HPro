@@ -7,7 +7,9 @@
 // instruction's micro-ops over as many clocks as they take (`step`, from
 // 0; `more` while another follows), four a clock, the roles past four in
 // the second, a routine's (FORM_ROUTINE: PUSHA, POPA, ENTER, BT* m, r)
-// from routine.sv; the front end holds the instruction meanwhile. A string
+// from routine.sv, or an assist's long form (an x87 instruction whose
+// eight-byte access was not 4-aligned: align.sv gives it as FORM_ROUTINE;
+// below); the front end holds the instruction meanwhile. A string
 // instruction (FORM_STRING) it describes (`string_instruction`) for the
 // string sequencer (string_sequencer.sv), whose micro-ops the front end
 // takes in place of these.
@@ -146,6 +148,8 @@ module decoder
   x87_format_t x87_memory_format;
   logic        x87_data_pointer;
   assign x87 = !two_byte && opcode[7:3] == 5'b11011;
+  logic escape_m80;                      // DB: m80's (FLD, FSTP), among the x87's memory forms
+  assign escape_m80 = opcode[2:0] == 3'd3;
   x87_decode u_x87_decode (.escape(opcode[2:0]), .modrm, .stack_before(x87_stack), .known(x87_known),
                            .operation(x87_operation), .memory_size(x87_memory_size),
                            .memory_register(x87_memory_register), .memory_format(x87_memory_format),
@@ -790,6 +794,10 @@ module decoder
   // each role's micro-op whole
   uop_t load_uop, store_address_uop, store_data_uop, adjust_uop, branch_uop, unknown_uop;
   uop_t exponent_load, exponent_store_address, exponent_store_data, pre_uop, post_uop;
+  uop_t low_load, high_load, low_store_address, low_store_data, high_store_address, high_store_data;
+  uop_t [UOPS_PER_INSTRUCTION-1:0] long_uops;
+  logic [2:0] long_count;
+  logic       long_more;
   always_comb begin
     load_uop = address(load_address, 32'd0);
     load_uop.kind = KIND_LOAD;
@@ -812,6 +820,7 @@ module decoder
       load_uop.size = x87_memory_size;
       load_uop.destination = x87_memory_register;
       load_uop.x87_format = x87_memory_format;
+      load_uop.function_code[LOAD_MERGES] = 1'b0;   // (66h's narrow operand is the integer forms')
       load_uop.data_pointer = x87_data_pointer;
       store_address_uop.size = x87_memory_size;
       store_address_uop.data_pointer = x87_data_pointer;
@@ -840,6 +849,43 @@ module decoder
     exponent_store_data.x87_format = X87_FORMAT_SIGN_EXPONENT;
     pre_uop = form == FORM_LOAD_PRE_OPERATION ? exponent_load : form == FORM_TWO_STORES ? exponent_store_address : pre;
     post_uop = form == FORM_TWO_STORES ? exponent_store_data : post;
+    // an assist's long form, of dwords (step4_plan.md M5a3c): a load's low dword into the temporary, its high
+    // one merged with it (hpro_pkg's x87_format_t), so the eight bytes arrive whole; a store's data a dword of
+    // its piece each. FLD m64 2 micro-ops; FST(P) m64 4; FLD m80 4 (the word and the join after); FSTP m80 6
+    // (the word's store in a second clock)
+    low_load = load_uop;
+    low_load.size = 2'd2;
+    low_load.destination = TEMPORARY_REGISTER;
+    low_load.x87_format = X87_FORMAT_NONE;
+    high_load = load_uop;
+    high_load.immediate = load_uop.immediate + 32'd4;
+    high_load.size = 2'd2;
+    high_load.function_code[LOAD_MERGES] = 1'b1;
+    high_load.data_pointer = 1'b0;
+    low_store_address = store_address_uop;
+    low_store_address.size = 2'd2;
+    high_store_address = low_store_address;
+    high_store_address.immediate = store_address_uop.immediate + 32'd4;
+    high_store_address.data_pointer = 1'b0;
+    low_store_data = store_data_uop;
+    low_store_data.size = 2'd2;
+    high_store_data = low_store_data;
+    low_store_data.x87_format = escape_m80 ? X87_FORMAT_SIGNIFICAND_LOW : X87_FORMAT_DOUBLE_LOW;
+    high_store_data.x87_format = escape_m80 ? X87_FORMAT_SIGNIFICAND_HIGH : X87_FORMAT_DOUBLE_HIGH;
+    long_uops = '0;
+    long_count = 3'd4;
+    long_more = 1'b0;
+    if (!reg_field[1]) begin                       // FLD m64, FLD m80
+      long_uops = {operation, exponent_load, high_load, low_load};
+      if (!escape_m80) long_count = 3'd2;
+    end else if (step == 5'd0) begin               // FST(P) m64, FSTP m80
+      long_uops = {high_store_data, high_store_address, low_store_data, low_store_address};
+      long_more = escape_m80;
+    end else begin                                 // FSTP m80's word
+      long_uops[0] = exponent_store_address;
+      long_uops[1] = exponent_store_data;
+      long_count = 3'd2;
+    end
     adjust_uop = '0;
     adjust_uop.kind = KIND_LEA;
     adjust_uop.size = 2'd2;
@@ -889,7 +935,8 @@ module decoder
     string_instruction.next_eip = eip + 32'(length);
   end
 
-  // the sequencer: a routine's micro-ops (routine.sv); a form past four gives its first four, then the rest
+  // the sequencer: a routine's micro-ops (routine.sv, or an x87 long form's); a form past four gives its first
+  // four, then the rest
   uop_t [UOPS_PER_INSTRUCTION-1:0] routine_uops;
   logic [2:0]  routine_count;
   logic        routine, routine_more, beyond_four;
@@ -897,10 +944,16 @@ module decoder
   logic [UOPS_PER_INSTRUCTION-1:0][2:0] clock_roles;
   generate
   if (SEQUENCER) begin : g_sequencer
+    uop_t [UOPS_PER_INSTRUCTION-1:0] integer_uops;
+    logic [2:0]  integer_count;
+    logic        integer_more;
     routine u_routine (.step, .two_byte, .opcode, .operand16, .modrm_address(address(ADDRESS_MODRM, 32'd0)),
                        .operation, .bit_offset(gpr(reg_field, full_size)),
                        .frame_size({window[at + 4'd2], window[at + 4'd1]}), .level(window[at + 4'd3][4:0]),
-                       .uops(routine_uops), .count(routine_count), .more(routine_more));
+                       .uops(integer_uops), .count(integer_count), .more(integer_more));
+    assign routine_uops = x87 ? long_uops : integer_uops;
+    assign routine_count = x87 ? long_count : integer_count;
+    assign routine_more = x87 ? long_more : integer_more;
   end else begin : g_no_sequencer
     assign routine_uops = '0;
     assign routine_count = 3'd0;

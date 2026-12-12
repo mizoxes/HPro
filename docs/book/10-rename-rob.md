@@ -77,6 +77,17 @@ stops after:
   DF or ID, a REP batch predicted wrong;
 - **a refetch**: a store that wrote code in flight (chapter 16).
 
+And it stops *before* **an assist**: an x87 instruction whose eight-byte
+access is not 4-aligned (the cache gives eight bytes only from a 4-aligned
+address). The port that makes the address marks the micro-op, always its
+instruction's first, so none of the instruction has retired. Fetch starts
+again at that instruction, and the aligner gives it alone, shaped as a
+routine: its decoder gives its long form, made of dwords. FLD m64's low dword
+goes into the temporary and its high dword is merged with it, so the
+conversion still sees eight bytes; FST m64's two store data each convert the
+value and take a half. A misaligned double costs a flush; an aligned one
+keeps its single micro-op and its forwarding.
+
 Each causes a flush the clock after (chapter 15). An instruction's micro-ops
 may retire over two clocks. The testbench compares with the model after each
 clock that ends with a whole instruction retired.

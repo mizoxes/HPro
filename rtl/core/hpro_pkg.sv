@@ -286,9 +286,15 @@ package hpro_pkg;
   // an x87 load's or store data's format: none (an ordinary access); a single (m32) or a double (m64), converted
   // to or from the register format (a store's rounded by the control word, its source b; its value is source a);
   // FLDCW's control word (m16, its defined bits kept); m80's pieces, as they are: the significand (eight bytes)
-  // and the sign and exponent (a word); a load's piece is the register value's, its other bits zero
+  // and the sign and exponent (a word); a load's piece is the register value's, its other bits zero. An eight-
+  // byte access not 4-aligned takes the assist (its instruction fetched again, in its long form: decoder.sv),
+  // whose pieces are dwords: a load of a double or a significand that merges (a dword) takes its low dword
+  // from the temporary (merged_register), and a store data takes a dword of the converted double or of the
+  // significand (_LOW, _HIGH)
   typedef enum logic [3:0] {X87_FORMAT_NONE, X87_FORMAT_SINGLE, X87_FORMAT_DOUBLE, X87_FORMAT_CONTROL_WORD,
-                            X87_FORMAT_SIGNIFICAND, X87_FORMAT_SIGN_EXPONENT} x87_format_t;
+                            X87_FORMAT_SIGNIFICAND, X87_FORMAT_SIGN_EXPONENT, X87_FORMAT_DOUBLE_LOW,
+                            X87_FORMAT_DOUBLE_HIGH, X87_FORMAT_SIGNIFICAND_LOW, X87_FORMAT_SIGNIFICAND_HIGH
+                           } x87_format_t;
   // a fast string's copy load: eight bytes, not the x87's (its bytes go to the store after it)
   function automatic logic copies(input logic [1:0] size, input x87_format_t format);
     copies = size == 2'd3 && format == X87_FORMAT_NONE;
@@ -487,6 +493,12 @@ package hpro_pkg;
   // LEA r16 (a is the address's base).
   function automatic logic merges_into_third(input uop_t uop);
     merges_into_third = double_shift(uop) || uop.kind == KIND_LEA && uop.size != 2'd2;
+  endfunction
+  // the register a micro-op that reads_destination reads: its destination, but an x87 load's low dword's (the
+  // temporary: x87_format_t)
+  function automatic register_t merged_register(input uop_t uop);
+    merged_register = uop.x87_format != X87_FORMAT_NONE ? '{valid: 1'b1, number: 5'(TEMPORARY), high_byte: 1'b0}
+                                                      : uop.destination;
   endfunction
   function automatic logic reads_destination(input uop_t uop);
     reads_destination = uop.kind == KIND_LOAD && uop.function_code[LOAD_MERGES]

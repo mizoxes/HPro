@@ -51,6 +51,9 @@
 // on a match its instruction refetches the next after it retires (a flush).
 // Until a store is written, fetch's blocks of its lines are turned away
 // (the store queue), and its write invalidates them in the code cache.
+// An assist (M5a3c: an x87 instruction's eight-byte access not 4-aligned)
+// flushes before its instruction, which is fetched again and decoded in its
+// long form (rob.sv, align.sv, decoder.sv).
 module core
   import hpro_pkg::*;
 (
@@ -104,6 +107,8 @@ module core
   // unless the redirect resteered it
   logic                   flush, flush_fetch;
   logic [31:0]            flush_target;
+  logic                   commit_assist;     // the flush is an assist's: its instruction fetched again, in its
+  logic [31:0]            commit_assist_eip; // long form (rob.sv)
   // ... and the decoders start again from the DF and ID the committing micro-ops leave, and with the return
   // stack as committed calls and returns leave it
   logic                   architectural_direction, committed_direction;
@@ -161,6 +166,7 @@ module core
   always_comb begin
     flush_target = commit_target[0];
     for (int k = 1; k < WIDTH; k++) if (commit_redirect[k] || commit_refetch[k]) flush_target = commit_target[k];
+    if (commit_assist) flush_target = commit_assist_eip;   // (an assist's: past every retirement in its clock)
     {committed_identification, committed_direction} = {architectural_identification, architectural_direction};
     for (int k = 0; k < WIDTH; k++)
       if (committing[k] && commit_writes_decoded_flags[k])
@@ -258,7 +264,7 @@ module core
   logic [1:0][31:4] done_lines;
   logic             store_writes_code;
   front_end #(.READS(WIDTH)) u_front_end (
-    .clk, .reset, .flush(flush_fetch), .flush_target, .flush_direction(committed_direction),
+    .clk, .reset, .flush(flush_fetch), .flush_target, .flush_assist(commit_assist), .flush_direction(committed_direction),
     .flush_identification(committed_identification), .flush_returns(committed_returns),
     .flush_return_top(committed_return_top), .flush_stack(committed_stack), .stack_settles(flush), .train, .train_set, .train_way, .train_entry, .train_install,
     .victim_way, .flush_history(committed_history), .gshare_write, .gshare_write_row, .gshare_write_column,
@@ -445,6 +451,7 @@ module core
   logic             load_w_offset_write;
   x87_value_t       load_w_x87_value;
   x87_raised_t      load_w_raised;
+  logic             load_w_assists;
   logic [31:0]      load_w_offset;
   load_index_t      load_w_load;
   logic [31:2]      m_next_dword, m_previous_dword;
@@ -469,7 +476,7 @@ module core
     .m_valid, .m_tag, .m_address, .m_next_dword, .m_previous_dword, .m_size, .m_format, .m_store, .m_load, .forward, .forward_store, .w_forward_store(forwarding_store),
     .forward_data, .blocked, .blocked_on, .blocked_until_written,
     .w_valid(load_w_valid), .w_tag(load_w_tag), .w_value(load_w_value), .w_bytes(load_w_bytes),
-    .w_format(load_w_format), .w_x87_value(load_w_x87_value), .w_raised(load_w_raised),
+    .w_format(load_w_format), .w_x87_value(load_w_x87_value), .w_raised(load_w_raised), .w_assists(load_w_assists),
     .w_offset_write(load_w_offset_write), .w_offset(load_w_offset), .w_blocked(load_w_blocked),
     .w_failed(load_w_failed),
     .w_address(load_w_address), .w_size(load_w_size), .w_store(load_w_store), .w_load(load_w_load),
@@ -493,6 +500,7 @@ module core
   logic             store_unlocks;
   logic             address_data_pointer;
   logic [31:0]      address_segment_base;
+  logic             address_assists;
   assign read_tag[ADDRESS_READ +: 2] = memory_grant_source[1][1:0];
   store_address_port u_store_address_port (
     .clk, .reset, .flush, .issue_valid(memory_issue_valid[1]), .issue_uop(memory_issue_uop[1]),
@@ -505,13 +513,14 @@ module core
     .load_valid(load_w_valid), .load_tag(load_w_tag), .load_value(load_w_value), .load_failed(load_w_failed),
     .segment_base, .a_valid(address_valid), .a_tag(address_tag), .a_store(address_store), .address(store_address),
     .a_size(store_size), .a_unlocks(store_unlocks), .a_data_pointer(address_data_pointer),
-    .a_segment_base(address_segment_base));
+    .a_segment_base(address_segment_base), .a_assists(address_assists));
   // its done a clock later (M4d2), with whether its lines are code lines in flight (compared from flops)
   logic             address_done;
   tag_t             address_done_tag;
   logic [31:0]      done_address;
   logic             done_data_pointer;           // an x87 store's: its offset, FDP's
   logic [31:0]      done_segment_base;
+  logic             done_assists;                // eight bytes not 4-aligned: the assist
   logic [1:0]       done_size;
   logic [4:0]       done_last;   // the store's last byte from its line's start (16 or more: the next line)
   always_ff @(posedge clk) begin
@@ -520,6 +529,7 @@ module core
     done_address <= store_address;
     done_data_pointer <= !reset && !flush && address_valid && address_data_pointer;
     done_segment_base <= address_segment_base;
+    done_assists <= address_assists;
     done_size <= store_size;
   end
   assign done_last = {1'b0, done_address[3:0]} + (5'd1 << done_size) - 5'd1;
@@ -655,6 +665,8 @@ module core
   btb_note_t [WIDTH-1:0]  allocate_btb, retire_btb;
   code_position_t [WIDTH-1:0] allocate_code_tail, retire_code_tail;
   logic [WIDTH-1:0]       allocate_status_word, retire_status_word;
+  logic                   assist;
+  logic [31:0]            assist_eip;
   x87_effect_t [WIDTH-1:0] allocate_x87, retire_x87;
   x87_value_t [WIDTH-1:0] retire_x87_value;
   x87_raised_t [WIDTH-1:0] retire_raised;
@@ -694,8 +706,9 @@ module core
     .complete(w_valid), .complete_tag(w_tag), .complete_value(w_result), .complete_flags(w_flags),
     .complete_redirect(w_redirect), .complete_target(w_target), .complete_fell_through(w_fell_through),
     .load_complete(load_w_valid), .load_complete_tag(load_w_tag), .load_complete_value(load_w_value),
+    .load_complete_assists(load_w_assists),
     .done_complete({data_valid, address_done}), .done_complete_tag({data_tag, address_done_tag}),
-    .done_writes_code({1'b0, store_writes_code}),
+    .done_writes_code({1'b0, store_writes_code}), .done_assists({1'b0, done_assists}),
     .x87_complete({load_w_valid && load_w_format != X87_FORMAT_NONE, x87_w_valid}), .x87_complete_tag({load_w_tag, x87_w_tag}),
     .x87_complete_value({load_w_x87_value, x87_w_result}),
     .raise({data_valid && data_x87_store, load_w_valid && load_w_format != X87_FORMAT_NONE, x87_w_valid}),
@@ -708,7 +721,7 @@ module core
     .retire_flags,
     .retire_eip, .retire_redirect, .retire_refetch, .retire_target, .retire_fell_through, .retire_last, .retire_load, .retire_store, .retire_branch,
     .retire_length, .retire_btb, .retire_code_tail, .retire_x87_value, .retire_x87, .retire_raised,
-    .retire_data_pointer, .retire_offset, .retire_status_word);
+    .retire_data_pointer, .retire_offset, .retire_status_word, .assist, .assist_eip);
 
   logic [1:0] loads_retiring, stores_retiring;
   always_comb begin
@@ -747,8 +760,10 @@ module core
   always_ff @(posedge clk) begin
     committing <= reset ? '0 : retire;           // (none while a flush holds retirement)
     commit_tag <= retire_tag;
-    flush <= !reset && |(retire & (retire_redirect | retire_refetch));
-    flush_fetch <= !reset && |(retire & (retire_redirect & ~steered_retiring | retire_refetch));
+    flush <= !reset && (|(retire & (retire_redirect | retire_refetch)) || assist);
+    flush_fetch <= !reset && (|(retire & (retire_redirect & ~steered_retiring | retire_refetch)) || assist);
+    commit_assist <= assist;
+    commit_assist_eip <= assist_eip;
     commit_redirect <= retire & retire_redirect;
     commit_refetch <= retire & retire_refetch;
     // (a refetch's target: the next instruction, the taken target of a branch it ends with)

@@ -26,7 +26,10 @@
 // A store-address micro-op found writing a code line in flight (M4d2: its
 // done says so) makes its instruction refetch: retirement stops after the
 // instruction's last micro-op (`retire_refetch`), as after a redirect, and
-// fetch starts again at the next instruction (core.sv).
+// fetch starts again at the next instruction (core.sv). A micro-op done
+// with `assists` (an eight-byte x87 access not 4-aligned: its instruction's
+// first) is not retired: retirement stops before it (`assist`), and fetch
+// starts again at its instruction, which is decoded in its long form.
 // The x87's results (80 bits, step4_plan.md M5) are kept beside the others
 // in a RAM of their own, written by the x87 port and the load port, read by
 // the x87 port's operands and by retirement; and, read by retirement, the
@@ -86,9 +89,11 @@ module rob
   input  logic                         load_complete,
   input  tag_t                         load_complete_tag,
   input  logic [31:0]                  load_complete_value,
+  input  logic                         load_complete_assists,  // ... its instruction takes the assist
   input  logic [DONES-1:0]             done_complete,
   input  tag_t [DONES-1:0]             done_complete_tag,
   input  logic [DONES-1:0]             done_writes_code,       // ... its store writes a code line in flight
+  input  logic [DONES-1:0]             done_assists,           // ... its instruction takes the assist
   input  logic [X87_WRITES-1:0]        x87_complete,           // an x87 result (the load's done by load_complete)
   input  tag_t [X87_WRITES-1:0]        x87_complete_tag,
   input  x87_value_t [X87_WRITES-1:0]  x87_complete_value,
@@ -131,9 +136,11 @@ module rob
   output x87_raised_t [RETIRES-1:0]    retire_raised,
   output logic [RETIRES-1:0]           retire_data_pointer,
   output logic [RETIRES-1:0][31:0]     retire_offset,
-  output logic [RETIRES-1:0]           retire_status_word
+  output logic [RETIRES-1:0]           retire_status_word,
+  output logic                         assist,                 // the oldest not retiring takes the assist
+  output logic [31:0]                  assist_eip              // ... its instruction's address
 );
-  logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, fell_through, writes_code;
+  logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, fell_through, writes_code, assists;
   logic                         code_written;   // a micro-op retired of the instruction retiring wrote code
   logic                         code_written_next;
   tag_t                         head, tail;   // positions with the wrap bit
@@ -287,19 +294,27 @@ module rob
     end
   end
 
-  // retirement: each of the oldest entries in turn while they are done, none after a redirect or a refetch
+  // retirement: each of the oldest entries in turn while they are done, none after a redirect or a refetch,
+  // and not one that takes the assist
   logic [RETIRES-1:0][ROB_INDEX-1:0] oldest;
   always_comb begin
     logic going, written;
     going = !hold;
     written = code_written;
     code_written_next = code_written;
+    assist = 1'b0;
+    assist_eip = '0;
     for (int k = 0; k < RETIRES; k++) begin
       automatic result_t result;
       retire_tag[k] = head + tag_t'(k);
       oldest[k] = entry(retire_tag[k]);
       result = result_of(result_read[READS + k], oldest[k]);
-      going = going && valid[oldest[k]] && done[oldest[k]] && !(k > 0 && allocated_read[k].status_word);
+      if (going && valid[oldest[k]] && done[oldest[k]] && assists[oldest[k]]) begin
+        assist = 1'b1;
+        assist_eip = allocated_read[k].eip;
+      end
+      going = going && valid[oldest[k]] && done[oldest[k]] && !assists[oldest[k]]
+           && !(k > 0 && allocated_read[k].status_word);
       retire[k] = going;
       retire_last[k] = allocated_read[k].last || redirect[oldest[k]] && allocated_read[k].exits;
       written = written || writes_code[oldest[k]];
@@ -382,13 +397,17 @@ module rob
           fell_through[completing[p]] <= complete_fell_through[p];
         end
       end
-      if (load_complete) done[loading] <= 1'b1;
+      if (load_complete) begin
+        done[loading] <= 1'b1;
+        assists[loading] <= load_complete_assists;
+      end
       if (x87_complete[0]) done[x87_completing[0]] <= 1'b1;   // (a load's: load_complete)
       for (int k = 0; k < WIDTH; k++) if (born_done[k]) done[born_done_entry[k]] <= 1'b1;
       for (int p = 0; p < DONES; p++)
         if (done_complete[p]) begin
           done[finishing[p]] <= 1'b1;
           writes_code[finishing[p]] <= done_writes_code[p];
+          assists[finishing[p]] <= done_assists[p];
         end
       for (int k = 0; k < RETIRES; k++)
         if (released[k]) valid[released_entry[k]] <= 1'b0;
@@ -402,6 +421,7 @@ module rob
           done[allocating[k]] <= 1'b0;
           redirect[allocating[k]] <= 1'b0;
           writes_code[allocating[k]] <= 1'b0;
+          assists[allocating[k]] <= 1'b0;
         end
       tail <= tail + count(8'(allocate));
     end

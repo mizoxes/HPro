@@ -18,7 +18,8 @@
 // flush (a redirect at retirement) returns every register to the
 // architectural file. The third source is the flags, or the destination
 // register's old value for a micro-op that reads it (hpro_pkg's
-// reads_destination: a merge's base, a divide's dividend), or the x87
+// reads_destination: a merge's base, a divide's dividend; an x87 load's
+// low dword, the temporary's: merged_register), or the x87
 // control word for an x87 micro-op that rounds (reads_control). The x87's
 // value names and temporary are renamed as the GPRs are.
 module rename
@@ -64,7 +65,7 @@ module rename
     third_is_register = reads_destination(u) || reads_control(u);
   endfunction
   function automatic logic [4:0] third_register(input uop_t u);
-    third_register = reads_control(u) ? 5'(CONTROL) : u.destination.number;
+    third_register = reads_control(u) ? 5'(CONTROL) : merged_register(u).number;
   endfunction
   // whether micro-op i writes what source k of micro-op j reads
   function automatic logic produces(input uop_t i, input uop_t j, input int k);
