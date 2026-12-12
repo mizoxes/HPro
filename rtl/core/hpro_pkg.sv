@@ -277,12 +277,14 @@ package hpro_pkg;
   // locked instruction's memory read (M3d2: at the head, LOCK# held until its store, the unlocking write)
   typedef enum logic [1:0] {LOAD_MEMORY, LOAD_IN, LOAD_OUT, LOAD_LOCKED} load_function_t;   // (function bits 1:0)
   localparam int LOAD_MERGES = 2;        // function bit 2: the load merges into its register (reads_destination)
-  localparam int LOAD_CONVERTS = 3;      // function bit 3: the x87's converted load, by size: a single (m32) or a
-                                         // double (m64) into the register format, or FLDCW's control word (m16,
-                                         // its defined bits kept)
-  // a fast string's copy load: eight bytes, not converted (its bytes go to the store after it)
-  function automatic logic copies(input logic [1:0] size, input logic converts);
-    copies = size == 2'd3 && !converts;
+  // an x87 load's or store data's format: none (an ordinary access); a single (m32) or a double (m64), converted
+  // to or from the register format (a store's rounded by the control word, its source b; its value is source a);
+  // FLDCW's control word (m16, its defined bits kept)
+  typedef enum logic [3:0] {X87_FORMAT_NONE, X87_FORMAT_SINGLE, X87_FORMAT_DOUBLE, X87_FORMAT_CONTROL_WORD
+                           } x87_format_t;
+  // a fast string's copy load: eight bytes, not the x87's (its bytes go to the store after it)
+  function automatic logic copies(input logic [1:0] size, input x87_format_t format);
+    copies = size == 2'd3 && format == X87_FORMAT_NONE;
   endfunction
   // the flags an x87 micro-op's execution raises, ORed into the status word as it commits: the exceptions
   // (the status word's bits 5:0: PE UE OE ZE DE IE) and C1's round-up (an instruction that rounds sets C1 to it)
@@ -292,8 +294,6 @@ package hpro_pkg;
   } x87_raised_t;
   localparam int X87_IE = 0, X87_DE = 1, X87_ZE = 2, X87_OE = 3, X87_UE = 4, X87_PE = 5;
   localparam int STORE_UNLOCKS = 0;      // a store address's function bit 0: the locked instruction's store
-  localparam int STORE_CONVERTS = 3;     // a store data's function bit 3: the x87's FST m32 or m64 (by size), its
-                                         // value source a, converted and rounded by the control word, source b
   function automatic logic is_port(input load_function_t load_function);   // IN, OUT: an I/O cycle at a port
     is_port = load_function == LOAD_IN || load_function == LOAD_OUT;
   endfunction
@@ -434,6 +434,7 @@ package hpro_pkg;
     logic         last;                  // the instruction's last micro-op
     logic         exits;                 // ... or, when it redirects, its last (a REPE's or REPNE's exit)
     logic         unknown;               // outside the decoder's subset: rename stops at it
+    x87_format_t  x87_format;            // an x87 load's or store data's format (x87_format_t)
     logic         data_pointer;          // an x87 instruction's memory micro-op (not a control one's): FDP
                                          // takes its operand's offset as it commits
     x87_effect_t  x87;                   // an x87 instruction's effect at retirement (its last micro-op's)
@@ -447,8 +448,7 @@ package hpro_pkg;
   // a micro-op whose port writes the flags it raises (x87_raised_t) into the ROB: the x87 port's, a converted
   // load's or store data's (the other entries' flags are stale, not read)
   function automatic logic raises_x87(input uop_t uop);
-    raises_x87 = uop.kind == KIND_X87 || uop.kind == KIND_LOAD && uop.function_code[LOAD_CONVERTS]
-              || uop.kind == KIND_STORE_DATA && uop.function_code[STORE_CONVERTS];
+    raises_x87 = uop.kind == KIND_X87 || uop.x87_format != X87_FORMAT_NONE;
   endfunction
   // an x87 micro-op that reads the control word (its third source): one that rounds
   function automatic logic reads_control(input uop_t uop);

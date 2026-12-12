@@ -16,8 +16,8 @@
 //           by a store, or by a miss (the line of the first dword it needs
 //           that isn't there);
 //   write   the value, at the size (a store's bytes read now), zero-extended
-//           or merged into the destination's old value, or converted (the
-//           x87's: hpro_pkg's LOAD_CONVERTS), into its ROB entry, and to its
+//           or merged into the destination's old value, or in the x87's
+//           format (hpro_pkg's x87_format_t), into its ROB entry, and to its
 //           consumers' read stages; or, blocked (a failure
 //           for its consumers), the load is written into its load queue entry
 //           to wait (and a miss asks for its line).
@@ -56,7 +56,7 @@ module load_port
   input  store_position_t                retry_store,
   input  logic                           retry_at_head,    // the oldest load's (a head access)
   input  load_function_t                 retry_function,
-  input  logic                           retry_converts,
+  input  x87_format_t                    retry_format,
   input  register_t                      retry_merged,     // the register it merges into (else none)
   input  logic                           retry_merged_in_rob,
   input  tag_t                           retry_merged_source,
@@ -88,7 +88,7 @@ module load_port
   output logic [31:2]                    m_next_dword,
   output logic [31:2]                    m_previous_dword,
   output logic [1:0]                     m_size,
-  output logic                           m_converts,
+  output x87_format_t                    m_format,
   output store_position_t                m_store,
   output load_index_t                    m_load,
   input  logic                           forward,          // a store's bytes
@@ -104,8 +104,8 @@ module load_port
   output tag_t                           w_tag,
   output logic [31:0]                    w_value,
   output logic [63:0]                    w_bytes,          // a copy load's (hpro_pkg's copies), for its store
-  output logic                           w_converts,       // the x87's converted load:
-  output x87_value_t                     w_x87_value,      // ... an x87 value (else FLDCW's, in w_value)
+  output x87_format_t                    w_format,         // the x87's load:
+  output x87_value_t                     w_x87_value,      // ... an x87 value (FLDCW's: in w_value)
   output x87_raised_t                    w_raised,         // ... and the flags it raises
   output logic                           w_offset_write,   // an x87 memory micro-op's first pass (blocked or
   output logic [31:0]                    w_offset,         // not): its operand's offset, for FDP
@@ -135,7 +135,7 @@ module load_port
   store_position_t  r_retry_store;
   logic             r_retry_at_head;
   load_function_t   r_retry_function;
-  logic             r_retry_converts;
+  x87_format_t      r_retry_format;
   register_t        r_retry_merged;
   logic             r_retry_merged_in_rob;
   tag_t             r_retry_merged_source;
@@ -148,7 +148,7 @@ module load_port
     r_retry_store <= retry_store;
     r_retry_at_head <= retry_at_head;
     r_retry_function <= retry_function;
-    r_retry_converts <= retry_converts;
+    r_retry_format <= retry_format;
     r_retry_merged <= retry_merged;
     r_retry_merged_in_rob <= retry_merged_in_rob;
     r_retry_merged_source <= retry_merged_source;
@@ -165,7 +165,8 @@ module load_port
   // read, into the address stage
   logic             a_retry, a_at_head;
   load_function_t   a_function;
-  logic             a_converts, a_data_pointer;
+  x87_format_t      a_format;
+  logic             a_data_pointer;
   uop_t             a_uop;
   logic [31:0]      a_segment_base;                // (a port's: none)
   logic [31:0]      a_base, a_index;
@@ -186,7 +187,7 @@ module load_port
     a_tag <= r_retry ? r_retry_tag : issue_tag;
     a_uop <= issue_uop;
     a_function <= r_retry ? r_retry_function : load_function_t'(issue_uop.function_code[1:0]);
-    a_converts <= r_retry ? r_retry_converts : issue_uop.function_code[LOAD_CONVERTS];
+    a_format <= r_retry ? r_retry_format : issue_uop.x87_format;
     a_data_pointer <= !r_retry && issue_uop.data_pointer;
     a_segment_base <= !is_port(load_function_t'(issue_uop.function_code[1:0])) ? segment_base[issue_uop.segment] : 32'd0;
     a_size <= r_retry ? r_retry_size : issue_uop.size;
@@ -248,7 +249,7 @@ module load_port
     m_load <= a_load;
     m_at_head <= a_at_head;
     m_function <= a_function;
-    m_converts <= a_converts;
+    m_format <= a_format;
     m_data_pointer <= a_data_pointer;
     m_segment_base <= a_segment_base;
     m_merged <= a_merged;
@@ -281,7 +282,7 @@ module load_port
     w_missed_dword <= data_read_hit[0] && !m_at_head ? m_next_dword : m_address[31:2];
     w_at_head <= m_at_head;
     w_function <= m_function;
-    w_converts <= m_converts;
+    w_format <= m_format;
     w_data_pointer <= !reset && !flush && m_valid && m_data_pointer;
     w_segment_base <= m_segment_base;
     w_forward <= forward;
@@ -309,7 +310,7 @@ module load_port
     case (w_size)
       2'd0:    w_value = w_merged.high_byte ? {w_merge_base[31:16], loaded[7:0], w_merge_base[7:0]}
                                             : {w_merge_base[31:8], loaded[7:0]};
-      2'd1:    w_value = w_converts ? {16'd0, loaded[15:0] & 16'h1F3F | 16'h0040}
+      2'd1:    w_value = w_format == X87_FORMAT_CONTROL_WORD ? {16'd0, loaded[15:0] & 16'h1F3F | 16'h0040}
                                     : {w_merge_base[31:16], loaded[15:0]};
       default: w_value = loaded[31:0];
     endcase
@@ -324,7 +325,7 @@ module load_port
   logic [63:0] fraction;                 // the fraction's bits from the top
   logic [5:0]  zeros;                    // ... its leading zeros (a denormal's)
   logic [14:0] bias;                     // the register format's exponent for the format's exponent field of 0
-  assign double = w_size == 2'd3;
+  assign double = w_format == X87_FORMAT_DOUBLE;
   assign sign = double ? loaded[63] : loaded[31];
   assign exponent = double ? loaded[62:52] : {3'd0, loaded[30:23]};
   assign fraction = double ? {loaded[51:0], 12'd0} : {loaded[22:0], 41'd0};
@@ -350,6 +351,6 @@ module load_port
         w_raised.exceptions[X87_DE] = 1'b1;
       end
     end else w_x87_value = '{sign, bias + 15'(exponent), {1'b1, fraction[63:1]}};
-    if (w_size == 2'd1) w_raised = '0;   // (FLDCW's control word raises none)
+    if (w_format == X87_FORMAT_CONTROL_WORD) w_raised = '0;   // (FLDCW's raises none)
   end
 endmodule

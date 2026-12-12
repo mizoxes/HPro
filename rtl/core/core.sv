@@ -441,14 +441,15 @@ module core
   logic [31:0]      load_w_address;
   logic [1:0]       load_w_size;
   logic [63:0]      load_w_bytes;
-  logic             retry_converts, load_w_converts, load_w_offset_write;
+  x87_format_t      retry_format, load_w_format;
+  logic             load_w_offset_write;
   x87_value_t       load_w_x87_value;
   x87_raised_t      load_w_raised;
   logic [31:0]      load_w_offset;
   load_index_t      load_w_load;
   logic [31:2]      m_next_dword, m_previous_dword;
   logic [63:0]      forward_data;
-  logic             m_converts;
+  x87_format_t      m_format;
   logic [STORE_ENTRIES-1:0] forward_store, forwarding_store;
   // (the ROB is read a clock ahead: with the grants' tags, the retry's merged register's)
   assign read_tag[LOAD_READ +: 2] = memory_grant_source[0][1:0];
@@ -459,16 +460,16 @@ module core
     .issue_store(memory_issue_store[0]), .issue_load(memory_issue_load[0]),
     .issue_speculative(memory_issue_speculative[0]),
     .retry(retry_next), .retry_load, .retry_tag, .retry_address, .retry_size, .retry_store, .retry_at_head,
-    .retry_function, .retry_converts, .retry_merged, .retry_merged_in_rob, .retry_merged_source,
+    .retry_function, .retry_format, .retry_merged, .retry_merged_in_rob, .retry_merged_source,
     .read_hit(read_hit[LOAD_READ +: 3]), .read_value(read_value[LOAD_READ +: 3]), .architectural,
     .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid), .all_w_tag(w_tag),
     .all_w_result(w_result),
     .segment_base, .a_valid(load_a_valid), .a_tag(load_a_tag),
     .data_read_dword, .data_read_next_dword, .data_read_at_head, .data_read_bytes, .data_read_hit, .data_read_held,
-    .m_valid, .m_tag, .m_address, .m_next_dword, .m_previous_dword, .m_size, .m_converts, .m_store, .m_load, .forward, .forward_store, .w_forward_store(forwarding_store),
+    .m_valid, .m_tag, .m_address, .m_next_dword, .m_previous_dword, .m_size, .m_format, .m_store, .m_load, .forward, .forward_store, .w_forward_store(forwarding_store),
     .forward_data, .blocked, .blocked_on, .blocked_until_written,
     .w_valid(load_w_valid), .w_tag(load_w_tag), .w_value(load_w_value), .w_bytes(load_w_bytes),
-    .w_converts(load_w_converts), .w_x87_value(load_w_x87_value), .w_raised(load_w_raised),
+    .w_format(load_w_format), .w_x87_value(load_w_x87_value), .w_raised(load_w_raised),
     .w_offset_write(load_w_offset_write), .w_offset(load_w_offset), .w_blocked(load_w_blocked),
     .w_failed(load_w_failed),
     .w_address(load_w_address), .w_size(load_w_size), .w_store(load_w_store), .w_load(load_w_load),
@@ -587,10 +588,10 @@ module core
     .address_write(address_valid), .address_store, .address(store_address), .address_size(store_size),
     .address_unlocks(store_unlocks),
     .data_write(data_valid), .data_store, .data(store_data),
-    .copy(load_w_valid && copies(load_w_size, load_w_converts)), .copy_store(load_w_store - store_position_t'(1)),
+    .copy(load_w_valid && copies(load_w_size, load_w_format)), .copy_store(load_w_store - store_position_t'(1)),
     .copy_data(load_w_bytes),
     .commit_count(stores_committing), .head(store_head), .addressed_before(stores_addressed_before),
-    .load_address(m_address), .load_next_dword(m_next_dword), .load_previous_dword(m_previous_dword), .load_size(m_size), .load_converts(m_converts), .load_store(m_store),
+    .load_address(m_address), .load_next_dword(m_next_dword), .load_previous_dword(m_previous_dword), .load_size(m_size), .load_format(m_format), .load_store(m_store),
     .forward, .forward_store, .forwarding_store, .forwarding_offset(load_w_address[1:0]), .forward_data,
     .blocked, .blocked_on, .blocked_until_written,
     .write(store_write), .write_dword(store_write_dword), .write_lanes(store_write_lanes),
@@ -603,13 +604,13 @@ module core
     .block(load_w_blocked), .block_load(load_w_load), .block_tag(load_w_tag), .block_address(load_w_address),
     .block_size(load_w_size), .block_store(load_w_store), .block_on(load_w_blocked_on),
     .block_until_written(load_w_until_written), .block_missed(load_w_missed), .block_at_head(load_w_at_head),
-    .block_function(load_w_function), .block_converts(load_w_converts), .block_merged(load_w_merged), .block_merged_in_rob(load_w_merged_in_rob),
+    .block_function(load_w_function), .block_format(load_w_format), .block_merged(load_w_merged), .block_merged_in_rob(load_w_merged_in_rob),
     .block_merged_source(load_w_merged_source),
     .data_coming(data_granted), .coming_store(data_granted_store), .data_reading(memory_issue_valid[2]),
     .reading_store(memory_issue_store[2]), .data_arrived(data_valid),
     .data_store, .store_written(store_released), .written_store(store_head),
     .fill_ended, .fill_uncached, .oldest_tag(retire_tag[0]), .stores_quiet(data_quiet),
-    .retry_next, .retry_load, .retry_tag, .retry_address, .retry_size, .retry_store, .retry_at_head, .retry_function, .retry_converts,
+    .retry_next, .retry_load, .retry_tag, .retry_address, .retry_size, .retry_store, .retry_at_head, .retry_function, .retry_format,
     .retry_merged, .retry_merged_in_rob, .retry_merged_source);
 
   // ---- the data cache, the write buffer and the bus ----
@@ -679,7 +680,7 @@ module core
       allocate_data_pointer[k] = renamed[k].data_pointer;
       allocate_raises[k] = raises_x87(renamed[k]);
       allocate_store[k] = renamed[k].kind == KIND_STORE_DATA
-                       || renamed[k].kind == KIND_LOAD && copies(renamed[k].size, renamed[k].function_code[LOAD_CONVERTS]);
+                       || renamed[k].kind == KIND_LOAD && copies(renamed[k].size, renamed[k].x87_format);
     end
   rob #(.WIDTH(WIDTH), .RETIRES(WIDTH), .PORTS(PORTS), .DONES(2), .READS(READS), .X87_READS(3), .X87_WRITES(2),
         .RAISE_WRITES(3), .OFFSET_WRITES(2)) u_rob (
@@ -695,9 +696,9 @@ module core
     .load_complete(load_w_valid), .load_complete_tag(load_w_tag), .load_complete_value(load_w_value),
     .done_complete({data_valid, address_done}), .done_complete_tag({data_tag, address_done_tag}),
     .done_writes_code({1'b0, store_writes_code}),
-    .x87_complete({load_w_valid && load_w_converts, x87_w_valid}), .x87_complete_tag({load_w_tag, x87_w_tag}),
+    .x87_complete({load_w_valid && load_w_format != X87_FORMAT_NONE, x87_w_valid}), .x87_complete_tag({load_w_tag, x87_w_tag}),
     .x87_complete_value({load_w_x87_value, x87_w_result}),
-    .raise({data_valid && data_converts, load_w_valid && load_w_converts, x87_w_valid}),
+    .raise({data_valid && data_converts, load_w_valid && load_w_format != X87_FORMAT_NONE, x87_w_valid}),
     .raise_tag({data_tag, load_w_tag, x87_w_tag}), .raised({data_raised, load_w_raised, x87_raised_t'(0)}),
     .offset_write({done_data_pointer, load_w_offset_write}), .offset_tag({address_done_tag, load_w_tag}),
     .offset({done_address - done_segment_base, load_w_offset}),

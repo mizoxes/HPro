@@ -2,7 +2,7 @@
 // each:
 //   read    the data: its register (as an integer port reads; and, as
 //           there, cancelled when granted speculatively by a failure), a high
-//           byte moved down, or the immediate; FST's (STORE_CONVERTS), the
+//           byte moved down, or the immediate; FST's (its x87 format), the
 //           x87 value, source a, as the x87 port reads it, and the control
 //           word, its register;
 //   data    a register whose producer was in an integer port's finishing
@@ -54,13 +54,14 @@ module store_data_port
   output tag_t                           d_tag,
   output store_position_t                d_store,
   output logic [63:0]                    data,     // (a fast string's eight bytes: the element repeated)
-  output logic                           d_converts,   // FST's: ...
+  output logic                           d_converts,   // FST's (a single or a double): ...
   output x87_raised_t                    d_raised      // ... the flags it raises
 );
   logic [31:0]              register_read, d_data;    // the data as read
   logic                     d_high_byte;
   logic                     d_wide;              // eight bytes
   logic [1:0]               d_element;           // ... of elements of this size
+  logic                     d_double;            // FST m64's
   logic [INTEGER_PORTS-1:0] d_bypass;
   assign register_read = register_value(issue_uop.source_b, issue_in_rob[1], read_hit, read_value,
                                         architectural[issue_uop.source_b.number],
@@ -87,7 +88,8 @@ module store_data_port
     d_wide <= issue_uop.size == 2'd3;
     d_element <= issue_uop.function_code[1:0];
     d_bypass <= producer_in(issue_in_rob[1], issue_source[1], all_finishing_valid, all_finishing_tag);
-    d_converts <= issue_uop.function_code[STORE_CONVERTS];
+    d_converts <= issue_uop.x87_format != X87_FORMAT_NONE;
+    d_double <= issue_uop.x87_format == X87_FORMAT_DOUBLE;
     d_x87 <= x87_read;
     d_x87_bypass <= issue_in_rob[0] && x87_e_valid && x87_e_tag == issue_source[0];
   end
@@ -96,7 +98,7 @@ module store_data_port
   assign repeated = d_element == 2'd0 ? {4{value[7:0]}} : d_element == 2'd1 ? {2{value[15:0]}} : value;
   // FST's: the value converted, rounded by the control word's RC
   logic [63:0] stored;
-  x87_store_convert u_convert (.value(d_x87_bypass ? x87_w_result : d_x87), .m64(d_wide),
+  x87_store_convert u_convert (.value(d_x87_bypass ? x87_w_result : d_x87), .m64(d_double),
                                .rounding(value[11:10]), .stored, .raised(d_raised));
   assign data = d_converts ? stored : d_wide ? {repeated, repeated} : {32'd0, value};
 endmodule

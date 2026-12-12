@@ -49,7 +49,7 @@ module load_queue
   input  logic                           block_missed,    // ... or a line (it missed)
   input  logic                           block_at_head,   // it was the oldest load's retry (a head access)
   input  load_function_t                 block_function,  // a memory read, IN, OUT or a locked read
-  input  logic                           block_converts,  // the x87's converted load (hpro_pkg's)
+  input  x87_format_t                    block_format,    // an x87 load's format
   input  register_t                      block_merged,    // the register it merges into (else none)
   input  logic                           block_merged_in_rob,
   input  tag_t                           block_merged_source,
@@ -78,7 +78,7 @@ module load_queue
   output store_position_t                retry_store,
   output logic                           retry_at_head,    // ... the oldest load's: a head access
   output load_function_t                 retry_function,
-  output logic                           retry_converts,
+  output x87_format_t                    retry_format,
   output register_t                      retry_merged,
   output logic                           retry_merged_in_rob,
   output tag_t                           retry_merged_source
@@ -102,7 +102,7 @@ module load_queue
   logic [LOAD_ENTRIES-1:0] at_head;              // its retries are head accesses
   logic [LOAD_ENTRIES-1:0] waits_for_head;       // ... and it waits to be the oldest
   load_function_t          load_function [LOAD_ENTRIES];   // (unpacked: Quartus packs no enum)
-  logic [LOAD_ENTRIES-1:0] converts;
+  x87_format_t             format [LOAD_ENTRIES];
   register_t               merged [LOAD_ENTRIES];
   logic [LOAD_ENTRIES-1:0] merged_in_rob;
   tag_t                    merged_source [LOAD_ENTRIES];
@@ -135,7 +135,7 @@ module load_queue
   assign retry_store = store[chosen];
   assign retry_at_head = at_head[chosen];
   assign retry_function = load_function[chosen];
-  assign retry_converts = converts[chosen];
+  assign retry_format = format[chosen];
   assign retry_merged = merged[chosen];
   assign retry_merged_in_rob = merged_in_rob[chosen];
   assign retry_merged_source = merged_source[chosen];
@@ -152,7 +152,7 @@ module load_queue
       if (waiting[i]) begin
         if (waits_for_head[i])
           ready_next[i] = tag[i] == oldest_tag && stores_quiet
-                       && written_store == store[i] - store_position_t'(copies(size[i], converts[i]));
+                       && written_store == store[i] - store_position_t'(copies(size[i], format[i]));
         else if (missed[i] && fill_ended && fill_uncached && !at_head[i]) to_head[i] = 1'b1;
         else if (missed[i] ? fill_ended
                            : freed(waits_on[i], until_written[i], data_coming, coming_store, store_written,
@@ -203,7 +203,7 @@ module load_queue
         missed[block_load] <= block_missed;
         at_head[block_load] <= block_at_head || block_to_head;
         load_function[block_load] <= block_function;
-        converts[block_load] <= block_converts;
+        format[block_load] <= block_format;
         merged[block_load] <= block_merged;
         merged_in_rob[block_load] <= block_merged_in_rob;
         merged_source[block_load] <= block_merged_source;

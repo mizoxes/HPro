@@ -68,7 +68,7 @@ module store_queue
   input  logic [31:2]                  load_next_dword,
   input  logic [31:2]                  load_previous_dword,
   input  logic [1:0]                   load_size,
-  input  logic                         load_converts,     // the x87's converted load (hpro_pkg's)
+  input  x87_format_t                  load_format,       // an x87 load's format (hpro_pkg's)
   input  store_position_t              load_store,
   output logic                         forward,           // the load's bytes are a store's
   output logic [STORE_ENTRIES-1:0]     forward_store,     // ... whose: one-hot
@@ -171,7 +171,7 @@ module store_queue
     end
     forward_store = youngest;
     forward = |(youngest & covers & data_known & (load_size == 2'd3 ? wide : ~wide))
-           && !copies(load_size, load_converts);
+           && !copies(load_size, load_format);
     blocked = |overlaps && !forward;
     blocked_until_written = |(youngest & data_known);
   end

@@ -141,11 +141,12 @@ module decoder
   x87_effect_t x87_effect;
   logic [1:0]  x87_memory_size;
   register_t   x87_memory_register;
-  logic        x87_memory_converts, x87_data_pointer;
+  x87_format_t x87_memory_format;
+  logic        x87_data_pointer;
   assign x87 = !two_byte && opcode[7:3] == 5'b11011;
   x87_decode u_x87_decode (.escape(opcode[2:0]), .modrm, .stack_before(x87_stack), .known(x87_known),
                            .operation(x87_operation), .memory_size(x87_memory_size),
-                           .memory_register(x87_memory_register), .memory_converts(x87_memory_converts),
+                           .memory_register(x87_memory_register), .memory_format(x87_memory_format),
                            .data_pointer(x87_data_pointer),
                            .effect(x87_effect));
   assign known = shape.opcode.known && !(own.lock && form != FORM_PREFIX && !lockable) && !(x87 && !x87_known);
@@ -802,20 +803,20 @@ module decoder
     store_data_uop.scale = 2'd0;
     store_data_uop.use_immediate = store_source == NO_REGISTER;
     store_data_uop.immediate = store_immediate;
-    // an x87 memory form (x87_decode's register, size and conversion): a load converted into its register; a
+    // an x87 memory form (x87_decode's register, size and format): a load in its format into its register; a
     // store of its register, or converted (its value source a, the control word b); FDP from its address
     if (x87) begin
       load_uop.size = x87_memory_size;
       load_uop.destination = x87_memory_register;
-      load_uop.function_code = 4'd1 << LOAD_CONVERTS;
+      load_uop.x87_format = x87_memory_format;
       load_uop.data_pointer = x87_data_pointer;
       store_address_uop.size = x87_memory_size;
       store_address_uop.data_pointer = x87_data_pointer;
       store_data_uop.size = x87_memory_size;
-      store_data_uop.source_a = x87_memory_converts ? x87_memory_register : NO_REGISTER;
-      store_data_uop.source_b = x87_memory_converts ? CONTROL_REGISTER : x87_memory_register;
+      store_data_uop.source_a = x87_memory_format != X87_FORMAT_NONE ? x87_memory_register : NO_REGISTER;
+      store_data_uop.source_b = x87_memory_format != X87_FORMAT_NONE ? CONTROL_REGISTER : x87_memory_register;
       store_data_uop.use_immediate = 1'b0;
-      store_data_uop.function_code = x87_memory_converts ? 4'd1 << STORE_CONVERTS : 4'd0;
+      store_data_uop.x87_format = x87_memory_format;
     end
     adjust_uop = '0;
     adjust_uop.kind = KIND_LEA;

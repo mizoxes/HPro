@@ -8,10 +8,10 @@
 // move values, the constants, FCHS, FABS, FXCH, FNOP, FINCSTP, FDECSTP,
 // FFREE, FST(P) ST(i), FNCLEX, FNINIT, FNSTSW AX, and DB E0, E1, E4 (the
 // i487's no-ops); M5a2a's, the loads: FLD m32, FLD m64 and FLDCW, a converted
-// load (hpro_pkg's LOAD_CONVERTS) into the pushed name or the control word;
-// M5a2b's, the stores: FST(P) m32 and m64 (converted: STORE_CONVERTS),
+// load (hpro_pkg's x87_format_t) into the pushed name or the control word;
+// M5a2b's, the stores: FST(P) m32 and m64 (converted),
 // FNSTCW, and FNSTSW m16 (the status word into the temporary, then stored).
-// The decoder puts a memory form's register, size and conversion in its
+// The decoder puts a memory form's register, size and format in its
 // load or store micro-ops. A stack fault (a read of an empty register, a push onto a
 // full one) is known here, from the state, and is outside the set until the
 // long path (M5d). Combinational.
@@ -25,7 +25,7 @@ module x87_decode
   output uop_t        operation,
   output logic [1:0]  memory_size,       // a memory form's operand: its size (hpro_pkg's)
   output register_t   memory_register,   // ... the register its load writes or its store stores
-  output logic        memory_converts,   // ... converted (hpro_pkg's LOAD_CONVERTS, STORE_CONVERTS)
+  output x87_format_t memory_format,     // ... its format
   output logic        data_pointer,      // ... and whether FDP takes its offset (not a control instruction)
   output x87_effect_t effect             // (`after`: the stack after it)
 );
@@ -68,7 +68,7 @@ module x87_decode
     effect = '0;
     memory_size = 2'd2;
     memory_register = '0;
-    memory_converts = 1'b0;
+    memory_format = X87_FORMAT_NONE;
     if (modrm[7:6] != 2'd3)
       case ({escape, reg_field})
         {3'd1, 3'd0}, {3'd5, 3'd0}: begin                // FLD m32, FLD m64
@@ -76,7 +76,7 @@ module x87_decode
           faults = push_full;
           memory_size = escape[2] ? 2'd3 : 2'd2;
           memory_register = new_top;
-          memory_converts = 1'b1;
+          memory_format = escape[2] ? X87_FORMAT_DOUBLE : X87_FORMAT_SINGLE;
           after.top = pushed;
           after.empty[pushed] = 1'b0;
           effect.condition_mask[1] = 1'b1;
@@ -86,14 +86,14 @@ module x87_decode
           control = 1'b1;
           memory_size = 2'd1;
           memory_register = CONTROL_REGISTER;
-          memory_converts = 1'b1;
+          memory_format = X87_FORMAT_CONTROL_WORD;
         end
         {3'd1, 3'd2}, {3'd1, 3'd3}, {3'd5, 3'd2}, {3'd5, 3'd3}: begin   // FST(P) m32, FST(P) m64
           in_set = 1'b1;
           faults = st0_empty;
           memory_size = escape[2] ? 2'd3 : 2'd2;
           memory_register = st0;
-          memory_converts = 1'b1;
+          memory_format = escape[2] ? X87_FORMAT_DOUBLE : X87_FORMAT_SINGLE;
           if (reg_field[0]) begin
             after.empty[slot(3'd0)] = 1'b1;
             after.top = stack_before.top + 3'd1;
