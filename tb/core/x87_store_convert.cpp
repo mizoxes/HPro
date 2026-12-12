@@ -1,13 +1,13 @@
 // x87_store_convert (FST m32 and m64's conversion) against the host's x87: random register values (every class,
-// the exponents near 1, the denormals, overflow), each format and RC; the stored bits, the exceptions and C1
-// compared. The host must be an x86 with an x87 (x86-64 has one): its FLD m80 and FST m32/m64 are the reference.
+// the exponents near 1, the denormals, overflow), each format and RC, OE and UE unmasked now and then; the
+// stored bits (unless an unmasked exception keeps the store from being made), the exceptions and C1 compared. The host must be an x86 with an x87 (x86-64 has one): its FLD m80 and FST m32/m64 are the reference.
 #include "Vx87_store_convert.h"
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 struct reg80 { uint64_t m; uint16_t se; } __attribute__((packed));
-static void host(reg80 v, int dbl, int rc, uint64_t &bits, int &sw) {
-    uint16_t cw = 0x037F | rc << 10, s; uint64_t out = 0;
+static void host(reg80 v, int dbl, int rc, int unmasked, uint64_t &bits, int &sw) {
+    uint16_t cw = (0x037F & ~unmasked) | rc << 10, s; uint64_t out = 0;
     if (dbl) __asm__ volatile("fninit; fldcw %2; fldt %3; fstpl %0; fnstsw %1" : "=m"(out), "=m"(s) : "m"(cw), "m"(v));
     else { uint32_t o; __asm__ volatile("fninit; fldcw %2; fldt %3; fstps %0; fnstsw %1" : "=m"(o), "=m"(s) : "m"(cw), "m"(v)); out = o; }
     __asm__ volatile("fninit");
@@ -32,11 +32,14 @@ int main(int argc, char **argv) {
         else e = 16383 + (rand() % 40) - 20;
         if (kind != 15 && rand() % 8) m |= 1ull << 63;
         v.m = m; v.se = (uint16_t)(e | (rand() & 1) << 15);
-        uint64_t hb; int sw; host(v, dbl, rc, hb, sw);
+        int unmasked = (rand() % 4 == 0 ? 8 : 0) | (rand() % 4 == 0 ? 16 : 0);   // OE, UE now and then
+        uint64_t hb; int sw; host(v, dbl, rc, unmasked, hb, sw);
         // x87_value_t {sign, exponent[14:0], significand[63:0]}: 80 bits, significand low
         c->value[0] = (uint32_t)m; c->value[1] = (uint32_t)(m >> 32); c->value[2] = v.se;
-        c->m64 = dbl; c->rounding = rc; c->eval();
-        uint64_t cb = c->stored; int flags = c->raised & 0x3F, c1 = c->raised >> 6 & 1;
+        c->m64 = dbl; c->rounding = rc; c->overflow_masked = !(unmasked & 8); c->underflow_masked = !(unmasked & 16);
+        c->eval();
+        uint64_t cb = sw & unmasked & 0x18 ? hb : c->stored;   // (no store made: nothing to compare)
+        int flags = c->raised & 0x3F, c1 = c->raised >> 6 & 1;
         if (cb != hb || flags != (sw & 0x3F) || c1 != (sw >> 9 & 1)) {
             if (bad++ < 10) printf("%s rc %d %04X:%016llX host %016llX %02X %d core %016llX %02X %d\n", dbl ? "m64" : "m32", rc, v.se,
                                    (unsigned long long)m, (unsigned long long)hb, sw & 0x3F, sw >> 9 & 1,

@@ -7,7 +7,8 @@
 // inexact (PE), C1 when rounded up; beyond the format's largest, OE and PE,
 // infinity or the largest by RC (C1 when infinity); below its smallest
 // normal, a denormal or zero, UE when inexact and tiny after rounding (to the
-// format's bits, its exponent unbounded). No DE: FST takes a denormal
+// format's bits, its exponent unbounded). OE or UE unmasked: that flag alone
+// (step4_plan.md M5d1: the store is not made). No DE: FST takes a denormal
 // register as any number (all of whose bits are below a double's). Combinational.
 module x87_store_convert
   import hpro_pkg::*;
@@ -15,6 +16,8 @@ module x87_store_convert
   input  x87_value_t   value,
   input  logic         m64,           // m64 (else m32)
   input  logic [1:0]   rounding,         // RC
+  input  logic         overflow_masked,  // OM, UM
+  input  logic         underflow_masked,
   output logic [63:0]  stored,           // (a single in its low half)
   output x87_raised_t  raised
 );
@@ -105,11 +108,19 @@ module x87_store_convert
       if (tiny) begin                    // (a carry into the exponent field makes the smallest normal)
         stored = sign_bit | 64'(rounded);
         raised.exceptions[X87_UE] = inexact && !(exponent == smallest - 17'sd1 && carries);
+        if (!underflow_masked && !(exponent == smallest - 17'sd1 && carries)) begin
+          raised = '0;
+          raised.exceptions[X87_UE] = 1'b1;
+        end
       end else if (overflow) begin
         stored = sign_bit | (to_infinity ? ones : ones - 64'd1);
         raised.exceptions[X87_OE] = 1'b1;
         raised.exceptions[X87_PE] = 1'b1;
         raised.round_up = to_infinity;
+        if (!overflow_masked) begin
+          raised = '0;
+          raised.exceptions[X87_OE] = 1'b1;
+        end
       end else
         stored = sign_bit | 64'(final_exponent + largest) << (bits - 6'd1) | 64'(rounded) & fraction_mask;
     end

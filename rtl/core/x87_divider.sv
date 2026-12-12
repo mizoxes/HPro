@@ -1,6 +1,7 @@
 // x87_divider: the x87's divide and square root (step4_plan.md M5c), a / b
-// or the root of a, in the register format, as the host's x87 does with its
-// exceptions masked (x87_divider.cpp checks it against the host). One micro-
+// or the root of a, in the register format, as the host's x87 does (its
+// flags, and with OE or UE unmasked the wrapped result: x87_divider.cpp
+// checks it against the host). One micro-
 // op at a time, started in the x87 port's first execute stage:
 //   unpack     (that clock) the classes and the special results: an
 //              unsupported encoding or an SNaN raises IE; a NaN is the
@@ -43,6 +44,8 @@ module x87_divider
   input  logic        denormal_operand,    // a memory operand was a denormal in its format (DE)
   input  logic [1:0]  precision,           // the control word's PC: 0 24 bits, 2 53, 3 64 (1 reserved: 64)
   input  logic [1:0]  rounding,            // ... and RC
+  input  logic        overflow_masked,     // ... and OM, UM (unmasked: the wrapped result, x87_round.sv)
+  input  logic        underflow_masked,
   output logic        busy,                // a micro-op started now would come before this one finished
   output logic        claim,               // it writes seven clocks from now
   output logic        waking,              // ... three
@@ -90,6 +93,7 @@ module x87_divider
     logic signed [17:0] x_exponent, y_exponent;   // ... their exponents, unbiased
     logic [5:0]         digits;
     logic [1:0]         precision, rounding;
+    logic               overflow_masked, underflow_masked;
   } unpacked_t;
   unpacked_t unpacked, u;
   always_comb begin
@@ -105,6 +109,8 @@ module x87_divider
     unpacked.denormal = a_class.denormal || !root && b_class.denormal || denormal_operand;
     unpacked.precision = precision;
     unpacked.rounding = rounding;
+    unpacked.overflow_masked = overflow_masked;
+    unpacked.underflow_masked = underflow_masked;
     unpacked.special = 1'b1;
     unpacked.special_raised = '0;
     unpacked.special_result = INDEFINITE;
@@ -224,12 +230,14 @@ module x87_divider
     value = u.short_path ? {u.x, 64'd0} : ({q, 63'd0} << (6'd32 - u.digits) * 2) | 128'(remainder != '0);
   end
   x87_normalize u_normalize (.value, .top_exponent(u.short_path ? u.x_exponent - u.y_exponent + 18'sd16383 : top_exponent),
+                             .bounded(u.underflow_masked),
                              .normalized, .exponent, .unbounded);
   always_ff @(posedge clk) {normalized_q, exponent_q, unbounded_q} <= {normalized, exponent, unbounded};
   x87_value_t  rounded;
   x87_raised_t rounded_raised;
   x87_round u_round (.sign(u.sign), .normalized(normalized_q), .exponent(exponent_q), .unbounded(unbounded_q),
-                     .precision(u.precision), .rounding(u.rounding), .result(rounded), .raised(rounded_raised));
+                     .precision(u.precision), .rounding(u.rounding), .overflow_masked(u.overflow_masked),
+                     .underflow_masked(u.underflow_masked), .result(rounded), .raised(rounded_raised));
   always_comb begin
     result = rounded;
     raised = rounded_raised;

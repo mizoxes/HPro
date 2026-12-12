@@ -110,6 +110,7 @@ module store_data_port
                || d_format == X87_FORMAT_DOUBLE_HIGH;
   assign converts = double || d_format == X87_FORMAT_SINGLE;
   x87_store_convert u_convert (.value(x87_value), .m64(double), .rounding(value[11:10]),
+                               .overflow_masked(value[3]), .underflow_masked(value[4]),
                                .stored(converted), .raised(converted_raised));
   // FIST's: the integer, its size the access's (a dword of a qword in the long form: _LOW, _HIGH)
   logic        integer_store;

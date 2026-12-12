@@ -1,22 +1,24 @@
 // x87_adder (FADD and FSUB's unit) against the host's x87: random register value pairs (every class: zeros,
 // denormals and pseudo-denormals, the unsupported encodings, infinities, NaNs; exponents close together and far
-// apart, near overflow and underflow; significands with long runs of ones and zeros), add or subtract, each PC
-// and RC, every exception masked; the result's bits, the exceptions and C1 compared. The host must be an x86
-// with an x87 (x86-64 has one): its FLD m80, FADD/FSUB and FSTP m80 are the reference.
+// apart, near overflow and underflow; significands with long runs of ones and zeros), add or subtract, each PC and
+// RC, every exception masked but OE and UE now and then (their wrapped results); the result's bits, the exceptions
+// and C1 compared. The host must be an x86 with an x87 (x86-64 has one): its FLD m80, FADD/FSUB and FNSAVE are the
+// reference (FNSAVE: no wait, so no trap).
 #include "Vx87_adder.h"
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 struct reg80 { uint64_t m; uint16_t se; } __attribute__((packed));
-static void host(reg80 a, reg80 b, int subtract, int pc, int rc, reg80 &r, int &sw) {
-    uint16_t cw = 0x007F | pc << 8 | rc << 10, s;
+static void host(reg80 a, reg80 b, int subtract, int pc, int rc, int unmasked, reg80 &r, int &sw) {
+    uint16_t cw = (0x007F & ~unmasked) | pc << 8 | rc << 10, s;
+    uint8_t image[108];                    // (FNSAVE's: no wait, so an unmasked exception never traps)
     // ST(1) = a, ST(0) = b; Intel's FSUBP ST(1), ST (DE E9: a - b) and FADDP (DE C1), as bytes (GNU as swaps
     // the AT&T names of FSUBP and FSUBRP)
-    if (subtract) __asm__ volatile("fninit; fldcw %2; fldt %3; fldt %4; .byte 0xDE, 0xE9; fnstsw %1; fstpt %0"
-                                   : "=m"(r), "=m"(s) : "m"(cw), "m"(a), "m"(b));
-    else __asm__ volatile("fninit; fldcw %2; fldt %3; fldt %4; .byte 0xDE, 0xC1; fnstsw %1; fstpt %0"
-                          : "=m"(r), "=m"(s) : "m"(cw), "m"(a), "m"(b));
-    __asm__ volatile("fninit");
+    if (subtract) __asm__ volatile("fninit; fldcw %2; fldt %3; fldt %4; .byte 0xDE, 0xE9; fnstsw %1; fnsave %0"
+                                   : "=m"(image), "=m"(s) : "m"(cw), "m"(a), "m"(b));
+    else __asm__ volatile("fninit; fldcw %2; fldt %3; fldt %4; .byte 0xDE, 0xC1; fnstsw %1; fnsave %0"
+                          : "=m"(image), "=m"(s) : "m"(cw), "m"(a), "m"(b));
+    __builtin_memcpy(&r, image + 28, 10);  // (ST(0))
     sw = s;
 }
 static uint64_t rnd() { return (uint64_t)rand() << 62 ^ (uint64_t)rand() << 31 ^ (uint64_t)rand(); }
@@ -55,11 +57,18 @@ int main(int argc, char **argv) {
         reg80 a = operand(-1), b = operand(rand() % 2 ? (a.se & 0x7FFF) : -1);
         int subtract = rand() & 1, pc = pcs[rand() % 4], rc = rand() & 3;
         if (rand() % 32 == 0) { b = a; if (rand() & 1) b.se ^= 0x8000; }   // exact cancellation, doubling
+        bool edge = rand() % 32 == 0;      // the tininess edge: the smallest normal less a little, rounded up or not
+        if (edge) {
+            a.m = 1ull << 63; a.se = (uint16_t)(1 | (rand() & 1) << 15);
+            b.m = 1 + rand() % 4096; b.se = a.se & 0x8000;          // (a denormal of a's sign)
+        }
+        int unmasked = (rand() % 4 == 0 ? 8 : 0) | (rand() % (edge ? 2 : 4) == 0 ? 16 : 0);   // OE, UE now and then
         reg80 hr; int sw;
-        host(a, b, subtract, pc, rc, hr, sw);
+        host(a, b, subtract, pc, rc, unmasked, hr, sw);
         c->a[0] = (uint32_t)a.m; c->a[1] = (uint32_t)(a.m >> 32); c->a[2] = a.se;
         c->b[0] = (uint32_t)b.m; c->b[1] = (uint32_t)(b.m >> 32); c->b[2] = b.se;
         c->subtract = subtract; c->precision = pc; c->rounding = rc;
+        c->overflow_masked = !(unmasked & 8); c->underflow_masked = !(unmasked & 16);
         c->eval();
         uint64_t cm = (uint64_t)c->result[1] << 32 | c->result[0];
         int cse = c->result[2] & 0xFFFF, flags = c->raised & 0x3F, c1 = c->raised >> 6 & 1;

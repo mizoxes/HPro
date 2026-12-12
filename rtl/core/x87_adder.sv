@@ -1,7 +1,8 @@
 // x87_adder: the x87's add and subtract (step4_plan.md M5b), a + b or a - b
-// in the register format, as the host's x87 does with its exceptions masked
-// (x87_adder.cpp checks it against the host). Three stages, a clock each in
-// the x87 port (PIPELINED; else combinational, for that check):
+// in the register format, as the host's x87 does (its flags, and with OE or
+// UE unmasked the wrapped result: x87_adder.cpp checks it against the host).
+// Three stages, a clock each in the x87 port (PIPELINED; else combinational,
+// for that check):
 //   align     the classes: an unsupported encoding (an unnormal, a pseudo-
 //             NaN, a pseudo-infinity) or an SNaN raises IE; a NaN is the
 //             result (the larger significand of two, the positive of equal
@@ -18,10 +19,14 @@
 //             63, 52 or 23 of the significand) by RC, a carry out of the
 //             significand moving the exponent up (C1: the round-up); an
 //             overflow (the exponent past 7FFEh) is infinity or the largest
-//             at the precision, by RC (OE, PE); a tiny result (below
-//             exponent 1 after rounding) that is inexact raises UE; an exact
+//             at the precision, by RC (OE, PE); a result tiny after
+//             rounding with its exponent unbounded (below 2^-16382) and
+//             inexact raises UE, its value denormal (exponent 0); an exact
 //             zero is +0, or -0 under RC down (two zeros of one sign: that
-//             sign).
+//             sign). OE unmasked: an overflow's rounded value, its exponent
+//             wrapped down by 24576; UE unmasked: the leading zeros all
+//             shifted out, a tiny result raising UE, its rounded value's
+//             exponent wrapped up by 24576 (step4_plan.md M5d1).
 module x87_adder
   import hpro_pkg::*;
 #(
@@ -34,6 +39,8 @@ module x87_adder
   input  logic        subtract,            // a - b (FSUBR: the decoder swaps the operands)
   input  logic [1:0]  precision,           // the control word's PC: 0 24 bits, 2 53, 3 64 (1 reserved: 64)
   input  logic [1:0]  rounding,            // ... and RC
+  input  logic        overflow_masked,     // ... and OM, UM (unmasked: the wrapped result)
+  input  logic        underflow_masked,
   output x87_value_t  result,              // (PIPELINED: two clocks after its operands)
   output x87_raised_t raised
 );
@@ -68,6 +75,7 @@ module x87_adder
     logic [14:0]     x_exponent;
     logic [WIDE-1:0] x_wide, y_wide;
     logic [1:0]      precision, rounding;
+    logic            overflow_masked, underflow_masked;
   } aligned_t;
   aligned_t aligned, aligned_q;
   always_comb begin
@@ -94,6 +102,8 @@ module x87_adder
     aligned.denormal = a_class.denormal || b_class.denormal || denormal_operand;
     aligned.precision = precision;
     aligned.rounding = rounding;
+    aligned.overflow_masked = overflow_masked;
+    aligned.underflow_masked = underflow_masked;
     // the special operands: no rounding, no flags but IE and DE
     aligned.special = 1'b1;
     aligned.special_raised = '0;
@@ -142,7 +152,8 @@ module x87_adder
   assign s = summed_q.aligned;
   assign sum = summed_q.sum;
   always_comb begin
-    shift = 17'(summed_q.zeros) < 17'(s.x_exponent) - 17'd1 ? summed_q.zeros : 7'(s.x_exponent - 15'd1);
+    shift = 17'(summed_q.zeros) < 17'(s.x_exponent) - 17'd1 || !s.underflow_masked ? summed_q.zeros
+                                                                                    : 7'(s.x_exponent - 15'd1);
     if (sum[WIDE]) begin
       normalized = sum[WIDE:1] | WIDE'(sum[0]);
       exponent = 17'(s.x_exponent) + 17'd1;
@@ -177,18 +188,33 @@ module x87_adder
   logic [63:0] largest;                    // the largest significand at the precision
   assign exact_zero = sum == '0;
   assign overflow = !exact_zero && $signed(rounded_exponent) > 17'sh7FFE;
-  assign tiny = !significand[63];
+  // tiny after rounding, the exponent unbounded (x87_round.sv's rule): UE masked, below the smallest normal
+  // before rounding, unless one place below it and rounding there carries out of the significand (the
+  // normalized value is the bounded one's bits one place up); UE unmasked (normalized whatever its exponent),
+  // the rounded exponent says
+  logic carries;
+  always_comb begin
+    logic [WIDE-1:0] up_one;
+    up_one = normalized << 1;
+    carries = (up_one | below) == '1
+           && x87_round_up(s.rounding, s.x_sign, 1'b1, |(up_one & (last_bit >> 1)), |(up_one & (below >> 1)));
+  end
+  assign tiny = !exact_zero && (s.underflow_masked ? !normalized[WIDE-1] && !carries : $signed(rounded_exponent) < 17'sd1);
   assign largest = ~(below[WIDE-1:3]);
   always_comb begin
     result = '{s.x_sign, rounded_exponent[14:0], significand};
-    if (tiny) result.exponent = '0;
+    if (!significand[63]) result.exponent = '0;
     raised = '0;
     raised.exceptions[X87_DE] = s.denormal;
     raised.exceptions[X87_PE] = inexact;
-    raised.exceptions[X87_UE] = tiny && inexact;
+    raised.exceptions[X87_UE] = tiny && (inexact || !s.underflow_masked);
     raised.round_up = up;
+    if (tiny && !s.underflow_masked) result.exponent = 15'(rounded_exponent + 17'd24576);
     if (exact_zero) result = '{s.opposite ? s.rounding == 2'd1 : s.x_sign, 15'd0, 64'd0};
-    if (overflow) begin
+    if (overflow && !s.overflow_masked) begin
+      raised.exceptions[X87_OE] = 1'b1;
+      result.exponent = 15'(rounded_exponent - 17'd24576);
+    end else if (overflow) begin
       raised.exceptions[X87_OE] = 1'b1;
       raised.exceptions[X87_PE] = 1'b1;
       raised.round_up = x87_round_up(s.rounding, s.x_sign, 1'b0, 1'b1, 1'b1);   // (toward infinity: C1)

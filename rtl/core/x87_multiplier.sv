@@ -1,7 +1,8 @@
 // x87_multiplier: the x87's multiply (step4_plan.md M5b4), a × b in the
-// register format, as the host's x87 does with its exceptions masked
-// (x87_multiplier.cpp checks it against the host). Five stages, a clock each
-// in the x87 port (PIPELINED; else combinational, for that check):
+// register format, as the host's x87 does (its flags, and with OE or UE
+// unmasked the wrapped result: x87_multiplier.cpp checks it against the
+// host). Five stages, a clock each in the x87 port (PIPELINED; else
+// combinational, for that check):
 //   unpack     the classes: an unsupported encoding or an SNaN raises IE; a
 //              NaN is the result (as the adder's: the larger significand,
 //              quieted); zero times infinity is the indefinite (IE); else
@@ -26,6 +27,8 @@ module x87_multiplier
   input  logic        denormal_operand,    // a memory operand was a denormal in its format (DE, as a denormal's)
   input  logic [1:0]  precision,           // the control word's PC: 0 24 bits, 2 53, 3 64 (1 reserved: 64)
   input  logic [1:0]  rounding,            // ... and RC
+  input  logic        overflow_masked,     // ... and OM, UM (unmasked: the wrapped result, x87_round.sv)
+  input  logic        underflow_masked,
   output x87_value_t  result,              // (PIPELINED: four clocks after its operands)
   output x87_raised_t raised
 );
@@ -59,6 +62,7 @@ module x87_multiplier
     logic signed [17:0] top_exponent;
     logic [63:0]        x, y;
     logic [1:0]         precision, rounding;
+    logic               overflow_masked, underflow_masked;
   } unpacked_t;
   unpacked_t unpacked, unpacked_q;
   always_comb begin
@@ -73,6 +77,8 @@ module x87_multiplier
     unpacked.denormal = a_class.denormal || b_class.denormal || denormal_operand;
     unpacked.precision = precision;
     unpacked.rounding = rounding;
+    unpacked.overflow_masked = overflow_masked;
+    unpacked.underflow_masked = underflow_masked;
     unpacked.special = 1'b1;
     unpacked.special_raised = '0;
     if (a_class.unsupported || b_class.unsupported) begin
@@ -116,6 +122,7 @@ module x87_multiplier
   normalized_t normalized, normalized_q;
   assign normalized.unpacked = product_q.unpacked;
   x87_normalize u_normalize (.value(product_q.product), .top_exponent(product_q.unpacked.top_exponent),
+                             .bounded(product_q.unpacked.underflow_masked),
                              .normalized(normalized.normalized), .exponent(normalized.exponent),
                              .unbounded(normalized.unbounded));
 
@@ -126,6 +133,7 @@ module x87_multiplier
   assign u = normalized_q.unpacked;
   x87_round u_round (.sign(u.sign), .normalized(normalized_q.normalized), .exponent(normalized_q.exponent),
                      .unbounded(normalized_q.unbounded), .precision(u.precision), .rounding(u.rounding),
+                     .overflow_masked(u.overflow_masked), .underflow_masked(u.underflow_masked),
                      .result(rounded), .raised(rounded_raised));
   always_comb begin
     result = rounded;

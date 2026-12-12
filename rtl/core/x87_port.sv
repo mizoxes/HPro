@@ -182,9 +182,10 @@ module x87_port
   assign e_iterative = x87_iterative(e_uop);
   x87_adder u_adder (.clk, .a(operand[0]), .b(operand[1]), .denormal_operand,
                      .subtract(e_uop.function_code == 4'(X87_SUBTRACT)),
-                     .precision(control[9:8]), .rounding, .result(sum), .raised(sum_raised));
+                     .precision(control[9:8]), .rounding, .overflow_masked(control[3]), .underflow_masked(control[4]),
+                     .result(sum), .raised(sum_raised));
   x87_multiplier u_multiplier (.clk, .a(operand[0]), .b(operand[1]), .denormal_operand, .precision(control[9:8]),
-                               .rounding,
+                               .rounding, .overflow_masked(control[3]), .underflow_masked(control[4]),
                                .result(product), .raised(product_raised));
   always_ff @(posedge clk) begin
     stage_valid[2] <= !reset && !flush && e_valid && e_long && !e_iterative;
@@ -201,7 +202,8 @@ module x87_port
   x87_raised_t quotient_raised;
   x87_divider u_divider (.clk, .reset, .flush, .start(e_valid && e_iterative), .a(operand[0]), .b(operand[1]),
                          .root(e_uop.function_code == 4'(X87_SQUARE_ROOT)), .denormal_operand,
-                         .precision(control[9:8]), .rounding, .busy(divider_busy_now), .claim(divider_claim),
+                         .precision(control[9:8]), .rounding, .overflow_masked(control[3]),
+                         .underflow_masked(control[4]), .busy(divider_busy_now), .claim(divider_claim),
                          .waking(divider_waking), .finishing(quotient_finishing), .result(quotient),
                          .raised(quotient_raised));
   always_ff @(posedge clk) if (e_valid && e_iterative) divider_tag <= e_tag;
