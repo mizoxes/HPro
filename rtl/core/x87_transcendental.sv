@@ -1,9 +1,10 @@
 // x87_transcendental: the x87's transcendental functions (step4_plan.md
 // M5d3), within an ulp of the host's x87 (D78; x87_transcendental.cpp checks
 // it against the host): the result rounded once at 64 bits by RC whatever
-// PC, its bits below taken as never all 0 (PE; C1 its round-up, but for
-// FSINCOS's sine: the host's C1 is its cosine's). The operation
-// (x87_transcendental_operation_t):
+// PC (x87_normalize.sv, x87_round.sv: a tiny one denormal with UE, or with
+// UE unmasked wrapped), its bits below taken as never all 0 (PE; C1 its
+// round-up, but for FSINCOS's sine: the host's C1 is its cosine's). The
+// operation (x87_transcendental_operation_t):
 //   sine, cosine   of x: x = q P + r, P the x87's pi/2 truncated to 66
 //                  bits, q to nearest (exactly: q from x times 1/P
 //                  truncated is x/P's floor or one less, r = x - q P and
@@ -22,22 +23,28 @@
 //   tangent        of x (FPTAN's), reduced as they are: N / D, N and D
 //                  sin a and cos a (q odd: cos a and sin a), each
 //                  normalized to [1, 2); 1/D's seed from the table
-//                  (RECIPROCAL_TABLE, by D's 11 bits after its top), then
+//                  (RECIPROCAL_TABLE, by D's 13 bits after its top), then
 //                  Goldschmidt's steps, N and D times 2 - D (D to 1, N to
-//                  N / D), the seed's error 2^-11.4 squared three times.
+//                  N / D), the seed's error 2^-13.4 squared three times.
+//   arctangent     of y over x (FPATAN's, y ST(1)): x87_arctangent.sv.
 // Its specials: an unsupported encoding or an infinity raises IE (the
 // indefinite), an SNaN IE (quieted), a QNaN is the result; zero is its own
 // sine and tangent, its cosine 1; a denormal raises DE, its sine and tangent
-// itself with UE and PE
-// (UE unmasked: normalized, its exponent moved by 24576, as the units'
-// wrapped results; a pseudo-denormal at exponent 1, PE alone), its cosine 1
-// with PE.
+// itself with UE and PE (UE unmasked: normalized, its exponent moved by
+// 24576, as the units' wrapped results; a pseudo-denormal at exponent 1, PE
+// alone), its cosine 1 with PE; below 2^-68 (the host's) the sine and
+// tangent are x itself, the cosine 1, with PE. FPATAN's: an unsupported
+// encoding raises IE (the indefinite), a NaN is the arithmetic's; y 0 over
+// x +0 or above, or y finite over +infinity, is 0 (y's sign; DE beside a
+// denormal); the other zeros and infinities take the general path.
 // One micro-op at a time, as the divider (the x87 port's iterative slot):
 // started in the port's first execute stage, the result after a fixed 23
-// clocks (a tangent's 41, a special's 7), its write claimed seven clocks ahead
-// (`claim`), its consumers woken three ahead (`waking`). Each multiply is
-// pipelined (MULTIPLY_STAGES registers after the product, for the DSPs);
-// one bank of six serves the series' three steps and the tangent's four:
+// clocks (a tangent's 41, an arctangent's 35, a special's 7), its write
+// claimed seven clocks ahead (`claim`), its consumers woken three ahead
+// (`waking`). Each multiply is pipelined (MULTIPLY_STAGES registers after
+// the product, for the DSPs); one bank of six serves the series' three steps
+// and the tangent's four (the arctangent has two of its own,
+// x87_arctangent.sv):
 //   0         unpack; the specials; x times 1/P begun
 //   M         q, x times 1/P truncated
 //   M+1       q P begun
@@ -56,6 +63,8 @@
 //   G1 to G3  N F, D F, F = 2 - D (G3: N's alone)         (each M+1 on)
 //   G3+M+1    the quotient normalized
 //   G3+M+2    rounded: the tangent's finishing
+//   12+7M+1   the arctangent normalized (its DONE: 12+7M)
+//   12+7M+2   rounded: the arctangent's finishing
 module x87_transcendental
   import hpro_pkg::*;
 #(
@@ -65,7 +74,8 @@ module x87_transcendental
   input  logic                          reset,
   input  logic                          flush,      // the micro-op dropped
   input  logic                          start,      // its operand now
-  input  x87_value_t                    a,
+  input  x87_value_t                    x,          // the operand (FPATAN's ST(0))
+  input  x87_value_t                    y,          // FPATAN's ST(1)
   input  x87_transcendental_operation_t operation,
   input  logic [1:0]                    rounding,   // the control word's RC
   input  logic                          underflow_masked,   // ... UM
@@ -83,54 +93,64 @@ module x87_transcendental
   localparam int SUMMED = E3 + M, NORMALIZED = SUMMED + 1, FINISHING = NORMALIZED + 1;
   localparam int SEEDED = NORMALIZED + 1, G0 = SEEDED + 1, G1 = G0 + M + 1, G2 = G1 + M + 1, G3 = G2 + M + 1;
   localparam int QUOTIENT_NORMALIZED = G3 + M + 1, TANGENT_FINISHING = QUOTIENT_NORMALIZED + 1;
+  localparam int ARCTANGENT_DONE = 12 + 7 * M;       // (x87_arctangent.sv's DONE)
+  localparam int ARCTANGENT_NORMALIZED = ARCTANGENT_DONE + 1, ARCTANGENT_FINISHING = ARCTANGENT_NORMALIZED + 1;
   localparam int LEAST = 7;                          // a special's clocks to finishing
   typedef logic signed [83:0] fixed_t;               // a fixed-point value, its lsb 2^-82
   localparam fixed_t ONE = fixed_t'(1) <<< 82;
 
-  // ---- the start: the operand's class, the specials ----
-  logic integer_bit, top, ones, zero, denormal, infinity, nan, unsupported;
-  assign integer_bit = a.significand[63];
-  assign top = a.exponent == 15'h7FFF;
-  assign ones = a.significand[62:0] != '0;
-  assign zero = a.exponent == '0 && a.significand == '0;
-  assign denormal = a.exponent == '0 && a.significand != '0;   // (a pseudo-denormal too: its integer bit 1)
-  assign infinity = top && integer_bit && !ones;
-  assign nan = top && integer_bit && ones;
-  assign unsupported = !integer_bit && a.exponent != '0;
-  logic signed [17:0] exponent;                      // a's, unbiased
-  assign exponent = 18'(a.exponent) - 18'sd16383;
-  logic        sine, tangent;                        // the sine or the tangent (else the cosine); the tangent
-  logic        special, out_of_range;
-  x87_value_t  special_result;
-  x87_raised_t special_raised;
+  // ---- the start: the operands' classes, the specials ----
+  x87_class_t         x_class, y_class;
+  logic signed [17:0] exponent;                      // x's, unbiased
+  logic               sine, tangent, arctangent;     // the sine or the tangent (else the cosine); the tangent; FPATAN
+  logic               special, out_of_range, tiny_argument, denormal_operand;
+  x87_value_t         special_result;
+  x87_raised_t        special_raised;
+  assign x_class = x87_class_of(x);
+  assign y_class = x87_class_of(y);
+  assign exponent = 18'(x.exponent) - 18'sd16383;
   assign sine = operation != TRANSCENDENTAL_COSINE;     // (its specials the tangent's too)
   assign tangent = operation == TRANSCENDENTAL_TANGENT;
-  assign out_of_range = !top && !denormal && !zero && exponent >= 18'sd63;
+  assign arctangent = operation == TRANSCENDENTAL_ARCTANGENT;
+  assign out_of_range = x.exponent != 15'h7FFF && !x_class.denormal && !x_class.zero && exponent >= 18'sd63;
+  assign tiny_argument = x.exponent != '0 && exponent < -18'sd68;   // (the host's: its sine and tangent x, its cosine 1)
+  assign denormal_operand = x_class.denormal || arctangent && y_class.denormal;
   logic [5:0] zeros;                                 // a denormal's leading zeros
   always_comb begin
     zeros = '0;
-    for (int b = 0; b < 64; b++) if (a.significand[b]) zeros = 6'(63 - b);
+    for (int b = 0; b < 64; b++) if (x.significand[b]) zeros = 6'(63 - b);
   end
   always_comb begin
     special = 1'b1;
     special_raised = '0;
-    special_result = a;
-    if (unsupported || infinity) begin
+    special_result = x;
+    if (arctangent) begin                            // (its others the general path's: w 0, the octant's base alone)
+      if (x_class.unsupported || y_class.unsupported) begin
+        special_raised.exceptions[X87_IE] = 1'b1;
+        special_result = X87_INDEFINITE;
+      end else if (x_class.nan || y_class.nan) begin
+        special_raised.exceptions[X87_IE] = x_class.signaling || y_class.signaling;
+        special_result = x87_nan_result(y, x);
+      end else if (y_class.zero && !x.sign || x_class.infinity && !x.sign && !y_class.infinity) begin
+        special_result = '{y.sign, 15'd0, 64'd0};    // y 0 over x +0 or above; y finite over +infinity
+        special_raised.exceptions[X87_DE] = denormal_operand;
+      end else special = 1'b0;
+    end else if (x_class.unsupported || x_class.infinity) begin
       special_raised.exceptions[X87_IE] = 1'b1;
       special_result = X87_INDEFINITE;
-    end else if (nan) begin
-      special_raised.exceptions[X87_IE] = !a.significand[62];
+    end else if (x_class.nan) begin
+      special_raised.exceptions[X87_IE] = x_class.signaling;
       special_result.significand[62] = 1'b1;
-    end else if (zero) begin
+    end else if (x_class.zero) begin
       if (!sine) special_result = '{1'b0, 15'h3FFF, 64'h8000_0000_0000_0000};
-    end else if (denormal) begin
-      special_raised.exceptions[X87_DE] = 1'b1;
+    end else if (x_class.denormal || tiny_argument) begin
+      special_raised.exceptions[X87_DE] = x_class.denormal;
       special_raised.exceptions[X87_PE] = 1'b1;
       if (!sine) special_result = '{1'b0, 15'h3FFF, 64'h8000_0000_0000_0000};
-      else if (integer_bit) special_result.exponent = 15'd1;
-      else begin
+      else if (x_class.denormal && x.significand[63]) special_result.exponent = 15'd1;
+      else if (x_class.denormal) begin
         special_raised.exceptions[X87_UE] = 1'b1;
-        if (!underflow_masked) special_result = '{a.sign, 15'd24577 - 15'(zeros), a.significand << zeros};
+        if (!underflow_masked) special_result = '{x.sign, 15'd24577 - 15'(zeros), x.significand << zeros};
       end
     end else if (out_of_range) begin
       special_raised.unchanged = 1'b1;
@@ -147,11 +167,13 @@ module x87_transcendental
   assign waking = running && to_write == 6'd3;
   assign finishing = running && to_write == 6'd1;
   typedef struct packed {
-    logic        sine, tangent, sign, special;
+    logic        sine, tangent, arctangent, sign, special;
     logic        reports;                            // its round-up raised (C1)
+    logic        denormal;                           // a denormal operand (DE)
     x87_value_t  special_result;
     x87_raised_t special_raised;
     logic [1:0]  rounding;
+    logic        underflow_masked;
     logic [63:0] significand;
     logic signed [17:0] exponent;
   } started_t;
@@ -161,9 +183,10 @@ module x87_transcendental
     else if (start) begin
       running <= 1'b1;
       elapsed <= 6'd1;
-      to_write <= special ? 6'(LEAST) : tangent ? 6'(TANGENT_FINISHING) : 6'(FINISHING);
-      s <= '{sine, tangent, a.sign, special, operation != TRANSCENDENTAL_SINCOS_SINE, special_result, special_raised,
-             rounding, a.significand, exponent};
+      to_write <= special ? 6'(LEAST) : arctangent ? 6'(ARCTANGENT_FINISHING)
+                : tangent ? 6'(TANGENT_FINISHING) : 6'(FINISHING);
+      s <= '{sine, tangent, arctangent, x.sign, special, operation != TRANSCENDENTAL_SINCOS_SINE, denormal_operand,
+             special_result, special_raised, rounding, underflow_masked, x.significand, exponent};
     end else if (running) begin
       elapsed <= elapsed + 6'd1;
       to_write <= to_write - 6'd1;
@@ -177,7 +200,7 @@ module x87_transcendental
   // point (its lsb 2^-65: |x| from P/2 on has none below it, nor P), in [0, P (1 + 2^-9)), and one step down to
   // |r| <= P/2
   logic [135:0] x_by_reciprocal;
-  x87_fixed_multiply #(.A_BITS(64), .B_BITS(72), .STAGES(M)) u_quotient (.clk, .a(a.significand),
+  x87_fixed_multiply #(.A_BITS(64), .B_BITS(72), .STAGES(M)) u_quotient (.clk, .a(x.significand),
     .b(HALF_PI_RECIPROCAL), .product(x_by_reciprocal));
   logic [63:0] q_estimate;
   logic [7:0]  quotient_shift;                       // 135 - e: the product's bits below the binary point
@@ -324,41 +347,51 @@ module x87_transcendental
       denominator <= tangent_denominator <<< (7'd82 - d_top);
       quotient_scale <= 18'(n_top) - 18'(d_top) + (quadrant[0] ? -scale : scale);   // (the sine's scale)
     end
-    if (elapsed == 6'(SEEDED)) seed <= fixed_t'(RECIPROCAL_TABLE[denominator[81:71]]) <<< 70;
+    if (elapsed == 6'(SEEDED)) seed <= fixed_t'(RECIPROCAL_TABLE[denominator[81:69]]) <<< 68;
     if (elapsed == 6'(G0 + M) || elapsed == 6'(G1 + M) || elapsed == 6'(G2 + M)) {n_step, d_step} <= {product[0], product[1]};
     if (elapsed == 6'(G3 + M)) quotient <= product[0];
   end
 
-  // ---- normalized: the top 64 bits and the guard bit below ----
-  fixed_t             value;
-  logic signed [17:0] value_scale;
-  assign value = s.tangent ? quotient : magnitude;
-  assign value_scale = s.tangent ? quotient_scale : magnitude_scale;
-  logic [64:0]        normalized;
-  logic signed [17:0] normalized_exponent;
-  logic               normalized_sign;
-  always_ff @(posedge clk)
-    if (elapsed == (s.tangent ? 6'(QUOTIENT_NORMALIZED) : 6'(NORMALIZED))) begin
-      automatic logic [6:0] point = top_of(value);
-      normalized <= 65'((84'(value) << (7'd83 - point)) >> 19);
-      normalized_exponent <= 18'(point) - 18'sd82 + value_scale;
-      normalized_sign <= negative;
-    end
+  // ---- the arctangent (x87_arctangent.sv): its magnitude and scale from ARCTANGENT_DONE on ----
+  logic [83:0]        arctangent_magnitude;
+  logic signed [17:0] arctangent_scale;
+  logic               arctangent_negative;
+  x87_arctangent #(.MULTIPLY_STAGES(M)) u_arctangent (.clk, .start, .elapsed, .y, .x, .magnitude(arctangent_magnitude),
+    .scale(arctangent_scale), .negative(arctangent_negative));
 
-  // ---- rounded at 64 bits by RC, the bits below never all 0 ----
-  logic        up;
-  logic [64:0] rounded;
-  assign up = x87_round_up(s.rounding, normalized_sign, normalized[1], normalized[0], 1'b1);
-  assign rounded = {1'b0, normalized[64:1]} + 65'(up);
+  // ---- normalized (x87_normalize.sv): the function's value, its bit 83 2^(1 + scale), the bits below it never
+  // all 0 ----
+  logic [83:0]        value;
+  logic signed [17:0] value_scale;
+  assign value = s.arctangent ? arctangent_magnitude : s.tangent ? 84'(quotient) : 84'(magnitude);
+  assign value_scale = s.arctangent ? arctangent_scale : s.tangent ? quotient_scale : magnitude_scale;
+  typedef struct packed {
+    logic               sign;
+    logic [127:0]       normalized;
+    logic signed [17:0] exponent, unbounded;
+  } normalized_t;
+  normalized_t normalized, normalized_q;
+  assign normalized.sign = s.arctangent ? arctangent_negative : negative;
+  x87_normalize u_normalize (.value({value, 43'd0, 1'b1}), .top_exponent(18'sd16384 + value_scale),
+                             .bounded(s.underflow_masked), .normalized(normalized.normalized),
+                             .exponent(normalized.exponent), .unbounded(normalized.unbounded));
+  always_ff @(posedge clk)
+    if (elapsed == (s.arctangent ? 6'(ARCTANGENT_NORMALIZED) : s.tangent ? 6'(QUOTIENT_NORMALIZED) : 6'(NORMALIZED)))
+      normalized_q <= normalized;
+
+  // ---- rounded at 64 bits by RC (x87_round.sv): a tiny result denormal with UE (UE unmasked: wrapped) ----
+  x87_value_t  rounded;
+  x87_raised_t rounded_raised;
+  x87_round u_round (.sign(normalized_q.sign), .normalized(normalized_q.normalized), .exponent(normalized_q.exponent),
+                     .unbounded(normalized_q.unbounded), .precision(2'd3), .rounding(s.rounding),
+                     .overflow_masked(1'b1), .underflow_masked(s.underflow_masked),
+                     .result(rounded), .raised(rounded_raised));
   always_comb begin
-    result = s.special_result;
-    raised = s.special_raised;
+    result = s.special ? s.special_result : rounded;
+    raised = s.special ? s.special_raised : rounded_raised;
     if (!s.special) begin
-      result = '{normalized_sign, 15'(normalized_exponent + 18'sd16383 + 18'(rounded[64])),
-                 rounded[64] ? 64'h8000_0000_0000_0000 : rounded[63:0]};
-      raised = '0;
-      raised.exceptions[X87_PE] = 1'b1;
-      raised.round_up = up && s.reports;
+      raised.round_up = rounded_raised.round_up && s.reports;
+      raised.exceptions[X87_DE] = s.denormal;
     end
   end
 endmodule

@@ -108,11 +108,12 @@ static uint32_t transcendental(uint32_t address) {
     return is ? modrm : 0;
 }
 // the truths a transcendental's results must round, in the order its micro-ops commit them (FSIN's, FCOS's,
-// FSINCOS's cosine and sine, FPTAN's 1.0, exact, and tangent), and the result whose rounding is C1; none for an
-// operand not a normal number below 2^63
+// FSINCOS's cosine and sine, FPTAN's 1.0, exact, and tangent, FPATAN's of y = ST(1) over x = ST(0)), and the
+// result whose rounding is C1; none for an operand not a normal number below 2^63 (FPATAN's: special)
 struct Truths { std::vector<int> functions; size_t c1_result; };   // (a truth_function, or EXACT)
 enum { EXACT = -1 };
-static Truths truths(uint32_t modrm, reg80 x) {
+static Truths truths(uint32_t modrm, reg80 x, reg80 y) {
+    if (modrm == 0xF3) return arctangent_special(y, x) ? Truths{{}, 0} : Truths{{TRUTH_ARCTANGENT}, 0};
     int e = (x.se & 0x7FFF) - 16383;
     if (!(x.m >> 63) || (x.se & 0x7FFF) == 0 || (x.se & 0x7FFF) == 0x7FFF || e >= 63) return {{}, 0};
     if (modrm == 0xFE) return {{TRUTH_SINE}, 0};
@@ -142,6 +143,10 @@ static unsigned model_flags(uint32_t eflags) {
 // names, the tag word from the empty slots and the values' classes, the status word as FNSTSW reads it; FCS and FDS are
 // M6's (the segment registers), so they aren't compared
 struct X87State { uint16_t control, status, tag, fop; uint32_t fip, fdp; uint8_t st[8][10]; };
+// a full register's tag: valid 0, zero 1, special 2 (a denormal, an infinity, a NaN, an unsupported encoding)
+static unsigned tag_of(uint64_t significand, unsigned exponent) {
+    return exponent == 0 && significand == 0 ? 1 : exponent == 0 || exponent == 0x7FFF || !(significand >> 63) ? 2 : 0;
+}
 static uint64_t bits(const uint32_t *words, int low, int count) {   // a field of a wide value (count <= 64)
     uint64_t value = 0;
     for (int b = 0; b < count; b++) value |= (uint64_t)(words[(low + b) / 32] >> ((low + b) % 32) & 1) << b;
@@ -162,8 +167,7 @@ static X87State core_x87(Vcore___024root *root) {
         unsigned name = (unsigned)(stack >> (8 + 3 * slot) & 7);
         uint64_t significand = bits(file, 80 * (int)name, 64);
         unsigned exponent = (unsigned)bits(file, 80 * (int)name + 64, 15);
-        unsigned tag = empty >> slot & 1 ? 3 : exponent == 0 && significand == 0 ? 1
-                     : exponent == 0 || exponent == 0x7FFF || !(significand >> 63) ? 2 : 0;
+        unsigned tag = empty >> slot & 1 ? 3 : tag_of(significand, exponent);
         x.tag |= (uint16_t)(tag << (2 * slot));
         uint8_t *st = x.st[(slot - top) & 7];
         for (int k = 0; k < 8; k++) st[k] = (uint8_t)(significand >> (8 * k));
@@ -236,6 +240,7 @@ int main(int argc, char **argv) {
     bool c1 = false, kept = false, faulted = false;   // ... its C1 (a round-up, a stack fault's overflow); whether
                                                       // it was kept (an unmasked exception's: it wrote nothing);
                                                       // whether it was a stack fault (its values the indefinite)
+    bool underflow = false;                           // ... whether it raised UE
     bool draining = false;                         // at the end: until the last stores are written
     unsigned long drained = 0;
     for (;;) {
@@ -348,6 +353,7 @@ int main(int argc, char **argv) {
             c1 = c1 || (raised >> (14 * k + 6) & 1) || (raised >> (14 * k + 8) & 1);   // (round_up, condition[1])
             kept = kept || (commit_kept >> k & 1);
             faulted = faulted || (raised >> (14 * k + 11) & 1);
+            underflow = underflow || (raised >> (14 * k + 4) & 1);
             whole = last >> k & 1;
             if (!whole) continue;
             eip = eips[k];
@@ -369,9 +375,12 @@ int main(int argc, char **argv) {
             }
             if (is_locked(eip)) locked++;
             bool repeated = is_repeated_string(eip);
-            reg80 operand;                                 // (a transcendental's, and its RC)
+            reg80 operand, dividend;                       // (a transcendental's, FPATAN's y, and its RC and UM)
+            uint16_t status_before = m.fpu.status;
             memcpy(&operand, m.fpu.st[0], 10);
+            memcpy(&dividend, m.fpu.st[1], 10);
             int rc = m.fpu.control >> 10 & 3;
+            bool underflow_masked = m.fpu.control >> 4 & 1;
             do
                 if (model_step(&m) != STEP_OK) {
                     fprintf(stderr, "%s: the model faulted at %08X\n", argv[1], eip);
@@ -380,9 +389,12 @@ int main(int argc, char **argv) {
             while (repeated && m.eip == eip);
             instructions++;
             // a transcendental: its values within an ulp, the truth rounded by RC, copied into the model (in order:
-            // FSINCOS's and FPTAN's pushed value first, so ST(0), then ST(1)); C1 the core's
+            // FSINCOS's and FPTAN's pushed value first, so ST(0), then ST(1)); C1 the core's, and UE where a result
+            // and the model's are an ulp apart about the smallest normal (FPATAN's: the host takes a small quotient
+            // rounded alone)
             if (uint32_t modrm = transcendental(eip); modrm && !kept) {
-                Truths expected = faulted ? Truths{{}, 0} : truths(modrm, operand);
+                Truths expected = faulted ? Truths{{}, 0} : truths(modrm, operand, dividend);
+                bool tiny_apart = false;                   // a result an ulp from the model's about the smallest normal
                 for (size_t r = 0; r < results.size(); r++) {
                     uint8_t *st = m.fpu.st[r];
                     bool up_known = false, up = false;
@@ -390,8 +402,8 @@ int main(int argc, char **argv) {
                     memcpy(&result, results[r].data(), 10);
                     bool checked = r < expected.functions.size(), exact = checked && expected.functions[r] == EXACT;
                     if (exact ? memcmp(st, results[r].data(), 10) != 0
-                        : checked && (!rounds_truth(result, truth(operand, truth_function(expected.functions[r])), rc,
-                                                    up_known, up)
+                        : checked && (!rounds_truth(result, truth(operand, truth_function(expected.functions[r]), dividend),
+                                                    rc, up_known, up, underflow_masked)
                                       || (r == expected.c1_result && up_known && c1 != up))) {
                         fprintf(stderr, "%s: instruction %lu at %08X: its result ST(%zu) %04X:%016llX (C1 %d) is not the "
                                 "truth rounded by RC %d\n", argv[1], instructions, eip, r, result.se,
@@ -407,12 +419,23 @@ int main(int argc, char **argv) {
                         fprintf(stderr, "\n");
                         return 1;
                     }
+                    reg80 model;
+                    memcpy(&model, st, 10);
+                    if (memcmp(st, results[r].data(), 10) != 0 && (tiny(result, underflow_masked) || tiny(model, underflow_masked)))
+                        tiny_apart = true;
                     memcpy(st, results[r].data(), 10);
+                    unsigned slot = (m.fpu.status >> 11) + r & 7;   // (its tag the core's value's)
+                    m.fpu.tag = (uint16_t)((m.fpu.tag & ~(3 << 2 * slot)) | tag_of(result.m, result.se & 0x7FFF) << 2 * slot);
                 }
                 m.fpu.status = (uint16_t)((m.fpu.status & ~(1 << 9)) | c1 << 9);
+                if (tiny_apart) {                          // (UE its own result's, and ES and B by it)
+                    m.fpu.status = (uint16_t)((m.fpu.status & ~0x10) | (status_before & 0x10) | underflow << 4);
+                    bool pending = m.fpu.status & ~m.fpu.control & 0x3F;
+                    m.fpu.status = (uint16_t)((m.fpu.status & ~0x8080) | (pending ? 0x8080 : 0));
+                }
             }
             results.clear();
-            c1 = kept = faulted = false;
+            c1 = kept = faulted = underflow = false;
         }
         if (!whole) continue;
         bool same = model_flags(m.eflags) == core.flags && (m.eflags >> 10 & 1) == core.direction

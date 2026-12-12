@@ -197,6 +197,10 @@ CASES = [
     # FPTAN (M5d3b): zero 13, any other operand 82; its tangent chained through the pushed 1.0 popped
     ("fptan 0 + fstp",   "fninit\n    fldz",                              "fptan\n    fstp st(0)",      1, 13),
     ("fptan + fstp",     "fninit\n    fld1",                              "fptan\n    fstp st(0)",      1, 82),
+    # FPATAN (M5d3c): 44 for every operand; its chain through ST(1), the divisor 1.0 pushed again before each (a
+    # zero's chain stays 0: the unit's special)
+    ("fpatan 0 + fld",   "fninit\n    fldz",                              "fld1\n    fpatan",             1, 44),
+    ("fpatan + fld",     "fninit\n    fld1",                              "fld1\n    fpatan",             1, 44),
     # FBLD and FBSTP (M5d2c): their micro-ops at three a clock (FBLD's 38, FBSTP's 165; FSTP ST(0)'s one), and
     # their chain through memory
     ("fbld + fstp",      "fninit\n    mov ebx, 1100h\n    fldpi\n    fbstp tbyte ptr [ebx]",

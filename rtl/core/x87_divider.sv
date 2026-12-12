@@ -76,21 +76,6 @@ module x87_divider
   localparam int        R = 70;            // the residue's bits (a root's: below 2Q + 1, Q to 65 bits, by 16)
 
   // ---- unpack ----
-  typedef struct packed {
-    logic zero, denormal, infinity, nan, signaling, unsupported;
-  } class_t;
-  function automatic class_t class_of(input x87_value_t v);
-    logic integer_bit, top, ones;
-    integer_bit = v.significand[63];
-    top = v.exponent == 15'h7FFF;
-    ones = v.significand[62:0] != '0;
-    class_of.zero = v.exponent == '0 && v.significand == '0;
-    class_of.denormal = v.exponent == '0 && v.significand != '0;   // (a pseudo-denormal too: its integer bit 1)
-    class_of.infinity = top && integer_bit && !ones;
-    class_of.nan = top && integer_bit && ones;
-    class_of.signaling = class_of.nan && !v.significand[62];
-    class_of.unsupported = !integer_bit && v.exponent != '0;       // an unnormal, a pseudo-NaN or -infinity
-  endfunction
   // a finite value normalized: its significand's leading zeros shifted out, its exponent (unbiased) lowered
   function automatic logic [5:0] leading_zeros(input logic [63:0] significand);
     leading_zeros = 6'd63;
@@ -124,10 +109,10 @@ module x87_divider
   assign root = operation == DIVIDER_ROOT;
   assign remainder = operation == DIVIDER_REMAINDER || operation == DIVIDER_REMAINDER_NEAREST;
   always_comb begin
-    class_t             a_class, b_class;
+    x87_class_t             a_class, b_class;
     logic signed [17:0] difference;        // a remainder's D
-    a_class = class_of(a);
-    b_class = class_of(b);
+    a_class = x87_class_of(a);
+    b_class = x87_class_of(b);
     unpacked.root = root;
     unpacked.remainder = remainder;
     unpacked.nearest = operation == DIVIDER_REMAINDER_NEAREST;
@@ -148,9 +133,7 @@ module x87_divider
     if (a_class.unsupported || !root && b_class.unsupported)
       unpacked.special_raised.exceptions[X87_IE] = 1'b1;
     else if (a_class.nan || !root && b_class.nan) begin
-      unpacked.special_result = root || !b_class.nan
-                                || a_class.nan && {a.significand[62:0], !a.sign} >= {b.significand[62:0], !b.sign} ? a : b;
-      unpacked.special_result.significand[62] = 1'b1;
+      unpacked.special_result = x87_nan_result(a, root ? a : b);
       unpacked.special_raised.exceptions[X87_IE] = a_class.signaling || !root && b_class.signaling;
     end else if (remainder) begin
       if (a_class.infinity || b_class.zero) unpacked.special_raised.exceptions[X87_IE] = 1'b1;

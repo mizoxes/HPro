@@ -34,21 +34,6 @@ module x87_multiplier
 );
 
   // ---- unpack ----
-  typedef struct packed {
-    logic zero, denormal, infinity, nan, signaling, unsupported;
-  } class_t;
-  function automatic class_t class_of(input x87_value_t v);
-    logic integer_bit, top, ones;
-    integer_bit = v.significand[63];
-    top = v.exponent == 15'h7FFF;
-    ones = v.significand[62:0] != '0;
-    class_of.zero = v.exponent == '0 && v.significand == '0;
-    class_of.denormal = v.exponent == '0 && v.significand != '0;   // (a pseudo-denormal too: its integer bit 1)
-    class_of.infinity = top && integer_bit && !ones;
-    class_of.nan = top && integer_bit && ones;
-    class_of.signaling = class_of.nan && !v.significand[62];
-    class_of.unsupported = !integer_bit && v.exponent != '0;       // an unnormal, a pseudo-NaN or -infinity
-  endfunction
   // what the next stages take: a special operand's result, decided here; else the significands and the
   // exponent of the product's top bit (bit 127: the significands' integer bits are at 63, so their product's
   // is at 126), unbiased-and-biased: the exponent field it would have, which may be below 1 or past 7FFEh
@@ -65,9 +50,9 @@ module x87_multiplier
   } unpacked_t;
   unpacked_t unpacked, unpacked_q;
   always_comb begin
-    class_t a_class, b_class;
-    a_class = class_of(a);
-    b_class = class_of(b);
+    x87_class_t a_class, b_class;
+    a_class = x87_class_of(a);
+    b_class = x87_class_of(b);
     unpacked.sign = a.sign ^ b.sign;
     unpacked.top_exponent = 18'(a.exponent == '0 ? 15'd1 : a.exponent) + 18'(b.exponent == '0 ? 15'd1 : b.exponent)
                           - 18'sd16382;
@@ -84,9 +69,7 @@ module x87_multiplier
       unpacked.special_result = X87_INDEFINITE;
       unpacked.special_raised.exceptions[X87_IE] = 1'b1;
     end else if (a_class.nan || b_class.nan) begin
-      unpacked.special_result = !b_class.nan || a_class.nan && {a.significand[62:0], !a.sign} >= {b.significand[62:0], !b.sign}
-                              ? a : b;
-      unpacked.special_result.significand[62] = 1'b1;
+      unpacked.special_result = x87_nan_result(a, b);
       unpacked.special_raised.exceptions[X87_IE] = a_class.signaling || b_class.signaling;
     end else if (a_class.infinity && b_class.zero || a_class.zero && b_class.infinity) begin
       unpacked.special_result = X87_INDEFINITE;

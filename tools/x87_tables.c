@@ -2,11 +2,13 @@
  * rtl/core/x87_tables.svh from quadmath's 113-bit values: each a fixed-point value of TABLE_BITS bits whose lsb is
  * 2^-FRACTION_BITS, truncated (`make x87_tables` checks the file is what this writes).
  *   SINE_TABLE[k], COSINE_TABLE[k]   sin and cos of k/512, k = 0 to 402 (k/512 up to pi/4, rounded)
- *   ONE_SIXTH, ONE_HALF, ONE_24TH, ONE_120TH   the series' coefficients
+ *   ARCTANGENT_TABLE[k]              atan(k/4096), k = 0 to 4096
+ *   ONE_SIXTH, ONE_HALF, ONE_24TH, ONE_120TH, ONE_THIRD, ONE_FIFTH   the series' coefficients
+ *   HALF_PI_FIXED                    pi/2 (the arctangent's octants)
  *   HALF_PI                          the x87's pi/2: truncated to 66 bits, as a 66-bit integer (lsb 2^-65)
  *   HALF_PI_RECIPROCAL               1 / HALF_PI to 72 bits, truncated, as an integer (lsb 2^-72)
- *   RECIPROCAL_TABLE[i]              the seed of 1/D for D in [1 + i/2048, 1 + (i + 1)/2048): 1 over the middle,
- *                                    rounded to 12 bits after the point (13 bits: within 2^-11.4 of 1/D) */
+ *   RECIPROCAL_TABLE[i]              the seed of 1/D for D in [1 + i/8192, 1 + (i + 1)/8192): 1 over the middle,
+ *                                    rounded to 14 bits after the point (14 bits: within 2^-13.4 of 1/D) */
 #include <stdio.h>
 #include <stdint.h>
 #include <quadmath.h>
@@ -17,22 +19,25 @@ static void fixed(const char *name, __float128 v) {   /* v in [0, 2): its bits a
     uint64_t high = (uint64_t)floorq(ldexpq(scaled, -64)), low = (uint64_t)(scaled - ldexpq((__float128)high, 64));
     printf("%s%d'h%05llX_%016llX", name, TABLE_BITS, (unsigned long long)high, (unsigned long long)low);
 }
-static void table(const char *name, int sine) {
-    printf("  localparam logic [%d:0] %s [0:402] = '{\n", TABLE_BITS - 1, name);
-    for (int k = 0; k <= 402; k++) {
-        __float128 x = (__float128)k / 512;
-        fixed("    ", sine ? sinq(x) : cosq(x));
-        printf(k < 402 ? ",\n" : "};\n");
+enum function { SINE, COSINE, ARCTANGENT };
+static void table(const char *name, enum function function, int last, int steps) {   /* f(k / steps), k to last */
+    printf("  localparam logic [%d:0] %s [0:%d] = '{\n", TABLE_BITS - 1, name, last);
+    for (int k = 0; k <= last; k++) {
+        __float128 x = (__float128)k / steps;
+        fixed("    ", function == SINE ? sinq(x) : function == COSINE ? cosq(x) : atanq(x));
+        printf(k < last ? ",\n" : "};\n");
     }
 }
 int main(void) {
     printf("// x87_tables.svh: the transcendental unit's tables and constants, written by tools/x87_tables.c (quadmath):\n"
            "// fixed-point values, %d bits, the lsb 2^-%d, truncated. Not edited by hand.\n", TABLE_BITS, FRACTION_BITS);
-    table("SINE_TABLE", 1);
-    table("COSINE_TABLE", 0);
-    const char *names[4] = {"ONE_SIXTH", "ONE_HALF", "ONE_24TH", "ONE_120TH"};
-    __float128 values[4] = {(__float128)1 / 6, 0.5Q, (__float128)1 / 24, (__float128)1 / 120};
-    for (int i = 0; i < 4; i++) {
+    table("SINE_TABLE", SINE, 402, 512);
+    table("COSINE_TABLE", COSINE, 402, 512);
+    table("ARCTANGENT_TABLE", ARCTANGENT, 4096, 4096);
+    const char *names[7] = {"ONE_SIXTH", "ONE_HALF", "ONE_24TH", "ONE_120TH", "ONE_THIRD", "ONE_FIFTH", "HALF_PI_FIXED"};
+    __float128 values[7] = {(__float128)1 / 6, 0.5Q, (__float128)1 / 24, (__float128)1 / 120, (__float128)1 / 3,
+                            (__float128)1 / 5, M_PI_2q};
+    for (int i = 0; i < 7; i++) {
         printf("  localparam logic [%d:0] %s = ", TABLE_BITS - 1, names[i]);
         fixed("", values[i]);
         printf(";\n");
@@ -46,10 +51,10 @@ int main(void) {
     printf("  localparam logic [71:0] HALF_PI_RECIPROCAL = 72'h%02llX_%016llX;\n",
            (unsigned long long)floorq(ldexpq(reciprocal, -64)),
            (unsigned long long)(reciprocal - ldexpq(floorq(ldexpq(reciprocal, -64)), 64)));
-    printf("  localparam logic [12:0] RECIPROCAL_TABLE [0:2047] = '{");
-    for (int i = 0; i < 2048; i++)
-        printf("%s13'h%04X", i % 8 ? ", " : i ? ",\n    " : "\n    ",
-               (unsigned)rintq(ldexpq(1 / (1 + ((__float128)i + 0.5Q) / 2048), 12)));
+    printf("  localparam logic [13:0] RECIPROCAL_TABLE [0:8191] = '{");
+    for (int i = 0; i < 8192; i++)
+        printf("%s14'h%04X", i % 8 ? ", " : i ? ",\n    " : "\n    ",
+               (unsigned)rintq(ldexpq(1 / (1 + ((__float128)i + 0.5Q) / 8192), 14)));
     printf("};\n");
     return 0;
 }

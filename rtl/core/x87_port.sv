@@ -261,7 +261,7 @@ module x87_port
                  .operation(x87_bcd_operation_t'(e_uop.immediate[0])), .rounding, .busy(bcd_busy), .claim(bcd_claim),
                  .waking(bcd_waking), .finishing(converted_finishing), .result(converted), .raised(converted_raised));
   x87_transcendental u_transcendental (.clk, .reset, .flush, .start(e_valid && e_iterative && e_evaluates),
-    .a(operand[1]), .operation(x87_transcendental_operation_t'(e_uop.immediate[2:0])), .rounding,
+    .x(operand[1]), .y(operand[0]), .operation(x87_transcendental_operation_t'(e_uop.immediate[2:0])), .rounding,
     .underflow_masked(control[4]),
     .busy(function_busy), .claim(function_claim), .waking(function_waking), .finishing(evaluated_finishing),
     .result(evaluated), .raised(evaluated_raised));

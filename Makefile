@@ -247,7 +247,7 @@ core_x87: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	    $(BUILD)/core_tb/Vcore $(BUILD)/core_x87/p.bin $$s > /dev/null || { echo "core_x87: $$p bus seed $$s failed"; exit 1; }; \
 	  done; \
 	done; echo "core_x87: the x87 programs passed on 8 buses"
-X87_ROUNDING := rtl/core/x87_normalize.sv rtl/core/x87_round.sv   # (the multiplier's and the divider's)
+X87_ROUNDING := rtl/core/x87_normalize.sv rtl/core/x87_round.sv   # (the multiplier's, the divider's, the transcendentals')
 # core_x87_convert: x87_store_convert.sv against the host's x87 on a million values (tb/core/x87_store_convert.cpp)
 .PHONY: core_x87_convert
 core_x87_convert: rtl/core/x87_store_convert.sv rtl/core/hpro_pkg.sv tb/core/x87_store_convert.cpp
@@ -285,11 +285,13 @@ x87_tables:
 	@gcc -O1 -Wall -o $(BUILD)/x87_tables tools/x87_tables.c -lquadmath
 	@$(BUILD)/x87_tables | cmp -s - rtl/core/x87_tables.svh \
 	  || { echo "x87_tables: rtl/core/x87_tables.svh is not what tools/x87_tables.c writes"; exit 1; }
-core_x87_transcendental: x87_tables rtl/core/x87_transcendental.sv rtl/core/x87_fixed_multiply.sv rtl/core/hpro_pkg.sv \
-                         tb/core/x87_transcendental.cpp tb/core/x87_truth.h
+X87_TRANSCENDENTAL := rtl/core/x87_transcendental.sv rtl/core/x87_arctangent.sv rtl/core/x87_fixed_multiply.sv \
+                      $(X87_ROUNDING)
+core_x87_transcendental: x87_tables $(X87_TRANSCENDENTAL) rtl/core/hpro_pkg.sv tb/core/x87_transcendental.cpp \
+                         tb/core/x87_truth.h
 	@verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Irtl/core \
 	  --top-module x87_transcendental -Mdir $(BUILD)/core_x87_transcendental rtl/core/hpro_pkg.sv \
-	  rtl/core/x87_fixed_multiply.sv rtl/core/x87_transcendental.sv tb/core/x87_transcendental.cpp -LDFLAGS -lquadmath \
+	  $(X87_TRANSCENDENTAL) tb/core/x87_transcendental.cpp -LDFLAGS -lquadmath \
 	  > $(BUILD)/core_x87_transcendental.log 2>&1 || { cat $(BUILD)/core_x87_transcendental.log; exit 1; }
 	@$(BUILD)/core_x87_transcendental/Vx87_transcendental 1000000 > $(BUILD)/core_x87_transcendental.out; status=$$?; \
 	  sed 's/^/core_x87_transcendental: /' $(BUILD)/core_x87_transcendental.out; exit $$status

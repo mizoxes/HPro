@@ -424,6 +424,29 @@ package hpro_pkg;
     logic [63:0] significand;
   } x87_value_t;
   localparam x87_value_t X87_INDEFINITE = '{1'b1, 15'h7FFF, 64'hC000_0000_0000_0000};   // the QNaN an invalid operation gives
+  // an x87 value's class (an operand's, for the specials)
+  typedef struct packed {
+    logic zero, denormal, infinity, nan, signaling, unsupported;
+  } x87_class_t;
+  function automatic x87_class_t x87_class_of(input x87_value_t v);
+    logic integer_bit, top, ones;
+    integer_bit = v.significand[63];
+    top = v.exponent == 15'h7FFF;
+    ones = v.significand[62:0] != '0;
+    x87_class_of.zero = v.exponent == '0 && v.significand == '0;
+    x87_class_of.denormal = v.exponent == '0 && v.significand != '0;   // (a pseudo-denormal too: its integer bit 1)
+    x87_class_of.infinity = top && integer_bit && !ones;
+    x87_class_of.nan = top && integer_bit && ones;
+    x87_class_of.signaling = x87_class_of.nan && !v.significand[62];
+    x87_class_of.unsupported = !integer_bit && v.exponent != '0;       // an unnormal, a pseudo-NaN or -infinity
+  endfunction
+  // the result of two operands, one a NaN at least (one operand's: given twice): the NaN of the larger
+  // significand (on a tie the positive), quieted
+  function automatic x87_value_t x87_nan_result(input x87_value_t a, input x87_value_t b);
+    x87_nan_result = !x87_class_of(b).nan
+                     || x87_class_of(a).nan && {a.significand[62:0], !a.sign} >= {b.significand[62:0], !b.sign} ? a : b;
+    x87_nan_result.significand[62] = 1'b1;
+  endfunction
   // The stack in program order, as the decoders keep it: TOP, the value name each slot (physical register)
   // holds, and which slots are empty (their tag 11). ST(i) is slot TOP + i. FXCH swaps two slots' names, so no
   // value moves.
@@ -480,7 +503,8 @@ package hpro_pkg;
                             TRANSCENDENTAL_COSINE,        // cos a (FCOS, FSINCOS's first)
                             TRANSCENDENTAL_SINCOS_SINE,   // sin a, its round-up not raised (FSINCOS's second:
                                                           // its C1 is the cosine's, the host's)
-                            TRANSCENDENTAL_TANGENT        // tan a (FPTAN's second)
+                            TRANSCENDENTAL_TANGENT,       // tan a (FPTAN's second)
+                            TRANSCENDENTAL_ARCTANGENT     // atan(y / x) of the quadrant, y ST(1), x ST(0) (FPATAN)
                            } x87_transcendental_operation_t;
   typedef enum logic [2:0] {CONSTANT_ONE, CONSTANT_L2T, CONSTANT_L2E, CONSTANT_PI, CONSTANT_LG2, CONSTANT_LN2,
                             CONSTANT_ZERO,         // (D9 E8 to EE, in order)

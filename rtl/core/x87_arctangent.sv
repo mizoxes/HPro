@@ -1,0 +1,186 @@
+// x87_arctangent: FPATAN's arctangent (step4_plan.md M5d3c) for the
+// transcendental unit (x87_transcendental.sv, which takes the specials and
+// rounds): of y and x (a denormal normalized here), atan(y / x) of the
+// quadrant as a magnitude in fixed point (its lsb 2^-82) times 2^scale, and
+// its sign, registered at DONE. p and q are the smaller and the larger of
+// |y| and |x| (z = p / q in [0, 1]); c = k/4096 near z, k from p's top bits
+// times a seed of 1/q (RECIPROCAL_TABLE, x87_tables.svh); w = (p - c q) /
+// (q + c p), num exact and den to 2^-82, normalized, divided by
+// Goldschmidt's steps (N and D times F = 2 - D from D's seed); atan z = A_k
+// + w (1 + v P), A_k = atan(k/4096) (ARCTANGENT_TABLE), P = -1/3 + v/5, v =
+// w^2 taken from N2 beside N3's step (its error times v below 2^-78). The
+// octant by a base: A_k (|y| <= |x|, x positive), pi/2 - A_k (|y| > |x|),
+// pi - A_k (x negative), pi/2 + A_k (both), w (1 + v P) added to it or
+// taken from it; the sign y's. Infinities and zeros take the same path: z =
+// 1 (both infinite: pi/4 or 3pi/4) or z = 0 (p 0, so w 0: the base alone,
+// pi/2 or pi; the unit takes y 0 over x +0 or above, and y finite over
+// +infinity, as 0). At k = 0 with the base 0 (z below 2^-12: atan z = w (1
+// + v P) alone), w's significand leads and its exponent is the scale, so a
+// tiny result keeps its relative accuracy (the unit's rounding may make it
+// denormal). Its multiplies are pipelined as the unit's
+// (x87_fixed_multiply.sv, MULTIPLY_STAGES); two serve its seven steps, by
+// the unit's clock count since the start (`elapsed`; the operands taken at
+// the start):
+//   1         p and q normalized and ordered; d = p's exponent - q's
+//   2         q's seed; p 2^d (0 below 2^-18: k is 0 then)
+//   3         k: p 2^d's top bits times the seed, truncated to 2^-12
+//   4         c q, c p                                     (C1 = 4)
+//   5         the base, by A_k
+//   C1+M      num = p 2^d - c q, den = q + c p (k = 0: p and q, the scale d)
+//   C1+M+1    num and den normalized; w's exponent
+//   C1+M+2    den's seed
+//   G0        N R, D R                                     (G0 = C1+M+3)
+//   G1, G2    N F, D F                                     (each M+1 on)
+//   G3        N3 = N2 F, v = N2 N2 (as N2/2 N2/2)
+//   L1        v/5, N3 v                                    (L1 = G3+M+1)
+//   L2        N3 v P                                       (L2 = L1+M+1)
+//   L2+M      the base and w (1 + v P): DONE (12 + 7M)
+module x87_arctangent
+  import hpro_pkg::*;
+#(
+  parameter int MULTIPLY_STAGES = 3
+) (
+  input  logic               clk,
+  input  logic               start,        // the operands now
+  input  logic [5:0]         elapsed,      // the unit's clocks since the start
+  input  x87_value_t         y, x,         // (not a NaN, nor unsupported)
+  output logic [83:0]        magnitude,    // at DONE: atan(y / x)'s, fixed point (its lsb 2^-82) ...
+  output logic signed [17:0] scale,        // ... times 2^scale
+  output logic               negative
+);
+  `include "x87_tables.svh"
+  localparam int M = MULTIPLY_STAGES;
+  localparam int ORDERED = 1, SEEDED = 2, POINTED = 3, C1 = 4, BASED = 5;
+  localparam int SPLIT = C1 + M, NORMED = SPLIT + 1, DENOMINATOR_SEEDED = NORMED + 1;
+  localparam int G0 = DENOMINATOR_SEEDED + 1, G1 = G0 + M + 1, G2 = G1 + M + 1, G3 = G2 + M + 1;
+  localparam int L1 = G3 + M + 1, L2 = L1 + M + 1, DONE = L2 + M;
+  typedef logic signed [83:0] fixed_t;           // a fixed-point value, its lsb 2^-82 (to +-2: the products')
+  typedef logic signed [85:0] wide_t;            // ... to +-8 (den, the bases and the sum)
+  localparam fixed_t ONE = fixed_t'(1) <<< 82;
+
+  // an operand's significand normalized and its exponent, unbiased (a denormal's leading zeros shifted out)
+  typedef struct packed {
+    logic [63:0]        significand;
+    logic signed [17:0] exponent;
+  } normal_t;
+  function automatic normal_t normal_of(input x87_value_t v);
+    logic [5:0] zeros;
+    zeros = '0;
+    for (int i = 0; i < 64; i++) if (v.significand[i]) zeros = 6'(63 - i);
+    normal_of.significand = v.significand << zeros;
+    normal_of.exponent = 18'(v.exponent == '0 ? 15'd1 : v.exponent) - 18'sd16383 - 18'(zeros);
+  endfunction
+  // v's top bit (v > 0): 2^(top - 82)
+  function automatic logic [6:0] top_of(input wide_t v);
+    top_of = '0;
+    for (int i = 0; i < 86; i++) if (v[i]) top_of = 7'(i);
+  endfunction
+
+  // ---- p and q ordered; k ----
+  x87_value_t         y_q, x_q;
+  fixed_t             p, q, scaled_p;                    // (scaled_p: p 2^d)
+  logic signed [17:0] d;
+  logic               swapped, x_negative;
+  logic [13:0]        q_seed;
+  logic [12:0]        k;                                 // (to 4096)
+  logic [30:0]        estimate;                          // z to 2^-30: p 2^d's top 17 bits times q's seed
+  assign estimate = 31'(scaled_p[82:66]) * 31'(q_seed);
+  always_ff @(posedge clk) begin
+    if (start) {y_q, x_q} <= {y, x};
+    if (elapsed == 6'(ORDERED)) begin
+      automatic x87_class_t yc = x87_class_of(y_q), xc = x87_class_of(x_q);
+      automatic normal_t    ny = normal_of(y_q), nx = normal_of(x_q);
+      // |y| above |x| (an infinity above a finite value, a finite value above 0; two infinities equal: z 1);
+      // z 0 (a zero, one infinity)
+      automatic logic above = yc.infinity ? !xc.infinity
+                            : xc.infinity || yc.zero ? 1'b0
+                            : xc.zero || ny.exponent > nx.exponent
+                              || ny.exponent == nx.exponent && ny.significand > nx.significand;
+      automatic logic z_zero = yc.zero || xc.zero || yc.infinity != xc.infinity;
+      automatic normal_t smaller = above ? nx : ny, larger = above ? ny : nx;
+      swapped <= above;
+      p <= z_zero ? '0 : fixed_t'(84'(smaller.significand) << 19);
+      q <= fixed_t'(84'(larger.significand) << 19);
+      d <= z_zero ? '0 : smaller.exponent - larger.exponent;
+      x_negative <= x_q.sign;
+      negative <= y_q.sign;
+    end
+    if (elapsed == 6'(SEEDED)) begin
+      q_seed <= RECIPROCAL_TABLE[q[81:69]];
+      scaled_p <= d >= -18'sd18 ? p >>> -d : '0;
+    end
+    if (elapsed == 6'(POINTED)) k <= estimate[30:18] > 13'd4096 ? 13'd4096 : estimate[30:18];   // (z's estimate past 1)
+  end
+
+  // ---- the multiplies: two, their inputs by the step ----
+  fixed_t [1:0] factor_a, factor_b, product;
+  fixed_t       numerator, denominator, denominator_seed, n_step, d_step, n3, v, polynomial, wv;
+  always_comb begin
+    factor_a = '0;
+    factor_b = '0;
+    if (elapsed == 6'(C1)) begin
+      {factor_a[0], factor_b[0]} = {fixed_t'(k) <<< 70, q};
+      {factor_a[1], factor_b[1]} = {fixed_t'(k) <<< 70, scaled_p};
+    end else if (elapsed == 6'(G0)) begin
+      {factor_a[0], factor_b[0]} = {numerator, denominator_seed};
+      {factor_a[1], factor_b[1]} = {denominator, denominator_seed};
+    end else if (elapsed == 6'(G3)) begin
+      {factor_a[0], factor_b[0]} = {n_step, ONE - d_step + ONE};
+      {factor_a[1], factor_b[1]} = {n_step >>> 1, n_step >>> 1};   // (N2 to 2: its square in range)
+    end else if (elapsed == 6'(L1)) begin
+      {factor_a[0], factor_b[0]} = {v, fixed_t'(ONE_FIFTH)};
+      {factor_a[1], factor_b[1]} = {n3, v};
+    end else if (elapsed == 6'(L2)) begin
+      {factor_a[0], factor_b[0]} = {wv, polynomial};
+    end else begin                                       // (G1, G2)
+      {factor_a[0], factor_b[0]} = {n_step, ONE - d_step + ONE};
+      {factor_a[1], factor_b[1]} = {d_step, ONE - d_step + ONE};
+    end
+  end
+  for (genvar i = 0; i < 2; i++) begin : g_multiply
+    logic signed [167:0] full;
+    x87_fixed_multiply #(.A_BITS(84), .B_BITS(84), .STAGES(M), .SIGNED(1)) u_multiply (.clk, .a(factor_a[i]),
+      .b(factor_b[i]), .product(full));
+    assign product[i] = fixed_t'(full >>> 82);
+  end
+
+  // ---- the base; num and den; w (1 + v P); the sum ----
+  wide_t              base, split_numerator, split_denominator;
+  logic               w_negative;
+  logic signed [17:0] w_exponent;                        // w = N3 2^w_exponent
+  always_ff @(posedge clk) begin
+    if (elapsed == 6'(BASED)) begin
+      automatic wide_t a = wide_t'(ARCTANGENT_TABLE[k]), half_pi = wide_t'(HALF_PI_FIXED);
+      base <= !swapped && !x_negative ? a : swapped && !x_negative ? half_pi - a
+            : !swapped ? half_pi + half_pi - a : half_pi + a;
+    end
+    if (elapsed == 6'(SPLIT)) begin
+      split_numerator <= k == '0 ? wide_t'(p) : wide_t'(scaled_p) - wide_t'(product[0]);
+      split_denominator <= k == '0 ? wide_t'(q) : wide_t'(q) + wide_t'(product[1]);
+    end
+    if (elapsed == 6'(NORMED)) begin
+      automatic wide_t n = split_numerator < 0 ? -split_numerator : split_numerator;
+      automatic logic [6:0] n_top = top_of(n), d_top = top_of(split_denominator);
+      numerator <= fixed_t'(n <<< (7'd82 - n_top));
+      denominator <= fixed_t'(d_top > 7'd82 ? split_denominator >>> 1 : split_denominator <<< (7'd82 - d_top));
+      w_negative <= split_numerator < 0;
+      w_exponent <= 18'(n_top) - 18'(d_top) + (k == '0 ? d : '0);
+    end
+    if (elapsed == 6'(DENOMINATOR_SEEDED)) denominator_seed <= fixed_t'(RECIPROCAL_TABLE[denominator[81:69]]) <<< 68;
+    if (elapsed == 6'(G0 + M) || elapsed == 6'(G1 + M) || elapsed == 6'(G2 + M)) {n_step, d_step} <= {product[0], product[1]};
+    if (elapsed == 6'(G3 + M)) begin
+      n3 <= product[0];
+      v <= -w_exponent > 18'sd41 ? '0 : product[1] >>> (-2 * w_exponent - 2);   // (w^2 below 2^-82: none)
+    end
+    if (elapsed == 6'(L1 + M)) begin
+      polynomial <= product[0] - fixed_t'(ONE_THIRD);
+      wv <= product[1];
+    end
+    if (elapsed == 6'(DONE)) begin
+      automatic fixed_t lead = n3 + product[0];             // w (1 + v P), in 2^w_exponent
+      automatic wide_t  shifted = (w_negative ? -wide_t'(lead) : wide_t'(lead)) >>> -w_exponent;
+      if (k == '0 && !swapped && !x_negative) {magnitude, scale} <= {84'(lead), w_exponent};
+      else {magnitude, scale} <= {84'(swapped == x_negative ? base + shifted : base - shifted), 18'sd0};
+    end
+  end
+endmodule

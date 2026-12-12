@@ -453,7 +453,7 @@ def x87():
     return image.replace(" ", "w ", 1) if r.randrange(4) == 0 else image     # (FNSTENVW, FNSAVEW)
 
 # The fast path's x87 (HPro M5b5, `fastx87`): the instructions built so far (M5c's divides and square root,
-# M5d2's remainders, FRNDINT, FSCALE, FXTRACT, FBLD and FBSTP, M5d3's FSIN, FCOS, FSINCOS and FPTAN among them),
+# M5d2's remainders, FRNDINT, FSCALE, FXTRACT, FBLD and FBSTP, M5d3's FSIN, FCOS, FSINCOS, FPTAN and FPATAN among them),
 # none that takes the long path (M5d's: the rest, the images, and the stack faults). Each pass starts
 # from FNINIT, and the stack is followed here (which slots are empty), so no instruction overflows the
 # stack or reads an empty register, but after an FSINCOS or FPTAN out of range (past 2^63), which pushes nothing.
@@ -512,11 +512,10 @@ def fast_x87():
                 pop()
             return "%s st(%d)" % (op, i)                     # (FXCH: both full, the names swap, both stay full)
         if k == 8 and full(0) and full(1):
-            if r.randrange(2):
-                return r.choice(["fprem", "fprem1", "fscale"])
-            pop()
-            pop()
-            return r.choice(["fcompp", "fucompp"])
+            pops = r.randrange(3)
+            for _ in range(pops):
+                pop()
+            return [r.choice(["fprem", "fprem1", "fscale"]), "fpatan", r.choice(["fcompp", "fucompp"])][pops]
         if k == 9 and full(0):
             if room and r.randrange(4) == 0:
                 push()

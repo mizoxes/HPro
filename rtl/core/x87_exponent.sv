@@ -51,21 +51,6 @@ module x87_exponent
   localparam x87_value_t INFINITY = '{1'b0, 15'h7FFF, 64'h8000_0000_0000_0000};
 
   // ---- unpack ----
-  typedef struct packed {
-    logic zero, denormal, infinity, nan, signaling, unsupported;
-  } class_t;
-  function automatic class_t class_of(input x87_value_t v);
-    logic integer_bit, top, ones;
-    integer_bit = v.significand[63];
-    top = v.exponent == 15'h7FFF;
-    ones = v.significand[62:0] != '0;
-    class_of.zero = v.exponent == '0 && v.significand == '0;
-    class_of.denormal = v.exponent == '0 && v.significand != '0;   // (a pseudo-denormal too: its integer bit 1)
-    class_of.infinity = top && integer_bit && !ones;
-    class_of.nan = top && integer_bit && ones;
-    class_of.signaling = class_of.nan && !v.significand[62];
-    class_of.unsupported = !integer_bit && v.exponent != '0;       // an unnormal, a pseudo-NaN or -infinity
-  endfunction
   function automatic logic [5:0] leading_zeros(input logic [63:0] significand);
     leading_zeros = 6'd63;
     for (int i = 0; i < 64; i++) if (significand[i]) leading_zeros = 6'(63 - i);
@@ -93,13 +78,13 @@ module x87_exponent
   } unpacked_t;
   unpacked_t unpacked, unpacked_q;
   always_comb begin
-    class_t             a_class, b_class;
+    x87_class_t             a_class, b_class;
     logic signed [17:0] b_exponent;
     logic [5:0]         shift;             // round: the bits below the binary point (a from 1 to 2^63)
     logic [127:0]       split;             // ... a's significand shifted there: the integer, then the fraction
     logic               below_one, guard, rest;
-    a_class = class_of(a);
-    b_class = class_of(b);
+    a_class = x87_class_of(a);
+    b_class = x87_class_of(b);
     unpacked.operation = operation;
     unpacked.sign = a.sign;
     unpacked.a = a;
@@ -140,9 +125,7 @@ module x87_exponent
       unpacked.special_raised.exceptions = 6'b000001;
       unpacked.special_result = X87_INDEFINITE;
     end else if (a_class.nan || operation == EXPONENT_SCALE && b_class.nan) begin
-      unpacked.special_result = operation != EXPONENT_SCALE || !b_class.nan
-                                || a_class.nan && {a.significand[62:0], !a.sign} >= {b.significand[62:0], !b.sign} ? a : b;
-      unpacked.special_result.significand[62] = 1'b1;
+      unpacked.special_result = x87_nan_result(a, operation == EXPONENT_SCALE ? b : a);
       unpacked.special_raised.exceptions = '0;
       unpacked.special_raised.exceptions[X87_IE] = a_class.signaling
                                                   || operation == EXPONENT_SCALE && b_class.signaling;

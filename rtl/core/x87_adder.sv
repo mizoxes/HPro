@@ -48,21 +48,6 @@ module x87_adder
   localparam int WIDE = 67;                // the significand and three bits below it (guard, round, sticky)
 
   // ---- align ----
-  typedef struct packed {
-    logic zero, denormal, infinity, nan, signaling, unsupported;
-  } class_t;
-  function automatic class_t class_of(input x87_value_t v);
-    logic integer_bit, top, ones;
-    integer_bit = v.significand[63];
-    top = v.exponent == 15'h7FFF;
-    ones = v.significand[62:0] != '0;
-    class_of.zero = v.exponent == '0 && v.significand == '0;
-    class_of.denormal = v.exponent == '0 && v.significand != '0;   // (a pseudo-denormal too: its integer bit 1)
-    class_of.infinity = top && integer_bit && !ones;
-    class_of.nan = top && integer_bit && ones;
-    class_of.signaling = class_of.nan && !v.significand[62];
-    class_of.unsupported = !integer_bit && v.exponent != '0;       // an unnormal, a pseudo-NaN or -infinity
-  endfunction
   // what the next stages take: a special operand's result, decided here; else X (the operand of the larger
   // magnitude) and Y (the other, aligned to it)
   typedef struct packed {
@@ -78,13 +63,13 @@ module x87_adder
   } aligned_t;
   aligned_t aligned, aligned_q;
   always_comb begin
-    class_t      a_class, b_class;
+    x87_class_t      a_class, b_class;
     logic        b_sign, a_larger, y_sign;
     logic [14:0] a_exponent, b_exponent, difference;   // (a denormal's: 1)
     logic [63:0] y_significand;
     logic [2*WIDE-1:0] shifted;            // Y and the bits shifted out below it
-    a_class = class_of(a);
-    b_class = class_of(b);
+    a_class = x87_class_of(a);
+    b_class = x87_class_of(b);
     b_sign = b.sign ^ subtract;
     a_exponent = a.exponent == '0 ? 15'd1 : a.exponent;
     b_exponent = b.exponent == '0 ? 15'd1 : b.exponent;
@@ -110,9 +95,7 @@ module x87_adder
       aligned.special_result = X87_INDEFINITE;
       aligned.special_raised.exceptions[X87_IE] = 1'b1;
     end else if (a_class.nan || b_class.nan) begin
-      aligned.special_result = !b_class.nan || a_class.nan && {a.significand[62:0], !a.sign} >= {b.significand[62:0], !b.sign}
-                             ? a : b;
-      aligned.special_result.significand[62] = 1'b1;
+      aligned.special_result = x87_nan_result(a, b);
       aligned.special_raised.exceptions[X87_IE] = a_class.signaling || b_class.signaling;
     end else if (a_class.infinity && b_class.infinity && a.sign != b_sign) begin
       aligned.special_result = X87_INDEFINITE;
