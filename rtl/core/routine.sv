@@ -58,7 +58,19 @@
 //   LTR (7; 20)            the descriptor's high dword read locked, its busy
 //                          bit set (staged too) and written, the low dword
 //                          read (staged), then TR's selector, whose commit
-//                          takes the staged descriptor (M6c: the checks).
+//                          takes the staged descriptor (M6c: the checks);
+//   an event's delivery    the dword at the gate's byte 2 (its selector, the
+//     (17, 19 with an      gate's type above it), the handler's code
+//     error code; the      descriptor (as a far transfer's, or its long
+//     i486's 44): INT n,   form), the gate's offset as two words, the
+//     INT 3, the front     handler's linear address, EFLAGS (RF set by a
+//     end's pseudo         fault), CS, EIP and the error code pushed, the
+//     instruction          flags (IF cleared by an interrupt gate), CS's
+//                          selector, ESP, and a jump that always redirects
+//                          (step4_plan.md M6c1);
+//   IRET (9; 20)           CS's selector popped, its descriptor, EIP, the
+//                          linear address, EFLAGS popped (POPF's: FLAGS_LOAD),
+//                          CS, ESP, the same jump.
 // Combinational.
 module routine
   import hpro_pkg::*;
@@ -79,6 +91,9 @@ module routine
   input  logic [31:0] far_offset,     // EA's and 9A's offset (zero-extended with 66h)
   input  logic [15:0] last_word,      // the instruction's last word: EA's and 9A's selector, CA's bytes
   input  logic [31:0] return_eip,     // a far CALL's return address (the next instruction's EIP)
+  input  logic        delivers,       // an event's delivery: INT n's, INT 3's, or the front end's (an event's)
+  input  delivery_t   delivery,       // ... its vector, error code and pushed EIP
+  input  logic [31:0] flags_image,    // the decoded flags before it (hpro_pkg's image_of)
   output uop_t [UOPS_PER_INSTRUCTION-1:0] uops,
   output logic [2:0]  count,
   output logic        more
@@ -90,6 +105,7 @@ module routine
   localparam register_t ESP = full_register(4);
   localparam register_t EBP = full_register(5);
   localparam register_t GDT_BASE_REGISTER = full_register(GDT_BASE);
+  localparam register_t IDT_BASE_REGISTER = full_register(IDT_BASE);
 
   logic [1:0]  size;                   // the operand's: a word with 66h, else a dword
   logic [31:0] bytes;                  // ... in bytes: the stack's step
@@ -173,6 +189,7 @@ module routine
   // a segment load's: which, and its selector's register; a far transfer's (CS's)
   logic      moves_segment, pops_segment, far_pointer, loads_segment;
   logic      far_direct, far_indirect, far_return, far_call, far_transfer, pointer_in_memory;
+  logic      returns_from_interrupt, enters_handler;   // IRET; an event's delivery or IRET (their jump: always)
   segment_t  loaded;
   register_t selector;
   assign moves_segment = !two_byte && opcode == 8'h8E;
@@ -184,7 +201,9 @@ module routine
   assign far_indirect = !two_byte && opcode == 8'hFF && (reg_field == 3'd3 || reg_field == 3'd5);
   assign far_return = !two_byte && (opcode == 8'hCA || opcode == 8'hCB);
   assign far_call = !two_byte && (opcode == 8'h9A || opcode == 8'hFF && reg_field == 3'd3);
-  assign far_transfer = far_direct || far_indirect || far_return;
+  assign returns_from_interrupt = !two_byte && opcode == 8'hCF;
+  assign enters_handler = delivers || returns_from_interrupt;
+  assign far_transfer = far_direct || far_indirect || far_return || enters_handler;
   assign pointer_in_memory = far_pointer || far_indirect;   // (the offset, then the selector)
   assign loads_segment = moves_segment || pops_segment || far_pointer || far_transfer;
   assign loaded = far_transfer ? SEGMENT_CS : moves_segment ? segment_t'(reg_field)
@@ -197,6 +216,24 @@ module routine
     descriptor_access = lea(NO_REGISTER, GDT_BASE_REGISTER, index, 2'd0, offset, at_size);
     descriptor_access.kind = kind;
     descriptor_access.segment = SEGMENT_LINEAR;
+  endfunction
+  // an event's gate: IDTR's base plus the vector's offset and `offset`
+  function automatic uop_t gate_access(input logic [31:0] offset, input logic [1:0] at_size);
+    gate_access = lea(NO_REGISTER, IDT_BASE_REGISTER, NO_REGISTER, 2'd0,
+                      {21'd0, delivery.vector_number, 3'd0} + offset, at_size);
+    gate_access.kind = KIND_LOAD;
+    gate_access.segment = SEGMENT_LINEAR;
+  endfunction
+  // the delivery's frame: a dword `below` bytes under ESP (a 32-bit gate's, whatever the operand size)
+  function automatic uop_t frame_part(input logic data, input logic [31:0] below, input register_t value,
+                                      input logic [31:0] constant);
+    frame_part = stack_access(KIND_STORE_ADDRESS, ESP, -below);
+    frame_part.size = 2'd2;
+    if (data) begin
+      frame_part = data_of(frame_part, value);
+      frame_part.use_immediate = !value.valid;
+      frame_part.immediate = constant;
+    end
   endfunction
   function automatic uop_t staged(input uop_t load, input commit_kind_t action);   // a descriptor's load, staged
     staged = load;
@@ -214,7 +251,9 @@ module routine
     move.immediate = value;
   endfunction
   localparam register_t CS_SELECTOR = full_register(SELECTOR + int'(SEGMENT_CS));
-  uop_t [19:0] segment_uops;
+  logic [31:0] frame;                  // a delivery's frame bytes: EFLAGS, CS, EIP, and an error code
+  assign frame = delivery.has_code ? 32'd16 : 32'd12;
+  uop_t [27:0] segment_uops;
   logic [4:0]  segment_count;
   always_comb begin
     automatic int n = 0;
@@ -233,6 +272,12 @@ module routine
       n++;
     end
     if (far_direct) segment_uops[n++] = move(TEMPORARY3_REGISTER, NO_REGISTER, 32'(last_word), 2'd2);
+    if (delivers)                    // (the dword at the gate's byte 2: the selector, the gate's type above it)
+      segment_uops[n++] = load_into(gate_access(32'd2, 2'd2), TEMPORARY3_REGISTER, 1'b0);
+    if (returns_from_interrupt) begin
+      segment_uops[n] = load_into(stack_access(KIND_LOAD, ESP, bytes), TEMPORARY3_REGISTER, 1'b0);
+      segment_uops[n++].size = 2'd1;
+    end
     // the descriptor, and its base into the second temporary
     if (!long_form) begin
       segment_uops[n] = staged(load_into(descriptor_access(KIND_LOAD, selector, 32'd0, 2'd3), TEMPORARY2_REGISTER,
@@ -261,7 +306,54 @@ module routine
       segment_uops[n].kind = KIND_LOAD;
       segment_uops[n++].size = size;
     end
-    if (far_return) segment_uops[n++] = load_into(stack_access(KIND_LOAD, ESP, 32'd0), TEMPORARY_REGISTER, 1'b0);
+    if (far_return || returns_from_interrupt)
+      segment_uops[n++] = load_into(stack_access(KIND_LOAD, ESP, 32'd0), TEMPORARY_REGISTER, 1'b0);
+    if (delivers) begin              // the gate's offset: its high word, shifted, its low word merged
+      segment_uops[n++] = load_into(gate_access(32'd6, 2'd1), TEMPORARY_REGISTER, 1'b0);
+      segment_uops[n] = '0;
+      segment_uops[n].kind = KIND_SHIFT;
+      segment_uops[n].function_code = 4'd4;          // (SHL's; the flags untouched)
+      segment_uops[n].size = 2'd2;
+      segment_uops[n].destination = TEMPORARY_REGISTER;
+      segment_uops[n].source_a = TEMPORARY_REGISTER;
+      segment_uops[n].use_immediate = 1'b1;
+      segment_uops[n++].immediate = 32'd16;
+      segment_uops[n++] = load_into(gate_access(32'd0, 2'd1), TEMPORARY_REGISTER, 1'b1);
+    end
+    if (enters_handler)              // the handler's (the return's) linear address
+      segment_uops[n++] = lea(TEMPORARY_REGISTER, TEMPORARY_REGISTER, TEMPORARY2_REGISTER, 2'd0, 32'd0, 2'd2);
+    if (delivers) begin              // EFLAGS (RF set by a fault), CS and EIP pushed, and the error code
+      segment_uops[n] = '0;
+      segment_uops[n].kind = KIND_FLAGS;
+      segment_uops[n].function_code = 4'(FLAGS_PUSHF);
+      segment_uops[n].size = 2'd2;
+      segment_uops[n].destination = TEMPORARY2_REGISTER;
+      segment_uops[n++].immediate = flags_image | 32'(delivery.fault) << 16;
+      segment_uops[n++] = frame_part(1'b0, 32'd4, NO_REGISTER, 32'd0);   // (each store's data right after its
+      segment_uops[n++] = frame_part(1'b1, 32'd4, TEMPORARY2_REGISTER, 32'd0);   // address: the store queue's)
+      segment_uops[n++] = frame_part(1'b0, 32'd8, NO_REGISTER, 32'd0);
+      segment_uops[n++] = frame_part(1'b1, 32'd8, CS_SELECTOR, 32'd0);
+      segment_uops[n++] = frame_part(1'b0, 32'd12, NO_REGISTER, 32'd0);
+      segment_uops[n++] = frame_part(1'b1, 32'd12, NO_REGISTER, delivery.eip);
+      if (delivery.has_code) begin
+        segment_uops[n++] = frame_part(1'b0, 32'd16, NO_REGISTER, 32'd0);
+        segment_uops[n++] = frame_part(1'b1, 32'd16, NO_REGISTER, {16'd0, delivery.code});
+      end
+    end
+    if (returns_from_interrupt)      // EFLAGS popped
+      segment_uops[n++] = load_into(stack_access(KIND_LOAD, ESP, stack_bytes(32'd2)), TEMPORARY2_REGISTER, 1'b0);
+    if (enters_handler) begin        // the flags: IRET's popped (IF kept: bit 24), a delivery's (an interrupt
+      segment_uops[n] = '0;          // gate's IF cleared: its type's bit 0 at the selector's bit 24)
+      segment_uops[n].kind = KIND_FLAGS;
+      segment_uops[n].function_code = 4'(FLAGS_LOAD);
+      segment_uops[n].size = delivers ? 2'd2 : size;
+      segment_uops[n].source_a = TEMPORARY2_REGISTER;
+      segment_uops[n].source_b = delivers ? TEMPORARY3_REGISTER : NO_REGISTER;
+      segment_uops[n].use_immediate = returns_from_interrupt;
+      segment_uops[n].immediate = flags_image | 32'h0100_0000;
+      segment_uops[n].writes_flags = returns_from_interrupt;
+      segment_uops[n++].writes_decoded_flags = 1'b1;
+    end
     if (far_direct) segment_uops[n++] = move(TEMPORARY_REGISTER, NO_REGISTER, far_offset, 2'd2);
     if (far_call) begin              // CS and EIP pushed (CS's selector as it was)
       segment_uops[n++] = push_part(1'b0, -bytes, NO_REGISTER);
@@ -272,17 +364,25 @@ module routine
       segment_uops[n++].immediate = return_eip;
     end
     // the selector's register (a word, merged: its upper half stays 0); a far JMP's or CALL's with CPL's RPL
-    if (far_direct || far_indirect) begin
+    if (far_direct || far_indirect || delivers) begin
       segment_uops[n] = system(SYSTEM_CODE_SELECTOR, CS_SELECTOR, selector);
       segment_uops[n].source_b = CS_SELECTOR;
     end else segment_uops[n] = move(full_register(SELECTOR + int'(loaded)), selector, 32'd0, 2'd1);
     segment_uops[n++].commit_action = '{kind: COMMIT_SEGMENT, segment: loaded};
     if (pops_segment) segment_uops[n++] = lea(ESP, ESP, NO_REGISTER, 2'd0, bytes, 2'd2);
     if (far_call) segment_uops[n++] = lea(ESP, ESP, NO_REGISTER, 2'd0, -stack_bytes(32'd2), 2'd2);
+    if (delivers) segment_uops[n++] = lea(ESP, ESP, NO_REGISTER, 2'd0, -frame, 2'd2);
+    if (returns_from_interrupt) segment_uops[n++] = lea(ESP, ESP, NO_REGISTER, 2'd0, stack_bytes(32'd3), 2'd2);
     if (far_return)                  // (RETF imm16, CA: the bytes it pops too)
       segment_uops[n++] = lea(ESP, ESP, NO_REGISTER, 2'd0, stack_bytes(32'd2) + (opcode[0] ? 32'd0 : 32'(last_word)), 2'd2);
     if (far_pointer) segment_uops[n++] = move(gpr(reg_field), TEMPORARY_REGISTER, 32'd0, size);
-    if (far_transfer) begin          // the jump: to the new base plus the target, predicted as a near one's
+    if (enters_handler) begin        // the jump: to the handler's (the return's) linear address, always
+      segment_uops[n] = '0;          // redirecting (fetch and the decoded flags start again from commit's)
+      segment_uops[n].kind = KIND_JUMP;
+      segment_uops[n].function_code[JUMP_ALWAYS] = 1'b1;
+      segment_uops[n].size = 2'd2;
+      segment_uops[n++].source_a = TEMPORARY_REGISTER;
+    end else if (far_transfer) begin // the jump: to the new base plus the target, predicted as a near one's
       segment_uops[n] = '0;
       segment_uops[n].kind = KIND_JUMP;
       segment_uops[n].function_code[JUMP_FAR] = 1'b1;

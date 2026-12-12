@@ -38,10 +38,11 @@
 //   branch         the jump that ends CALL, RET, LOOP and JMP m.
 // The second temporary takes a second value where two pass at once (SHLD m,
 // r, CL's count beside the loaded operand). Its set: opcode_form's, LOCK
-// only on the i486's lockable forms (a locked instruction's load is
-// LOAD_LOCKED, its store address unlocking; XCHG m is locked without it).
+// locking only the i486's lockable forms (a locked instruction's load is
+// LOAD_LOCKED, its store address unlocking; XCHG m is locked without it;
+// elsewhere LOCK is ignored, as the model ignores it).
 // Anything else is one
-// `unknown` micro-op (rename stops at it; the testbench reports it). The
+// micro-op raising #UD (step4_plan.md M6c1). The
 // decoded flags are the decoders' (as hpro_pkg says): each takes them from
 // the instruction before and passes them on, changed by CLD, STD, CLI and
 // STI. So are the prefixes an
@@ -65,6 +66,8 @@ module decoder
   input  logic [31:0]      fetch_base,   // the frame of the linear addresses (core.sv): EIP is an address less it
   input  shape_t           shape,        // its form and count
   input  logic             long_form,    // ... an assist's, in its long form (an image's: x87_image.sv)
+  input  logic             delivers,     // ... the front end's pseudo instruction for an event: its delivery
+  input  delivery_t        delivery,     // ... (its vector, error code and pushed EIP)
   input  decoded_flags_t   flags,        // the decoded flags before it
   input  x87_stack_t       x87_stack,    // the x87 stack before it (x87_decode.sv)
   input  prefixes_t        prefixes,     // the prefixes before its own
@@ -86,7 +89,7 @@ module decoder
   output string_t          string_instruction
 );
   form_t     form;
-  logic      known;                      // in the set: the shape's, and LOCK only where it may be
+  logic      known;                      // in the set: the shape's (x87_decode's within the escapes)
   sequence_t roles;
   assign form = shape.opcode.form;
   assign roles = form_sequence(form);
@@ -133,7 +136,8 @@ module decoder
   assign rm = modrm[2:0];
   assign memory = mod != 2'd3;
   // LOCK's instructions (the i486's): a read-modify-write of memory by ADD..XOR (not CMP), INC, DEC, NOT, NEG,
-  // BTS, BTR, BTC (r, imm8), XADD, CMPXCHG, XCHG (locked without it); with LOCK, any other is outside the set
+  // BTS, BTR, BTC (r, imm8), XADD, CMPXCHG, XCHG (locked without it); LOCK on any other is ignored (the model's:
+  // no #UD)
   logic lockable, locked;
   always_comb
     if (!memory) lockable = 1'b0;
@@ -165,10 +169,10 @@ module decoder
                            .memory_register(x87_memory_register), .memory_format(x87_memory_format), .memory_stores(x87_memory_stores),
                            .data_pointer(x87_data_pointer),
                            .effect(x87_effect), .stack_unknown(x87_image_loads));
-  assign known = shape.opcode.known && !(own.lock && form != FORM_PREFIX && !lockable) && !(x87 && !x87_known);
+  assign known = shape.opcode.known && !(x87 && !x87_known);
   assign x87_stack_after = x87 && known ? x87_effect.after : x87_stack;
   assign x87_stack_unknown = x87 && known && x87_image_loads;
-  assign locked = known && (own.lock || form == FORM_EXCHANGE);
+  assign locked = known && (own.lock && lockable || form == FORM_EXCHANGE);
   logic one_byte_map;                    // (an opcode compare below is the one-byte map's unless it says)
   assign one_byte_map = !two_byte;
 
@@ -699,6 +703,18 @@ module decoder
           operation.immediate = image_of(flags_after);
           operation.writes_decoded_flags = 1'b1;
         end
+        8'hF4: begin                      // HLT: rename stops at it (M6d: until an interrupt)
+          operation.kind = KIND_NOP;
+          operation.halts = 1'b1;
+        end
+        8'hCE: begin                      // INTO: #OF, a trap, when OF is set
+          operation.kind = KIND_EVENT;
+          operation.function_code[EVENT_ON_OVERFLOW] = 1'b1;
+          operation.size = 2'd2;
+          operation.reads_flags = 1'b1;
+          operation.use_immediate = 1'b1;
+          operation.immediate = event_t'{trap: 1'b1, vector_number: VECTOR_OF, default: '0};
+        end
         8'h9C: begin                      // PUSHF: the image into the temporary, the decoded flags the decoders'
           operation.kind = KIND_FLAGS;
           operation.function_code = 4'(FLAGS_PUSHF);
@@ -1027,10 +1043,12 @@ module decoder
       branch_uop.kind = KIND_JUMP;
       branch_uop.source_a = form == FORM_CALL ? gpr(rm, 2'd2) : TEMPORARY_REGISTER;
     end
-    // an instruction outside the set: one micro-op that stops rename
+    // an instruction outside the set: one micro-op that raises #UD
     unknown_uop = '0;
-    unknown_uop.unknown = 1'b1;
-    unknown_uop.kind = KIND_NOP;
+    unknown_uop.kind = KIND_EVENT;
+    unknown_uop.size = 2'd2;
+    unknown_uop.use_immediate = 1'b1;
+    unknown_uop.immediate = event_t'{vector_number: VECTOR_UD, default: '0};
     // an x87 instruction with a stack fault, before its long form: one micro-op that takes the assist
     assist_uop = '0;
     assist_uop.assists = 1'b1;
@@ -1080,6 +1098,10 @@ module decoder
                        .operation, .bit_offset(gpr(reg_field, full_size)),
                        .frame_size({window[at + 4'd2], window[at + 4'd1]}), .level(window[at + 4'd3][4:0]),
                        .far_offset, .last_word(immediate16[15:0]), .return_eip,
+                       .delivers(delivers || !two_byte && (opcode == 8'hCC || opcode == 8'hCD)),
+                       .delivery(delivers ? delivery : '{vector_number: opcode[0] ? immediate8[7:0] : VECTOR_BP,
+                                                         eip: return_eip, default: '0}),
+                       .flags_image(image_of(flags)),
                        .uops(integer_uops), .count(integer_count), .more(integer_more));
     uop_t [UOPS_PER_INSTRUCTION-1:0] image_uops;
     logic [2:0]  image_count;

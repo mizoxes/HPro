@@ -13,7 +13,11 @@
 // The stages move together, when the queue has room for four. A restart
 // empties them all and fetch starts again at its target: a flush (a
 // redirect at retirement, from commit's state; or an assist's, whose
-// instruction is decoded in its long form: align.sv) or a resteer (a branch
+// instruction is decoded in its long form: align.sv; or an event's, whose
+// delivery is put into the first decoder at once, a pseudo instruction (INT
+// n's bytes) needing no fetch, at the event's instruction's address: again,
+// in its long form, at an assist's flush while it is the oldest, step4_plan.md
+// M6c1) or a resteer (a branch
 // that went where fetch didn't, as it executes, from the state it carries).
 // That state is the front end's in program order (hpro_pkg's
 // front_state_t): the history and the return stack's top as the
@@ -54,6 +58,8 @@ module front_end
   input  logic [31:0]                    fetch_base,        // the frame of fetch's linear addresses (core.sv): an
                                                             // instruction's EIP is its address less it
   input  logic                           flush_assist,      // ... an assist's: its instruction long (align.sv)
+  input  logic                           flush_event,       // ... an event's: its delivery (flush_target its
+  input  delivery_t                      flush_delivery,    // instruction's address)
   input  decoded_flags_t                 flush_flags,       // the committed decoded flags
   input  logic [RETURNS-1:0][31:0]       flush_returns,          // ... and the return stack
   input  logic [$clog2(RETURNS)-1:0]     flush_return_top,
@@ -198,11 +204,21 @@ module front_end
   assign moves = advance && !hold;
   // a 66h alone passed on to the next instruction (ahead66): kept by a prefix alone, dropped by any other
   logic             ahead66;
+  // an event's delivery: from its flush until the next flush not its own assist's (while it is under way it is
+  // the oldest instruction, so an assist is its own)
+  logic                  delivering, injects, aligned_delivers;
+  delivery_t             delivery;
+  assign injects = flush && (flush_event || flush_assist && delivering);
+  always_ff @(posedge clk) begin
+    if (reset) delivering <= 1'b0;
+    else if (flush) delivering <= injects;
+    if (flush && flush_event) delivery <= flush_delivery;
+  end
   // an assist's flush: its instruction, the first found but a prefix alone, is given alone in its long form
   // (align.sv) until it moves on
   logic             long_form;
   always_ff @(posedge clk)
-    if (reset || restart) long_form <= flush && flush_assist;
+    if (reset || restart) long_form <= flush && flush_assist && !delivering;
     else if (moves && found[0] && found_shape[0].opcode.form != FORM_PREFIX) long_form <= 1'b0;
   align u_align (.bytes(ring_bytes), .lengths(ring_lengths), .ends(ring_ends), .wraps(ring_wraps),
                  .shapes(ring_shapes), .blocks(ring_blocks), .head(ring_head), .available, .take(moves), .ahead66, .long_form,
@@ -253,8 +269,19 @@ module front_end
   code_position_t [1:0]  aligned_code_tail;   // just after its last block's place in the code lines
   logic                  aligned_long_form;   // the first is an assist's, in its long form
   always_ff @(posedge clk) begin
-    if (reset || refetch) aligned <= '0;
-    else if (moves) begin
+    if (reset || refetch) begin
+      aligned <= {1'b0, injects};
+      aligned_delivers <= injects;
+      aligned_long_form <= flush_assist;
+      aligned_window[0] <= {112'd0, flush_event ? flush_delivery.vector_number : delivery.vector_number,
+                            8'hCD};
+      aligned_length[0] <= 4'd2;
+      aligned_shape[0] <= '{prefixed: 1'b0, two_byte: 1'b0,
+                            opcode: '{known: 1'b1, form: FORM_ROUTINE, count: 3'd4}};
+      aligned_eip[0] <= flush_target;
+      aligned_fetched[0] <= '0;
+    end else if (moves) begin
+      aligned_delivers <= 1'b0;
       aligned <= found;
       aligned_window <= found_window;
       aligned_length <= found_length;
@@ -292,7 +319,7 @@ module front_end
   for (d = 0; d < 2; d++) begin : g_decoder
     decoder #(.SEQUENCER(d == 0)) u_decoder (
       .window(aligned_window[d]), .length(aligned_length[d]), .eip(aligned_eip[d]), .shape(aligned_shape[d]),
-      .long_form(d == 0 && aligned_long_form),
+      .long_form(d == 0 && aligned_long_form), .delivers(d == 0 && aligned_delivers), .delivery,
       .flags(d == 0 ? flags : flags_after[0]),
       .x87_stack(d == 0 ? x87_stack : x87_stack_after[0]), .x87_stack_after(x87_stack_after[d]), .x87(x87[d]),
       .x87_stack_unknown(stack_unknown[d]),

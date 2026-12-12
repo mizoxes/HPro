@@ -44,6 +44,17 @@ SEGMENTS = ("mov dword ptr [3108h], 0000FFFFh\n    mov dword ptr [310Ch], 00CF93
             "    mov dword ptr [3102h], 3100h\n    lgdt fword ptr [3100h]\n    mov ax, 8\n    mov es, ax\n"
             "    mov ebx, 3204h\n    mov dword ptr [ebx - 4], 0\n    mov dword ptr [ebx], 8\n"
             "    mov dword ptr [ebx + 8], 1F00h\n    mov dword ptr [ebx + 12], 8\n    jmp 10h:segments_set\nsegments_set:")
+# SEGMENTS, and an IDT at 3400h whose interrupt gates go through 10h to a handler that returns (INT 3, INT 20h, INTO's
+# 4) or returns past UD2 (6)
+def gate(vector, handler):
+    at = 0x3400 + 8 * vector
+    return ("    mov eax, OFFSET %s\n    mov word ptr [0%Xh], ax\n    mov word ptr [0%Xh], 10h\n"
+            "    mov word ptr [0%Xh], 8E00h\n    shr eax, 16\n    mov word ptr [0%Xh], ax\n"
+            % (handler, at, at + 2, at + 4, at + 6))
+EVENTS = (SEGMENTS + "\n    jmp events_set\nevent_return:\n    iret\nevent_skip:\n    add dword ptr [esp], 2\n"
+          "    iret\nevents_set:\n" + gate(3, "event_return") + gate(4, "event_return") + gate(6, "event_skip")
+          + gate(0x20, "event_return") + "    mov word ptr [3300h], 7FFh\n    mov dword ptr [3302h], 3400h\n"
+          "    lidt fword ptr [3300h]")
 CASES = [
     ("add r,r",          "mov ecx, 1",                                    "add eax, ecx",               1, 1),
     ("inc r",            "",                                              "inc eax",                    1, 1),
@@ -100,6 +111,14 @@ CASES = [
     ("push sreg; pop sreg", SEGMENTS,                                     "push ss\n    pop es",        2, (4 / 3 + 3) / 2),
     ("les r,m",          SEGMENTS,                                        "les ecx, fword ptr [ebx - 4]", 1, 11 / 3),
     ("lss esp,m",        SEGMENTS,                                        "lss esp, fword ptr [ebx + 8]", 1, 11 / 3),
+    # (no P6 figures but INTO's: the i486 book's, INT n 44 and IRET 20; an event's delivery INT n's, step4_plan.md
+    # M6c; the handler's ADD m, i 3)
+    ("int n; iret",      EVENTS,                                          "int 20h",                    2, (44 + 20) / 2),
+    ("int 3; iret",      EVENTS,                                          "int3",                       2, (44 + 20) / 2),
+    ("into",             "",                                              "into",                       1, 5),
+    ("into taken; iret", EVENTS,                                          "mov al, 7Fh\n    add al, 1\n    into",
+                                                                                                        4, (2 + 46 + 20) / 4),
+    ("#UD; iret",        EVENTS,                                          "ud2",                        3, (44 + 3 + 20) / 3),
     # (no P6 figures: the i486 book's; but LTR's busy bit is a locked read-modify-write, whose P6 cost Agner gives
     # as more than a hundred clocks, as XCHG m, r's: step4_plan.md M6b4. Its TSS made available again by a store)
     ("lar r,r",          SEGMENTS + "\n    mov ecx, 8",                     "lar eax, ecx",               1, 10),

@@ -69,6 +69,8 @@ module integer_port
   output logic [31:0]                         w_result,
   output flags_t                              w_flags,
   output logic                                w_redirect,       // a redirect (integer_unit.sv)
+  output logic                                w_raises,         // an event (its value the event_t: integer_unit.sv;
+                                                                // the divider's #DE, 0)
   output logic [31:0]                         w_target,
   output logic                                w_fell_through,
   output logic                                w_resteer,        // ... a branch's: fetch may start again after it
@@ -112,7 +114,7 @@ module integer_port
   logic [31:0]                   result, target;
   string_batch_t                 string_batch;
   flags_t                        result_flags;
-  logic                          redirect, fell_through;
+  logic                          redirect, fell_through, raises;
   always_ff @(posedge clk) begin
     x_valid <= !reset && !flush && issue_valid && !(issue_speculative && load_failed);
     x_uop <= issue_uop;
@@ -128,7 +130,9 @@ module integer_port
     for (int j = 0; j < 3; j++) x_bypass[j] <= producer_in(issue_in_rob[j], issue_source[j], all_finishing_valid, all_finishing_tag);
     w_valid <= !reset && !flush && finishing_valid;
     w_tag <= finishing_tag;
-    w_result <= m3_valid ? m3_value : divider_finishing ? quotient : taking_remainder ? remainder : result;
+    w_result <= m3_valid ? m3_value : divider_finishing ? (divider_overflows ? 32'd0 : quotient)
+              : taking_remainder ? remainder : result;
+    w_raises <= x_one_clock && raises || divider_finishing && divider_overflows;
     w_flags <= m3_valid ? m3_flags : result_flags;
     w_redirect <= x_one_clock && redirect;
     w_string_setup <= !reset && !flush && x_one_clock && x_uop.kind == KIND_SYSTEM
@@ -162,7 +166,7 @@ module integer_port
   end
   integer_unit #(.SHIFTER(SHIFTER)) u_unit (.uop(x_uop), .a, .b, .base, .c, .shift_amount(shifter_amount), .shift_nothing(shifter_nothing),
                                            .flags_in(flags_operand), .tsc, .fetch_base, .value(result), .flags(result_flags), .redirect,
-                                           .target, .fell_through, .string_batch);
+                                           .target, .fell_through, .string_batch, .raises);
 
   // a shift's count: as read (or the immediate), else from the write stage the bypass names, each decoded
   logic [INTEGER_PORTS:0][6:0] amounts;
@@ -248,7 +252,7 @@ module integer_port
   end
 
   // divide (port 1's)
-  logic        divider_finishing, divider_wake;
+  logic        divider_finishing, divider_wake, divider_overflows;
   tag_t        divider_tag;
   logic [31:0] quotient, remainder;
   generate
@@ -257,10 +261,11 @@ module integer_port
         .start(x_valid && x_uop.kind == KIND_DIVIDE && !x_uop.function_code[DIVIDE_REMAINDER]), .start_tag(x_tag),
         .start_signed(x_uop.function_code[DIVIDE_SIGNED]), .start_size(x_uop.size), .dividend_high(a),
         .dividend_low(c), .divisor(b), .take_remainder(taking_remainder), .busy(divider_busy), .wake(divider_wake),
-        .writes_in_6(divider_writes_in_6), .tag(divider_tag), .finishing(divider_finishing), .quotient, .remainder);
+        .writes_in_6(divider_writes_in_6), .tag(divider_tag), .finishing(divider_finishing), .quotient,
+        .overflows(divider_overflows), .remainder);
     end else begin : g_no_divider
-      assign {divider_busy, divider_wake, divider_writes_in_6, divider_tag, divider_finishing, quotient, remainder}
-             = '0;
+      assign {divider_busy, divider_wake, divider_writes_in_6, divider_tag, divider_finishing, quotient,
+              divider_overflows, remainder} = '0;
     end
   endgenerate
 

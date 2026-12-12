@@ -66,9 +66,13 @@ And M6b's segment loads:
   clocks back to back, about 31 with the descriptor's line written back
   between (the P6's locked cycle is over a hundred).
 
+- **Events** (M6c1) are taken as their micro-op becomes the oldest, through
+  a pseudo instruction the front end puts into the first decoder (chapter
+  15): #DE, #UD, INT n, INT 3, INTO and IRET so far.
+
 Still to come:
-- **Events at retirement**: faults, interrupts, #DB, page misses. Precise by
-  construction: an event is taken when its micro-op is the oldest.
+- **The other events at retirement**: the segment and privilege faults,
+  interrupts, #DB, page misses.
 - **Protection**: the segment limits and checks; privilege levels; LTR's
   type and presence checks; HSoC's GDT-only rules. A fault
   inside an x87 image leaves none of its loaded words applied (M5d4).

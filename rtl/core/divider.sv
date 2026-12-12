@@ -12,8 +12,11 @@
 // before (wake), and tells the queue its write stage six clocks ahead, when
 // a multiply granted would want it (writes_in_6). The remainder (DIV r16,
 // r32: eDX) stays here until the remainder micro-op takes it, in its own
-// execute stage; until then the divider is busy. A quotient that overflows
-// its size is M6's #DE: the random programs keep their divides in range.
+// execute stage; until then the divider is busy. A divisor of 0, or a
+// quotient that overflows its size (the model's: IDIV's in its signed
+// range), is #DE (`overflows`, with the quotient): the dividend's high half
+// no smaller than the divisor, found at setup, or IDIV's quotient past its
+// sign, found at the end.
 module divider
   import hpro_pkg::*;
 (
@@ -35,6 +38,7 @@ module divider
   output tag_t        tag,
   output logic        finishing,               // the quotient is in the write stage next clock
   output logic [31:0] quotient,                // (while finishing) merged into eAX
+  output logic        overflows,               // ... #DE instead
   output logic [31:0] remainder                // merged into eDX (r16, r32), held until taken
 );
   typedef enum logic [2:0] {IDLE, SETUP, ITERATE, FINAL, HOLD} phase_t;
@@ -46,6 +50,7 @@ module divider
                                                           // (from bit 31); the divisor's magnitude
   logic        negative_quotient, negative_remainder;
   logic [5:0]  steps;                          // the iterations left, this one included
+  logic        too_high;                       // the dividend's high half no smaller than the divisor (or it 0)
 
   // setup: the operands' magnitudes at the size
   logic [63:0] dividend, dividend_magnitude;
@@ -66,6 +71,10 @@ module divider
     divisor_negative = is_signed && divisor_sized[31];
     dividend_magnitude = dividend_negative ? -dividend : dividend;
   end
+  logic [31:0] divisor_magnitude, dividend_high_half;
+  assign divisor_magnitude = divisor_negative ? -divisor_sized : divisor_sized;
+  assign dividend_high_half = size == 2'd0 ? {24'd0, dividend_magnitude[15:8]}
+                            : size == 2'd1 ? {16'd0, dividend_magnitude[31:16]} : dividend_magnitude[63:32];
 
   // an iteration: the partial remainder and the next bit, less the divisor when it is no smaller
   logic [32:0] trial;
@@ -87,6 +96,15 @@ module divider
     endcase
     remainder_merged = size == 2'd1 ? {high[31:16], remainder_signed[15:0]} : remainder_signed;
   end
+  // IDIV's quotient past its sign: above 2^(n-1) - 1, or (negative) above 2^(n-1) in magnitude
+  logic past_sign;
+  always_comb
+    case (size)
+      2'd0:    past_sign = quotient_bits[7] && (!negative_quotient || quotient_bits[6:0] != '0);
+      2'd1:    past_sign = quotient_bits[15] && (!negative_quotient || quotient_bits[14:0] != '0);
+      default: past_sign = quotient_bits[31] && (!negative_quotient || quotient_bits[30:0] != '0);
+    endcase
+  assign overflows = too_high || is_signed && past_sign;
 
   always_ff @(posedge clk) begin
     case (phase)
@@ -98,7 +116,8 @@ module divider
                          steps <= 6'd16; end
           default: begin partial <= dividend_magnitude[63:32]; bits <= dividend_magnitude[31:0]; steps <= 6'd32; end
         endcase
-        magnitude <= divisor_negative ? -divisor_sized : divisor_sized;
+        magnitude <= divisor_magnitude;
+        too_high <= dividend_high_half >= divisor_magnitude;
         negative_quotient <= dividend_negative != divisor_negative;
         negative_remainder <= dividend_negative;
         phase <= ITERATE;

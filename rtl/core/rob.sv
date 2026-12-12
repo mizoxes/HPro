@@ -32,7 +32,10 @@
 // so: a stack fault's, x87_decode.sv; or a segment load's descriptor load
 // whose accessed bit is clear, load_port.sv) is not retired: retirement stops
 // before it (`assist`), and fetch starts again at its instruction, which is
-// decoded in its long form.
+// decoded in its long form. A micro-op done raising an event (an integer
+// port's: KIND_EVENT's, the divider's #DE) is not retired either: retirement
+// stops before it (`event`), its value (the event_t), its instruction's EIP
+// and length given, and the front end delivers it (step4_plan.md M6c1).
 // An x87 micro-op whose unmasked exception keeps its instruction's
 // destination (step4_plan.md M5d1; the control word's masks as retirement
 // leaves them, `retired_masks`, from the micro-ops writing CONTROL): IE, DE
@@ -105,6 +108,7 @@ module rob
   input  flags_t [PORTS-1:0]           complete_flags,
   input  logic [PORTS-1:0]             complete_redirect,       // a redirect: a jump taken, a POPF changing the decoded flags
   input  logic [PORTS-1:0][31:0]       complete_target,
+  input  logic [PORTS-1:0]             complete_raises,         // ... an event (its value the event_t)
   input  logic [PORTS-1:0]             complete_fell_through,   // ... a relative branch not taken: the target its
                                                                 // taken one
   input  logic                         load_complete,
@@ -164,9 +168,13 @@ module rob
   output logic [RETIRES-1:0]           retire_state_made,
   output x87_state_t [RETIRES-1:0]     retire_x87_state,
   output logic                         assist,                 // the oldest not retiring takes the assist
-  output logic [31:0]                  assist_eip              // ... its instruction's address
+  output logic [31:0]                  assist_eip,             // ... its instruction's address
+  output logic                         event_raised,           // the oldest not retiring raises an event
+  output event_t                       event_value,            // ... its value
+  output logic [31:0]                  event_eip,              // ... its instruction's address
+  output logic [3:0]                   event_length            // ... and length (a trap's next EIP)
 );
-  logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, fell_through, writes_code, assists;
+  logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, fell_through, writes_code, assists, events;
   logic                         code_written;   // a micro-op retired of the instruction retiring wrote code
   logic                         code_written_next;
   logic                         keeping, keeping_next;   // ... kept its instruction's destination
@@ -329,7 +337,7 @@ module rob
   end
 
   // retirement: each of the oldest entries in turn while they are done, none after a redirect or a refetch,
-  // and not one that takes the assist
+  // and not one that takes the assist or raises an event
   logic [RETIRES-1:0][ROB_INDEX-1:0] oldest;
   always_comb begin
     logic       going, written, keeps;
@@ -344,6 +352,10 @@ module rob
     masks = retired_masks;
     assist = 1'b0;
     assist_eip = '0;
+    event_raised = 1'b0;
+    event_value = '0;
+    event_eip = '0;
+    event_length = '0;
     ended = 1'b0;
     for (int k = 0; k < RETIRES; k++) begin
       automatic result_t result;
@@ -354,7 +366,13 @@ module rob
         assist = 1'b1;
         assist_eip = allocated_read[k].eip;
       end
-      going = going && valid[oldest[k]] && done[oldest[k]] && !assists[oldest[k]]
+      if (going && valid[oldest[k]] && done[oldest[k]] && events[oldest[k]]) begin
+        event_raised = 1'b1;
+        event_value = event_t'(result.value);
+        event_eip = allocated_read[k].eip;
+        event_length = allocated_read[k].length;
+      end
+      going = going && valid[oldest[k]] && done[oldest[k]] && !assists[oldest[k]] && !events[oldest[k]]
            && !((ended || k > 1) && allocated_read[k].state_made);
       ended = ended || allocated_read[k].last;
       retire[k] = going;
@@ -456,6 +474,7 @@ module rob
         if (complete[p]) begin
           done[completing[p]] <= 1'b1;
           redirect[completing[p]] <= complete_redirect[p];
+          events[completing[p]] <= complete_raises[p];
           fell_through[completing[p]] <= complete_fell_through[p];
         end
       end
@@ -484,6 +503,7 @@ module rob
           redirect[allocating[k]] <= 1'b0;
           writes_code[allocating[k]] <= 1'b0;
           assists[allocating[k]] <= allocate_assists[k];
+          events[allocating[k]] <= 1'b0;
         end
       tail <= tail + count(8'(allocate));
     end

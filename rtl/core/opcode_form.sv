@@ -100,6 +100,8 @@ module opcode_form
         8'hC2, 8'hC3: form = FORM_RETURN;                              // RET imm16, RET
         8'h63: if (memory) form = FORM_READ_MODIFY_WRITE;              // ARPL
         8'hEA, 8'h9A, 8'hCA, 8'hCB: form = FORM_ROUTINE;               // far JMP, CALL ptr16:32; RETF imm16, RETF
+        8'hCC, 8'hCD, 8'hCF: form = FORM_ROUTINE;                      // INT 3, INT n, IRET (routine.sv)
+        8'hCE, 8'hF4: ;                                                // INTO, HLT
         8'hC6, 8'hC7: if (memory) form = FORM_STORE;                   // MOV r/m, imm (any reg field: the model's)
         8'hC9: form = FORM_LEAVE;
         8'h60, 8'h61, 8'hC8: form = FORM_ROUTINE;                      // PUSHA, POPA, ENTER

@@ -201,13 +201,13 @@ core_random_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@for t in $(CORE_SYSTEM_STAGES); do for s in $$(seq 1 $(CORE_SEEDS)); do \
 	  python3 $(HSOC)/tools/random_system.py $$s 300 $$t > $(BUILD)/core_random_system/p.asm && \
 	  $(BUILD)/hasm $(BUILD)/core_random_system/p.asm -o $(BUILD)/core_random_system/p.bin > /dev/null && \
-	  $(BUILD)/core_tb/Vcore $(BUILD)/core_random_system/p.bin $$s > /dev/null || \
+	  HPRO_VERDICT=1 $(BUILD)/core_tb/Vcore $(BUILD)/core_random_system/p.bin $$s > /dev/null || \
 	    { echo "core_random_system: stage $$t seed $$s failed"; exit 1; }; \
 	done; done; echo "core_random_system: $(CORE_SEEDS) programs passed in each stage ($(CORE_SYSTEM_STAGES))"
 # core_system: tb/core/cpuid.asm (every leaf), tb/core/rdtsc_wrap.asm with the counter started at each of
 # the 40 values below a wrap of its low half; tb/core/system_flags.asm, tb/core/system_registers.asm,
 # tb/core/write_back.asm (M6a), tb/core/segments.asm, tb/core/far_transfers.asm and tb/core/protection.asm
-# (M6b) on 8 buses
+# (M6b), tb/core/events.asm (M6c, through HSoC's testlib) on 8 buses
 .PHONY: core_system
 core_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@mkdir -p $(BUILD)/core_system
@@ -218,11 +218,12 @@ core_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	  $(BUILD)/core_tb/Vcore $(BUILD)/core_system/rdtsc_wrap.bin 0 $$((0x100000000 - d)) > /dev/null || \
 	    { echo "core_system: RDTSC with the counter at 2^32 - $$d failed"; exit 1; }; \
 	done
-	@for p in system_flags system_registers write_back segments far_transfers protection; do $(BUILD)/hasm tb/core/$$p.asm -o $(BUILD)/core_system/$$p.bin && \
-	  for s in 0 1 2 3 4 5 6 7; do $(BUILD)/core_tb/Vcore $(BUILD)/core_system/$$p.bin $$s > /dev/null || \
+	@for p in system_flags system_registers write_back segments far_transfers protection events; do \
+	  $(BUILD)/hasm tb/core/$$p.asm -I $(HSOC)/tests/programs -o $(BUILD)/core_system/$$p.bin && \
+	  for s in 0 1 2 3 4 5 6 7; do HPRO_VERDICT=1 $(BUILD)/core_tb/Vcore $(BUILD)/core_system/$$p.bin $$s > /dev/null || \
 	    { echo "core_system: $$p failed on bus seed $$s"; exit 1; }; \
 	done; done; echo "core_system: CPUID passed; RDTSC passed at the 40 counters below a wrap; system_flags, \
-	system_registers, write_back, segments, far_transfers and protection on 8 buses"
+	system_registers, write_back, segments, far_transfers, protection and events on 8 buses"
 # core_lock: tb/core/lock.asm (the locked forms on lines held and not, crossing, uncached) on 16 buses
 .PHONY: core_lock
 core_lock: $(BUILD)/core_tb/Vcore $(BUILD)/hasm

@@ -86,12 +86,23 @@ static uint32_t past_prefixes(uint32_t address, bool &lock, bool &repeat) {
                  byte != 0x64 && byte != 0x65) return address;
     }
 }
-// a locked instruction (LOCK, or XCHG with memory): the bus must show a locked sequence for each
+// a locked instruction (LOCK on the i486's lockable forms, or XCHG with memory; LOCK elsewhere is ignored, as
+// the model ignores it): the bus must show a locked sequence for each
 static bool is_locked(uint32_t address) {
     bool lock, repeat;
     uint32_t at = past_prefixes(address, lock, repeat);
-    uint8_t byte = (uint8_t)read_bytes(model_memory, at, 1);
-    return lock || ((byte == 0x86 || byte == 0x87) && read_bytes(model_memory, at + 1, 1) >> 6 != 3);
+    unsigned byte = read_bytes(model_memory, at, 1), next = read_bytes(model_memory, at + 1, 1);
+    bool two_byte = byte == 0x0F;
+    unsigned opcode = two_byte ? next : byte, modrm = read_bytes(model_memory, at + 1 + two_byte, 1);
+    unsigned reg = modrm >> 3 & 7;
+    if (modrm >> 6 == 3) return false;             // (a register form)
+    if (!two_byte && (opcode == 0x86 || opcode == 0x87)) return true;
+    bool lockable = two_byte ? opcode == 0xAB || opcode == 0xB3 || opcode == 0xBB || (opcode & 0xFE) == 0xC0
+                               || (opcode & 0xFE) == 0xB0 || (opcode == 0xBA && reg > 4)
+                             : (opcode < 0x40 && (opcode & 6) == 0 && (opcode >> 3 & 7) != 7)
+                               || ((opcode & 0xFC) == 0x80 && reg != 7) || ((opcode & 0xFE) == 0xF6 && (reg >> 1) == 1)
+                               || ((opcode & 0xFE) == 0xFE && (reg >> 1) == 0);
+    return lock && lockable;
 }
 // a GDT's descriptors with their accessed bit set, in the model's memory: a segment load that sets one does so
 // with a locked read-modify-write (spec §2), a locked sequence on the bus
@@ -260,6 +271,9 @@ static bool agrees(const std::vector<size_t> &stored) {
 }
 
 int main(int argc, char **argv) {
+    const bool trace = getenv("HPRO_TRACE") != nullptr;   // each instruction's clock and address as it retires
+    const bool verdict_kept = getenv("HPRO_VERDICT") != nullptr;   // a self-checking program's OUT 84h (HSoC's
+                                                                     // testlib): 0 when it passed
     if (argc < 2 || argc > 4) { fprintf(stderr, "usage: %s PROGRAM.bin [BUS_SEED [TSC]]\n", argv[0]); return 2; }
     BusSlave bus;
     bus.choose(argc >= 3 ? (unsigned)strtoul(argv[2], nullptr, 0) : 0);
@@ -342,7 +356,7 @@ int main(int argc, char **argv) {
         memcpy(x87_values, root->core__DOT__commit_x87_value.data(), sizeof x87_values);
         uint64_t raised = root->core__DOT__commit_raised;              // three x87_raised_t, 14 bits each
         unsigned commit_kept = root->core__DOT__commit_kept;
-        bool unknown = core.decode_unknown;
+        bool halted = core.decode_halted;
         flushes += root->core__DOT__flush;
         refetches += root->core__DOT__flush_fetch;
         core.clk = 1;
@@ -374,6 +388,15 @@ int main(int argc, char **argv) {
                         bus.locks);
                 return 1;
             }
+            uint32_t verdict = 0, untouched = 0;   // (never written: as the ports start)
+            for (int k = 0; k < 4; k++) {
+                verdict |= (uint32_t)model_ports[0x84 + k] << (8 * k);
+                untouched |= (uint32_t)(uint8_t)((0x84 + k) * 37 + 11) << (8 * k);
+            }
+            if (verdict_kept && verdict != 0 && verdict != untouched) {
+                fprintf(stderr, "%s: the program reported its check %u failed\n", argv[1], verdict);
+                return 1;
+            }
             printf("%s: passed (%lu instructions, %lu clocks, %lu flushes, %lu refetching; bus: %lu cycles, "
                    "%lu line reads, %lu uncached reads, %lu I/O cycles, %lu locked sequences, %lu BOFF#)\n", argv[1],
                    instructions, clocks, flushes, refetches, bus.cycles,
@@ -383,7 +406,7 @@ int main(int argc, char **argv) {
         if (!retired) {
             if (++since_retirement > 1000) {
                 fprintf(stderr, "%s: no retirement for 1000 clocks at clock %lu (model EIP %08X)%s\n", argv[1],
-                        clocks, m.eip, unknown ? ", the decoder held at an unknown instruction" : "");
+                        clocks, m.eip, halted ? ", rename held at HLT" : "");
                 return 1;
             }
             continue;
@@ -392,6 +415,9 @@ int main(int argc, char **argv) {
         uint32_t eip = 0;
         bool whole = false;                        // the clock's last micro-op ends its instruction
         for (int k = 0; k < 3 && (retired >> k & 1); k++) {
+            if (trace)
+                fprintf(stderr, "  %08X: register %u value %08X\n", eips[k], destinations >> (8 * k + 1) & 63,
+                        values[k]);
             if (is_rdtsc(eips[k])) {                   // an RDTSC's half: EAX's micro-op, then EDX's
                 unsigned number = destinations >> (8 * k + 1) & 63;
                 if (number == 0) rdtsc_value = (rdtsc_value & ~0xFFFFFFFFull) | values[k];
@@ -411,6 +437,7 @@ int main(int argc, char **argv) {
             whole = last >> k & 1;
             if (!whole) continue;
             eip = eips[k];
+            if (trace) fprintf(stderr, "clock %lu: %08X\n", clocks, eip);
             if (eip != m.eip) {
                 fprintf(stderr, "%s: instruction %lu retired at %08X, the model is at %08X\n", argv[1],
                         instructions, eip, m.eip);
@@ -427,7 +454,7 @@ int main(int argc, char **argv) {
                 }
                 last_tsc = m.tsc = rdtsc_value;
             }
-            if (is_locked(eip)) locked++;
+            bool locks = is_locked(eip);
             bool repeated = is_repeated_string(eip);
             reg80 operand, dividend;                       // (a transcendental's, FPATAN's y, and its RC and UM)
             uint16_t status_before = m.fpu.status;
@@ -438,12 +465,14 @@ int main(int argc, char **argv) {
             uint32_t gdt_base = m.gdt_base;                // (the table as the instruction starts: LGDT's old one)
             uint16_t gdt_limit = m.gdt_limit;
             unsigned accessed = accessed_descriptors(gdt_base, gdt_limit);
-            do
-                if (model_step(&m) != STEP_OK) {
-                    fprintf(stderr, "%s: the model faulted at %08X\n", argv[1], eip);
+            step_t step;                                   // (an event's: its delivery, the core's pseudo
+            do                                             // instruction's)
+                if (step = model_step(&m); step != STEP_OK && step != STEP_EVENT) {
+                    fprintf(stderr, "%s: the model stopped at %08X\n", argv[1], eip);
                     return 1;
                 }
             while (repeated && m.eip == eip);
+            locked += locks && step == STEP_OK;
             // a locked sequence for each accessed bit set; and for a segment load through a GDT not 4-aligned
             // (its descriptor read in the assist's long form, which sets the bit locked whether it was set or not)
             unsigned set = accessed_descriptors(gdt_base, gdt_limit) - accessed;

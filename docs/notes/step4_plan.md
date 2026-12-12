@@ -724,13 +724,15 @@ programs in core_random, D21's rows, mutants.
       (its vector and error code) into the ROB from the port that finds it; the oldest such micro-op does not
       retire, the core flushes, and the front end runs the delivery (below) for the instruction's EIP. The
       micro-ops are ordered (D28's order, as M6b's are) so every check comes before the first write to the
-      machine: an instruction's store addresses (which check) before its store data (whose retirement
-      commits the store), its loads before its register writes. So a fault needs no undo, and D84's
-      instructions keep their earlier stores because their pushes are checked one by one.
+      machine: its loads and descriptor checks before its register writes, and a store's address (which
+      checks) before its data (whose retirement commits the store). A store's data must follow its address
+      at once (the store queue's pairing), so an instruction with several stores that the model makes whole
+      (a far CALL's, a delivery's frame) checks their whole range first, in one micro-op (M6c2), as the
+      model checks a new stack's room; D84's instructions keep their earlier stores, each checked alone.
     - *Where each fault is found*: the address unit checks the access against the committed hidden part
       (null, type, limit, expand-down: #GP(0), SS's #SS(0)); the integer unit, a segment load's descriptor
       (#GP(selector), #NP, SS's #SS) and DIV's #DE; the decoder, #UD (the removed instructions, 67h, the x87's
-      reserved forms, LOCK where not allowed) and an instruction whose bytes pass CS's limit (#GP(0), with
+      reserved forms; LOCK where not allowed is ignored, as the model ignores it) and an instruction whose bytes pass CS's limit (#GP(0), with
       the model's rule: the target's fetch faults, after the transfer). INT n, INT 3 and INTO (taken) are
       the delivery with the instruction's end as the pushed EIP.
     - *The delivery is a routine* (routine.sv, the sequencer's): the IDT's gate read as a descriptor load
@@ -739,11 +741,57 @@ programs in core_random, D21's rows, mutants.
       error code pushed (store addresses first), TF, RF (and an interrupt gate's IF) cleared, and the far
       jump. IRET is a routine too: EIP, CS and EFLAGS popped, the code descriptor loaded, EFLAGS by POPF's
       rules. A fault in the delivery is #DF (a fault in #DF's, shutdown), as the model's deliver().
+    - *M6c1's mechanism (decided 2026-12-12)*. A micro-op that raises an event carries, from the port that
+      finds it into the ROB, one bit (`events`); its value is the event (event_t: the vector, a trap's bit,
+      whose pushed EIP is the next instruction's, by the instruction's length the ROB keeps, and an error
+      code with its bit), read at commit as any value is (*as built*: the first design put the code or the
+      trap's EIP in the value, the vector beside it; the value holds all, the ROB a bit an entry).
+      INTO is one such micro-op (vector 4 when OF, a trap); #UD one the decoder
+      makes for an instruction it does not know (no longer stopping rename); #DE the divider's. At the
+      event's flush the front end is given the delivery (vector, code, EIP, kind) and puts a pseudo
+      instruction into decoder 0 without fetching: its routine is the delivery's, as INT n's and INT 3's
+      are (those decode straight into it, no flush: INT n's DPL check is the gate check's). The delivery's
+      far jump always redirects at retirement (as a refetch does), so fetch and the decoded flags (IF
+      cleared by an interrupt gate: FLAGS_LOAD, given the gate's type) start again from commit's.
+      Why: one routine for every event, no fetch needed (a fetch fault, M6c2 and M6e, has no bytes), and
+      the ROB's cost one bit an entry (the value path exists).
     - *Steps*: **M6c1** the mechanism, INT n, INT 3, INTO, IRET, #DE, #UD; **M6c2** the segment checks of
       every access and of the segment loads, far transfers and LTR, and CS's limit at fetch (stage C's
       random programs); **M6c3** a fault inside a string, a D84 instruction and an x87 image; **M6c4** ring
       changes (the TSS's stacks, #TS, IRET and RETF outward, the null-ing of DS to GS), #DF and shutdown;
       with rings, protection.asm runs its probes at CPL 3 too (PROTECTION_LEVEL's CPL is always 0 until then).
+  - **M6c1 built (2026-12-12): the events' mechanism; INT n, INT 3, INTO, IRET, #DE, #UD**, as designed above.
+    KIND_EVENT (its event_t as b: the decoder's #UD for an instruction outside the set, INTO's when OF), the
+    divider's #DE (a zero divisor or a dividend's high half no smaller than the divisor, found at setup;
+    IDIV's quotient past its sign at the end), the ROB's `events` (retirement stops before one: its value,
+    EIP and length to commit), the front end's pseudo instruction (INT n's bytes, the delivery's own vector,
+    error code and pushed EIP; put in again in its long form at its own assist's flush). The delivery is the
+    segment sequence's (routine.sv): the dword at the gate's byte 2 (the selector, the gate's type above
+    it), CS's descriptor (or its long form), the offset as the gate's two words, the handler's linear
+    address, PUSHF's image (RF set by a fault), the frame (each store's data after its address: the store
+    queue pairs them), FLAGS_LOAD (IF cleared by an interrupt gate), CS's selector, ESP, and a JUMP_ALWAYS
+    to the linear address (17 micro-ops; 19 with an error code). IRET is the same sequence's: CS, its
+    descriptor, EIP, the linear address, EFLAGS by FLAGS_LOAD (IF kept), CS, ESP, the jump (9). HLT now has
+    its own micro-op flag (`halts`), as rename stopping at it is still M6d's. *Found on the way*: the
+    decoder's turn target overwrites a routine jump's immediate (so JUMP_ALWAYS goes to a, no b); the
+    integer unit merges a byte-sized value (the event's micro-ops are dword-sized); the model ignores LOCK
+    on a form that cannot be locked (no #UD), so the decoder does too, and the bench counts a locked
+    sequence only for the lockable forms (and none for an instruction whose event was delivered). The bench
+    takes the model's STEP_EVENT as the pseudo instruction's retirement, fails a program whose OUT 84h
+    reports a check failed (HSoC's testlib; with HPRO_VERDICT, as core_system and the random system programs
+    run: core_directed's programs use port 84h for data), and traces retirement with HPRO_TRACE. Checks:
+    tb/core/events.asm (core_system, 8 buses, through HSoC's testlib): #DE (a zero divisor, past the size,
+    IDIV's range ends), #UD (UD2, DAA, LMSW, 67h), LOCK ignored, INT n, INT 3, INTO set and clear, IF set (an
+    interrupt gate clearing it, a trap gate keeping it, IRET restoring it), a delivery
+    through code descriptors whose accessed bit is clear (INT n's long form, a fault's pseudo instruction's),
+    IRETW, IRET to the next instruction setting DF (the decoder's guess for its jump: it redirects anyway);
+    the frames compared in memory. D21 (latency.py): INT n with IRET 21.7 an instruction (the i486's
+    32), INT 3 the same, INTO 0.5 (Agner's 5), INTO taken with IRET 13.6 (17), #UD with a handler's ADD and
+    IRET 18.5 (22.3). Mutants (build/m6/mutants_m6c1.sh, _again.sh): 11, all caught (#DE missing a quotient of
+    exactly 2^n, #DE on IDIV's most negative word quotient, INTO with OF clear, a trap pushing its own EIP, a
+    fault's frame without RF, a trap gate clearing IF, an interrupt gate keeping it, IRET clearing it, the
+    long form not put in again, an event retiring; and the delivery's jump not redirecting, caught by IRET
+    to the next instruction once events.asm had it).
 - **M6d: external interrupts** (stage D): INTR (two INTA cycles) and NMI taken between instructions, the STI and
   MOV SS shadows, HLT woken; the testbench's injection told to the model at the same instruction.
 - **M6e: paging** (stage E, docs/notes/paging.md): CR0.PG, the TLB and the walker (HSoC's), #PF with CR2, A and

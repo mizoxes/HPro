@@ -71,7 +71,38 @@ length, which every micro-op carries for this). That next instruction is
 read afresh, after the store's bytes are in the cache and the old line is
 gone from the code cache.
 
-## 15.5 What never needs undoing
+## 15.5 Events
+
+**When**: a micro-op done raising an event is the oldest (M6c1). That is a
+KIND_EVENT micro-op (the decoder's #UD for an instruction outside the set,
+INTO's #OF when OF is set) or the divider's #DE. The micro-op's value is the
+event: its vector, an error code, and whether it is a trap.
+
+**What happens**: as in a flush, but retirement stops *before* the micro-op,
+so nothing of its instruction commits (an instruction's micro-ops do every
+check before their first write). The clock after, the front end puts a
+**pseudo instruction** straight into the first decoder, at the event
+instruction's address: INT n's bytes, with the vector, error code and pushed
+EIP (a trap's: the next instruction's) beside them. It needs no fetch, so a
+fault in fetch itself can use it too. Its routine is the delivery, which INT
+n and INT 3 decode into directly:
+- the gate's selector and type, read as one dword at the gate's byte 2;
+- the handler's code descriptor, as any far transfer loads it;
+- the gate's offset as two words, and the handler's linear address;
+- EFLAGS (a fault's with RF set), CS and EIP pushed, and the error code;
+- the flags (an interrupt gate clears IF), CS's selector, ESP;
+- a jump that always redirects as it retires, so fetch and the decoded
+  flags start again from commit's.
+
+The model delivers an event as part of the instruction that raised it, and
+the testbench compares the pseudo instruction's retirement against that
+step. If the handler's code descriptor has its accessed bit clear, the
+delivery takes the assist, and the front end puts the pseudo instruction in
+again in its long form. IRET is the same routine run backwards: CS, its
+descriptor, EIP and EFLAGS popped, then the same always-redirecting jump.
+INT n with IRET takes 22 clocks an instruction, against the i486's 32.
+
+## 15.6 What never needs undoing
 
 Stores, uncached and I/O accesses and locked sequences happen only after
 retirement or at the ROB's head (chapter 13). Training happens at commit. So

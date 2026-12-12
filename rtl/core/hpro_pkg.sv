@@ -77,10 +77,12 @@ package hpro_pkg;
     KIND_BRANCH,    // a relative jump: conditional (the condition in function) or not
     KIND_LOOP,      // a relative jump on ECX (source a) and ZF (loop_t)
     KIND_JUMP,      // an indirect jump: to source a in fetch's frame (EIP plus `fetch_base`), or a far transfer's
-                    // to a plus b (JUMP_FAR); the immediate: the target predicted
+                    // to a plus b (JUMP_FAR), or to a (JUMP_ALWAYS); the immediate: the target predicted
     KIND_NOP,
     KIND_MULTIPLY,  // a multiplier's product of a and b at the size (MULTIPLY_SIGNED, MULTIPLY_HIGH), 4 clocks
     KIND_PROTECTION,  // a protection instruction's piece (protection_function_t: LAR, LSL, VERR, VERW, ARPL, LTR)
+    KIND_EVENT,     // an event raised (b's, the immediate's event_t; with EVENT_ON_OVERFLOW only when OF: INTO's),
+                    // taken at retirement (rob.sv)
     KIND_SYSTEM,    // a value of the processor's (system_function_t): CPUID's for the leaf in a, the time-stamp counter
     KIND_DIVIDE,    // the divider's quotient of EDX:EAX (source a, the third source) by b, on port 1; or, with
                     // DIVIDE_REMAINDER, the remainder it holds (DIVIDE_SIGNED)
@@ -122,7 +124,12 @@ package hpro_pkg;
                                                                   // immediate)
                             FLAGS_WITH_COUNT,                     // the flags at bits 13:8 above a's low byte
                                                                   // (SHLD, SHRD by CL: the shift's count, flags)
-                            FLAGS_POPF                            // the decoders' decoded flags in the immediate
+                            FLAGS_POPF,                           // the decoders' decoded flags in the immediate
+                            FLAGS_LOAD                            // the image a's flags, its decoded flags on to
+                                                                  // commit, IF cleared unless b's bit 24 (IRET's
+                                                                  // immediate; a delivery's selector from its gate,
+                                                                  // the gate's type above it: a trap gate's): no
+                                                                  // redirect (its far jump's)
                            } flags_function_t;
   typedef enum logic [3:0] {BIT_TEST, BIT_SET, BIT_RESET, BIT_COMPLEMENT, BIT_SCAN_FORWARD, BIT_SCAN_REVERSE
                            } bit_function_t;                      // (HSoC's bit unit's operations)
@@ -160,6 +167,26 @@ package hpro_pkg;
                             PROTECTION_ARPL,    // a with b's RPL when a's is lower, and ZF so; else a, ZF clear
                             PROTECTION_BUSY     // a TSS descriptor's high dword (a) with its busy bit set (LTR)
                            } protection_function_t;
+  // an event, as a raising micro-op's value carries it to retirement (KIND_EVENT's immediate; #DE's: 0) and the
+  // front end's delivery takes it: its vector and error code; a trap's pushed EIP is its instruction's next one
+  typedef struct packed {
+    logic [5:0]  unused;
+    logic        trap;                   // (INTO's)
+    logic        has_code;
+    logic [7:0]  vector_number;
+    logic [15:0] code;
+  } event_t;
+  localparam int EVENT_ON_OVERFLOW = 0;  // KIND_EVENT's function bit 0: only when OF is set (INTO)
+  localparam logic [7:0] VECTOR_DE = 8'd0, VECTOR_BP = 8'd3, VECTOR_OF = 8'd4, VECTOR_UD = 8'd6;
+  // an event's delivery through the IDT (routine.sv): INT n's and INT 3's, or the front end's after an event's
+  // flush (its pseudo instruction, at the event's instruction's EIP)
+  typedef struct packed {
+    logic [7:0]  vector_number;
+    logic        has_code;
+    logic [15:0] code;
+    logic        fault;                  // a fault's: the pushed EFLAGS has RF set (the model's)
+    logic [31:0] eip;                    // the EIP pushed
+  } delivery_t;
   localparam int MULTIPLY_SIGNED = 0;    // function bit 0: IMUL (else MUL)
   localparam int MULTIPLY_HIGH = 1;      // function bit 1: the product's high half (MUL and IMUL r16/r32's eDX)
   localparam int MULTIPLY_PAIRED = 2;    // function bit 2: the low half of such a pair: the high half, next, reads
@@ -229,7 +256,7 @@ package hpro_pkg;
   typedef enum logic [2:0] {ROLE_LOAD, ROLE_PRE, ROLE_OPERATION, ROLE_POST, ROLE_STORE_ADDRESS, ROLE_STORE_DATA,
                             ROLE_ADJUST, ROLE_BRANCH} role_t;
   typedef enum logic [5:0] {
-    FORM_OPERATION,          // the operation (an unknown instruction's: the one micro-op that stops rename)
+    FORM_OPERATION,          // the operation (an unknown instruction's: its #UD)
     FORM_LOAD,               // a load into its register, a narrow one merged (MOV r, m; IN; OUT)
     FORM_LOAD_OPERATION,     // a load into the temporary, the operation on it
     FORM_READ_MODIFY_WRITE,  // ... and the result stored back
@@ -409,6 +436,9 @@ package hpro_pkg;
   localparam int X87_IE = 0, X87_DE = 1, X87_ZE = 2, X87_OE = 3, X87_UE = 4, X87_PE = 5;
   localparam int JUMP_FAR = 0;           // a jump's function bit 0: a far transfer's (its target a plus b, the new
                                          // CS's base; it redirects at retirement only, step4_plan.md M6b3)
+  localparam int JUMP_ALWAYS = 1;        // ... bit 1: to the linear address a, redirecting whatever was predicted
+                                         // (an event's delivery, IRET: fetch and the decoded flags start again
+                                         // from commit's)
   localparam int STORE_UNLOCKS = 0;      // a store address's function bit 0: the locked instruction's store
   function automatic logic is_port(input load_function_t load_function);   // IN, OUT: an I/O cycle at a port
     is_port = load_function == LOAD_IN || load_function == LOAD_OUT;
@@ -682,7 +712,7 @@ package hpro_pkg;
     logic         last;                  // the instruction's last micro-op
     logic         exits;                 // ... or, when it redirects, its last (a REPE's or REPNE's exit)
     commit_action_t commit_action;       // what it does to the machine as it commits
-    logic         unknown;               // outside the decoder's subset: rename stops at it
+    logic         halts;                 // HLT's: rename stops at it (M6d: until an interrupt)
     logic         assists;               // its instruction takes the assist (its first micro-op: a stack
                                          // fault's, x87_decode.sv)
     x87_format_t  x87_format;            // an x87 load's or store data's format (x87_format_t)

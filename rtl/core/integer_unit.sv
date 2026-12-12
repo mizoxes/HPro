@@ -32,7 +32,8 @@ module integer_unit
   output logic         redirect,         // a branch taken
   output logic [31:0]  target,
   output logic         fell_through,     // ... a relative branch not taken (target: where it would have gone)
-  output string_batch_t string_batch     // a REP string's setup's or check's (the sequencer's)
+  output string_batch_t string_batch,    // a REP string's setup's or check's (the sequencer's)
+  output logic         raises            // an event (KIND_EVENT's: its value the event_t), taken at retirement
 );
   // the ALU: the ALU group, INC/DEC (add or subtract the immediate 1), NEG (0 - b)
   logic [2:0]  alu_op;
@@ -92,11 +93,13 @@ module integer_unit
       default:      looping = ecx_zero;            // JECXZ
     endcase
   // a POPF whose decoded flags are not the ones it was decoded with (its immediate's): to the next instruction.
-  // POPFW pops no ID: it keeps the decoders' (M6c: IOPL changes only at CPL 0, IF only at CPL <= IOPL)
-  logic        popf, popf_redirect;
+  // POPFW pops no ID: it keeps the decoders' (M6c: IOPL changes only at CPL 0, IF only at CPL <= IOPL).
+  // FLAGS_LOAD (IRET's, a delivery's) is POPF's image without the redirect, IF cleared by an interrupt gate
+  logic        popf, flags_load, popf_redirect;
   logic [31:0] popped;
   assign popf = uop.kind == KIND_FLAGS && uop.function_code == 4'(FLAGS_POPF);
-  assign popped = uop.size == 2'd2 ? a : {uop.immediate[31:16], a[15:0]};
+  assign flags_load = uop.kind == KIND_FLAGS && uop.function_code == 4'(FLAGS_LOAD);
+  assign popped = (uop.size == 2'd2 ? a : {uop.immediate[31:16], a[15:0]}) & ~(32'(flags_load && !b[24]) << IF);
   assign popf_redirect = popf && decoded_of(popped) != decoded_of(uop.immediate);
   // a REP string's setup or check: the batch, from ECX (the third source), ESI and EDI (a, b), for the
   // sequencer. A check whose batch isn't the one predicted redirects to the instruction itself, to run again,
@@ -114,19 +117,23 @@ module integer_unit
   // a branch redirects when it goes where fetch didn't: a relative one taken or not against its prediction, an
   // indirect one to a target other than the one predicted (its immediate); to where it goes, or a relative one
   // not taken to its fall-through (commit adds the length: the target stays, for the BTB). A far transfer
-  // whose CS base isn't fetch's redirects too, to flush with the new frame (as it retires: integer_port.sv)
+  // whose CS base isn't fetch's redirects too, to flush with the new frame (as it retires: integer_port.sv),
+  // and a delivery's or IRET's always (JUMP_ALWAYS)
   logic        relative, taken, far;
   logic [31:0] jump_target;
   assign relative = uop.kind == KIND_BRANCH || uop.kind == KIND_LOOP;
   assign taken = uop.kind == KIND_BRANCH ? !uop.conditional || condition : looping;
   assign far = uop.function_code[JUMP_FAR];
-  assign jump_target = (uop.size == 2'd1 ? {16'd0, a[15:0]} : a) + (far ? b : fetch_base);
+  assign jump_target = (uop.size == 2'd1 ? {16'd0, a[15:0]} : a)
+                     + (uop.function_code[JUMP_ALWAYS] ? 32'd0 : far ? b : fetch_base);
   assign redirect = relative && taken != uop.predicted_taken
-                 || uop.kind == KIND_JUMP && (jump_target != uop.immediate || far && b != fetch_base)
+                 || uop.kind == KIND_JUMP && (jump_target != uop.immediate || far && b != fetch_base
+                                              || uop.function_code[JUMP_ALWAYS])
                  || popf_redirect || string_mispredicted;
   assign target = uop.kind == KIND_JUMP ? jump_target : string_mispredicted ? uop.eip
                 : popf ? uop.eip + 32'(uop.length) : uop.immediate;
   assign fell_through = relative && !taken;
+  assign raises = uop.kind == KIND_EVENT && (!uop.function_code[EVENT_ON_OVERFLOW] || flags_in[OF]);
 
   // KIND_SYSTEM's value: CPUID's register for the leaf (leaf 0: the highest leaf, 1, and "HSoC-486-CPU" in EBX,
   // EDX, ECX; leaf 1: family 4 model 8, an FPU and the TSC; others 0), a half of the counter, or CR0 or CR3 as
@@ -229,9 +236,9 @@ module integer_unit
           4'(FLAGS_PUSHF): result = uop.immediate | {20'd0, flags_in[OF], 3'd0, flags_in[SF], flags_in[ZF], 1'b0,
                                     flags_in[AF], 1'b0, flags_in[PF], 1'b1, flags_in[CF]};   // (TF clear: M6f)
           4'(FLAGS_WITH_COUNT): result = {18'd0, flags_in, a[7:0]};
-          default:        begin                                                          // POPF: the image's flags,
-                            flags = {a[11], a[7], a[6], a[4], a[2], a[0]};               // and its decoded ones on
-                            result = popped;                                             // to commit
+          default:        begin                                                          // POPF, FLAGS_LOAD: the image's
+                            flags = {a[11], a[7], a[6], a[4], a[2], a[0]};               // flags, and its decoded ones
+                            result = popped;                                             // on to commit
                           end
         endcase
       KIND_SETCC:   result = {31'd0, condition};
@@ -242,10 +249,11 @@ module integer_unit
                       {flags[ZF], result} = protection(protection_function_t'(uop.function_code), a, b);
                     end
       KIND_BIT:     begin result = bit_writes ? bit_result : a; flags = bit_flags; end
+      KIND_EVENT:   result = b;
       default: ;
     endcase
     merged_into = merges_into_third(uop) ? c : base;
-    case (popf ? 2'd2 : uop.size)              // (POPF's value is the image whole: its size is what it popped)
+    case (popf || flags_load ? 2'd2 : uop.size)   // (POPF's value is the image whole: its size is what it popped)
       2'd0: value = uop.destination.high_byte ? {merged_into[31:16], result[7:0], merged_into[7:0]}
                                               : {merged_into[31:8], result[7:0]};
       2'd1: value = {merged_into[31:16], result[15:0]};

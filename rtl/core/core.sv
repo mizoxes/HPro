@@ -86,7 +86,7 @@ module core
   output logic [7:0][31:0] registers,
   output flags_t           flags,
   output decoded_flags_t   decoded_flags,    // DF, IF, IOPL, ID (hpro_pkg)
-  output logic             decode_unknown    // rename is held at an instruction outside the decoders' set
+  output logic             decode_halted     // rename is held at HLT
 );
   localparam int PORTS = INTEGER_PORTS;
   localparam int WIDTH = 3;                  // micro-ops renamed a clock, and retired
@@ -116,6 +116,9 @@ module core
   logic [31:0]            fetch_base;        // the frame of the linear addresses in flight (below)
   logic                   commit_assist;     // the flush is an assist's: its instruction fetched again, in its
   logic [31:0]            commit_assist_eip; // long form (rob.sv)
+  logic                   commit_event;      // ... an event's: the front end delivers it (its pseudo instruction
+  logic [31:0]            commit_event_eip;  // at its instruction's address: step4_plan.md M6c1)
+  delivery_t              commit_delivery;
   // ... and the decoders start again from the decoded flags the committing micro-ops leave, and with the
   // return stack as committed calls and returns leave it
   decoded_flags_t         architectural_decoded_flags, committed_decoded_flags;
@@ -241,6 +244,7 @@ module core
     flush_target = commit_target[0];
     for (int k = 1; k < WIDTH; k++) if (commit_redirect[k] || commit_refetch[k]) flush_target = commit_target[k];
     if (commit_assist) flush_target = commit_assist_eip;   // (an assist's: past every retirement in its clock)
+    if (commit_event) flush_target = commit_event_eip;     // (an event's: the same)
     committed_decoded_flags = architectural_decoded_flags;
     for (int k = 0; k < WIDTH; k++)
       if (committing[k] && commit_writes_decoded_flags[k]) committed_decoded_flags = decoded_of(commit_value[k]);
@@ -337,7 +341,8 @@ module core
   logic [1:0][31:4] done_lines;
   logic             store_writes_code;
   front_end #(.READS(WIDTH)) u_front_end (
-    .clk, .reset, .flush(flush_fetch), .flush_target, .fetch_base, .flush_assist(commit_assist), .flush_flags(committed_decoded_flags),
+    .clk, .reset, .flush(flush_fetch), .flush_target, .fetch_base, .flush_assist(commit_assist), .flush_event(commit_event),
+    .flush_delivery(commit_delivery), .flush_flags(committed_decoded_flags),
     .flush_returns(committed_returns),
     .flush_return_top(committed_return_top), .flush_stack(committed_stack), .stack_settles(flush || image_settles), .train, .train_set, .train_way, .train_entry, .train_install,
     .victim_way, .flush_history(committed_history), .gshare_write, .gshare_write_row, .gshare_write_column,
@@ -349,7 +354,7 @@ module core
     .string_batch(w_string_setup[1] ? w_string_batch[1] : w_string_batch[0]),
     .string_miss(|w_string_miss), .string_miss_eip(w_string_miss[1] ? w_string_eip[1] : w_string_eip[0]),
     .head_valid(uop_valid), .head_uop(renamed), .read_count(dispatched));
-  assign decode_unknown = uop_valid[0] && renamed[0].unknown;
+  assign decode_halted = uop_valid[0] && renamed[0].halts;
 
   // ---- rename and dispatch: in order, while there is room for three everywhere; a pair (hpro_pkg's paired)
   // together ----
@@ -372,7 +377,7 @@ module core
     loading = segment_loading;
     dispatched = '0;
     for (int k = 0; k < WIDTH; k++) begin
-      going = going && uop_valid[k] && !renamed[k].unknown && !segment_waits(renamed[k], loading)
+      going = going && uop_valid[k] && !renamed[k].halts && !segment_waits(renamed[k], loading)
            && !(paired(renamed[k]) && (k == WIDTH - 1 || !uop_valid[k + 1 < WIDTH ? k + 1 : k]));
       if (renamed[k].commit_action.kind == COMMIT_SEGMENT) loading[renamed[k].commit_action.segment] = 1'b1;
       dispatch[k] = going;
@@ -522,7 +527,8 @@ module core
   logic [PORTS-1:0]         w_fell_through, w_resteer;
   logic [PORTS-1:0][31:0]   w_resteer_target;
   front_state_t [PORTS-1:0] w_resteer_state;
-  logic [PORTS-1:0]         finishing_valid, w_valid, w_redirect, port_long_wake, divider_busy_of, writes_in_6_of;
+  logic [PORTS-1:0]         finishing_valid, w_valid, w_redirect, w_raises, port_long_wake, divider_busy_of,
+                            writes_in_6_of;
   tag_t [PORTS-1:0]         finishing_tag, w_tag, port_long_tag;
   logic                     divider_busy, divider_writes_in_6;
   logic [PORTS-1:0][31:0]   w_result, w_target;
@@ -544,7 +550,8 @@ module core
       .long_wake(port_long_wake[p]), .long_tag(port_long_tag[p]), .divider_busy(divider_busy_of[p]),
       .divider_writes_in_6(writes_in_6_of[p]), .finishing_valid(finishing_valid[p]),
       .finishing_tag(finishing_tag[p]), .w_valid(w_valid[p]), .w_tag(w_tag[p]), .w_result(w_result[p]),
-      .w_flags(w_flags[p]), .w_redirect(w_redirect[p]), .w_target(w_target[p]), .w_fell_through(w_fell_through[p]),
+      .w_flags(w_flags[p]), .w_redirect(w_redirect[p]), .w_raises(w_raises[p]), .w_target(w_target[p]),
+      .w_fell_through(w_fell_through[p]),
       .w_resteer(w_resteer[p]), .w_resteer_target(w_resteer_target[p]), .w_resteer_state(w_resteer_state[p]),
       .w_string_setup(w_string_setup[p]), .w_string_batch(w_string_batch[p]), .w_string_miss(w_string_miss[p]),
       .w_string_eip(w_string_eip[p]));
@@ -803,8 +810,10 @@ module core
   code_position_t [WIDTH-1:0] allocate_code_tail, retire_code_tail;
   logic [WIDTH-1:0]       allocate_state_made, retire_state_made;
   x87_state_t [WIDTH-1:0] allocate_x87_state, retire_x87_state;
-  logic                   assist;
-  logic [31:0]            assist_eip;
+  logic                   assist, event_raised;
+  logic [31:0]            assist_eip, event_eip;
+  event_t                 event_value;
+  logic [3:0]             event_length;
   x87_effect_t [WIDTH-1:0] allocate_x87, retire_x87;
   x87_value_t [WIDTH-1:0] retire_x87_value;
   x87_raised_t [WIDTH-1:0] retire_raised;
@@ -849,7 +858,7 @@ module core
     .new_tag,
     .room(rob_room),
     .complete(w_valid), .complete_tag(w_tag), .complete_value(w_result), .complete_flags(w_flags),
-    .complete_redirect(w_redirect), .complete_target(w_target), .complete_fell_through(w_fell_through),
+    .complete_redirect(w_redirect), .complete_target(w_target), .complete_raises(w_raises), .complete_fell_through(w_fell_through),
     .load_complete(load_w_valid), .load_complete_tag(load_w_tag), .load_complete_value(load_w_value),
     .load_complete_assists(load_w_assists),
     .done_complete({data_valid, address_done}), .done_complete_tag({data_tag, address_done_tag}),
@@ -868,7 +877,7 @@ module core
     .retire_eip, .retire_redirect, .retire_refetch, .retire_target, .retire_fell_through, .retire_last, .retire_load, .retire_store, .retire_branch,
     .retire_length, .retire_btb, .retire_code_tail, .retire_x87_value, .retire_x87, .retire_raised,
     .retire_data_pointer, .retire_segment, .retire_offset, .retire_state_made, .retire_x87_state, .assist,
-    .assist_eip);
+    .assist_eip, .event_raised, .event_value, .event_eip, .event_length);
 
   logic [1:0] loads_retiring, stores_retiring;
   always_comb begin
@@ -908,10 +917,16 @@ module core
   always_ff @(posedge clk) begin
     committing <= reset ? '0 : retire;           // (none while a flush holds retirement)
     commit_tag <= retire_tag;
-    flush <= !reset && (|(retire & (retire_redirect | retire_refetch)) || assist);
-    flush_fetch <= !reset && (|(retire & (retire_redirect & ~steered_retiring | retire_refetch)) || assist);
+    flush <= !reset && (|(retire & (retire_redirect | retire_refetch)) || assist || event_raised);
+    flush_fetch <= !reset && (|(retire & (retire_redirect & ~steered_retiring | retire_refetch)) || assist
+                              || event_raised);
     commit_assist <= assist;
     commit_assist_eip <= assist_eip;
+    commit_event <= event_raised;
+    commit_event_eip <= event_eip;
+    commit_delivery <= '{vector_number: event_value.vector_number, has_code: event_value.has_code,
+                         code: event_value.code, fault: !event_value.trap,
+                         eip: event_eip + (event_value.trap ? 32'(event_length) : 32'd0) - fetch_base};
     commit_redirect <= retire & retire_redirect;
     commit_refetch <= retire & retire_refetch;
     // (a refetch's target: the next instruction, the taken target of a branch it ends with)
