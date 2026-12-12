@@ -1,18 +1,20 @@
 // x87_port: the x87 port after its grant (spec §4, step4_plan.md M5), a
 // clock each:
 //   read    the operands: a and b, x87 values, from the ROB by tag (its x87
-//           results), else the x87 file by name, or the write stage when
-//           their producer is there; c, the control word, as an integer
-//           port reads a register (the integer and load write stages
-//           among the bypasses);
+//           results), else the x87 file by name, or the write stage or the
+//           load's when their producer is there; c, the control word, as an
+//           integer port reads a register (the integer and load write stages
+//           among the bypasses); cancelled, when granted speculatively, by
+//           the load's failure;
 //   execute the operation (M5a1's, one clock: x87_function_t), its operands
 //           taken from the write stage when their producer was there at
 //           read (x87's, or an integer port's: the control word);
 //   write   the result into its ROB entry, and to its consumers' read and
 //           execute stages.
 // Its micro-ops wake their consumers as they are granted (the x87 queue's),
-// so a dependent one executes as its producer writes. No grant here is
-// speculative (x87_queue.sv).
+// so a dependent one executes as its producer writes; a load's consumer is
+// granted on the load's early wakeup, to read its value from the load's
+// write stage (x87_queue.sv).
 module x87_port
   import hpro_pkg::*;
 (
@@ -25,6 +27,7 @@ module x87_port
   input  tag_t                           issue_tag,
   input  logic [2:0]                     issue_in_rob,
   input  tag_t [2:0]                     issue_source,
+  input  logic                           issue_speculative, // granted on a ready bit of age 1
   // the ROB's answers for a and b (x87) and c (integer), the files
   input  logic [1:0]                     x87_read_hit,
   input  x87_value_t [1:0]               x87_read_value,
@@ -41,6 +44,8 @@ module x87_port
   input  logic                           load_valid,
   input  tag_t                           load_tag,
   input  logic [31:0]                    load_value,
+  input  x87_value_t                     load_x87_value,
+  input  logic                           load_failed,
   // the write stage
   output logic                           w_valid,
   output tag_t                           w_tag,
@@ -51,6 +56,7 @@ module x87_port
                                              input x87_value_t rob_value, input tag_t source);
     x87_operand = in_rob && hit ? rob_value : x87_file[4'(r.number - 5'(X87_NAME))];
     if (in_rob && w_valid && w_tag == source) x87_operand = w_result;
+    if (in_rob && load_valid && load_tag == source) x87_operand = load_x87_value;
   endfunction
   logic                     e_valid;
   uop_t                     e_uop;
@@ -61,7 +67,7 @@ module x87_port
   logic [31:0]              e_control;
   logic [INTEGER_PORTS-1:0] e_control_bypass;
   always_ff @(posedge clk) begin
-    e_valid <= !reset && !flush && issue_valid;
+    e_valid <= !reset && !flush && issue_valid && !(issue_speculative && load_failed);
     e_uop <= issue_uop;
     e_tag <= issue_tag;
     e_operand[0] <= x87_operand(issue_uop.source_a, issue_in_rob[0], x87_read_hit[0], x87_read_value[0],

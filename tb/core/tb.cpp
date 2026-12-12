@@ -97,7 +97,7 @@ static unsigned model_flags(uint32_t eflags) {
 }
 
 // the x87's state on the core, as FNSAVE would store it (the model's fpu_t): ST(0) to ST(7) from the stack's
-// names, the tag word from the empty slots and the values' classes, the status word with TOP; FCS and FDS are
+// names, the tag word from the empty slots and the values' classes, the status word as FNSTSW reads it; FCS and FDS are
 // M6's (the segment registers), so they aren't compared
 struct X87State { uint16_t control, status, tag, fop; uint32_t fip, fdp; uint8_t st[8][10]; };
 static uint64_t bits(const uint32_t *words, int low, int count) {   // a field of a wide value (count <= 64)
@@ -111,7 +111,7 @@ static X87State core_x87(Vcore___024root *root) {
     unsigned top = (unsigned)(stack >> 32 & 7), empty = (unsigned)(stack & 0xFF);
     const uint32_t *file = root->core__DOT__architectural_x87.data();   // x87_value_t [8:0]: element n at 80n
     x.control = (uint16_t)root->core__DOT__architectural[10];        // CONTROL
-    x.status = (uint16_t)((root->core__DOT__architectural_status & ~0x3800) | top << 11);
+    x.status = (uint16_t)root->core__DOT__status_word;              // (TOP, ES and B in it)
     x.fip = root->core__DOT__architectural_fip;
     x.fdp = root->core__DOT__architectural_fdp;
     x.fop = root->core__DOT__architectural_fop;

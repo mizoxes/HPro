@@ -18,7 +18,7 @@
 // waiting on a miss wait instead to be the oldest (the ROB's head), with
 // every older store written (an access at the head goes on the bus after
 // them, and no store forwards to it; a copy load's own store, its bytes'
-// destination, is written after it: hpro_pkg's size 3); IN, OUT and a locked read wait so
+// destination, is written after it: hpro_pkg's copies); IN, OUT and a locked read wait so
 // from their first block. Then their retry is a head access (at_head: data_memory.sv), and
 // they wait for its end like any miss. A retry is chosen a clock ahead (`retry_next`, from flops), so the memory
 // queue grants no load in the clock the retry takes the port.
@@ -49,6 +49,7 @@ module load_queue
   input  logic                           block_missed,    // ... or a line (it missed)
   input  logic                           block_at_head,   // it was the oldest load's retry (a head access)
   input  load_function_t                 block_function,  // a memory read, IN, OUT or a locked read
+  input  logic                           block_converts,  // the x87's converted load (hpro_pkg's)
   input  register_t                      block_merged,    // the register it merges into (else none)
   input  logic                           block_merged_in_rob,
   input  tag_t                           block_merged_source,
@@ -77,6 +78,7 @@ module load_queue
   output store_position_t                retry_store,
   output logic                           retry_at_head,    // ... the oldest load's: a head access
   output load_function_t                 retry_function,
+  output logic                           retry_converts,
   output register_t                      retry_merged,
   output logic                           retry_merged_in_rob,
   output tag_t                           retry_merged_source
@@ -100,6 +102,7 @@ module load_queue
   logic [LOAD_ENTRIES-1:0] at_head;              // its retries are head accesses
   logic [LOAD_ENTRIES-1:0] waits_for_head;       // ... and it waits to be the oldest
   load_function_t          load_function [LOAD_ENTRIES];   // (unpacked: Quartus packs no enum)
+  logic [LOAD_ENTRIES-1:0] converts;
   register_t               merged [LOAD_ENTRIES];
   logic [LOAD_ENTRIES-1:0] merged_in_rob;
   tag_t                    merged_source [LOAD_ENTRIES];
@@ -132,6 +135,7 @@ module load_queue
   assign retry_store = store[chosen];
   assign retry_at_head = at_head[chosen];
   assign retry_function = load_function[chosen];
+  assign retry_converts = converts[chosen];
   assign retry_merged = merged[chosen];
   assign retry_merged_in_rob = merged_in_rob[chosen];
   assign retry_merged_source = merged_source[chosen];
@@ -148,7 +152,7 @@ module load_queue
       if (waiting[i]) begin
         if (waits_for_head[i])
           ready_next[i] = tag[i] == oldest_tag && stores_quiet
-                       && written_store == store[i] - store_position_t'(size[i] == 2'd3);
+                       && written_store == store[i] - store_position_t'(copies(size[i], converts[i]));
         else if (missed[i] && fill_ended && fill_uncached && !at_head[i]) to_head[i] = 1'b1;
         else if (missed[i] ? fill_ended
                            : freed(waits_on[i], until_written[i], data_coming, coming_store, store_written,
@@ -199,6 +203,7 @@ module load_queue
         missed[block_load] <= block_missed;
         at_head[block_load] <= block_at_head || block_to_head;
         load_function[block_load] <= block_function;
+        converts[block_load] <= block_converts;
         merged[block_load] <= block_merged;
         merged_in_rob[block_load] <= block_merged_in_rob;
         merged_source[block_load] <= block_merged_source;

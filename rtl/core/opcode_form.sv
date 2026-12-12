@@ -89,7 +89,12 @@ module opcode_form
         8'hAA, 8'hAB, 8'hAC, 8'hAD, 8'hAE, 8'hAF: form = FORM_STRING;  // INS, OUTS, MOVS, CMPS, STOS, LODS, SCAS
         8'hE8: form = FORM_CALL;                                       // CALL rel32 (66h: rel16)
         8'hF5, 8'hF8, 8'hF9, 8'hFC, 8'hFD: ;                           // CMC, CLC, STC, CLD, STD
-        8'b11011???: known = !memory;                                  // the x87's register forms (M5a1: the set
+        8'b11011???:                                                   // the x87's escapes (x87_decode.sv)
+          if (memory)
+            case ({opcode[2:0], reg_field})
+              {3'd1, 3'd0}, {3'd5, 3'd0}, {3'd1, 3'd5}: form = FORM_LOAD;   // FLD m32, FLD m64, FLDCW
+              default: known = 1'b0;
+            endcase                                  // the x87's register forms (M5a1: the set
                                                                        // within them is x87_decode's)
         8'hF6, 8'hF7:                                                  // TEST r/m, imm; NOT; NEG; MUL, IMUL, DIV,
           case (reg_field)                                             // IDIV (r16, r32: into eAX and eDX)

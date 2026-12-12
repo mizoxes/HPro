@@ -139,8 +139,13 @@ module decoder
   logic        x87_known;
   uop_t        x87_operation;
   x87_effect_t x87_effect;
+  logic [1:0]  x87_memory_size;
+  register_t   x87_memory_register;
+  logic        x87_data_pointer;
   assign x87 = !two_byte && opcode[7:3] == 5'b11011;
-  x87_decode u_x87_decode (.escape(opcode[2:0]), .modrm, .stack_before(x87_stack), .known(x87_known), .operation(x87_operation),
+  x87_decode u_x87_decode (.escape(opcode[2:0]), .modrm, .stack_before(x87_stack), .known(x87_known),
+                           .operation(x87_operation), .memory_size(x87_memory_size),
+                           .memory_register(x87_memory_register), .data_pointer(x87_data_pointer),
                            .effect(x87_effect));
   assign known = shape.opcode.known && !(own.lock && form != FORM_PREFIX && !lockable) && !(x87 && !x87_known);
   assign x87_stack_after = x87 && known ? x87_effect.after : x87_stack;
@@ -785,6 +790,12 @@ module decoder
     load_uop.size = stack_form ? full_size : access_size;
     load_uop.destination = load_destination;
     load_uop.function_code[LOAD_MERGES] = load_merges;
+    if (x87) begin                             // a converted load (x87_decode's register and size)
+      load_uop.size = x87_memory_size;
+      load_uop.destination = x87_memory_register;
+      load_uop.function_code = 4'd1 << LOAD_CONVERTS;
+      load_uop.data_pointer = x87_data_pointer;
+    end
     store_address_uop = address(store_address, -stack_step);   // (a push's store goes below ESP)
     store_address_uop.kind = KIND_STORE_ADDRESS;
     store_address_uop.size = stack_form ? full_size : access_size;

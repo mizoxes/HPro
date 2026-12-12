@@ -277,6 +277,20 @@ package hpro_pkg;
   // locked instruction's memory read (M3d2: at the head, LOCK# held until its store, the unlocking write)
   typedef enum logic [1:0] {LOAD_MEMORY, LOAD_IN, LOAD_OUT, LOAD_LOCKED} load_function_t;   // (function bits 1:0)
   localparam int LOAD_MERGES = 2;        // function bit 2: the load merges into its register (reads_destination)
+  localparam int LOAD_CONVERTS = 3;      // function bit 3: the x87's converted load, by size: a single (m32) or a
+                                         // double (m64) into the register format, or FLDCW's control word (m16,
+                                         // its defined bits kept)
+  // a fast string's copy load: eight bytes, not converted (its bytes go to the store after it)
+  function automatic logic copies(input logic [1:0] size, input logic converts);
+    copies = size == 2'd3 && !converts;
+  endfunction
+  // the flags an x87 micro-op's execution raises, ORed into the status word as it commits: the exceptions
+  // (the status word's bits 5:0: PE UE OE ZE DE IE) and C1's round-up (an instruction that rounds sets C1 to it)
+  typedef struct packed {
+    logic       round_up;
+    logic [5:0] exceptions;
+  } x87_raised_t;
+  localparam int X87_IE = 0, X87_DE = 1, X87_ZE = 2, X87_OE = 3, X87_UE = 4, X87_PE = 5;
   localparam int STORE_UNLOCKS = 0;      // a store address's function bit 0: the locked instruction's store
   function automatic logic is_port(input load_function_t load_function);   // IN, OUT: an I/O cycle at a port
     is_port = load_function == LOAD_IN || load_function == LOAD_OUT;
@@ -418,6 +432,8 @@ package hpro_pkg;
     logic         last;                  // the instruction's last micro-op
     logic         exits;                 // ... or, when it redirects, its last (a REPE's or REPNE's exit)
     logic         unknown;               // outside the decoder's subset: rename stops at it
+    logic         data_pointer;          // an x87 instruction's memory micro-op (not a control one's): FDP
+                                         // takes its operand's offset as it commits
     x87_effect_t  x87;                   // an x87 instruction's effect at retirement (its last micro-op's)
   } uop_t;
 
@@ -425,6 +441,11 @@ package hpro_pkg;
   // allocated
   function automatic logic done_at_allocation(input uop_t uop);
     done_at_allocation = uop.kind == KIND_NOP || uop.kind == KIND_STATUS_WORD;
+  endfunction
+  // a micro-op whose port writes the flags it raises (x87_raised_t) into the ROB: the x87 port's, a converted
+  // load's (the other entries' flags are stale, not read)
+  function automatic logic raises_x87(input uop_t uop);
+    raises_x87 = uop.kind == KIND_X87 || uop.kind == KIND_LOAD && uop.function_code[LOAD_CONVERTS];
   endfunction
   // an x87 micro-op that reads the control word (its third source): one that rounds
   function automatic logic reads_control(input uop_t uop);
@@ -484,9 +505,9 @@ package hpro_pkg;
   // clocks since that load's wakeup, 1 or 2 (one load wakes a clock). At age 2 the load's outcome is known:
   // a failure clears the bit (the load port's w_failed), else it is confirmed. The integer queue's grants come as
   // its entries granted, with every entry's tag: a consumer compares its source with the entries' tags
-  // (flops, ahead of the grant), so a grant only selects among the compares. The x87 port wakes its consumers
-  // so they execute as its result is written (x87_port.sv), never speculatively; FNSTSW's micro-op wakes its
-  // as it commits.
+  // (flops, ahead of the grant), so a grant only selects among the compares. The x87 queue's grant wakes its
+  // consumers so they execute as its result is written (x87_port.sv), speculatively too, as an integer grant
+  // does; FNSTSW's micro-op wakes its as it commits.
   typedef logic [1:0] spec_t;                    // a ready bit's age: [0] 1, [1] 2; none when confirmed
   typedef struct packed {
     logic [INTEGER_ENTRIES-1:0] granted;         // the integer queue's entries granted this clock (not those
@@ -499,7 +520,8 @@ package hpro_pkg;
     logic [INTEGER_PORTS-1:0]   long_wake;       // each integer port's long micro-op three clocks from its write
     tag_t [INTEGER_PORTS-1:0]   long_tag;        // stage
     logic                       x87;             // the x87 port's micro-op, so its consumers execute as it writes
-    tag_t                       x87_tag;         // (x87_port.sv)
+    tag_t                       x87_tag;         // (x87_port.sv) ...
+    logic                       x87_speculative; // ... granted on a ready bit of age 1
     logic                       committed;       // FNSTSW's micro-op as it commits (its value is the file's then)
     tag_t                       committed_tag;
   } wakeup_t;
@@ -511,7 +533,11 @@ package hpro_pkg;
     wakes.woken = w.load && w.load_tag == source;
     wakes.spec = {1'b0, wakes.woken};
     for (int p = 0; p < INTEGER_PORTS; p++) if (w.long_wake[p] && w.long_tag[p] == source) wakes.woken = 1'b1;
-    if (w.x87 && w.x87_tag == source || w.committed && w.committed_tag == source) wakes.woken = 1'b1;
+    if (w.committed && w.committed_tag == source) wakes.woken = 1'b1;
+    if (w.x87 && w.x87_tag == source) begin
+      wakes.woken = 1'b1;
+      if (w.x87_speculative) wakes.spec[1] = 1'b1;
+    end
     for (int j = 0; j < INTEGER_ENTRIES; j++)
       if (w.granted[j] && w.entry_one_clock[j] && w.entry_tag[j] == source) begin
         wakes.woken = 1'b1;

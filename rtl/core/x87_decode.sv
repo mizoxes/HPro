@@ -7,7 +7,9 @@
 // FNOP, FINCSTP, FDECSTP and FFREE). M5a1's set: the register forms that
 // move values, the constants, FCHS, FABS, FXCH, FNOP, FINCSTP, FDECSTP,
 // FFREE, FST(P) ST(i), FNCLEX, FNINIT, FNSTSW AX, and DB E0, E1, E4 (the
-// i487's no-ops). A stack fault (a read of an empty register, a push onto a
+// i487's no-ops); M5a2a's, the loads: FLD m32, FLD m64 and FLDCW, a converted
+// load (hpro_pkg's LOAD_CONVERTS) into the pushed name or the control word,
+// whose register and size the decoder puts in its load micro-op. A stack fault (a read of an empty register, a push onto a
 // full one) is known here, from the state, and is outside the set until the
 // long path (M5d). Combinational.
 module x87_decode
@@ -18,6 +20,9 @@ module x87_decode
   input  x87_stack_t  stack_before,           // the stack before it
   output logic        known,             // in the set, and no stack fault
   output uop_t        operation,
+  output logic [1:0]  memory_size,       // a memory form's operand: its size (hpro_pkg's)
+  output register_t   memory_register,   // ... the register its load writes
+  output logic        data_pointer,      // ... and whether FDP takes its offset (not a control instruction)
   output x87_effect_t effect             // (`after`: the stack after it)
 );
   logic [2:0] reg_field, i;
@@ -56,7 +61,28 @@ module x87_decode
     faults = 1'b0;
     control = 1'b0;
     effect = '0;
-    if (modrm[7:6] == 2'd3)
+    memory_size = 2'd2;
+    memory_register = '0;
+    if (modrm[7:6] != 2'd3)
+      case ({escape, reg_field})
+        {3'd1, 3'd0}, {3'd5, 3'd0}: begin                // FLD m32, FLD m64
+          in_set = 1'b1;
+          faults = push_full;
+          memory_size = escape[2] ? 2'd3 : 2'd2;
+          memory_register = new_top;
+          after.top = pushed;
+          after.empty[pushed] = 1'b0;
+          effect.condition_mask[1] = 1'b1;
+        end
+        {3'd1, 3'd5}: begin                               // FLDCW
+          in_set = 1'b1;
+          control = 1'b1;
+          memory_size = 2'd1;
+          memory_register = CONTROL_REGISTER;
+        end
+        default: ;
+      endcase
+    else
       case (escape)
         3'd1:
           case (reg_field)
@@ -156,5 +182,6 @@ module x87_decode
     effect.pointers = !control;
     effect.opcode = {escape, modrm};
   end
+  assign data_pointer = modrm[7:6] != 2'd3 && !control;
   assign known = in_set && !faults;
 endmodule

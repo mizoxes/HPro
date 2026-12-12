@@ -28,7 +28,10 @@
 // instruction's last micro-op (`retire_refetch`), as after a redirect, and
 // fetch starts again at the next instruction (core.sv).
 // The x87's results (80 bits, step4_plan.md M5) are kept beside the others
-// in a RAM of their own, read by the x87 port's operands and by retirement.
+// in a RAM of their own, written by the x87 port and the load port, read by
+// the x87 port's operands and by retirement; and, read by retirement, the
+// flags each raised (x87_raised_t), and an x87 memory micro-op's operand
+// offset (FDP's: its `data_pointer`), written by the port that finds it.
 // A micro-op with no work for a port is done as it is allocated
 // (hpro_pkg's done_at_allocation); FNSTSW's (KIND_STATUS_WORD), whose value
 // commit makes from the architectural state, retires only first in its
@@ -41,7 +44,9 @@ module rob
   parameter int PORTS   = 2,                  // integer ports reporting completions
   parameter int DONES   = 2,                  // ports reporting completions without a result
   parameter int READS   = 6,                  // operand reads by tag
-  parameter int X87_READS = 2                 // x87 operand reads by tag
+  parameter int X87_READS = 2,                // x87 operand reads by tag
+  parameter int X87_WRITES = 2,               // x87 results: [0] the x87 port's, [1] the load port's
+  parameter int OFFSET_WRITES = 1             // operand offsets: the load port's (M5a2b: the store address port's)
 ) (
   input  logic                         clk,
   input  logic                         reset,
@@ -64,6 +69,8 @@ module rob
   input  logic [WIDTH-1:0]             allocate_done,          // done as it is allocated (no port's work)
   input  logic [WIDTH-1:0]             allocate_status_word,   // FNSTSW's (KIND_STATUS_WORD)
   input  x87_effect_t [WIDTH-1:0]      allocate_x87,           // an x87 instruction's effect (uop_t)
+  input  logic [WIDTH-1:0]             allocate_data_pointer,  // FDP takes its offset (uop_t)
+  input  logic [WIDTH-1:0]             allocate_raises,        // its port writes the flags it raises (raises_x87)
   output tag_t [WIDTH-1:0]             new_tag,       // the tags the allocations take
   output logic                         room,          // WIDTH entries are free (a flop)
   // completion
@@ -81,9 +88,13 @@ module rob
   input  logic [DONES-1:0]             done_complete,
   input  tag_t [DONES-1:0]             done_complete_tag,
   input  logic [DONES-1:0]             done_writes_code,       // ... its store writes a code line in flight
-  input  logic                         x87_complete,           // the x87 port's result
-  input  tag_t                         x87_complete_tag,
-  input  x87_value_t                   x87_complete_value,
+  input  logic [X87_WRITES-1:0]        x87_complete,           // an x87 result (the load's done by load_complete)
+  input  tag_t [X87_WRITES-1:0]        x87_complete_tag,
+  input  x87_value_t [X87_WRITES-1:0]  x87_complete_value,
+  input  x87_raised_t [X87_WRITES-1:0] x87_complete_raised,    // ... and the flags it raised
+  input  logic [OFFSET_WRITES-1:0]     offset_write,           // an x87 memory micro-op's operand offset
+  input  tag_t [OFFSET_WRITES-1:0]     offset_tag,
+  input  logic [OFFSET_WRITES-1:0][31:0] offset,
   // operand reads, a clock ahead: a hit is the value in the ROB, else it is in the architectural file
   input  tag_t [READS-1:0]             read_tag,      // the tags read next clock
   output logic [READS-1:0]             read_hit,
@@ -114,6 +125,9 @@ module rob
   output code_position_t [RETIRES-1:0] retire_code_tail,
   output x87_value_t [RETIRES-1:0]     retire_x87_value,
   output x87_effect_t [RETIRES-1:0]    retire_x87,
+  output x87_raised_t [RETIRES-1:0]    retire_raised,
+  output logic [RETIRES-1:0]           retire_data_pointer,
+  output logic [RETIRES-1:0][31:0]     retire_offset,
   output logic [RETIRES-1:0]           retire_status_word
 );
   logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, fell_through, writes_code;
@@ -149,6 +163,7 @@ module rob
     btb_note_t   btb;
     code_position_t code_tail;
     logic        status_word;
+    logic        data_pointer, raises;
     x87_effect_t x87;
   } allocated_t;
   localparam int RESULT_READS = READS + RETIRES;
@@ -189,6 +204,8 @@ module rob
       allocated_written[k].btb = allocate_btb[k];
       allocated_written[k].code_tail = allocate_code_tail[k];
       allocated_written[k].status_word = allocate_status_word[k];
+      allocated_written[k].data_pointer = allocate_data_pointer[k];
+      allocated_written[k].raises = allocate_raises[k];
       allocated_written[k].x87 = allocate_x87[k];
     end
   end
@@ -201,28 +218,29 @@ module rob
   multiport_ram #(.WORDS(ROB_ENTRIES), .WIDTH(32), .WRITES(PORTS), .READS(RETIRES)) u_targets (
     .clk, .write(complete), .write_address(result_entry[PORTS-1:0]), .write_data(complete_target),
     .read_address(next_oldest), .read_data(target_read));
-  // the x87's results: the x87 port's, read by its operands, then by retirement
+  // the x87's results, read by the x87 port's operands, then by retirement; the flags they raised and the
+  // operand offsets, by retirement
   localparam int X87_RESULT_READS = X87_READS + RETIRES;
   logic [X87_RESULT_READS-1:0][ROB_INDEX-1:0] x87_address;
   x87_value_t [X87_RESULT_READS-1:0]         x87_read;
+  logic [X87_WRITES-1:0][ROB_INDEX-1:0]      x87_completing;
+  logic [OFFSET_WRITES-1:0][ROB_INDEX-1:0]   offset_entry;
   always_comb begin
     for (int r = 0; r < X87_READS; r++) x87_address[r] = entry(x87_read_tag[r]);
     for (int k = 0; k < RETIRES; k++) x87_address[X87_READS + k] = next_oldest[k];
+    for (int w = 0; w < X87_WRITES; w++) x87_completing[w] = entry(x87_complete_tag[w]);
+    for (int w = 0; w < OFFSET_WRITES; w++) offset_entry[w] = entry(offset_tag[w]);
   end
-  multiport_ram #(.WORDS(ROB_ENTRIES), .WIDTH($bits(x87_value_t)), .WRITES(1), .READS(X87_RESULT_READS)) u_x87 (
-    .clk, .write(x87_complete), .write_address(entry(x87_complete_tag)), .write_data(x87_complete_value),
-    .read_address(x87_address), .read_data(x87_read));
-  logic                 x87_passed;
-  logic [ROB_INDEX-1:0] x87_passed_entry;
-  x87_value_t           x87_passed_value;
-  always_ff @(posedge clk) begin
-    x87_passed <= !reset && x87_complete;
-    x87_passed_entry <= entry(x87_complete_tag);
-    x87_passed_value <= x87_complete_value;
-  end
-  function automatic x87_value_t x87_of(input x87_value_t read, input logic [ROB_INDEX-1:0] e);
-    x87_of = x87_passed && x87_passed_entry == e ? x87_passed_value : read;
-  endfunction
+  current_ram #(.WORDS(ROB_ENTRIES), .WIDTH($bits(x87_value_t)), .WRITES(X87_WRITES), .READS(X87_RESULT_READS))
+    u_x87 (.clk, .reset, .write(x87_complete), .write_address(x87_completing), .write_data(x87_complete_value),
+           .read_address(x87_address), .read_data(x87_read));
+  x87_raised_t [RETIRES-1:0] raised_read;
+  current_ram #(.WORDS(ROB_ENTRIES), .WIDTH($bits(x87_raised_t)), .WRITES(X87_WRITES), .READS(RETIRES)) u_raised (
+    .clk, .reset, .write(x87_complete), .write_address(x87_completing), .write_data(x87_complete_raised),
+    .read_address(next_oldest), .read_data(raised_read));
+  current_ram #(.WORDS(ROB_ENTRIES), .WIDTH(32), .WRITES(OFFSET_WRITES), .READS(RETIRES)) u_offsets (
+    .clk, .reset, .write(offset_write), .write_address(offset_entry), .write_data(offset),
+    .read_address(next_oldest), .read_data(retire_offset));
 
   // last clock's result writes, which the reads of their entries now missed
   logic [PORTS:0]                passed;
@@ -260,7 +278,7 @@ module rob
     end
     for (int r = 0; r < X87_READS; r++) begin
       x87_read_hit[r] = holds(x87_reading[r], valid, wrap);
-      x87_read_value[r] = x87_of(x87_read[r], entry(x87_reading[r]));
+      x87_read_value[r] = x87_read[r];
     end
   end
 
@@ -299,8 +317,10 @@ module rob
       retire_length[k] = allocated_read[k].length;
       retire_btb[k] = allocated_read[k].btb;
       retire_code_tail[k] = allocated_read[k].code_tail;
-      retire_x87_value[k] = x87_of(x87_read[X87_READS + k], oldest[k]);
+      retire_x87_value[k] = x87_read[X87_READS + k];
       retire_x87[k] = allocated_read[k].x87;
+      retire_raised[k] = allocated_read[k].raises ? raised_read[k] : '0;
+      retire_data_pointer[k] = allocated_read[k].data_pointer;
       retire_status_word[k] = allocated_read[k].status_word;
     end
   end
@@ -313,13 +333,12 @@ module rob
   // the entries written this clock
   logic [PORTS-1:0][ROB_INDEX-1:0] completing;
   logic [DONES-1:0][ROB_INDEX-1:0] finishing;
-  logic [ROB_INDEX-1:0]            loading, x87_completing;
+  logic [ROB_INDEX-1:0]            loading;
   logic [WIDTH-1:0][ROB_INDEX-1:0] allocating;
   always_comb begin
     for (int p = 0; p < PORTS; p++) completing[p] = entry(complete_tag[p]);
     for (int p = 0; p < DONES; p++) finishing[p] = entry(done_complete_tag[p]);
     loading = entry(load_complete_tag);
-    x87_completing = entry(x87_complete_tag);
     for (int k = 0; k < WIDTH; k++) allocating[k] = entry(new_tag[k]);
   end
 
@@ -359,7 +378,7 @@ module rob
         end
       end
       if (load_complete) done[loading] <= 1'b1;
-      if (x87_complete) done[x87_completing] <= 1'b1;
+      if (x87_complete[0]) done[x87_completing[0]] <= 1'b1;   // (a load's: load_complete)
       for (int k = 0; k < WIDTH; k++) if (born_done[k]) done[born_done_entry[k]] <= 1'b1;
       for (int p = 0; p < DONES; p++)
         if (done_complete[p]) begin
