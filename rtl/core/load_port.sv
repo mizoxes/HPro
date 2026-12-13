@@ -39,7 +39,11 @@
 // (decoder.sv, routine.sv). A segment load's descriptor load
 // (X87_FORMAT_DESCRIPTOR, step4_plan.md M6b) takes the selector as its
 // index, at its offset in the GDT (FFF8h); it takes the assist too when the
-// descriptor's accessed bit is clear (its long form sets it, locked); a null
+// descriptor's accessed bit is clear (its long form sets it, locked), or
+// when a far return's selector leaves for an outer level, or a delivery's
+// handler is at an inner one; its value then the transfer's form
+// (transfer_form_t: the ring-change form's, step4_plan.md M6c4, and which
+// descriptor is long); a null
 // selector's reads a dword (its value unused: the hidden part's zeros come
 // as the selector commits) and never assists.
 // Each access through a segment is checked (segment_check.sv: its offset by
@@ -387,6 +391,34 @@ module load_port
   assign w_bytes = w_memory;
   logic [63:0] loaded;
   assign loaded = w_forward ? forward_data : w_memory >> {w_address[1:0], 3'd0};
+  // a CS descriptor (the short form's eight bytes, or a long form's high dword) for another level: a far
+  // return's whose RPL is above CPL, a delivery's handler (not conforming) whose DPL is below it; the assist,
+  // for the ring-change form (step4_plan.md M6c4: the other stack); a descriptor's assist's value, the
+  // transfer's form (a handler's level unknown while its eight bytes are not 4-aligned: its long form's check)
+  logic           descriptor_read, returns, handles, stacks, changes_ring, long_descriptor, changes_level;
+  logic           keeps_level;          // a delivery decoded inward (as predicted) whose handler keeps the level
+  logic [1:0]     cpl;
+  logic [31:0]    high;                  // the descriptor's high dword
+  transfer_form_t form;
+  assign descriptor_read = w_format == X87_FORMAT_DESCRIPTOR || w_purpose != USE_NONE;
+  assign high = w_format == X87_FORMAT_DESCRIPTOR ? loaded[63:32] : loaded[31:0];
+  assign cpl = architectural[SELECTOR + int'(SEGMENT_CS)][1:0];
+  assign returns = w_purpose == USE_RETURN || w_purpose == USE_OUTER_RETURN;
+  assign handles = w_purpose == USE_HANDLER || w_purpose == USE_HANDLER_EXTERNAL || w_purpose == USE_INNER_HANDLER
+                || w_purpose == USE_INNER_HANDLER_EXTERNAL;
+  assign stacks = w_purpose == USE_OUTER_STACK || w_purpose == USE_INNER_STACK
+               || w_purpose == USE_INNER_STACK_EXTERNAL;
+  assign changes_ring = returns && w_selector[1:0] > cpl || stacks
+                     || handles && !high[10] && high[14:13] < cpl
+                        && !(w_size == 2'd3 && w_address[1:0] != 2'd0);   // (its type's C, its DPL)
+  assign long_descriptor = w_address[1:0] != 2'd0 || !high[8];
+  assign changes_level = changes_ring
+                      && (w_purpose == USE_RETURN || w_purpose == USE_HANDLER || w_purpose == USE_HANDLER_EXTERNAL);
+  assign keeps_level = (w_purpose == USE_INNER_HANDLER || w_purpose == USE_INNER_HANDLER_EXTERNAL) && !changes_ring
+                    && !(w_size == 2'd3 && w_address[1:0] != 2'd0);
+  assign form = '{level_kept: keeps_level, stack_long: long_descriptor && (stacks || w_address[1:0] != 2'd0),
+                  code_long: long_descriptor && !stacks,
+                  ring_change: changes_ring};   // (a GDT not 4-aligned: both long, from CS's assist)
   always_comb
     case (w_size)
       2'd0:    w_value = w_merged.high_byte ? {w_merge_base[31:16], loaded[7:0], w_merge_base[7:0]}
@@ -394,16 +426,16 @@ module load_port
       2'd1:    w_value = w_format == X87_FORMAT_CONTROL_WORD ? {16'd0, loaded[15:0] & 16'h1F3F | 16'h0040}
                                     : {w_merge_base[31:16], loaded[15:0]};
       default: w_value = w_raises ? 32'(raised)
-                       : w_format == X87_FORMAT_DESCRIPTOR ? base_of(loaded) : loaded[31:0];   // (a descriptor's: its base)
+                       : w_assists ? (descriptor_read ? 32'(form) : 32'd0)   // (an assist's: the transfer's form)
+                       : w_format == X87_FORMAT_DESCRIPTOR ? base_of(loaded) : loaded[31:0];   // (a descriptor's
+                                                                                                // base)
     endcase
   // a descriptor's check (its high dword: the eight bytes' upper half, or a long form's dword), but for eight
   // bytes not 4-aligned (their bytes not all read: the assist's)
   logic   descriptor_faults;
   event_t raised;
-  descriptor_check u_descriptor (.purpose(w_purpose), .selector(w_selector), .outside(w_outside),
-                                 .high(w_format == X87_FORMAT_DESCRIPTOR ? loaded[63:32] : loaded[31:0]),
-                                 .cpl(architectural[SELECTOR + int'(SEGMENT_CS)][1:0]), .faults(descriptor_faults),
-                                 .raised);
+  descriptor_check u_descriptor (.purpose(w_purpose), .selector(w_selector), .outside(w_outside), .high, .cpl,
+                                 .faults(descriptor_faults), .raised);
   assign w_raises = descriptor_faults && !(w_size == 2'd3 && w_address[1:0] != 2'd0);
   assign w_offset_write = w_data_pointer;
   assign w_offset = w_address - w_segment_base;
@@ -420,7 +452,8 @@ module load_port
   logic [14:0] bias;                     // the register format's exponent for the format's exponent field of 0
   logic [63:0] x87_loaded;               // (an assist's high dword: its low dword the merged temporary)
   assign x87_loaded = w_merged.valid ? {loaded[31:0], w_merge_base} : loaded;
-  assign w_assists = w_size == 2'd3 && (w_address[1:0] != 2'd0 || w_format == X87_FORMAT_DESCRIPTOR && !loaded[40]);
+  assign w_assists = w_size == 2'd3 && (w_address[1:0] != 2'd0 || w_format == X87_FORMAT_DESCRIPTOR && !loaded[40])
+                  || changes_level || keeps_level;
   assign double = w_format == X87_FORMAT_DOUBLE || w_format == X87_FORMAT_DOUBLE_OPERAND;
   assign operand = w_format == X87_FORMAT_SINGLE_OPERAND || w_format == X87_FORMAT_DOUBLE_OPERAND;
   assign sign = double ? x87_loaded[63] : x87_loaded[31];

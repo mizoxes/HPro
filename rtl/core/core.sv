@@ -86,7 +86,8 @@ module core
   output logic [7:0][31:0] registers,
   output flags_t           flags,
   output decoded_flags_t   decoded_flags,    // DF, IF, IOPL, ID (hpro_pkg)
-  output logic             decode_halted     // rename is held at HLT
+  output logic             decode_halted,    // rename is held at HLT
+  output logic             shutdown          // ... by a shutdown (a fault delivering #DF), until reset
 );
   localparam int PORTS = INTEGER_PORTS;
   localparam int WIDTH = 3;                  // micro-ops renamed a clock, and retired
@@ -115,13 +116,15 @@ module core
   logic [31:0]            flush_target;
   logic [31:0]            fetch_base;        // the frame of the linear addresses in flight (below)
   logic                   commit_assist;     // the flush is an assist's: its instruction fetched again, in its
-  logic [31:0]            commit_assist_eip; // long form (rob.sv)
+  logic [31:0]            commit_assist_eip; // long form (rob.sv), or its ring-change form
+  transfer_form_t         commit_assist_form;
   logic                   commit_event;      // ... an event's: the front end delivers it (its pseudo instruction
   logic [31:0]            commit_event_eip;  // at its instruction's address: step4_plan.md M6c1)
   delivery_t              commit_delivery;
   // ... and the decoders start again from the decoded flags the committing micro-ops leave, and with the
   // return stack as committed calls and returns leave it
   decoded_flags_t         architectural_decoded_flags, committed_decoded_flags;
+  logic                   decoded_written, committed_decoded_written;   // ... by the instruction committing
   branch_t [WIDTH-1:0]    commit_branch;
   logic [WIDTH-1:0][3:0]  commit_length;
   code_position_t [WIDTH-1:0] commit_code_tail;
@@ -258,10 +261,17 @@ module core
     flush_target = commit_target[0];
     for (int k = 1; k < WIDTH; k++) if (commit_redirect[k] || commit_refetch[k]) flush_target = commit_target[k];
     if (commit_assist) flush_target = commit_assist_eip;   // (an assist's: past every retirement in its clock)
-    if (commit_event) flush_target = commit_event_eip;     // (an event's: the same)
-    committed_decoded_flags = architectural_decoded_flags;
-    for (int k = 0; k < WIDTH; k++)
-      if (committing[k] && commit_writes_decoded_flags[k]) committed_decoded_flags = decoded_of(commit_value[k]);
+    if (commit_event || commit_shutdown) flush_target = commit_event_eip;   // (an event's: the same)
+    // (RF with them; else RF clears as an instruction ends)
+    {committed_decoded_flags, committed_decoded_written} = {architectural_decoded_flags, decoded_written};
+    for (int k = 0; k < WIDTH; k++) begin
+      if (committing[k] && commit_writes_decoded_flags[k])
+        {committed_decoded_flags, committed_decoded_written} = {decoded_of(commit_value[k]), 1'b1};
+      if (committing[k] && commit_last[k]) begin
+        if (!committed_decoded_written) committed_decoded_flags.resume = 1'b0;
+        committed_decoded_written = 1'b0;
+      end
+    end
     {committed_returns, committed_return_top} = {architectural_returns, architectural_return_top};
     for (int k = 0; k < WIDTH; k++)
       if (committing[k] && calls_kind(commit_branch[k])) begin
@@ -355,7 +365,8 @@ module core
   logic [1:0][31:4] done_lines;
   logic             store_writes_code;
   front_end #(.READS(WIDTH)) u_front_end (
-    .clk, .reset, .flush(flush_fetch), .flush_target, .fetch_base, .flush_assist(commit_assist), .flush_event(commit_event),
+    .clk, .reset, .flush(flush_fetch), .flush_target, .fetch_base, .flush_assist(commit_assist),
+    .flush_form(commit_assist_form), .cpl(architectural[SELECTOR + int'(SEGMENT_CS)][1:0]), .flush_event(commit_event),
     .flush_delivery(commit_delivery), .flush_flags(committed_decoded_flags),
     .flush_returns(committed_returns),
     .flush_return_top(committed_return_top), .flush_stack(committed_stack), .stack_settles(flush || image_settles), .train, .train_set, .train_way, .train_entry, .train_install,
@@ -378,25 +389,32 @@ module core
   tag_t [WIDTH-1:0]         new_tag;
   logic [WIDTH-1:0][2:0]    in_rob, woken, woken_now, waiting;
   tag_t [WIDTH-1:0][2:0]    source_tag;
-  logic [SEGMENTS-1:0]      segment_loading;   // a segment load is in flight: its selector's move (COMMIT_SEGMENT,
-  tag_t [SEGMENTS-1:0]      loading_tag;       // the youngest's) has not committed
+  logic [SEGMENTS:0]        segment_loading;   // a segment load is in flight: its selector's move (COMMIT_SEGMENT,
+  tag_t [SEGMENTS:0]        loading_tag;       // the youngest's) has not committed; [SEGMENTS]: TR's (COMMIT_TASK)
   // a memory micro-op whose segment a load in flight writes, or one older in its clock, waits (the P6's rule);
-  // so does a REP string's setup or check, or an x87 image's check, while any does (each reads segments' hidden
-  // parts: M6c3a, M6c3c)
-  function automatic logic segment_waits(input uop_t u, input logic [SEGMENTS-1:0] loading);
+  // so does a REP string's setup or check, an x87 image's check, or a delivery's TSS field, while any does (each
+  // reads hidden parts: M6c3a, M6c3c, M6c4)
+  function automatic logic segment_waits(input uop_t u, input logic [SEGMENTS:0] loading);
     segment_waits = is_memory(u.kind) && u.segment != SEGMENT_LINEAR && loading[u.segment]
                  || reads_hidden_parts(u) && |loading;
   endfunction
+  function automatic logic loads_hidden_part(input commit_action_t action);
+    loads_hidden_part = action.kind == COMMIT_SEGMENT || action.kind == COMMIT_TASK;
+  endfunction
+  function automatic int loaded_part(input commit_action_t action);   // (segment_loading's bit)
+    loaded_part = action.kind == COMMIT_TASK ? SEGMENTS : int'(action.segment);
+  endfunction
   always_comb begin
     logic going;
-    logic [SEGMENTS-1:0] loading;
-    going = rob_room && integer_room && memory_room && x87_room && load_room && store_room && !flush && !steering;
+    logic [SEGMENTS:0] loading;
+    going = rob_room && integer_room && memory_room && x87_room && load_room && store_room && !flush && !steering
+         && !shutdown;
     loading = segment_loading;
     dispatched = '0;
     for (int k = 0; k < WIDTH; k++) begin
       going = going && uop_valid[k] && !renamed[k].halts && !segment_waits(renamed[k], loading)
            && !(paired(renamed[k]) && (k == WIDTH - 1 || !uop_valid[k + 1 < WIDTH ? k + 1 : k]));
-      if (renamed[k].commit_action.kind == COMMIT_SEGMENT) loading[renamed[k].commit_action.segment] = 1'b1;
+      if (loads_hidden_part(renamed[k].commit_action)) loading[loaded_part(renamed[k].commit_action)] = 1'b1;
       dispatch[k] = going;
       dispatched = dispatched + 2'(going);
       memory_uop[k] = is_memory(renamed[k].kind);
@@ -409,14 +427,17 @@ module core
     if (reset || flush) segment_loading <= '0;
     else begin
       for (int k = 0; k < WIDTH; k++)
-        if (committing[k] && commit_action[k].kind == COMMIT_SEGMENT
-            && commit_tag[k] == loading_tag[commit_action[k].segment])
-          segment_loading[commit_action[k].segment] <= 1'b0;
+        for (int part = 0; part <= SEGMENTS; part++)
+          if (committing[k] && loads_hidden_part(commit_action[k]) && loaded_part(commit_action[k]) == part
+              && commit_tag[k] == loading_tag[part])
+            segment_loading[part] <= 1'b0;
       for (int k = 0; k < WIDTH; k++)
-        if (dispatch[k] && renamed[k].commit_action.kind == COMMIT_SEGMENT) begin
-          segment_loading[renamed[k].commit_action.segment] <= 1'b1;
-          loading_tag[renamed[k].commit_action.segment] <= new_tag[k];
-        end
+        for (int part = 0; part <= SEGMENTS; part++)
+          if (dispatch[k] && loads_hidden_part(renamed[k].commit_action) && loaded_part(renamed[k].commit_action) == part)
+          begin
+            segment_loading[part] <= 1'b1;
+            loading_tag[part] <= new_tag[k];
+          end
     end
 
   // the load and store queue entries: a load's own and the first store younger than it; a store's own
@@ -500,20 +521,36 @@ module core
   // the segment registers' hidden parts, as segment loads commit them (step4_plan.md M6b), and their bases
   // (the linear space's 0, past them). A load's descriptor is staged as its load commits (or its two dwords',
   // a long form's), and taken into the hidden part as the selector's move commits, after the check: a null
-  // selector's, zeros. TR's the same, by LTR (M6b4: none at reset)
+  // selector's, zeros. TR's the same, by LTR (M6b4: none at reset). CS loaded for an outer level (IRET's,
+  // RETF's: step4_plan.md M6c4) nulls DS, ES, FS and GS where the level may not use them (the model's
+  // null_inner: present, not conforming code, DPL below it): selector and hidden part (`nulled`)
   descriptor_t [SEGMENTS-1:0] descriptors /* verilator public_flat_rd */, committed_descriptors;
   descriptor_t                task_descriptor /* verilator public_flat_rd */, committed_task;
   descriptor_t                staged_descriptor, committed_staged;
+  logic [SEGMENTS-1:0]        nulled;
+  function automatic logic inner_only(input descriptor_t d, input logic [1:0] level);
+    inner_only = d.high[15] && !(d.high[12] && d.high[11] && d.high[10]) && d.high[14:13] < level;
+  endfunction
   always_comb begin
     {committed_descriptors, committed_task, committed_staged} = {descriptors, task_descriptor, staged_descriptor};
+    nulled = '0;
     for (int k = 0; k < WIDTH; k++)
       if (committing[k])
         case (commit_action[k].kind)
           COMMIT_DESCRIPTOR:      committed_staged = commit_x87_value[k].significand;
           COMMIT_DESCRIPTOR_LOW:  committed_staged.low = commit_value[k];
           COMMIT_DESCRIPTOR_HIGH: committed_staged.high = commit_value[k];
-          COMMIT_SEGMENT:         committed_descriptors[commit_action[k].segment]
-                                    = commit_value[k][15:2] == '0 ? '0 : committed_staged;
+          COMMIT_SEGMENT: begin
+            committed_descriptors[commit_action[k].segment] = commit_value[k][15:2] == '0 ? '0 : committed_staged;
+            if (commit_action[k].segment == SEGMENT_CS
+                && commit_value[k][1:0] > architectural[SELECTOR + int'(SEGMENT_CS)][1:0])
+              for (int n = 0; n < SEGMENTS; n++)
+                if (n != int'(SEGMENT_CS) && n != int'(SEGMENT_SS)
+                    && inner_only(committed_descriptors[n], commit_value[k][1:0])) begin
+                  committed_descriptors[n] = '0;
+                  nulled[n] = 1'b1;
+                end
+          end
           COMMIT_TASK:            committed_task = committed_staged;
           default: ;
         endcase
@@ -568,7 +605,7 @@ module core
       .clk, .reset, .flush, .issue_valid(issue_valid[p]), .issue_uop(issue_uop[p]), .issue_tag(issue_tag[p]),
       .issue_in_rob(issue_in_rob[p]), .issue_source(issue_source[p]), .issue_speculative(issue_speculative[p]),
       .read_hit(read_hit[p * 3 +: 3]), .read_value(read_value[p * 3 +: 3]), .read_flags(read_flags[p * 3 + 2]), .tsc, .fetch_base,
-      .descriptors, .architectural, .architectural_flags,
+      .descriptors, .task_part(task_descriptor), .architectural, .architectural_flags,
       .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid),
       .all_w_tag(w_tag), .all_w_result(w_result), .all_w_flags(w_flags),
       .load_valid(load_w_valid), .load_tag(load_w_tag), .load_value(load_w_value), .load_failed(load_w_failed),
@@ -862,8 +899,38 @@ module core
   x87_state_t [WIDTH-1:0] allocate_x87_state, retire_x87_state;
   logic                   assist, event_raised;
   logic [31:0]            assist_eip, event_eip;
+  transfer_form_t         assist_form;
   event_t                 event_value;
   logic [3:0]             event_length;
+  // an exception's delivery in flight (the front end's; INT n's, INT 3's and INTO's are their instructions'):
+  // an event it raises meets its vector by the i486's double-fault rules (the model's): two contributory, or #PF
+  // and then either, make #DF (code 0), and one raised delivering #DF shuts down: nothing is delivered, and
+  // rename holds (step4_plan.md M6c4; M6d: until NMI). The delivery ends at the first instruction to retire whole
+  // (its own: its jump always redirects, so nothing of the handler's retires in its clock)
+  logic       delivering, shuts_down, commit_shutdown;
+  logic [7:0] delivered_vector;
+  event_t     delivered_value;           // the event raised, or #DF
+  function automatic logic [1:0] event_class(input logic [7:0] vector);   // 0 benign, 1 contributory, 2 #PF
+    event_class = vector == VECTOR_PF ? 2'd2
+                : vector == VECTOR_DE || vector >= VECTOR_TS && vector <= VECTOR_GP ? 2'd1 : 2'd0;
+  endfunction
+  always_comb begin
+    logic in_delivery;                   // (the event is the delivery's)
+    logic [1:0] first, second;
+    in_delivery = event_raised && delivering;
+    first = event_class(delivered_vector);
+    second = event_class(event_value.vector_number);
+    shuts_down = in_delivery && delivered_vector == VECTOR_DF;
+    delivered_value = event_value;
+    if (in_delivery && (first == 2'd1 && second == 2'd1 || first == 2'd2 && second != 2'd0))
+      delivered_value = '{vector_number: VECTOR_DF, has_code: 1'b1, default: '0};
+  end
+  always_ff @(posedge clk) begin
+    if (reset) delivering <= 1'b0;
+    else if (event_raised) {delivering, delivered_vector} <= {!delivered_value.software, delivered_value.vector_number};
+    else if (|(retire & retire_last)) delivering <= 1'b0;
+    shutdown <= !reset && (shutdown || shuts_down);
+  end
   x87_effect_t [WIDTH-1:0] allocate_x87, retire_x87;
   x87_value_t [WIDTH-1:0] retire_x87_value;
   x87_raised_t [WIDTH-1:0] retire_raised;
@@ -932,7 +999,7 @@ module core
     .retire_eip, .retire_redirect, .retire_refetch, .retire_target, .retire_fell_through, .retire_last, .retire_load, .retire_store, .retire_branch,
     .retire_length, .retire_btb, .retire_code_tail, .retire_x87_value, .retire_x87, .retire_raised,
     .retire_data_pointer, .retire_segment, .retire_offset, .retire_state_made, .retire_x87_state, .assist,
-    .assist_eip, .event_raised, .event_value, .event_eip, .event_length);
+    .assist_eip, .assist_form, .event_raised, .event_value, .event_eip, .event_length);
 
   logic [1:0] loads_retiring, stores_retiring;
   always_comb begin
@@ -977,11 +1044,13 @@ module core
                               || event_raised);
     commit_assist <= assist;
     commit_assist_eip <= assist_eip;
-    commit_event <= event_raised;
+    commit_assist_form <= assist_form;
+    commit_event <= event_raised && !shuts_down;
+    commit_shutdown <= shuts_down;
     commit_event_eip <= event_eip;
-    commit_delivery <= '{vector_number: event_value.vector_number, has_code: event_value.has_code,
-                         code: event_value.code, fault: !event_value.trap, software: event_value.software,
-                         eip: event_eip + (event_value.trap ? 32'(event_length) : 32'd0) - fetch_base};
+    commit_delivery <= '{vector_number: delivered_value.vector_number, has_code: delivered_value.has_code,
+                         code: delivered_value.code, fault: !delivered_value.trap, software: delivered_value.software,
+                         eip: event_eip + (delivered_value.trap ? 32'(event_length) : 32'd0) - fetch_base};
     commit_redirect <= retire & retire_redirect;
     commit_refetch <= retire & retire_refetch;
     // (a refetch's target: the next instruction, the taken target of a branch it ends with)
@@ -1029,7 +1098,7 @@ module core
       {architectural_fcs, architectural_fds} <= '0;
       architectural_rounded_up <= 1'b0;
       {architectural_raised, architectural_pointed} <= '0;
-      architectural_decoded_flags <= '0;
+      {architectural_decoded_flags, decoded_written} <= '0;
       descriptors <= {FLAT_DATA, FLAT_DATA, FLAT_DATA, FLAT_DATA, FLAT_CODE, FLAT_DATA};   // (GS ... ES)
       task_descriptor <= '0;
     end else begin
@@ -1042,7 +1111,8 @@ module core
             ? state_made(commit_x87_state[k], commit_destination[k]) : commit_value[k];
         if (committing[k] && commit_writes_flags[k]) architectural_flags <= commit_flags[k];
       end
-      architectural_decoded_flags <= committed_decoded_flags;
+      for (int n = 0; n < SEGMENTS; n++) if (nulled[n]) architectural[SELECTOR + n] <= '0;
+      {architectural_decoded_flags, decoded_written} <= {committed_decoded_flags, committed_decoded_written};
       {architectural_returns, architectural_return_top} <= {committed_returns, committed_return_top};
       architectural_history <= committed_history;
       {architectural_stack, architectural_status} <= {committed_stack, committed_status};

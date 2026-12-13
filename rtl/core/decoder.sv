@@ -66,9 +66,12 @@ module decoder
   input  logic [31:0]      fetch_base,   // the frame of the linear addresses (core.sv): EIP is an address less it
   input  shape_t           shape,        // its form and count
   input  logic             long_form,    // ... an assist's, in its long form (an image's: x87_image.sv)
+  input  transfer_form_t   transfer_form,   // ... a far transfer's form (routine.sv)
+  input  logic             inward_expected, // ... a delivery above CPL 0 decoded inward (front_end.sv)
   input  logic             delivers,     // ... the front end's pseudo instruction for an event: its delivery
   input  delivery_t        delivery,     // ... (its vector, error code and pushed EIP)
   input  decoded_flags_t   flags,        // the decoded flags before it
+  input  logic [1:0]       cpl,          // the committed CS selector's RPL (a change of it refetches: rob.sv)
   input  x87_stack_t       x87_stack,    // the x87 stack before it (x87_decode.sv)
   input  prefixes_t        prefixes,     // the prefixes before its own
   input  logic [4:0]       step,         // the sequencer's clock within the instruction (0: its first)
@@ -697,7 +700,7 @@ module decoder
           operation.kind = KIND_FLAGS;
           operation.function_code = opcode == 8'hF8 ? 4'(FLAGS_CLC) : opcode == 8'hF9 ? 4'(FLAGS_STC) : 4'(FLAGS_CMC);
         end
-        8'hFA, 8'hFB, 8'hFC, 8'hFD: begin   // CLI, STI, CLD, STD (M6c4: CLI and STI's IOPL)
+        8'hFA, 8'hFB, 8'hFC, 8'hFD: begin   // CLI, STI, CLD, STD (CLI and STI at CPL above IOPL: refused)
           operation.kind = KIND_FLAGS;
           operation.function_code = 4'(FLAGS_DECODED);
           operation.size = 2'd2;
@@ -717,18 +720,18 @@ module decoder
           operation.immediate = event_t'{software: 1'b1, trap: 1'b1, vector_number: VECTOR_OF, default: '0};
         end
         8'h9C: begin                      // PUSHF: the image into the temporary, the decoded flags the decoders'
-          operation.kind = KIND_FLAGS;
+          operation.kind = KIND_FLAGS;    // (RF clear, as after it)
           operation.function_code = 4'(FLAGS_PUSHF);
           operation.size = 2'd2;
           operation.destination = TEMPORARY_REGISTER;
-          operation.immediate = image_of(flags);
+          operation.immediate = image_of(flags_after);
         end
         8'h9D: begin                      // POPF: from the temporary; decoded flags other than the decoders' redirect
           operation.kind = KIND_FLAGS;    // (POPFW, the size a word, keeps ID)
           operation.function_code = 4'(FLAGS_POPF);
           operation.size = full_size;
           operation.source_a = TEMPORARY_REGISTER;
-          operation.immediate = image_of(flags);
+          operation.immediate = image_of(flags_after);   // (RF clear: one popped set redirects)
           operation.writes_decoded_flags = 1'b1;
         end
         8'h69, 8'h6B: begin               // IMUL r, r/m, imm (6Bh's byte widens with its sign)
@@ -897,7 +900,7 @@ module decoder
   end
 
   // each role's micro-op whole
-  uop_t load_uop, store_address_uop, store_data_uop, adjust_uop, branch_uop, unknown_uop, assist_uop;
+  uop_t load_uop, store_address_uop, store_data_uop, adjust_uop, branch_uop, unknown_uop, refused_uop, assist_uop;
   uop_t exponent_load, exponent_store_address, exponent_store_data, pre_uop, post_uop;
   uop_t low_load, high_load, low_store_address, low_store_data, high_store_address, high_store_data;
   uop_t [UOPS_PER_INSTRUCTION-1:0] long_uops;
@@ -1052,6 +1055,9 @@ module decoder
     unknown_uop.size = 2'd2;
     unknown_uop.use_immediate = 1'b1;
     unknown_uop.immediate = event_t'{vector_number: VECTOR_UD, default: '0};
+    // an instruction refused at this CPL: one micro-op that raises #GP(0)
+    refused_uop = unknown_uop;
+    refused_uop.immediate = event_t'{vector_number: VECTOR_GP, has_code: 1'b1, default: '0};
     // an x87 instruction with a stack fault, before its long form: one micro-op that takes the assist
     assist_uop = '0;
     assist_uop.assists = 1'b1;
@@ -1060,13 +1066,14 @@ module decoder
 
   always_comb begin                     // CLD, STD (FC, FD); CLI, STI (FA, FB)
     flags_after = flags;
+    flags_after.resume = 1'b0;           // (as every instruction ends: POPF's and IRET's own, a redirect's)
     if (known && one_byte_map && opcode[7:1] == 7'b1111110) flags_after.direction = opcode[0];
-    if (known && one_byte_map && opcode[7:1] == 7'b1111101) flags_after.interrupts = opcode[0];
+    if (known && !refused && one_byte_map && opcode[7:1] == 7'b1111101) flags_after.interrupts = opcode[0];
   end
 
   // a string instruction, for the string sequencer: INS 6C, OUTS 6E, MOVS A4, CMPS A6, STOS AA, LODS AC, SCAS AE
   always_comb begin
-    string_instruction.valid = SEQUENCER && known && form == FORM_STRING;
+    string_instruction.valid = SEQUENCER && known && !refused && form == FORM_STRING;
     case ({opcode[7], opcode[3:1]})
       4'b0110: string_instruction.operation = STRING_INS;
       4'b0111: string_instruction.operation = STRING_OUTS;
@@ -1082,6 +1089,8 @@ module decoder
     string_instruction.direction = flags.direction;
     string_instruction.eip = own.eip;
     string_instruction.next_eip = eip + 32'(length);
+    string_instruction.refused = opcode[7:2] == 6'b011011 && cpl > flags.privilege;   // (INS's and OUTS's with REP:
+                                                                                      // their setup's check)
   end
 
   // the sequencer: a routine's micro-ops (routine.sv, x87_image.sv, or an x87 long form's); a form past four
@@ -1096,7 +1105,8 @@ module decoder
     uop_t [UOPS_PER_INSTRUCTION-1:0] integer_uops;
     logic [2:0]  integer_count;
     logic        integer_more;
-    routine u_routine (.step, .two_byte, .opcode, .reg_field, .rm, .memory, .long_form, .operand16,
+    routine u_routine (.step, .two_byte, .opcode, .reg_field, .rm, .memory, .long_form, .form(transfer_form),
+                       .inward_expected, .cpl, .operand16,
                        .modrm_address(address(ADDRESS_MODRM, 32'd0)),
                        .operation, .bit_offset(gpr(reg_field, full_size)),
                        .frame_size({window[at + 4'd2], window[at + 4'd1]}), .level(window[at + 4'd3][4:0]),
@@ -1128,8 +1138,23 @@ module decoder
   assign clock_roles = step[0] ? roles.second : roles.first;
   logic stack_faults;                    // an x87 instruction with a stack fault, before its long form: the assist
   assign stack_faults = x87 && x87_faults && !routine;
-  assign count = !known || stack_faults ? 3'd1 : routine ? routine_count : form_count;
-  assign more = known && !stack_faults && (routine ? routine_more : beyond_four && !step[0]);
+  // refused at this CPL (step4_plan.md M6c4, the model's need_cpl0 and need_iopl, before anything else the
+  // instruction does, a register form's #UD after it but LGDT's, LIDT's and INVLPG's): CPL 0's (HLT, LTR, LGDT,
+  // LIDT, INVLPG, CLTS, INVD, WBINVD, MOV to and from CRn, DRn and TRn), IOPL's (IN, OUT, CLI, STI, and INS and
+  // OUTS without REP: REP's is its setup's, when ECX isn't 0)
+  logic privileged, input_output, refused;
+  assign privileged = one_byte_map && opcode == 8'hF4
+                   || two_byte && (opcode == 8'h06 || opcode == 8'h08 || opcode == 8'h09 || opcode[7:2] == 6'b001000
+                                   || opcode == 8'h24 || opcode == 8'h26 || opcode == 8'h00 && reg_field == 3'd3
+                                   || opcode == 8'h01 && memory && (reg_field == 3'd2 || reg_field == 3'd3
+                                                                    || reg_field == 3'd7));
+  assign input_output = one_byte_map && (opcode[7:2] == 6'b111001 || opcode[7:2] == 6'b111011 || opcode == 8'hFA
+                                         || opcode == 8'hFB
+                                         || opcode[7:2] == 6'b011011 && own.repeat_prefix == REPEAT_NONE);
+  assign refused = !delivers && shape.opcode.form != FORM_PREFIX
+                && (privileged && cpl != 2'd0 || input_output && cpl > flags.privilege);
+  assign count = !known || stack_faults || refused ? 3'd1 : routine ? routine_count : form_count;
+  assign more = known && !stack_faults && !refused && (routine ? routine_more : beyond_four && !step[0]);
 
   // placed: each position takes its role's micro-op (an AND-OR, not a chain of overrides), with the
   // instruction's address (its first prefix's); a locked instruction's load and store address marked; a
@@ -1139,7 +1164,7 @@ module decoder
   endfunction
   uop_t [UOPS_PER_INSTRUCTION-1:0] placed;
   logic ordinary;                        // known, its form's roles
-  assign ordinary = known && !routine && !stack_faults;
+  assign ordinary = known && !routine && !stack_faults && !refused;
   // the bytes the model has fetched by the first micro-op, checked against CS's limit as it retires
   // (step4_plan.md M6c2c): the whole instruction; an unknown one's through its opcode, or through its ModRM and
   // displacement when the opcode is known (BT's group's imm8 not yet); one that reads its memory operand before
@@ -1153,14 +1178,15 @@ module decoder
                                && (opcode[7:2] == 6'b100000 || opcode == 8'h69 || opcode == 8'h6B
                                    || opcode[7:1] == 7'b1100000 || opcode[7:1] == 7'b1111011 && reg_field[2:1] == 2'd0);
   assign immediate_bytes = opcode == 8'h81 || opcode == 8'h69 || opcode == 8'hF7 ? (operand16 ? 4'd2 : 4'd4) : 4'd1;
-  assign head = known ? (reads_before_immediate ? whole - immediate_bytes : whole)
+  assign head = refused ? whole : known ? (reads_before_immediate ? whole - immediate_bytes : whole)
               : shape.opcode.known_opcode ? whole - 4'(two_byte && opcode == 8'hBA)
               : 4'(eip - own.eip) + at + 4'd1;
   always_comb
     for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) begin
-      placed[k] = when(!known && k == 0, unknown_uop)
+      placed[k] = when(refused && k == 0, refused_uop)
+                | when(!known && !refused && k == 0, unknown_uop)
                 | when(known && stack_faults && k == 0, assist_uop)
-                | when(known && routine, routine_uops[k])
+                | when(known && routine && !refused, routine_uops[k])
                 | when(ordinary && clock_roles[k] == ROLE_LOAD, load_uop)
                 | when(ordinary && clock_roles[k] == ROLE_PRE, pre_uop)
                 | when(ordinary && clock_roles[k] == ROLE_OPERATION, operation)

@@ -43,6 +43,7 @@ module integer_port
   input  logic [63:0]                         tsc,              // the time-stamp counter
   input  logic [31:0]                         fetch_base,       // the frame of the addresses in flight (core.sv)
   input  descriptor_t [SEGMENTS-1:0]          descriptors,      // the committed hidden parts (core.sv)
+  input  descriptor_t                         task_part,        // ... TR's
   input  logic [REGISTERS-1:0][31:0]          architectural,
   input  flags_t                              architectural_flags,
   // every integer port's finishing and write stages (this one's among them)
@@ -167,7 +168,7 @@ module integer_port
   end
   integer_unit #(.SHIFTER(SHIFTER)) u_unit (.uop(x_uop), .a, .b, .base, .c, .shift_amount(shifter_amount), .shift_nothing(shifter_nothing),
                                            .flags_in(flags_operand), .tsc,
-                                           .cpl(architectural[SELECTOR + int'(SEGMENT_CS)][1:0]), .descriptors, .fetch_base, .value(result), .flags(result_flags), .redirect,
+                                           .cpl(architectural[SELECTOR + int'(SEGMENT_CS)][1:0]), .descriptors, .task_part, .fetch_base, .value(result), .flags(result_flags), .redirect,
                                            .target, .fell_through, .string_batch, .raises);
 
   // a shift's count: as read (or the immediate), else from the write stage the bypass names, each decoded

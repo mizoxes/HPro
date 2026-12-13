@@ -14,7 +14,7 @@ package hpro_pkg;
                                          // clocks, the P6's 9)
   localparam int MEMORY_ENTRIES = 16;    // the memory queue (a load waits there for older stores' addresses: 8
                                          // held a load and a store a clock to one access a clock together)
-  localparam int REGISTERS = 35;         // renamed registers (register_t's numbers), in two domains: the integer
+  localparam int REGISTERS = 37;         // renamed registers (register_t's numbers), in two domains: the integer
                                          // one, 32-bit values (the GPRs, the temporaries, the x87 control word,
                                          // the system registers), and the x87 one above it, 80-bit values (its
                                          // value names and its temporary)
@@ -37,9 +37,11 @@ package hpro_pkg;
   localparam int TEMPORARY3 = 24;        // a third, for a segment load's selector beside its descriptor's dwords
   localparam int TASK_SELECTOR = 25;     // TR's selector (M6b4), renamed as the segments' are (STR reads it); its
                                          // hidden part kept as it commits (core.sv's task_descriptor)
-  localparam int X87_NAME = 26;          // the x87's eight value names, 26 to 33 (the stack's slots hold names:
+  localparam int TEMPORARY4 = 26;        // a fourth and a fifth, for a ring change's values (IRET's offset, CS,
+  localparam int TEMPORARY5 = 27;        // EFLAGS, outer ESP and SS at once: step4_plan.md M6c4)
+  localparam int X87_NAME = 28;          // the x87's eight value names, 28 to 35 (the stack's slots hold names:
                                          // x87_stack_t)
-  localparam int X87_TEMPORARY = 34;     // a memory operand on its way to an x87 operation
+  localparam int X87_TEMPORARY = 36;     // a memory operand on its way to an x87 operation
   localparam int UOPS_PER_INSTRUCTION = 4;   // the most a decoder gives a clock (an instruction past four takes
                                              // more clocks, alone: the sequencer's)
   localparam int STORE_ENTRIES = 16;     // the store queue
@@ -98,24 +100,29 @@ package hpro_pkg;
   } kind_t;
   typedef enum logic [3:0] {CONVERT_CBW, CONVERT_CWDE, CONVERT_CWD, CONVERT_CDQ, CONVERT_ZERO8, CONVERT_ZERO16,
                             CONVERT_SIGN8, CONVERT_SIGN16, CONVERT_BSWAP} convert_t;
-  // The decoded flags, EFLAGS's DF, IF, IOPL and ID, are not renamed: the decoders keep them in order and put
-  // them in the micro-ops that need them, as PUSHF's immediate. CLD, STD, CLI, STI and POPF carry them in
-  // their value's image to the architectural flags at commit. POPF carries the decoders' in its immediate:
-  // when the popped ones differ, it redirects to the next instruction, so the decoders start again from the
-  // committed ones. (DF steps the strings; IF lets INTR in at retirement; IOPL and ID change nothing but
-  // PUSHF's image until M6c4, ID being CPUID's detection, the i486's.)
-  localparam int DF = 10, IF = 9, IOPL = 12, ID = 21;   // their bits in the flags image (IOPL two)
+  // The decoded flags, EFLAGS's DF, IF, IOPL, RF and ID, are not renamed: the decoders keep them in order and
+  // put them in the micro-ops that need them, as PUSHF's immediate. CLD, STD, CLI, STI, POPF, IRET and a
+  // delivery carry them in their value's image to the architectural flags at commit. POPF carries the
+  // decoders' in its immediate: when the popped ones differ, it redirects to the next instruction, so the
+  // decoders start again from the committed ones. (DF steps the strings; IF lets INTR in at retirement; IOPL
+  // is IN's, OUT's, CLI's and STI's privilege; RF, which POPF and IRET load and every other instruction clears
+  // as it ends, is in an event's frame (and M6f: holds a code breakpoint off); ID is CPUID's detection, the
+  // i486's.)
+  localparam int DF = 10, IF = 9, IOPL = 12, RF = 16, ID = 21;   // their bits in the flags image (IOPL two)
   typedef struct packed {
+    logic       resume;                  // RF
     logic       identification;          // ID
     logic [1:0] privilege;               // IOPL
     logic       interrupts;              // IF
     logic       direction;               // DF
   } decoded_flags_t;
   function automatic logic [31:0] image_of(decoded_flags_t f);
-    return 32'(f.identification) << ID | 32'(f.privilege) << IOPL | 32'(f.interrupts) << IF | 32'(f.direction) << DF;
+    return 32'(f.resume) << RF | 32'(f.identification) << ID | 32'(f.privilege) << IOPL | 32'(f.interrupts) << IF
+         | 32'(f.direction) << DF;
   endfunction
   function automatic decoded_flags_t decoded_of(logic [31:0] image);
-    return '{identification: image[ID], privilege: image[IOPL+1:IOPL], interrupts: image[IF], direction: image[DF]};
+    return '{resume: image[RF], identification: image[ID], privilege: image[IOPL+1:IOPL], interrupts: image[IF],
+             direction: image[DF]};
   endfunction
   typedef enum logic [3:0] {FLAGS_CLC, FLAGS_STC, FLAGS_CMC, FLAGS_LAHF, FLAGS_SAHF,
                             FLAGS_DECODED,                        // CLD, STD, CLI, STI: the decoded flags after
@@ -125,11 +132,12 @@ package hpro_pkg;
                             FLAGS_WITH_COUNT,                     // the flags at bits 13:8 above a's low byte
                                                                   // (SHLD, SHRD by CL: the shift's count, flags)
                             FLAGS_POPF,                           // the decoders' decoded flags in the immediate
-                            FLAGS_LOAD                            // the image a's flags, its decoded flags on to
-                                                                  // commit, IF cleared unless b's bit 24 (IRET's
-                                                                  // immediate; a delivery's selector from its gate,
-                                                                  // the gate's type above it: a trap gate's): no
-                                                                  // redirect (its far jump's)
+                            FLAGS_LOAD,                           // IRET's: POPF's but for the redirect (its far
+                                                                  // jump's)
+                            FLAGS_HANDLER                         // a delivery's: the decoded flags of a (the
+                                                                  // pushed image) on to commit, RF cleared, and IF
+                                                                  // unless b's bit 24 (the selector from its gate,
+                                                                  // the gate's type above it: a trap gate's)
                            } flags_function_t;
   typedef enum logic [3:0] {BIT_TEST, BIT_SET, BIT_RESET, BIT_COMPLEMENT, BIT_SCAN_FORWARD, BIT_SCAN_REVERSE
                            } bit_function_t;                      // (HSoC's bit unit's operations)
@@ -148,8 +156,11 @@ package hpro_pkg;
                             SYSTEM_DESCRIPTOR_ACCESSED,           // a high dword (a) with its accessed bit set
                             SYSTEM_DESCRIPTOR_BASE,               // a descriptor's base from its low (a) and high (b)
                                                                   // dwords
-                            SYSTEM_CODE_SELECTOR                  // CS's selector after a far JMP or CALL: a's with
+                            SYSTEM_CODE_SELECTOR,                 // CS's selector after a far JMP or CALL: a's with
                                                                   // the RPL of b's (CS's: the CPL)
+                            SYSTEM_HANDLER_SELECTOR               // ... after a delivery inward: a's (a gate's dword
+                                                                  // at byte 2, its type kept above) with the DPL
+                                                                  // of b's (its descriptor's high dword) as RPL
                            } system_function_t;
   // KIND_PROTECTION's (step4_plan.md M6b4): a probe's (LAR, LSL, VERR, VERW) reads its descriptor at the offset
   // PROTECTION_OFFSET gives (0 for a selector that names none), checks it against the level PROTECTION_LEVEL and
@@ -170,10 +181,22 @@ package hpro_pkg;
                                                 // byte 2 (a: the type, DPL and P above the selector) against the
                                                 // IDT's limit (b) and CPL, for the immediate's gate_check_t; it
                                                 // raises #GP or #NP (its value the event_t)
-                            PROTECTION_IMAGE    // an x87 image loaded (FLDENV's, FRSTOR's: M6c3c) checked before
-                                                // any of it applies: its units at offset a, through the micro-op's
-                                                // segment, for the immediate's image_check_t; it raises #GP(0), or
-                                                // #SS(0) through SS, as the model's first failing unit would
+                            PROTECTION_IMAGE,   // an x87 image loaded (FLDENV's, FRSTOR's: M6c3c) checked before
+                                                // any of it applies: its units at offset a (less the image_check_t
+                                                // immediate's `below`), through the micro-op's segment; it raises
+                                                // #GP(0), or #SS(0) through SS, as the model's first failing unit
+                                                // would. Also a frame's, before its first store (M6c4): a
+                                                // delivery's at the same level, a far CALL's, ENTER's
+                            PROTECTION_STACK_LEVEL,  // a ring change's new SS (a) at the new CS's level (b's RPL;
+                                                     // its TI clear): else the immediate's stack_check_t event
+                                                     // with a's selector (step4_plan.md M6c4); and a's TI against
+                                                     // b's: a frame's room (b: a XOR PROTECTION_ROOM's)
+                            PROTECTION_TASK_STACK,   // the TSS's SS:ESP field for the level of a's RPL: its linear
+                                                     // address; #TS(TR's selector, b) when TR is not present or
+                                                     // the field past its limit (the immediate's stack_check_t)
+                            PROTECTION_ROOM          // a delivery's frame (the immediate's stack_check_t bytes)
+                                                     // below ESP a, in the stack of high dword b and low dword c
+                                                     // (its destination's): 0 when it fits, else 4 (a TI)
                            } protection_function_t;
   typedef struct packed {
     logic [21:0] unused;
@@ -182,7 +205,8 @@ package hpro_pkg;
     logic [7:0]  vector_number;
   } gate_check_t;
   typedef struct packed {
-    logic [23:0] unused;
+    logic [15:0] unused;
+    logic [7:0]  below;                  // its start below a (a frame's bytes below ESP)
     logic        dwords;                 // its units: dwords (else words: a 16-bit image's, as the model reads it)
     logic [6:0]  extent;                 // its bytes less one
   } image_check_t;
@@ -197,8 +221,9 @@ package hpro_pkg;
     logic [15:0] code;
   } event_t;
   localparam int EVENT_ON_OVERFLOW = 0;  // KIND_EVENT's function bit 0: only when OF is set (INTO)
-  localparam logic [7:0] VECTOR_DE = 8'd0, VECTOR_BP = 8'd3, VECTOR_OF = 8'd4, VECTOR_UD = 8'd6, VECTOR_NP = 8'd11,
-                         VECTOR_SS = 8'd12, VECTOR_GP = 8'd13;
+  localparam logic [7:0] VECTOR_DE = 8'd0, VECTOR_BP = 8'd3, VECTOR_OF = 8'd4, VECTOR_UD = 8'd6, VECTOR_DF = 8'd8,
+                         VECTOR_TS = 8'd10, VECTOR_NP = 8'd11, VECTOR_SS = 8'd12, VECTOR_GP = 8'd13,
+                         VECTOR_PF = 8'd14;
   // an event's delivery through the IDT (routine.sv): INT n's and INT 3's, or the front end's after an event's
   // flush (its pseudo instruction, at the event's instruction's EIP)
   typedef struct packed {
@@ -210,15 +235,45 @@ package hpro_pkg;
     logic [31:0] eip;                    // the EIP pushed
   } delivery_t;
   // what a descriptor is loaded for, by which the load port checks it (descriptor_check.sv, step4_plan.md M6c2b)
-  typedef enum logic [2:0] {USE_NONE,              // LAR, LSL, VERR, VERW, a long form's re-reads: unchecked
+  typedef enum logic [3:0] {USE_NONE,              // LAR, LSL, VERR, VERW, a long form's re-reads: unchecked
                             USE_DATA,              // DS, ES, FS, GS
                             USE_STACK,             // SS
                             USE_TRANSFER,          // CS by a far JMP or CALL
-                            USE_RETURN,            // CS by RETF or IRET
+                            USE_RETURN,            // CS by RETF or IRET (to an outer level: the assist's)
                             USE_HANDLER,           // CS by INT n's, INT 3's or INTO's delivery
                             USE_HANDLER_EXTERNAL,  // CS by an exception's or an interrupt's (EXT set)
-                            USE_TASK               // TR by LTR
+                            USE_TASK,              // TR by LTR
+                            USE_OUTER_RETURN,      // CS by RETF or IRET in the ring-change form (step4_plan.md
+                                                   // M6c4): USE_RETURN's check, without the assist
+                            USE_OUTER_STACK,       // SS by it: for its own RPL (PROTECTION_STACK_LEVEL checks
+                                                   // that RPL is CS's)
+                            USE_INNER_HANDLER,     // CS by a delivery in the ring-change form: USE_HANDLER's
+                            USE_INNER_HANDLER_EXTERNAL,   // check, without the assist; ... (EXT set)
+                            USE_INNER_STACK,       // SS by it, from the TSS: as USE_OUTER_STACK's, its faults #TS
+                            USE_INNER_STACK_EXTERNAL      // ... (EXT set)
                            } descriptor_use_t;
+  // a ring change's stack check's (PROTECTION_STACK_LEVEL's, _TASK_STACK's, _ROOM's): the event and the frame
+  typedef struct packed {
+    logic [17:0] unused;
+    logic [4:0]  frame_bytes;            // PROTECTION_ROOM's
+    logic        external;               // EXT, in the event's code
+    logic [7:0]  vector_number;          // #GP (a return's), #TS (a delivery's), #SS (the room's)
+  } stack_check_t;
+  // a far transfer's form after its descriptor's assist (the load's value, step4_plan.md M6c4): to another
+  // level (the ring-change form: a return's outward, a delivery's inward), and which descriptors in it are read
+  // as dwords, their accessed bits set (clear, or the GDT not 4-aligned: the long form's); or a delivery decoded
+  // inward, as predicted, whose handler keeps the level (back to the short form)
+  typedef struct packed {
+    logic level_kept;
+    logic stack_long;                    // the new stack's descriptor
+    logic code_long;                     // the code's (CS's)
+    logic ring_change;
+  } transfer_form_t;
+  // ... whether the instruction is decoded again in its long form (the ring-change form reads its descriptors
+  // long or short itself, by stack_long and code_long)
+  function automatic logic long_transfer(transfer_form_t f);
+    return !f.level_kept && !f.ring_change;
+  endfunction
   localparam int MULTIPLY_SIGNED = 0;    // function bit 0: IMUL (else MUL)
   localparam int MULTIPLY_HIGH = 1;      // function bit 1: the product's high half (MUL and IMUL r16/r32's eDX)
   localparam int MULTIPLY_PAIRED = 2;    // function bit 2: the low half of such a pair: the high half, next, reads
@@ -534,6 +589,7 @@ package hpro_pkg;
     segment_t          segment;          // the source's (DS, or an override; the destination's is ES)
     logic              direction;        // DF: the pointers step down
     logic [31:0]       eip, next_eip;    // its address (its first prefix's), the next instruction's
+    logic              refused;          // REP INS or OUTS at CPL above IOPL: #GP(0) unless ECX is 0 (M6c4)
   } string_t;
   // a REP string's batch, as its setup makes it (integer_unit.sv): at most STRING_BATCH elements, whether ECX
   // has more (the sequencer then sets up again), and whether its MOVS or STOS may move eight bytes a pair of
@@ -556,6 +612,7 @@ package hpro_pkg;
     segment_t      source_segment;       // ... in DS or an override's segment
     logic          destined;             // EDI addresses the destination (MOVS, CMPS, STOS, SCAS, INS), in ES ...
     logic          destination_written;  // ... and writes it (MOVS, STOS, INS)
+    logic          refused;              // #GP(0) unless ECX is 0 (string_t's), the batch empty
     string_batch_t predicted;            // (the check's)
   } string_setup_t;
   function automatic string_batch_t batch_of(input logic [31:0] ecx, input logic [31:0] esi, input logic [31:0] edi,
@@ -861,13 +918,15 @@ package hpro_pkg;
   // ... or an image's check: each reads segments' hidden parts as committed
   function automatic logic reads_hidden_parts(input uop_t uop);
     reads_hidden_parts = sets_up_batch(uop)
-                      || uop.kind == KIND_PROTECTION && uop.function_code == 4'(PROTECTION_IMAGE);
+                      || uop.kind == KIND_PROTECTION && (uop.function_code == 4'(PROTECTION_IMAGE)
+                                                         || uop.function_code == 4'(PROTECTION_TASK_STACK));
   endfunction
   function automatic logic reads_destination(input uop_t uop);
     reads_destination = uop.kind == KIND_LOAD && uop.function_code[LOAD_MERGES]
                      || sets_up_batch(uop)
                      || uop.kind == KIND_MULTIPLY && uop.size != 2'd2
                      || uop.kind == KIND_DIVIDE && !uop.function_code[DIVIDE_REMAINDER]
+                     || uop.kind == KIND_PROTECTION && uop.function_code == 4'(PROTECTION_ROOM)
                      || merges_into_third(uop);
   endfunction
   // the first micro-op of a pair renamed in one clock, the second's sources found beside it (as it read them):

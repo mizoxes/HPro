@@ -58,6 +58,8 @@ module front_end
   input  logic [31:0]                    fetch_base,        // the frame of fetch's linear addresses (core.sv): an
                                                             // instruction's EIP is its address less it
   input  logic                           flush_assist,      // ... an assist's: its instruction long (align.sv)
+  input  transfer_form_t                 flush_form,        // ... a far transfer's form (step4_plan.md M6c4)
+  input  logic [1:0]                     cpl,               // the committed CS selector's RPL (the decoders')
   input  logic                           flush_event,       // ... an event's: its delivery (flush_target its
   input  delivery_t                      flush_delivery,    // instruction's address)
   input  decoded_flags_t                 flush_flags,       // the committed decoded flags
@@ -216,10 +218,21 @@ module front_end
   end
   // an assist's flush: its instruction, the first found but a prefix alone, is given alone in its long form
   // (align.sv) until it moves on
+  // (in a ring change's form, the long form is CS's descriptor's: transfer_form_t)
   logic             long_form;
+  transfer_form_t   form;
+  // a delivery above CPL 0 is decoded inward at once (its handler's level is almost always inner): until one
+  // keeps the level, then again from the next ring change (the decoders' `inward_expected`, step4_plan.md M6c4)
+  logic             inward_expected;
   always_ff @(posedge clk)
-    if (reset || restart) long_form <= flush && flush_assist && !delivering;
-    else if (moves && found[0] && found_shape[0].opcode.form != FORM_PREFIX) long_form <= 1'b0;
+    if (reset) inward_expected <= 1'b1;
+    else if (flush && flush_assist && (flush_form.level_kept || flush_form.ring_change))
+      inward_expected <= !flush_form.level_kept;
+  always_ff @(posedge clk)
+    if (reset || restart) begin
+      long_form <= flush && flush_assist && !delivering && long_transfer(flush_form);
+      form <= flush && flush_assist && !delivering ? flush_form : '0;
+    end else if (moves && found[0] && found_shape[0].opcode.form != FORM_PREFIX) {long_form, form} <= '0;
   align u_align (.bytes(ring_bytes), .lengths(ring_lengths), .ends(ring_ends), .wraps(ring_wraps),
                  .shapes(ring_shapes), .blocks(ring_blocks), .head(ring_head), .available, .take(moves), .ahead66, .long_form,
                  .tail(ring_tail), .jumps(ring_jumps), .jump_from(ring_jump_from), .starts(ring_starts),
@@ -268,11 +281,13 @@ module front_end
   btb_way_t [1:0]        aligned_way;
   code_position_t [1:0]  aligned_code_tail;   // just after its last block's place in the code lines
   logic                  aligned_long_form;   // the first is an assist's, in its long form
+  transfer_form_t        aligned_form;        // ... a far transfer's form
   always_ff @(posedge clk) begin
     if (reset || refetch) begin
       aligned <= {1'b0, injects};
       aligned_delivers <= injects;
-      aligned_long_form <= flush_assist;
+      aligned_long_form <= flush_assist && long_transfer(flush_form);
+      aligned_form <= flush_assist ? flush_form : '0;
       aligned_window[0] <= {112'd0, flush_event ? flush_delivery.vector_number : delivery.vector_number,
                             8'hCD};
       aligned_length[0] <= 4'd2;
@@ -287,6 +302,7 @@ module front_end
       aligned_length <= found_length;
       aligned_shape <= found_shape;
       aligned_long_form <= long_form && found_shape[0].opcode.form != FORM_PREFIX;
+      aligned_form <= found_shape[0].opcode.form != FORM_PREFIX ? form : '0;
       aligned_eip <= found_address;
       aligned_fetched <= found_fetched;
       aligned_set <= found_set;
@@ -319,8 +335,9 @@ module front_end
   for (d = 0; d < 2; d++) begin : g_decoder
     decoder #(.SEQUENCER(d == 0)) u_decoder (
       .window(aligned_window[d]), .length(aligned_length[d]), .eip(aligned_eip[d]), .shape(aligned_shape[d]),
-      .long_form(d == 0 && aligned_long_form), .delivers(d == 0 && aligned_delivers), .delivery,
-      .flags(d == 0 ? flags : flags_after[0]),
+      .long_form(d == 0 && aligned_long_form), .transfer_form(d == 0 ? aligned_form : '0),
+      .inward_expected(d == 0 && inward_expected), .delivers(d == 0 && aligned_delivers), .delivery,
+      .flags(d == 0 ? flags : flags_after[0]), .cpl,
       .x87_stack(d == 0 ? x87_stack : x87_stack_after[0]), .x87_stack_after(x87_stack_after[d]), .x87(x87[d]),
       .x87_stack_unknown(stack_unknown[d]),
       .prefixes(d == 0 ? prefixes : '0),

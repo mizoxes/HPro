@@ -89,14 +89,19 @@ n and INT 3 decode into directly:
 - the gate's selector and type, read as one dword at the gate's byte 2;
 - the handler's code descriptor, as any far transfer loads it;
 - the gate's offset as two words, and the handler's linear address;
-- EFLAGS (a fault's with RF set), CS and EIP pushed, and the error code;
+- the frame checked whole on the stack, then EFLAGS (a fault's with RF
+  set), CS and EIP pushed, and the error code;
 - the flags (an interrupt gate clears IF), CS's selector, ESP;
 - a jump that always redirects as it retires, so fetch and the decoded
   flags start again from commit's.
 
 The model delivers an event as part of the instruction that raised it, and
 the testbench compares the pseudo instruction's retirement against that
-step. If the handler's code descriptor has its accessed bit clear, the
+step. An event the delivery itself raises is delivered in its place, or
+#DF by the i486's rules, and one raised delivering #DF shuts the core down
+(the core remembers the vector being delivered until an instruction
+retires whole). A handler at an inner level is the assist's: the front end
+puts the pseudo instruction in again in its ring-change form (chapter 20). If the handler's code descriptor has its accessed bit clear, the
 delivery takes the assist, and the front end puts the pseudo instruction in
 again in its long form. IRET is the same routine run backwards: CS, its
 descriptor, EIP and EFLAGS popped, then the same always-redirecting jump.

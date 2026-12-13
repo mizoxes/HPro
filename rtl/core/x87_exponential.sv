@@ -87,7 +87,6 @@ module x87_exponential
       lead <= signed_lead;
       lead_exponent <= n.exponent;
       x_fixed <= (x_q.sign ? -signed_lead : signed_lead) >>> -n.exponent;   // (truncated: floor; |x| <= 1)
-      negative <= x_q.sign;
     end
     if (elapsed == 6'(POINTED)) begin
       automatic fixed_t rounded = (x_fixed + (fixed_t'(1) <<< 72)) >>> 73;
@@ -123,6 +122,7 @@ module x87_exponential
 
   // ---- the sum ----
   always_ff @(posedge clk) begin
+    if (elapsed == 6'(UNPACKED)) negative <= x_q.sign;   // (k 0's sign: x's)
     if (elapsed == 6'(U0 + M)) {u, lead_u} <= {product[0], product[1]};
     if (elapsed == 6'(L1 + M)) begin
       {u2, u_sixth, u_120th} <= {product[0], product[1], product[2]};

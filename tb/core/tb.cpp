@@ -43,7 +43,7 @@ extern "C" {
 
 // hpro_pkg's register numbers the bench reads
 enum { CONTROL = 10, CR0 = 11, CR2 = 12, CR3 = 13, GDT_BASE = 14, GDT_LIMIT = 15, IDT_BASE = 16, IDT_LIMIT = 17,
-       SELECTOR = 18, TASK_SELECTOR = 25, X87_NAME = 26 };
+       SELECTOR = 18, TASK_SELECTOR = 25, X87_NAME = 28 };
 static const size_t MEMORY_BYTES = 1 << 24;   // (HSoC's CPU bench's: stage B's segments reach 202000h, E's window 600000h)
 static std::vector<uint8_t> core_memory(MEMORY_BYTES), model_memory(MEMORY_BYTES);
 static std::vector<int> cached(MEMORY_BYTES, -1);   // a byte stored into the data cache, its line there, not on the bus since
@@ -195,9 +195,10 @@ static unsigned model_flags(uint32_t eflags) {
            ((eflags >> 4 & 1) << 2) | ((eflags >> 2 & 1) << 1) | (eflags & 1);
 }
 
-// ... and its decoded flags in the core's decoded_flags_t, {ID, IOPL, IF, DF}
+// ... and its decoded flags in the core's decoded_flags_t, {RF, ID, IOPL, IF, DF}
 static unsigned model_decoded_flags(uint32_t eflags) {
-    return ((eflags >> 21 & 1) << 4) | ((eflags >> 12 & 3) << 2) | ((eflags >> 9 & 1) << 1) | (eflags >> 10 & 1);
+    return ((eflags >> 16 & 1) << 5) | ((eflags >> 21 & 1) << 4) | ((eflags >> 12 & 3) << 2) | ((eflags >> 9 & 1) << 1)
+         | (eflags >> 10 & 1);
 }
 
 // a segment register's hidden part on the core (core.sv's descriptors: descriptor_t, ES first)
@@ -272,10 +273,12 @@ static std::vector<uint8_t> core_view() {
 }
 // ... against the model's, but for the bytes stored since the model's last step (the oldest instruction's own,
 // when its micro-ops retire over more than a clock)
-static bool agrees(const std::vector<size_t> &stored) {
+// the first byte at which memory differs from the model's, but those `stored`; -1 when it agrees
+static long disagreement(const std::vector<size_t> &stored) {
     std::vector<uint8_t> view = core_view();
     for (size_t a : stored) view[a] = model_memory[a];
-    return view == model_memory;
+    for (size_t a = 0; a < view.size(); a++) if (view[a] != model_memory[a]) return (long)a;
+    return -1;
 }
 
 int main(int argc, char **argv) {
@@ -317,6 +320,7 @@ int main(int argc, char **argv) {
                                                       // whether it was a stack fault (its values the indefinite)
     bool underflow = false;                           // ... whether it raised UE
     bool draining = false;                         // at the end: until the last stores are written
+    bool shut_down = false;                        // ... a shutdown's
     unsigned long drained = 0;
     for (;;) {
         core.clk = 0;
@@ -349,9 +353,10 @@ int main(int argc, char **argv) {
                 }
         // (the model has run exactly the instructions older than the one at the head; that one's own stores
         // may be in memory too, when its micro-ops retire over more than a clock)
-        if (bus.head_access && !agrees(stored)) {
-            fprintf(stderr, "%s: an access at the head at clock %lu without the older stores in memory (model EIP %08X)\n",
-                    argv[1], clocks, m.eip);
+        if (long a = bus.head_access ? disagreement(stored) : -1; a >= 0) {
+            fprintf(stderr, "%s: an access at the head at clock %lu without the older stores in memory (model EIP "
+                    "%08X; at %05lX: core %02X, model %02X)\n", argv[1], clocks, m.eip, a, core_view()[a],
+                    model_memory[a]);
             return 1;
         }
         core.eval();
@@ -401,7 +406,12 @@ int main(int argc, char **argv) {
                 verdict |= (uint32_t)model_ports[0x84 + k] << (8 * k);
                 untouched |= (uint32_t)(uint8_t)((0x84 + k) * 37 + 11) << (8 * k);
             }
-            if (verdict_kept && verdict != 0 && verdict != untouched) {
+            // (a program whose end is a shutdown says so first: OUT 86h, EAX 5Dh, as HSoC's runner takes it)
+            if (shut_down != (model_ports[0x86] == 0x5D)) {
+                fprintf(stderr, "%s: %s\n", argv[1], shut_down ? "an unexpected shutdown" : "no shutdown, expected");
+                return 1;
+            }
+            if (verdict_kept && !shut_down && verdict != 0 && verdict != untouched) {
                 fprintf(stderr, "%s: the program reported its check %u failed\n", argv[1], verdict);
                 return 1;
             }
@@ -412,6 +422,14 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (!retired) {
+            if (core.shutdown) {                   // the end: a shutdown, as the model's at its instruction
+                if (model_step(&m) != STEP_SHUTDOWN) {
+                    fprintf(stderr, "%s: the core shut down at %08X, the model didn't\n", argv[1], m.eip);
+                    return 1;
+                }
+                draining = shut_down = true;
+                continue;
+            }
             if (++since_retirement > 1000) {
                 fprintf(stderr, "%s: no retirement for 1000 clocks at clock %lu (model EIP %08X)%s\n", argv[1],
                         clocks, m.eip, halted ? ", rename held at HLT" : "");
@@ -474,6 +492,7 @@ int main(int argc, char **argv) {
             uint32_t gdt_base = m.gdt_base;                // (the table as the instruction starts: LGDT's old one)
             uint16_t gdt_limit = m.gdt_limit;
             std::vector<bool> accessed = accessed_descriptors(gdt_base, gdt_limit);
+            unsigned cpl = m.seg[CS].selector & 3;
             step_t step;                                   // (an event's: its delivery, the core's pseudo
             do                                             // instruction's)
                 if (step = model_step(&m); step != STEP_OK && step != STEP_EVENT) {
@@ -485,12 +504,14 @@ int main(int argc, char **argv) {
             // a locked sequence for each accessed bit set; and through a GDT not 4-aligned (a descriptor read in
             // the assist's long form, which sets the bit locked whether it was set or not), for a segment load, a
             // CS load, unless it faulted (its check comes before its locked read), or an event's delivery (its
-            // handler's CS); and for LTR, unless it faulted
+            // handler's CS), two for a ring change (CS's and SS's); and for LTR, unless it faulted
             std::vector<bool> accessed_after = accessed_descriptors(gdt_base, gdt_limit);
             unsigned set = 0;                              // (a store may clear one: not counted)
             for (size_t d = 0; d < accessed.size(); d++) set += accessed_after[d] && !accessed[d];
             int segment = loaded_segment(eip);
-            locked += set ? set : (gdt_base & 3) && (step == STEP_EVENT
+            bool ring_change = (m.seg[CS].selector & 3) != cpl;
+            locked += (gdt_base & 3) && ring_change ? 2
+                    : set ? set : (gdt_base & 3) && (step == STEP_EVENT
                                                      || step == STEP_OK && (loads_code_segment(eip, overflow)
                                                                             || segment >= 0 && (m.seg[segment].selector
                                                                                                 & 0xFFFC) != 0));
@@ -601,6 +622,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, " flags %02X decoded %02X\n", model_flags(m.eflags), model_decoded_flags(m.eflags));
             return 1;
         }
-        if (m.eip == eip || read_bytes(model_memory, m.eip, 1) == 0xF4) draining = true;   // jmp $, or HLT next
+        // the end: jmp $, or HLT next at CPL 0 (where it halts: above, it raises #GP)
+        if (m.eip == eip || read_bytes(model_memory, m.eip, 1) == 0xF4 && (m.seg[CS].selector & 3) == 0) draining = true;
     }
 }

@@ -40,9 +40,27 @@ module code_cache (
     tag_of = line[31:11];
   endfunction
 
-  // the tags, and each line's valid bit
-  (* ram_style = "distributed" *) line_tag_t tags [WAYS][SETS];
+  // each line's valid bit, and the tags: a memory for each way (written alone, so that each is distributed
+  // RAM, a copy for each set read: Vivado makes flops of one memory written at a computed way), read at the
+  // asking block's set, an install's and a store's two lines'
   logic [WAYS-1:0][SETS-1:0] valid;
+  set_t                      install_set;
+  set_t [1:0]                written_set;
+  way_t                      victim;
+  logic                      installing;
+  line_tag_t [WAYS-1:0]      read_tags, install_tags;
+  line_tag_t [1:0][WAYS-1:0] written_tags;
+  genvar way;
+  generate
+  for (way = 0; way < WAYS; way++) begin : g_way
+    (* ram_style = "distributed" *) line_tag_t tags [SETS];
+    always_ff @(posedge clk) if (installing && victim == way_t'(way)) tags[install_set] <= tag_of(install_line);
+    assign read_tags[way] = tags[set_of(read_block)];
+    assign install_tags[way] = tags[install_set];
+    assign written_tags[0][way] = tags[written_set[0]];
+    assign written_tags[1][way] = tags[written_set[1]];
+  end
+  endgenerate
 
   // the asking clock: the set's ways compared (and the last code line), the hitting way's line read
   logic [WAYS-1:0] way_hit;
@@ -50,7 +68,7 @@ module code_cache (
   always_comb begin
     hit_way = '0;
     for (int w = 0; w < WAYS; w++) begin
-      way_hit[w] = valid[w][set_of(read_block)] && tags[w][set_of(read_block)] == tag_of(read_block);
+      way_hit[w] = valid[w][set_of(read_block)] && read_tags[w] == tag_of(read_block);
       if (way_hit[w]) hit_way = way_t'(w);
     end
   end
@@ -65,30 +83,26 @@ module code_cache (
 
   // an install: its way (the first invalid, else the next in turn), unless its set has the line, or a store
   // written now invalidates it
-  set_t            install_set;
   logic [WAYS-1:0] install_present;
-  way_t            victim, turn;
-  logic            installing;
+  way_t            turn;
+  assign install_set = set_of(install_line);
   always_comb begin
-    install_set = set_of(install_line);
     victim = turn;
     for (int w = WAYS - 1; w >= 0; w--) if (!valid[w][install_set]) victim = way_t'(w);
     for (int w = 0; w < WAYS; w++)
-      install_present[w] = valid[w][install_set] && tags[w][install_set] == tag_of(install_line);
+      install_present[w] = valid[w][install_set] && install_tags[w] == tag_of(install_line);
   end
   assign installing = install && !(|install_present)
                     && !(invalidate && (invalidate_lines[0] == install_line || invalidate_lines[1] == install_line));
   // the ways a store's lines are in
-  set_t [1:0]           written_set;
   logic [1:0][WAYS-1:0] written;
+  assign written_set = {set_of(invalidate_lines[1]), set_of(invalidate_lines[0])};
   always_comb
     for (int l = 0; l < 2; l++) begin
-      written_set[l] = set_of(invalidate_lines[l]);
       for (int w = 0; w < WAYS; w++)
-        written[l][w] = invalidate && tags[w][written_set[l]] == tag_of(invalidate_lines[l]);
+        written[l][w] = invalidate && written_tags[l][w] == tag_of(invalidate_lines[l]);
     end
   always_ff @(posedge clk) begin
-    if (installing) tags[victim][install_set] <= tag_of(install_line);
     if (reset) begin
       valid <= '0;
       turn <= '0;

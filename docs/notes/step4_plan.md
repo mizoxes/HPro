@@ -1020,6 +1020,158 @@ programs in core_random, D21's rows, mutants.
     the two units and a unit across 4 G. Mutants (build/m6/mutants_m6c3c.sh, _again): 10, 9 caught and the
     equivalent one gone (the 16-bit last window's after image_loads gained a 4-aligned 16-bit FRSTOR near the
     limit: the image at FA2h had taken the long form).
+  - **M6c4's design (2026-12-13): ring changes, CPL's checks, the frames, #DF and shutdown.** The goal's
+    measure: HSoC's own system.asm and int_fault.asm run on HPro against the model (today system.asm
+    passes up to its IRETD to ring 3; int_fault reaches its #DF case). In the model CPL changes only by a
+    delivery inward (the TSS's SS and ESP for the new level) and by IRET or RETF outward (the outer SS and
+    ESP popped; DS to GS that the outer level may not use nulled); far JMP and CALL keep CPL (no gates).
+    *Decided*:
+    - *A change of CPL refetches as it commits*: CS's selector move whose RPL differs from CPL (rob.sv),
+      so every younger micro-op runs with the committed CPL, and the decoders may read it.
+    - *A ring change is the assist's*: the same-level forms stay as they are (fast); the short form's CS
+      descriptor load (its eight bytes) takes the assist when the transfer changes level (a return's RPL
+      above CPL; a handler's DPL below it, not conforming), its value saying so, and the front end decodes
+      the instruction again in its ring-change form (the long form's descriptors, the outer or inner stack).
+      Why: whether the level changes is known only from the selector popped or the gate read; a transfer
+      that changes it is rare (an interrupt from ring 3 and its IRET), and its form is long.
+    - *Two more temporaries* (TEMPORARY4, TEMPORARY5): a ring change holds five values at once (IRET's
+      offset, CS, EFLAGS, outer ESP and SS, all read from the old stack before SS changes).
+    - *The stacks' checks*: PROTECTION_STACK_LEVEL (the new SS's RPL against the level: #GP, or a delivery's
+      #TS with EXT), the descriptor's uses USE_OUTER_STACK and USE_INNER_STACK (the RPL as the level),
+      PROTECTION_TASK_STACK (TR present, its SS and ESP field within its limit: #TS; its value the field's
+      linear address), PROTECTION_FRAME (the inner frame's room against the new SS's dwords: #SS(SS)).
+      DS to GS are nulled as an outward CS commits (core.sv: no micro-ops; the refetch follows).
+    - *CPL's checks at decode*: HLT, LGDT, LIDT, LTR, MOV CRn, CLTS, INVD, WBINVD at CPL > 0, and CLI,
+      STI, IN, OUT, INS, OUTS at CPL > IOPL, decode as #GP(0) (as an instruction outside the set decodes
+      as #UD); POPF's and IRET's flags keep IF and IOPL by the model's rules (the integer unit: CPL and the
+      decoded flags it has).
+    - *A frame is checked whole before its first store* (PROTECTION_IMAGE's check, on the stack: a delivery
+      at the same level, a far CALL, ENTER with a level), as the model writes none of a faulting frame (they
+      are not D84's); a delivery's fault is #DF by the model's classes, and one in #DF's shutdown (rename
+      held, as HLT's, with no event to end it; the bench ends there as the model's runner does).
+    - *Steps*: **M6c4a** the refetch, the assist's ring-change form, the temporaries, IRET and RETF outward
+      (rings_out.asm: to ring 3 with IOPL 3, the outer stack's checks at CPL 0); **M6c4b** the delivery
+      inward through the TSS (#TS, the frame's room); **M6c4c** CPL's checks (system.asm whole); **M6c4d**
+      the frames, #DF, shutdown (int_fault.asm), PUSHA's mid-fault case on a ring-3 stack.
+  - **M6c4a-c built (2026-12-13): ring changes both ways, CPL's checks**, as designed, with these settled in
+    the building:
+    - *The assist's value is the transfer's form* (hpro_pkg's transfer_form_t: the ring change, and which of
+      CS's and the new stack's descriptors is long), from any assisting load (load_port.sv: a descriptor
+      read's, else 0; rob.sv takes it from a load). A descriptor whose accessed bit is clear takes the assist
+      again inside the ring-change form, for its own long form only: the other's bit, already set, is not
+      written again (the model writes none that is set; under paging a write would set a page's D bit). A
+      GDT not 4-aligned makes both long, every time (as its long form already writes every bit it reads). A
+      handler's level is read from its descriptor, unknown while its eight bytes are not 4-aligned: its long
+      form's dword check finds it (USE_HANDLER's dword read assists too).
+    - *The inward form* (routine.sv): the handler's selector made its level (SYSTEM_HANDLER_SELECTOR); the
+      TSS's field from TR's hidden part (PROTECTION_TASK_STACK, the integer unit given TR's descriptor;
+      rename waits while LTR is in flight, as for a segment load); the new SS's level, then its descriptor
+      (USE_INNER_STACK: #TS for null, outside, type; #SS not present); the frame's room from its two dwords
+      (PROTECTION_ROOM: its third source the low dword), raised as a level check's TI difference (PROTECTION_
+      STACK_LEVEL compares RPL and TI, with the immediate's event: the protection functions are 16, full);
+      then the frame stored linear at the stack's base plus the new ESP, before SS, ESP and CS move (the old
+      SS and ESP read as they are). 41 micro-ops (56 with both long); INT n from ring 3 is within the i486's
+      71 clocks.
+    - *Two descriptor uses more* (USE_OUTER_RETURN, USE_OUTER_STACK, USE_INNER_HANDLER(_EXTERNAL),
+      USE_INNER_STACK(_EXTERNAL): descriptor_use_t is four bits): the ring-change form's reads check as the
+      short form's but do not take the level's assist again.
+    - *CPL's checks at decode* (decoder.sv's `refused`): MOV CRn, DRn, TRn at CPL > 0 are #GP(0) before
+      their #UD (CR1, TR0: the model's order), LGDT's, LIDT's, INVLPG's register forms #UD first; REP INS and
+      OUTS take the check in their setup (string_setup_t's `refused`: #GP(0) unless ECX is 0, the batch
+      empty), as the model checks in its first element. POPF's and IRET's IOPL and IF kept by the integer
+      unit (its CPL, the decoders' IOPL in the immediate).
+    - *The bench* ends a program at an HLT only at CPL 0 (above, HLT raises #GP: system.asm's check 53 had
+      ended it there, unseen), and counts a ring change through a GDT not 4-aligned as two locked sequences.
+    - Tests: rings.asm (both ways at levels 0 to 3, the 16-bit forms, the nulling, the long forms, a GDT not
+      4-aligned, the outward faults; the TSS's stack refused or taken, from ring 3 with conforming handlers),
+      cpl_checks.asm; HSoC's system.asm passes whole.
+  - **M6c4d built (2026-12-13): #DF, shutdown, RF, frames whole, the inward prediction.**
+    - *#DF and shutdown in core.sv's event commit*: while an exception's delivery is in flight (the front
+      end's pseudo instruction for an event not INT n's, INT 3's or INTO's; from its event until the first
+      instruction retires whole, an assist's flush keeping it), an event it raises meets its vector by the
+      model's classes (contributory twice, or #PF then any but benign: #DF, code 0); one raised delivering #DF
+      shuts down: no event is delivered, fetch restarts at the instruction (harmless) and rename holds
+      (`shutdown`, until reset; M6d: NMI). No special bus cycle yet, as HLT has none (M6d).
+    - *RF is a decoded flag* (found by int_fault.asm: an INT n after the #TS handler's IRET pushed RF clear;
+      the model's is set). POPF and IRET load it; the decoders clear it after every instruction, and commit
+      clears it at an instruction's end unless the instruction wrote the decoded flags (`decoded_written`);
+      a frame pushes it as it stands (a fault's set); PUSHF's image has it clear; a handler starts with it
+      clear (FLAGS_HANDLER, split from IRET's FLAGS_LOAD: the gate's IF rule and RF's clearing are the
+      handler's alone).
+    - *A frame checked whole before its first store* (found by frames.asm's marked bytes: the end compare
+      had missed it, PUSHAD overwriting them): PROTECTION_IMAGE through SS, its image_check_t given `below`
+      (the frame's bytes under ESP) so the check is one micro-op on ESP: a delivery at the same level, a far
+      CALL, and ENTER with a level (the frame below ESP and, from level 2, the copies' reads below EBP: a
+      copy's read past the limit would otherwise leave EBP's push written). The delivery's long form now has
+      29 micro-ops (segment_uops 32, every step's four in range).
+    - *An inward delivery is predicted* (found by the latency row "retf out; int in", 12.89 a link against
+      12.56: the INT inward took 64 clocks, then 12 to the handler, against the i486's 71, most of it the
+      short form's trip to its assist). Above CPL 0 a delivery decodes in the ring-change form at once while
+      the front end's `inward_expected` holds; a handler that keeps the level (conforming, or DPL = CPL) takes
+      the assist back (transfer_form_t's `level_kept`), which clears the bit until the next ring change's
+      assist. INT inward now 48 clocks.
+    - *The bench* ends at a shutdown, as the model's: the model must shut down there too, and the program
+      must have said so (OUT 86h, EAX 5Dh, HSoC's runner's rule); a shutdown not announced fails. It names
+      the first byte that differs at a head access.
+    - Latency (tools/latency.py, new rows): INT n inward with IRET outward 44.2 an instruction (bound
+      (71 + 36) / 2 = 53.5; 52.4 before the prediction); RETF outward and INT inward with the CALL, PUSHes, ADD
+      and RET around them 11.1 (bound 113 / 9 = 12.56; 12.89 before it: slower, the bug). Every row within the
+      P6's.
+    - Tests: frames.asm (both edges of a page-limited ring 3 stack, every frame kind, ENTER's copy, PUSHAD's
+      D84, ring 3 handlers keeping the level); HSoC's int_fault.asm passes (its end the announced shutdown).
+      core_system now runs rings, cpl_checks, frames and HSoC's int_soft, system and int_fault on 8 buses.
+    - Mutants (build/m6/mutants_m6c4.sh, _again): 24. Caught 19 at first; of the rest, two were dead code,
+      now removed (CS's descriptor long for a stack's misaligned read, which never comes: CS's assist makes
+      both long first; and the delivery's end in its event's clock, which never comes: its jump always
+      redirects); and two more, found dead by tests made to catch them (cpl_checks.asm's 82-85: a RETF out
+      with no redirect, CLI after it; an INT in, predicted, to a handler whose first instruction is CLI; a
+      RETF out to code not yet accessed): the ROB's refetch at a change of CPL (a jump that always redirects
+      at retirement follows every one: a delivery's, IRET's, a ring change's) and CS's long form choosing the
+      instruction's long form (the ring-change form reads its descriptors itself), both removed.
+      `inward_expected` survives every check but the clocks: without it an INT n and IRET at ring 3 take 31.3
+      clocks an instruction, with it 23.2 (bound 32, the new row "int n; iret ring 3"): kept.
+  - **Vivado on this machine (2026-12-13).** Vivado 2026.1 (installed by the user, ~/Xilinx, the Zynq
+    UltraScale+ and Kria devices only) needs a licence even free: the Basic tier, node-locked to WSL's MAC
+    (if WSL's adapter changes MAC, the free licence is made again). Two system pieces missing, met without a
+    system package: en_US.UTF-8 (a user copy by localedef, found by LOCPATH) and libncurses.so.5 and
+    libtinfo.so.5 (links to the .so.6 in ~/.local/lib/vivado-compat). tools/vivado.sh: a design out of
+    context on xck26-sfvc784-2LV-c, 4 threads, 12 GB, its LUTs, registers, BRAM, URAM, DSPs and Fmax.
+    **The user's direction (2026-12-13): room left on the XCK26 may go to more of the core (a larger ROB, more
+    integer units and the like), but only once everything else is finished**: the sweeps above (build/perf/
+    size_sweep.txt: ROB 48 -3.1%, ROB 64 -6.9%, three decoders, the L2) are where that work starts.
+    **The core on the XCK26, first synthesis (2026-12-13, build/vivado/core): 174,231 LUTs (149% of 117,120),
+    50,984 flops, 13 RAMB36 and 73 RAMB18 (35% of the block RAM), 207 DSPs (17%): it does not fit.** By block
+    (LUTs): the front end 57K (the routine 14K, the fetch queue 12K, the micro-op queue 11K, decoder 0 4.5K),
+    the x87 44K (the transcendental unit 30K and 183 DSPs: FPATAN alone 10K), the integer queue 11K, the ROB
+    9K, the code cache 9K (was 14K: below). Synthesis flattened needs one process (each forked process took
+    4 GB more: with four, out of memory) and 26 minutes. The A9's 44.5K ALMs (2026-12-12) were before most
+    of the x87 and M6. **Decided: area work to fit the XCK26, D21 whole**, as the user chose the KV260: first
+    the routine into a ROM, and the x87 transcendentals rebuilt to the Pentium Pro's latencies (FSIN up to
+    about 100 clocks, FPATAN 150: one iterative unit, shared, fits them in a fraction of 30K); Fmax meanwhile
+    from place and route on the XCZU7EV (the same fabric and speed grade, 230K LUTs).
+    **The core's Fmax, first (2026-12-13, placed and routed on the XCZU7EV-2LV at 7 ns, build/vivado/core_zu7):
+    48.8 MHz** (173,484 LUTs, 207 DSPs, 49.5 BRAM36), so about 13 fps (3.67M clocks a frame). The worst path
+    20.5 ns, 49 levels (16 CARRY8), 65% routing: the decode clock, aligned_window into the return stack
+    (`returns`), the decoded micro-ops, `known_value`, the order history. By the synthesized netlist's
+    3,000 worst endpoints (paths/paths.txt, estimates at 7 ns): the decode clock to -10.5 ns; then the aligner
+    (aligned_window into itself) -4.4, the store data port's x87 bypass into the store queue -4.3; nothing
+    else among them. So 35 fps on the KV260 asks about 2.7 times this Fmax (128 MHz or more) and 40% less
+    area. **Decided: the decode clock split first** (its paths now nearly twice the next; the plan's rule
+    above: the front end's added clock costs 1.4% of the clocks a frame), then timing and area worked block
+    by block against the XCK26, each step measured.
+    **Why the decode clock grew unseen (the user's question, 2026-12-13):** D10's budget (20-25 FO4) was last
+    measured on the whole core at M3a (33.2 FO4, already over); from M3d3/M4c1 the whole-core FO4 flow could
+    not run (Yosys, then the machine's memory), and the plan moved to "FO4 per block where a path asks": M4's
+    return stack, M5's x87 stack and M6's strings and routines all landed in the decode clock with no
+    whole-core check. **Decided: the depth gate back, at every milestone, measured on the target**: the
+    synthesized core's worst paths in Vivado (the XCK26's speed grade, build/vivado), each under the stage
+    budget for 128 MHz or more (about 7.5 ns); no milestone commits with a path over it.
+    **Found: Vivado rejects a flop written from two always blocks** (x87_exponential.sv's `negative`;
+    Verilator takes it): now one block.
+    **Found: the code cache's tags were flops** (one memory of four ways written at a computed way: 10,752
+    flops); a memory for each way, each distributed RAM.
+    **Found: block_ram.sv was flops in Vivado** (8,224 registers, no BRAM: Vivado infers no RAM from a packed
+    array's bytes); its words are now flat vectors written by byte slices: one RAMB18.
 - **M6d: external interrupts** (stage D): INTR (two INTA cycles) and NMI taken between instructions, the STI and
   MOV SS shadows, HLT woken; the testbench's injection told to the model at the same instruction.
 - **M6e: paging** (stage E, docs/notes/paging.md): CR0.PG, the TLB and the walker (HSoC's), #PF with CR2, A and

@@ -119,7 +119,7 @@ module string_sequencer
                   sourced: reads_source, source_segment: s.segment, destined: writes_destination,
                   destination_written: s.operation == STRING_MOVS || s.operation == STRING_STOS
                                     || s.operation == STRING_INS,
-                  predicted: '0};
+                  refused: s.refused, predicted: '0};
   assign from_known = batch_of(known_value[KNOWN_ECX], known_value[KNOWN_ESI], known_value[KNOWN_EDI], made);
   assign remembered = confident[mine] && predicted_eip[mine] == s.eip;
   assign predicts = repeats && (known[KNOWN_ECX] || remembered);

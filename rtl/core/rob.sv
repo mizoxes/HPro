@@ -26,7 +26,9 @@
 // A store-address micro-op found writing a code line in flight (M4d2: its
 // done says so) makes its instruction refetch: retirement stops after the
 // instruction's last micro-op (`retire_refetch`), as after a redirect, and
-// fetch starts again at the next instruction (core.sv). A micro-op done
+// fetch starts again at the next instruction (core.sv). (A load of CS that
+// changes CPL needs no refetch: a jump that always redirects follows it, a
+// delivery's, IRET's or a ring change's: routine.sv.) A micro-op done
 // with `assists` (an eight-byte x87 access not 4-aligned: its instruction's
 // first, or FBSTP's after its conversion, which runs again; or one allocated
 // so: a stack fault's, x87_decode.sv; or a segment load's descriptor load
@@ -185,6 +187,8 @@ module rob
   output x87_state_t [RETIRES-1:0]     retire_x87_state,
   output logic                         assist,                 // the oldest not retiring takes the assist
   output logic [31:0]                  assist_eip,             // ... its instruction's address
+  output transfer_form_t               assist_form,            // ... a far transfer's form (a load's assist:
+                                                                // its value, load_port.sv), else none
   output logic                         event_raised,           // the oldest not retiring raises an event
   output event_t                       event_value,            // ... its value
   output logic [31:0]                  event_eip,              // ... its instruction's address
@@ -387,6 +391,7 @@ module rob
     masks = retired_masks;
     assist = 1'b0;
     assist_eip = '0;
+    assist_form = '0;
     event_raised = 1'b0;
     event_value = '0;
     event_eip = '0;
@@ -416,6 +421,7 @@ module rob
           && !events[oldest[k]] && !past_limit) begin
         assist = 1'b1;
         assist_eip = allocated_read[k].eip;
+        if (allocated_read[k].load) assist_form = transfer_form_t'(result.value);
       end
       if (going && valid[oldest[k]] && (past_limit || done[oldest[k]] && (events[oldest[k]] || faulting && !deferred)))
       begin

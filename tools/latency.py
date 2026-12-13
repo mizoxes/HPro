@@ -46,15 +46,35 @@ SEGMENTS = ("mov dword ptr [3108h], 0000FFFFh\n    mov dword ptr [310Ch], 00CF93
             "    mov dword ptr [ebx + 8], 1F00h\n    mov dword ptr [ebx + 12], 8\n    jmp 10h:segments_set\nsegments_set:")
 # SEGMENTS, and an IDT at 3400h whose interrupt gates go through 10h to a handler that returns (INT 3, INT 20h, INTO's
 # 4) or returns past UD2 (6)
-def gate(vector, handler):
+def gate(vector, handler, access="8E00h", selector="10h"):
     at = 0x3400 + 8 * vector
-    return ("    mov eax, OFFSET %s\n    mov word ptr [0%Xh], ax\n    mov word ptr [0%Xh], 10h\n"
-            "    mov word ptr [0%Xh], 8E00h\n    shr eax, 16\n    mov word ptr [0%Xh], ax\n"
-            % (handler, at, at + 2, at + 4, at + 6))
+    return ("    mov eax, OFFSET %s\n    mov word ptr [0%Xh], ax\n    mov word ptr [0%Xh], %s\n"
+            "    mov word ptr [0%Xh], %s\n    shr eax, 16\n    mov word ptr [0%Xh], ax\n"
+            % (handler, at, at + 2, selector, at + 4, access, at + 6))
 EVENTS = (SEGMENTS + "\n    jmp events_set\nevent_return:\n    iret\nevent_skip:\n    add dword ptr [esp], 2\n"
           "    iret\nevents_set:\n" + gate(3, "event_return") + gate(4, "event_return") + gate(6, "event_skip")
           + gate(0x20, "event_return") + "    mov word ptr [3300h], 7FFh\n    mov dword ptr [3302h], 3400h\n"
           "    lidt fword ptr [3300h]")
+# SEGMENTS, with ring 3's flat code and data, 23h and 2Bh, a TSS at 3600h, 30h, in TR (ring 0's stack at
+# `esp0`), and the IDT's gates (DPL 3) 21h to a handler that returns by IRET (23h to the same at ring 3, in 23h's
+# code: no ring change), 22h to one that drops its frame and
+# returns by RET (to a CALL of `outer`, the RETF to ring 3 whose INT 22h comes back: ring 0's stack at `esp0`
+# then the CALL's return address; DS and ES ring 3's, which the RETF keeps); `ring3` adds the IRET to ring 3, its
+# segments loaded
+def rings(esp0, ring3):
+    return (SEGMENTS + "\n    mov dword ptr [3120h], 0000FFFFh\n    mov dword ptr [3124h], 00CFFB00h\n"
+            "    mov dword ptr [3128h], 0000FFFFh\n    mov dword ptr [312Ch], 00CFF300h\n"
+            "    mov dword ptr [3130h], 36000067h\n    mov dword ptr [3134h], 00008900h\n    mov word ptr [3100h], 37h\n"
+            "    lgdt fword ptr [3100h]\n    mov ax, 30h\n    ltr ax\n    mov dword ptr [3604h], %s\n"
+            "    mov dword ptr [3608h], 8\n    jmp rings_set\nring0_return:\n    iretd\nring0_resume:\n"
+            "    add esp, 20\n    ret\nouter:\n    push 2Bh\n    push 1C00h\n    push 23h\n    push OFFSET ring3_stub\n"
+            "    retf\nring3_stub:\n    int 22h\nrings_set:\n" % esp0
+            + gate(0x21, "ring0_return", "0EE00h") + gate(0x22, "ring0_resume", "0EE00h")
+            + gate(0x23, "ring0_return", "0EE00h", "23h")
+            + "    mov word ptr [3300h], 7FFh\n    mov dword ptr [3302h], 3400h\n    lidt fword ptr [3300h]"
+            + ("\n    push 2Bh\n    push 1FF0h\n    push 0002h\n    push 23h\n    push OFFSET ring3_go\n    iretd\n"
+               "ring3_go:" if ring3 else "")
+            + "\n    mov ax, 2Bh\n    mov ds, ax\n    mov es, ax")
 CASES = [
     ("add r,r",          "mov ecx, 1",                                    "add eax, ecx",               1, 1),
     ("inc r",            "",                                              "inc eax",                    1, 1),
@@ -119,6 +139,12 @@ CASES = [
     ("into taken; iret", EVENTS,                                          "mov al, 7Fh\n    add al, 1\n    into",
                                                                                                         4, (2 + 46 + 20) / 4),
     ("#UD; iret",        EVENTS,                                          "ud2",                        3, (44 + 3 + 20) / 3),
+    # the ring changes (the i486 book's: INT n to an inner level 71, IRET to an outer 36, RETF to an outer 33;
+    # Agner's RETF row doesn't tell them; the CALL's 2, PUSH's 1, ADD's 1, RET's 2: step4_plan.md M6c4)
+    ("int n in; iret out", rings("1E00h", True),                          "int 21h",                    2, (71 + 36) / 2),
+    ("int n; iret ring 3", rings("1E00h", True),                          "int 23h",                    2, (44 + 20) / 2),
+    ("retf out; int in", rings("1FECh", False),                           "call outer",                 9,
+                                                                                    (2 + 4 + 33 + 71 + 1 + 2) / 9),
     # (no P6 figures: the i486 book's; but LTR's busy bit is a locked read-modify-write, whose P6 cost Agner gives
     # as more than a hundred clocks, as XCHG m, r's: step4_plan.md M6b4. Its TSS made available again by a store)
     ("lar r,r",          SEGMENTS + "\n    mov ecx, 8",                     "lar eax, ecx",               1, 10),

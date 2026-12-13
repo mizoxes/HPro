@@ -74,7 +74,8 @@ And M6b's segment loads:
   it is loaded for: a data segment, SS, CS by a far transfer, a return or
   a handler, or TR. The selector and that purpose travel with the load,
   and the GDT's limit is its third source. A delivery checks its gate in
-  one more micro-op. A fault in a delivery is delivered in turn.
+  one more micro-op. A fault in a delivery is delivered in turn (or makes
+  #DF: below).
   A long form, and LTR, check with a plain read of the descriptor's high
   dword before their locked one: a locked read that faulted would leave
   the bus locked. And CS's limit (M6c2c), at retirement: each micro-op
@@ -94,12 +95,39 @@ And M6b's segment loads:
   and a store its own unmasked exception suppresses is never checked. An
   x87 image loaded (M6c3c) is checked whole before any of it applies, as
   the model reads it all first: its first and last units, and 4 G's wrap.
+- **Privilege levels** (M6c4). Every change of CPL ends in a jump that
+  redirects at retirement, after its CS selector's move commits, so the
+  decoders always know CPL. A ring change
+  is rare, so it is the assist's: a far return's or a delivery's CS
+  descriptor load finds the levels differ and takes the assist, and its
+  value tells the front end the transfer's form (which descriptors need
+  their long form). The front end decodes the instruction again in a
+  ring-change routine: IRET and RETF to an outer level read the outer ESP
+  and SS and check the new stack, then move SS, ESP and CS and null the
+  data segments the new level may not use; a delivery to an inner level
+  reads the TSS's stack for the handler's level, checks it (#TS, #SS) and
+  the frame's room, and stores the frame on the new stack before anything
+  moves. The decoders refuse CPL 0's instructions above ring 0, and IN,
+  OUT, CLI, STI, INS and OUTS above IOPL, with one #GP(0) micro-op (REP INS
+  and OUTS in their setup, which knows whether ECX is 0). POPF and IRET
+  keep IOPL and IF by the model's rules. Above ring 0 a delivery is
+  predicted inward and decoded in the ring-change form at once; a handler
+  that keeps the level sends it back to the short form and turns the
+  prediction off until the next ring change. INT n from ring 3 with IRET
+  back takes 44.2 clocks an instruction, against the i486's 53.5.
+- **The double fault** (M6c4). While an exception's delivery is in flight,
+  an event it raises meets its vector by the i486's rules: two contributory
+  faults, or a page fault and then any but a benign one, make #DF; a fault
+  delivering #DF shuts the core down (rename holds, nothing is delivered).
+  RF is a decoded flag: POPF and IRET load it, every other instruction
+  clears it as it ends, and a frame pushes it.
+- **Frames whole** (M6c4). A delivery at the same level, a far CALL and
+  ENTER with a level check their whole frame on the stack before the first
+  store, as the model writes none of a frame that faults (PUSHA keeps its
+  pushes before the faulting one, D84, as it is).
 
 Still to come:
-- **The other events at retirement**: privilege changes, the double fault,
-  interrupts, #DB, page misses.
-- **Protection**: a far CALL's and a delivery's frame checked whole;
-  privilege levels.
+- **The other events at retirement**: interrupts, #DB, page misses.
 - **Paging** with HSoC's TLBs (a 32-entry 4-way TLB and a 4-entry code TLB)
   and walker. The code cache's tags become physical.
 - **The DR registers**, debug breakpoints, and the test registers.

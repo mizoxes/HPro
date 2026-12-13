@@ -1,0 +1,62 @@
+#!/bin/sh
+# vivado.sh: a design's area and Fmax on HPro's FPGA, the Kria KV260's XCK26
+# (step4_plan.md, 2026-12-12: Zynq UltraScale+, xck26-sfvc784-2LV-c). Vivado
+# (the free edition) builds the design alone, out of context (no I/O buffers,
+# no pin limits), one clock at VIVADO_CLOCK_NS, in a non-project run. A block
+# measured this way should register its inputs and outputs, so its Fmax is its
+# own register-to-register paths: the clock's period less its worst slack.
+#
+# usage: tools/vivado.sh WORK TOP SOURCES...
+#   VIVADO_PART            the device (default the XCK26; a larger UltraScale+
+#                          of its speed grade, as xczu7ev-ffvc1156-2LV-e,
+#                          times a design the XCK26 can't hold)
+#   VIVADO_CLOCK_NS        the clock constraint (default 5: tighter than
+#                          reachable, so placement and routing work for speed)
+#   VIVADO_THREADS         the threads placement and routing may use (default 4:
+#                          the user's limit); synthesis runs in one process, as
+#                          it forks a process a thread, each 4 GB more, and the
+#                          whole core ran out of memory with four
+#   VIVADO_MEMORY_GB       its virtual memory cap (default 12: the machine has 15)
+#   VIVADO_SYNTHESIS_ONLY  set: stop after synthesis (its utilization report,
+#                          $top.synth.util, gives each block's LUTs: -hierarchical;
+#                          $top.synth.dcp is the netlist, for Vivado to go on from)
+#   VIVADO_FLATTEN         synth_design's -flatten_hierarchy (default rebuilt;
+#                          none keeps the blocks apart: less memory, no
+#                          optimization across them)
+work=$1; top=$2; shift 2
+vivado=${VIVADO_BIN:-$HOME/Xilinx/2026.1/Vivado/bin/vivado}
+clock_ns=${VIVADO_CLOCK_NS:-5}
+mkdir -p "$work"
+sources=""
+for source in "$@"; do sources="$sources $(realpath "$source")"; done
+cat > "$work/$top.tcl" <<EOF
+set_param general.maxThreads 1
+read_verilog -sv {$sources}
+synth_design -top $top -part ${VIVADO_PART:-xck26-sfvc784-2LV-c} -mode out_of_context -flatten_hierarchy ${VIVADO_FLATTEN:-rebuilt} -include_dirs {$(realpath rtl) $(realpath rtl/core)}
+create_clock -name clk -period $clock_ns [get_ports clk]
+report_utilization -hierarchical -file $top.synth.util
+write_checkpoint -force $top.synth.dcp
+if {"${VIVADO_SYNTHESIS_ONLY:-}" ne ""} { exit }
+set_param general.maxThreads ${VIVADO_THREADS:-4}
+opt_design
+place_design
+phys_opt_design
+route_design
+report_utilization -file $top.util
+report_timing_summary -file $top.timing
+write_checkpoint -force $top.routed.dcp
+EOF
+cd "$work" || exit 1
+# (made once, so no system package is needed: Vivado sets en_US.UTF-8 and aborts when it isn't installed, so
+# LOCPATH finds a user copy, `localedef -i en_US -f UTF-8 ~/.local/share/locale-hpro/en_US.UTF-8`; and it loads
+# libncurses.so.5 and libtinfo.so.5, links to the system's .so.6 in ~/.local/lib/vivado-compat)
+(ulimit -v $(( ${VIVADO_MEMORY_GB:-12} * 1048576 )); LOCPATH=$HOME/.local/share/locale-hpro \
+  LD_LIBRARY_PATH=$HOME/.local/lib/vivado-compat nice "$vivado" -mode batch -nojournal -log "$top.vivado.log" \
+  -source "$top.tcl" > /dev/null 2>&1) || { echo "vivado.sh: $top failed (see $work/$top.vivado.log)"; exit 1; }
+[ -n "${VIVADO_SYNTHESIS_ONLY:-}" ] && { echo "vivado.sh: $top synthesized ($work/$top.synth.util)"; exit 0; }
+# the utilization table's rows ("| CLB LUTs | 1234 | ..."), the worst setup slack (WNS)
+used() { awk -F'|' -v row="$1" '$2 ~ "^ *" row " *$" { gsub(/ /, "", $3); print $3; exit }' "$top.util"; }
+wns=$(awk '/Design Timing Summary/ { table = 1 } table && /^ *-?[0-9]+\.[0-9]+ / { print $1; exit }' "$top.timing")
+fmax=$(awk -v p="$clock_ns" -v s="$wns" 'BEGIN { if (s != "") printf "%.1f", 1000 / (p - s) }')
+printf "%-24s %7s LUTs %7s registers %5s BRAM36 %5s URAM %5s DSPs %7s MHz\n" "$top" "$(used 'CLB LUTs\\*?')" \
+  "$(used 'CLB Registers')" "$(used 'Block RAM Tile')" "$(used 'URAM')" "$(used 'DSPs')" "${fmax:-?}"

@@ -208,8 +208,9 @@ core_random_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 # the 40 values below a wrap of its low half; tb/core/system_flags.asm, tb/core/system_registers.asm,
 # tb/core/write_back.asm (M6a), tb/core/segments.asm, tb/core/far_transfers.asm and tb/core/protection.asm
 # (M6b), tb/core/events.asm, tb/core/faults.asm, tb/core/descriptors.asm, tb/core/code_limit.asm,
-# tb/core/string_faults.asm, tb/core/multiple_stores.asm and tb/core/image_loads.asm (M6c, through HSoC's
-# testlib) on 8 buses
+# tb/core/string_faults.asm, tb/core/multiple_stores.asm, tb/core/image_loads.asm, tb/core/rings.asm,
+# tb/core/cpl_checks.asm and tb/core/frames.asm (M6c, through HSoC's testlib), and HSoC's own int_soft.asm, system.asm and int_fault.asm
+# (its end a shutdown), on 8 buses
 .PHONY: core_system
 core_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@mkdir -p $(BUILD)/core_system
@@ -220,13 +221,15 @@ core_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	  $(BUILD)/core_tb/Vcore $(BUILD)/core_system/rdtsc_wrap.bin 0 $$((0x100000000 - d)) > /dev/null || \
 	    { echo "core_system: RDTSC with the counter at 2^32 - $$d failed"; exit 1; }; \
 	done
-	@for p in system_flags system_registers write_back segments far_transfers protection events faults descriptors code_limit string_faults multiple_stores image_loads; do \
-	  $(BUILD)/hasm tb/core/$$p.asm -I $(HSOC)/tests/programs -o $(BUILD)/core_system/$$p.bin && \
+	@for p in system_flags system_registers write_back segments far_transfers protection events faults descriptors code_limit string_faults multiple_stores image_loads rings cpl_checks frames $(HSOC)/tests/programs/int_soft $(HSOC)/tests/programs/system $(HSOC)/tests/programs/int_fault; do \
+	  source=$$( [ -f $$p.asm ] && echo $$p.asm || echo tb/core/$$p.asm ); p=$$(basename $$p); \
+	  $(BUILD)/hasm $$source -I $(HSOC)/tests/programs -o $(BUILD)/core_system/$$p.bin && \
 	  for s in 0 1 2 3 4 5 6 7; do HPRO_VERDICT=1 $(BUILD)/core_tb/Vcore $(BUILD)/core_system/$$p.bin $$s > /dev/null || \
 	    { echo "core_system: $$p failed on bus seed $$s"; exit 1; }; \
 	done; done; echo "core_system: CPUID passed; RDTSC passed at the 40 counters below a wrap; system_flags, \
 	system_registers, write_back, segments, far_transfers, protection, events, faults, descriptors, code_limit, \
-	string_faults, multiple_stores and image_loads on 8 buses"
+	string_faults, multiple_stores, image_loads, rings, cpl_checks, frames, int_soft, system and int_fault \
+	on 8 buses"
 # core_lock: tb/core/lock.asm (the locked forms on lines held and not, crossing, uncached) on 16 buses
 .PHONY: core_lock
 core_lock: $(BUILD)/core_tb/Vcore $(BUILD)/hasm

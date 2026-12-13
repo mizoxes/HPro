@@ -27,6 +27,7 @@ module integer_unit
   input  logic [63:0]  tsc,              // the time-stamp counter (clocks since reset)
   input  logic [1:0]   cpl,              // the committed CS selector's RPL (PROTECTION_GATE's)
   input  descriptor_t [SEGMENTS-1:0] descriptors,   // the committed hidden parts (a REP string's setup's)
+  input  descriptor_t  task_part,        // ... TR's (PROTECTION_TASK_STACK's)
   input  logic [31:0]  fetch_base,       // the frame of the linear addresses in flight (CS's base as of the last
                                          // flush)
   output logic [31:0]  value,            // the destination's whole register
@@ -95,13 +96,17 @@ module integer_unit
       default:      looping = ecx_zero;            // JECXZ
     endcase
   // a POPF whose decoded flags are not the ones it was decoded with (its immediate's): to the next instruction.
-  // POPFW pops no ID: it keeps the decoders' (M6c4: IOPL changes only at CPL 0, IF only at CPL <= IOPL).
-  // FLAGS_LOAD (IRET's, a delivery's) is POPF's image without the redirect, IF cleared by an interrupt gate
-  logic        popf, flags_load, popf_redirect;
-  logic [31:0] popped;
+  // POPFW pops no ID: it keeps the decoders'; IOPL changes only at CPL 0, IF only at CPL <= IOPL (the model's
+  // privilege rules: kept, the decoders'). FLAGS_LOAD (IRET's, at the level it ran at) is POPF's image without
+  // the redirect; FLAGS_HANDLER (a delivery's) the image pushed, RF cleared, IF too by an interrupt gate
+  logic        popf, flags_load, handler, popf_redirect;
+  logic [31:0] popped, unwritable;       // (unwritable: the bits the decoders' image keeps)
   assign popf = uop.kind == KIND_FLAGS && uop.function_code == 4'(FLAGS_POPF);
   assign flags_load = uop.kind == KIND_FLAGS && uop.function_code == 4'(FLAGS_LOAD);
-  assign popped = (uop.size == 2'd2 ? a : {uop.immediate[31:16], a[15:0]}) & ~(32'(flags_load && !b[24]) << IF);
+  assign handler = uop.kind == KIND_FLAGS && uop.function_code == 4'(FLAGS_HANDLER);
+  assign unwritable = (uop.size == 2'd2 ? 32'd0 : 32'hFFFF_0000) | (cpl != 2'd0 ? 32'h3000 : 32'd0)
+                    | (cpl > uop.immediate[IOPL+1:IOPL] ? 32'h0200 : 32'd0);
+  assign popped = (a & ~unwritable | uop.immediate & unwritable) & ~(32'(handler && !b[24]) << IF | 32'(handler) << RF);
   assign popf_redirect = popf && decoded_of(popped) != decoded_of(uop.immediate);
   // a REP string's setup or check: the batch, from ECX (the third source), ESI and EDI (a, b), for the
   // sequencer. A check whose batch isn't the one predicted redirects to the instruction itself, to run again,
@@ -122,12 +127,14 @@ module integer_unit
   image_check_t image_check;
   logic         image;
   logic [1:0]   unit_size;
-  logic [31:0]  last_unit;
+  logic [31:0]  first_unit, last_unit;
   assign image = uop.kind == KIND_PROTECTION && uop.function_code == 4'(PROTECTION_IMAGE);
   assign image_check = image_check_t'(uop.immediate);
   assign unit_size = image_check.dwords ? 2'd2 : 2'd1;
-  assign last_unit = a + 32'(image_check.extent) - (image_check.dwords ? 32'd3 : 32'd1);
-  segment_check u_source_check (.descriptor(descriptors[image ? uop.segment : setup.source_segment]), .offset(a),
+  assign first_unit = a - 32'(image_check.below);
+  assign last_unit = first_unit + 32'(image_check.extent) - (image_check.dwords ? 32'd3 : 32'd1);
+  segment_check u_source_check (.descriptor(descriptors[image ? uop.segment : setup.source_segment]),
+                                .offset(image ? first_unit : a),
                                 .size(image ? unit_size : setup.size), .write(1'b0), .faults(source_faults),
                                 .second_faults(source_second_faults));
   segment_check u_destination_check (.descriptor(descriptors[image ? uop.segment : SEGMENT_ES]),
@@ -153,7 +160,8 @@ module integer_unit
     destination_passing = setup.destined ? elements_within(descriptors[SEGMENT_ES], b) : '1;
     passing = source_passing < destination_passing ? source_passing : destination_passing;
     string_batch = by_ecx;
-    if (first_faults) begin
+    if (string_refused) string_batch = '0;
+    else if (first_faults) begin
       string_batch.count = 13'(by_ecx.count != 13'd0);
       string_batch.more = 1'b0;
     end else if (passing < 33'(by_ecx.count)) begin
@@ -162,7 +170,10 @@ module integer_unit
     end
   end
   assign string_setup = sets_up_batch(uop);
-  assign string_mispredicted = string_setup && uop.function_code == 4'(SYSTEM_STRING_CHECK)
+  // REP INS or OUTS at CPL above IOPL: #GP(0) unless ECX is 0 (the model's check, in its first element)
+  logic string_refused;
+  assign string_refused = string_setup && setup.refused && c != 32'd0;
+  assign string_mispredicted = string_setup && !string_refused && uop.function_code == 4'(SYSTEM_STRING_CHECK)
                             && (string_batch.count != setup.predicted.count || string_batch.more != setup.predicted.more
                                 || setup.predicted.pairs && !string_batch.pairs);
   // a branch redirects when it goes where fetch didn't: a relative one taken or not against its prediction, an
@@ -206,14 +217,36 @@ module integer_unit
   // first and last units pass is in a flat segment, every unit within, as no other bound allows both)
   logic         image_crosses, image_aligned, image_faults;
   event_t       image_event;
-  assign image_crosses = {1'b0, a} + 33'(image_check.extent) > 33'h0_FFFF_FFFF;
-  assign image_aligned = image_check.dwords ? a[1:0] == 2'd0 : !a[0];
+  assign image_crosses = {1'b0, first_unit} + 33'(image_check.extent) > 33'h0_FFFF_FFFF;
+  assign image_aligned = image_check.dwords ? first_unit[1:0] == 2'd0 : !first_unit[0];
   assign image_faults = source_faults || destination_faults || image_crosses && !image_aligned;
   assign image_event = '{vector_number: uop.segment == SEGMENT_SS ? VECTOR_SS : VECTOR_GP, has_code: 1'b1,
                          default: '0};
+  // a ring change's stack checks (step4_plan.md M6c4), each raising the immediate's event: the new SS (a) not
+  // at the level (b's RPL), or a frame's room not there (b's TI, PROTECTION_ROOM's, differing), with a's
+  // selector; the TSS's field for the level (a's RPL) past TR's limit, or TR not present, with TR's (b); the
+  // room: a frame of the immediate's bytes below ESP (a) within the stack of high dword b, low dword c (the
+  // model's: its first byte to its last, not across 4 G; an expand-down stack's above the limit)
+  stack_check_t stack_check;
+  logic         level_faults, task_faults, fits;
+  logic [31:0]  task_field, frame_first, frame_last, stack_limit;
+  event_t       stack_event;
+  assign stack_check = stack_check_t'(uop.immediate);
+  assign level_faults = uop.kind == KIND_PROTECTION && uop.function_code == 4'(PROTECTION_STACK_LEVEL)
+                     && a[2:0] != b[2:0];
+  assign task_field = 32'd4 + {27'd0, a[1:0], 3'd0};
+  assign task_faults = uop.kind == KIND_PROTECTION && uop.function_code == 4'(PROTECTION_TASK_STACK)
+                    && (!task_part.high[15] || {1'b0, task_field} + 33'd5 > {1'b0, limit_of(task_part)});
+  assign frame_first = a - 32'(stack_check.frame_bytes);
+  assign frame_last = a - 32'd1;
+  assign stack_limit = limit_of('{high: b, low: c});
+  assign fits = frame_first <= frame_last
+             && (expands_down('{high: b, low: c}) ? frame_first > stack_limit : frame_last <= stack_limit);
+  assign stack_event = '{vector_number: stack_check.vector_number, has_code: 1'b1,
+                         code: {task_faults ? b[15:2] : a[15:2], 1'b0, stack_check.external}, default: '0};
   assign raises = uop.kind == KIND_EVENT && (!uop.function_code[EVENT_ON_OVERFLOW] || flags_in[OF])
                || uop.kind == KIND_PROTECTION && uop.function_code == 4'(PROTECTION_GATE) && gate_faults
-               || image && image_faults;
+               || image && image_faults || level_faults || task_faults || string_refused;
 
   // KIND_SYSTEM's value: CPUID's register for the leaf (leaf 0: the highest leaf, 1, and "HSoC-486-CPU" in EBX,
   // EDX, ECX; leaf 1: family 4 model 8, an FPU and the TSC; others 0), a half of the counter, or CR0 or CR3 as
@@ -240,6 +273,7 @@ module integer_unit
       SYSTEM_DESCRIPTOR_ACCESSED: system_value = operand | 32'h100;
       SYSTEM_DESCRIPTOR_BASE: system_value = base_of('{high: second, low: operand});
       SYSTEM_CODE_SELECTOR: system_value = {16'd0, operand[15:2], second[1:0]};
+      SYSTEM_HANDLER_SELECTOR: system_value = {operand[31:2], second[14:13]};
       default: ;
     endcase
   endfunction
@@ -316,18 +350,23 @@ module integer_unit
           4'(FLAGS_PUSHF): result = uop.immediate | {20'd0, flags_in[OF], 3'd0, flags_in[SF], flags_in[ZF], 1'b0,
                                     flags_in[AF], 1'b0, flags_in[PF], 1'b1, flags_in[CF]};   // (TF clear: M6f)
           4'(FLAGS_WITH_COUNT): result = {18'd0, flags_in, a[7:0]};
-          default:        begin                                                          // POPF, FLAGS_LOAD: the image's
+          default:        begin                                                          // POPF, FLAGS_LOAD, FLAGS_HANDLER: the image's
                             flags = {a[11], a[7], a[6], a[4], a[2], a[0]};               // flags, and its decoded ones
                             result = popped;                                             // on to commit
                           end
         endcase
       KIND_SETCC:   result = {31'd0, condition};
-      KIND_SYSTEM:  result = !string_setup ? system_value(system_function_t'(uop.function_code), a, b, tsc)
+      KIND_SYSTEM:  result = string_refused ? 32'(event_t'{vector_number: VECTOR_GP, has_code: 1'b1, default: '0})
+                           : !string_setup ? system_value(system_function_t'(uop.function_code), a, b, tsc)
                            : string_mispredicted || !setup.moves_ecx || first_faults ? c
                            : c - 32'(string_batch.count);                                           // ECX
       KIND_SELECT:  result = condition ? b : a;
       KIND_PROTECTION: if (uop.function_code == 4'(PROTECTION_GATE)) result = gate_event;
                        else if (image) result = image_event;
+                       else if (uop.function_code == 4'(PROTECTION_STACK_LEVEL)) result = stack_event;
+                       else if (uop.function_code == 4'(PROTECTION_TASK_STACK))
+                         result = task_faults ? stack_event : base_of(task_part) + task_field;
+                       else if (uop.function_code == 4'(PROTECTION_ROOM)) result = fits ? 32'd0 : 32'd4;
                        else {flags[ZF], result} = protection(protection_function_t'(uop.function_code), a, b);
       KIND_BIT:     begin result = bit_writes ? bit_result : a; flags = bit_flags; end
       KIND_EVENT:   result = b;
