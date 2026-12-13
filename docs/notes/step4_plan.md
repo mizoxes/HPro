@@ -423,7 +423,7 @@ Latencies (`tools/latency.py`): every multiply 4 (IMUL r,r; r,r,i; r,m; MUL r32;
      - *Decided: a unit of its own in the iterative slot*, not a general long unit: the conversions' datapaths (a × 1000 accumulate, an 18-digit dabble) share nothing with the divider's or the transcendentals', and one slot keeps a single claim and wakeup for all of them.
      - *Commit carries C1 through an instruction*: the condition codes come from its last micro-op, but FBSTP's rounding is its first's (its stores after). `committed_rounded_up` gathers the round-ups of the instruction's micro-ops as they commit, as the exception flags are, and its last takes it; a flush clears it (an assist's instruction runs again; M6's faults will need it).
      - *Host facts* (build/m5/host/bcd.c): FBLD takes digits A to F at their values (FF is 165) and ignores the sign byte's other bits, raising nothing; FBSTP of a denormal raises PE alone (no DE), of -0 stores -0, and of 10^18 - 0.5 rounded to 10^18 stores the indefinite with IE alone.
-     - *Checked*: core_x87_bcd (in `test`): 0 of 1M (and 5M) against the host, with the clocks (FBLD 9 from its start to finishing, FBSTP 33, its indefinite 7); tb/core/x87_bcd.asm (in core_x87: FBLD of every kind of digits, FBSTP of every class under each RC, IE unmasked, both not 4-aligned with C1 from the long form, back to back with a divide, the stack faults) on 8 buses; 300 fastx87 seeds with both; latency.py: FBLD with FSTP ST(0) 11 (13), FBSTP with FLD ST(0) 34 (55.3), their chain through memory 24.5 a pair (33.85). Mutants (build/m5/mutants_m5d2c.sh) 23 of 24; the survivor, the round-up kept past a flush, is equivalent until M6: an assist's instruction runs again and rounds as it did. M6 must catch it (an interrupt or a fault between an assist and its refetch).
+     - *Checked*: core_x87_bcd (in `test`): 0 of 1M (and 5M) against the host, with the clocks (FBLD 9 from its start to finishing, FBSTP 33, its indefinite 7; from 2026-12-13 10, 34 and 34: below, the paths over 7.5 ns); tb/core/x87_bcd.asm (in core_x87: FBLD of every kind of digits, FBSTP of every class under each RC, IE unmasked, both not 4-aligned with C1 from the long form, back to back with a divide, the stack faults) on 8 buses; 300 fastx87 seeds with both; latency.py: FBLD with FSTP ST(0) 11 (13), FBSTP with FLD ST(0) 34 (55.3), their chain through memory 24.5 a pair (33.85). Mutants (build/m5/mutants_m5d2c.sh) 23 of 24; the survivor, the round-up kept past a flush, is equivalent until M6: an assist's instruction runs again and rounds as it did. M6 must catch it (an interrupt or a fault between an assist and its refetch).
    - **M5d3 planned (2026-12-12): the transcendentals.** FSIN, FCOS, FSINCOS, FPTAN, FPATAN, F2XM1, FYL2X, FYL2XP1, within an ulp of the host's (D78).
      - *Decided: D21 for the transcendentals is per operand, and the Pentium Pro's measured figures set it where they exist.* Agner gives ranges (FSIN, FCOS 27-103; FSINCOS 29-130; FPTAN 13-143; FPATAN 44-143) and single figures (F2XM1 66, FYL2X 103, FYL2XP1 98-107). InstLatX86's Pentium Pro dump (GenuineIntel0000617_P6, and the same figures on six later P6 models) times FSIN and FCOS by operand: FSIN 0.0 28 clocks; with an FADD after it, 1.0 102, pi/4 102, pi/8 97, pi/2 89.5, and pi/16, pi/32, pi, 2pi, 4pi 85; FCOS 0.0 25, 1.0 98, pi/4 98, pi/8 104, pi/2 87, 0.739 105 (104 with the FADD), the multiples of pi 92. So Agner's low end is the zero operand's, and no general operand comes near it. The targets: FSIN and FCOS of zero 22 (FCOS's 25 less the FADD's 3), of any other operand 82 (the least general figure, 85, less the FADD). The six InstLat does not time keep Agner's figures, read the same way: FSINCOS and FPTAN of zero 29 and 13, of any other operand 82 (each does at least FSIN's work: Agner's micro-ops, 18-110 and 21-102 against FSIN's 17-97); FPATAN 44 for every operand (no data says its low end is a trivial operand's, so it binds all); F2XM1 66, FYL2X 103, FYL2XP1 98 for every operand. These bind every reduction too: |x| up to 2^63 within 82.
      - *Decided: a transcendental unit of its own in the iterative slot.* A flow of the port's micro-ops can't reach these targets. A Horner step through the multiplier and adder is 8 clocks, and FSIN's series alone is five of them. The unit keeps HSoC's method (D78's accuracy: a table point and a short series in the rest, 72-bit fixed-point products and sums, the sticky bit kept) and makes the parallel parts parallel: sin t and cos t at once, the series by Estrin's scheme, finer tables so the series are short, and FPATAN's quotient without a long division. Its design comes next, with a unit harness against the host within an ulp, and the core's check accepting an ulp (and C1 by its rounding) on these eight, copying the core's value into the model as HSoC's testbench does.
@@ -1185,7 +1185,53 @@ programs in core_random, D21's rows, mutants.
     new routine (the old x87_image still in): 83.9 MHz routed on the ZU7EV (from 53.8), 166,015 LUTs (from
     175,352); the worst path then x87_image's, its micro-op's place divided by 6 and 12 as it decodes (11.9 ns,
     41 levels), which the rewrite removes. FRSTOR's splice order is a table too (Yosys took over five minutes
-    on the loop that searched it, 38 s on the table).
+    on the loop that searched it, 38 s on the table). With both: 86.6 MHz, 162,543 LUTs.
+    **Measured (2026-12-13): FO4 block by block** (`make blocks_fo4`, osu035, 157 ps an FO4; a block's inputs at
+    0): rename 25.2, integer_queue 30.4, memory_queue 38.8, integer_port 64.9 (65.3 with the divider), load_port
+    46.3, store_address_port 23.2, store_data_port 60.3, x87_queue 19.1, store_queue 24.4, load_queue 21.8,
+    code_cache 29.8, data_memory 29.8, rob 40.1; front_end and x87_port past Yosys's 8 GB (to be counted by
+    their parts). The integer port's: its execute stage, 73.8 by paths.py; integer_unit alone 63.9, of which a
+    REP string's batch 24 (39.8 without it: then `raises`, the protection checks, 45.3, and the ALU's flags
+    33.3).
+    **Decided (2026-12-13): the paths over 7.5 ns, worst first, each without a clock more where D21 has no room**
+    (vivado.sh now lists the 1000 worst endpoints, TOP.paths: grouped by the blocks they join):
+    - *FST m32/m64's conversion* (x87_store_convert.sv; the store data port, 11.5 ns): no clock more (FSTP m32
+      forwarded to FLD m32 is the P6's 2 a pair, measured 2). Its steps ran in a row (exponent, shift, round,
+      increment, the exponent again, overflow, packing); now a normal number rounds from its significand
+      unshifted, its bits packed as stored so one increment also carries into the exponent, overflow decided
+      from the exponent beside it; only a tiny one is shifted. Alone: 9.3 to 6.2 ns. Checked against the old
+      on 5,000,000 values biased to the limits (0 differ; a mutant at the overflow bound found).
+    - *Store forwarding's shift* (store_queue.sv): the bytes from the store's first to the load's, made with the
+      pick in the memory stage and registered with it, so the write stage selects one store's data and shifts
+      it once (it subtracted each entry's offset and shifted each, then ORed them).
+    - *FBSTP's integer* (x87_bcd.sv, 11.5 ns): the operands registered at the start and the integer made in the
+      setup clock, which was idle; then (still 10.2 ns: the rounding, the negate, the compare with 10^18) in two,
+      the rounded integer registered between. The step count is then FBSTP's 30 for an invalid operand too:
+      FBLD 10 clocks to its result (9 before), FBSTP 34 (33; its indefinite 7). D21's rows have the room: FBLD
+      + FSTP 11 against 13, FBSTP + FLD 34 against 55.3.
+    - *The x87 adder's round stage* (11.4 ns): the shift's limit made from the exponent in the align stage; the
+      rounded significand made both ways (truncated, incremented) and chosen by the round-up; the carry out
+      (every truncated bit one) and both exponents made beside them, overflow and tiny chosen from both.
+      Checked against the host (1,000,000).
+    - *The known ECX, ESI, EDI* (front_end.sv, D1's 11.1 ns path through the branch targets' adders into a
+      micro-op's immediate): the value is the instruction's last dword as the decoder finds it, for MOV r32,
+      imm32 (B8h-BFh, C7h to a register: the decoder's `immediate_move`), no longer the micro-op's immediate.
+    - *A REP string's batch* (integer_unit.sv, 11.0 ns, the FO4 above): four candidates made side by side, each
+      with ECX after it and whether it is the one predicted (ECX's count, each pointer's room, the first
+      element alone), then chosen by the rooms' compares: no adder after the choice. Checked against the old
+      unit on 2,000,000 micro-ops, half string setups and checks near their limits (a mutant at the bound
+      found).
+    - *A descriptor load's index mask* (load_port.sv, into the cache's tag RAM address): whether the load is a
+      descriptor's, registered at read.
+    - Measured with the first four (the store conversion, the forwarding shift, FBSTP's first setup clock, the
+      adder): **97.5 MHz** routed on the ZU7EV (from 86.6), 162,147 LUTs. integer_unit with the string batch's
+      candidates: 49.8 FO4 (from 63.9).
+    - *FIST's conversion* (x87_store_integer.sv, the store data port's 10.2 ns after the FST change): the
+      integer part and one more, each negated (-(w + 1) is ~w), and the range's check each way, all made beside
+      the round-up and chosen by it, in place of the round's increment, then the negate, then the compare.
+      Checked against the host (1,000,000).
+    - Left for now: the bus interface's 128 code_bytes enables (HSoC's unit, 8.7 ns of route on the large
+      ZU7EV: placement), and the x87 port's write claims into the queues' wakeups (a scheduler change: next).
     **Found on the way: what Yosys can't read** (the FO4 flow, after sv2v): a field selected from a call's
     result (now a local), an untyped assignment pattern in a port connection (now typed), numbers of tens of
     thousands of digits (the x87's tables: tools/split_literals.py splits them), and a call with constant

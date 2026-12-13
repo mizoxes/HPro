@@ -58,6 +58,8 @@ module x87_adder
     logic            x_sign, opposite;     // X's sign; X and Y's differ (the magnitudes are subtracted)
     logic [14:0]     x_exponent;
     logic [WIDE-1:0] x_wide, y_wide;
+    logic [6:0]      shift_limit;          // the leading zeros the round stage may shift out (to exponent 1;
+                                           // UE unmasked: all)
     logic [1:0]      precision, rounding;
     logic            overflow_masked, underflow_masked;
   } aligned_t;
@@ -78,6 +80,8 @@ module x87_adder
     y_sign = a_larger ? b_sign : a.sign;
     aligned.opposite = aligned.x_sign != y_sign;
     aligned.x_exponent = a_larger ? a_exponent : b_exponent;
+    aligned.shift_limit = !underflow_masked || aligned.x_exponent > 15'(WIDE) ? 7'(WIDE)
+                        : 7'(aligned.x_exponent - 15'd1);
     difference = a_larger ? a_exponent - b_exponent : b_exponent - a_exponent;
     aligned.x_wide = {a_larger ? a.significand : b.significand, 3'd0};
     y_significand = a_larger ? b.significand : a.significand;
@@ -134,8 +138,7 @@ module x87_adder
   assign s = summed_q.aligned;
   assign sum = summed_q.sum;
   always_comb begin
-    shift = 17'(summed_q.zeros) < 17'(s.x_exponent) - 17'd1 || !s.underflow_masked ? summed_q.zeros
-                                                                                    : 7'(s.x_exponent - 15'd1);
+    shift = summed_q.zeros < s.shift_limit ? summed_q.zeros : s.shift_limit;
     if (sum[WIDE]) begin
       normalized = sum[WIDE:1] | WIDE'(sum[0]);
       exponent = 17'(s.x_exponent) + 17'd1;
@@ -159,17 +162,24 @@ module x87_adder
     inexact = guard || rest;
     up = x87_round_up(s.rounding, s.x_sign, |(normalized & last_bit), guard, rest);
   end
-  logic [WIDE:0]  rounded;                 // with the carry out of the integer bit
-  logic [16:0]    rounded_exponent;
-  logic [63:0]    significand;
-  assign rounded = {1'b0, normalized & ~below} + (up ? {1'b0, last_bit} : '0);
-  assign rounded_exponent = rounded[WIDE] ? exponent + 17'd1 : exponent;
-  assign significand = rounded[WIDE] ? 64'h8000_0000_0000_0000 : rounded[WIDE-1:3];
+  // rounded: the bits truncated at the precision, and beside them those bits rounded up, chosen by the round-up
+  // (made in parallel); a carry out of the integer bit (every truncated bit one, rounded up) moves the exponent
+  // up, both exponents made
+  logic [WIDE-1:0] truncated, incremented;
+  logic            carry_out;
+  logic [16:0]     rounded_exponent, exponent_up;
+  logic [63:0]     significand;
+  assign truncated = normalized & ~below;
+  assign incremented = truncated + last_bit;
+  assign carry_out = up && (normalized | below) == '1;   // (every truncated bit one)
+  assign exponent_up = exponent + 17'd1;
+  assign rounded_exponent = carry_out ? exponent_up : exponent;
+  assign significand = carry_out ? 64'h8000_0000_0000_0000 : up ? incremented[WIDE-1:3] : truncated[WIDE-1:3];
   // the result: a special operand's, else overflow, else the rounded value (a denormal's exponent field 0)
   logic        exact_zero, overflow, tiny;
   logic [63:0] largest;                    // the largest significand at the precision
   assign exact_zero = sum == '0;
-  assign overflow = !exact_zero && $signed(rounded_exponent) > 17'sh7FFE;
+  assign overflow = !exact_zero && (carry_out ? $signed(exponent_up) > 17'sh7FFE : $signed(exponent) > 17'sh7FFE);
   // tiny after rounding, the exponent unbounded (x87_round.sv's rule): UE masked, below the smallest normal
   // before rounding, unless one place below it and rounding there carries out of the significand (the
   // normalized value is the bounded one's bits one place up); UE unmasked (normalized whatever its exponent),
@@ -181,7 +191,8 @@ module x87_adder
     carries = (up_one | below) == '1
            && x87_round_up(s.rounding, s.x_sign, 1'b1, |(up_one & (last_bit >> 1)), |(up_one & (below >> 1)));
   end
-  assign tiny = !exact_zero && (s.underflow_masked ? !normalized[WIDE-1] && !carries : $signed(rounded_exponent) < 17'sd1);
+  assign tiny = !exact_zero && (s.underflow_masked ? !normalized[WIDE-1] && !carries
+                                : carry_out ? $signed(exponent_up) < 17'sd1 : $signed(exponent) < 17'sd1);
   assign largest = ~(below[WIDE-1:3]);
   always_comb begin
     result = '{s.x_sign, rounded_exponent[14:0], significand};

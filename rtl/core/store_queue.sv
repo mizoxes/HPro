@@ -19,8 +19,9 @@
 // write (a load waiting for its data, which a copy load gives, is freed by
 // its write, as every load waiting on a store is). For speed, the
 // entries' ages are compared ahead of the search (from flops) and the
-// youngest is picked one-hot; the load takes the store's bytes a clock later
-// (a second port, given the pick). The bytes are the same then: an entry's
+// youngest is picked one-hot, with the shift from its first byte to the
+// load's; the load takes the store's bytes a clock later (a second port,
+// given the pick and the shift). The bytes are the same then: an entry's
 // data is written once, by its store data, and an entry written to memory
 // is not allocated and given new data within a clock.
 // The memory queue sees, for each position, whether every store before it
@@ -72,9 +73,10 @@ module store_queue
   input  store_position_t              load_store,
   output logic                         forward,           // the load's bytes are a store's
   output logic [STORE_ENTRIES-1:0]     forward_store,     // ... whose: one-hot
+  output logic [1:0]                   forward_shift,     // ... the bytes from its first to the load's
   // the forwarded bytes a clock later: from the store picked, at the load's first byte
   input  logic [STORE_ENTRIES-1:0]     forwarding_store,
-  input  logic [1:0]                   forwarding_offset, // the load's address bits 1:0
+  input  logic [1:0]                   forwarding_shift,
   output logic [63:0]                  forward_data,
   output logic                         blocked,           // the load must wait for a store
   output store_position_t              blocked_on,
@@ -170,6 +172,9 @@ module store_queue
       if (youngest[s]) blocked_on = blocked_on | {wrap[s], INDEX'(s)};
     end
     forward_store = youngest;
+    forward_shift = '0;
+    for (int s = 0; s < STORE_ENTRIES; s++)
+      if (youngest[s]) forward_shift = forward_shift | load_address[1:0] - offset[s];
     forward = |(youngest & covers & data_known & (load_size == 2'd3 ? wide : ~wide))
            && !copies(load_size, load_format);
     blocked = |overlaps && !forward;
@@ -178,9 +183,10 @@ module store_queue
 
   // the forwarded bytes (a covering store's bytes start at or before the load's)
   always_comb begin
-    forward_data = '0;
-    for (int s = 0; s < STORE_ENTRIES; s++)
-      if (forwarding_store[s]) forward_data = forward_data | store_data[s] >> {forwarding_offset - offset[s], 3'd0};
+    logic [63:0] picked;
+    picked = '0;
+    for (int s = 0; s < STORE_ENTRIES; s++) if (forwarding_store[s]) picked = picked | store_data[s];
+    forward_data = picked >> {forwarding_shift, 3'd0};
   end
 
   // the oldest store not sent

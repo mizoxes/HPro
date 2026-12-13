@@ -2,8 +2,8 @@
 // now and then a digit A to F, the sign byte's other bits set or not, runs of zero and nine digits); FBSTP:
 // register values of every class (zeros, denormals, the unsupported encodings, infinities, NaNs) and numbers
 // around each power of 2 from 2^-2 to 2^63, with integers of 18 digits or 19 near 10^18 and halves, each RC;
-// the result's bits, the flags and C1 compared, and its clocks: from the start to finishing FBLD's 9, FBSTP's 33
-// (7 when it stores the indefinite), with the claim six clocks before finishing and the wakeup two. The host
+// the result's bits, the flags and C1 compared, and its clocks: from the start to finishing FBLD's 10, FBSTP's 34
+// (the indefinite's too), with the claim six clocks before finishing and the wakeup two. The host
 // must be an x86 with an x87 (x86-64 has one): its FBLD, FBSTP, FSTP m80 and FNSTSW are the reference.
 #include "Vx87_bcd.h"
 #include <cstdio>
@@ -85,7 +85,7 @@ int main(int argc, char **argv) {
         uint64_t cm = (uint64_t)c->result[1] << 32 | c->result[0];
         int cse = c->result[2] & 0xFFFF, flags = c->raised & 0x3F, up = c->raised >> 6 & 1;
         tick();                                           // (the write: the unit free again)
-        int expected = op == LOAD ? 9 : flags & 1 ? 7 : 33;
+        int expected = op == LOAD ? 10 : 34;
         static const char *names[2] = {"fbld", "fbstp"};
         if (cm != hr.m || cse != hr.se || flags != (sw & 0x3F) || up != (sw >> 9 & 1)) {
             if (bad++ < 12)

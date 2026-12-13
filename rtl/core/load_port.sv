@@ -124,8 +124,10 @@ module load_port
   output load_index_t                    m_load,
   input  logic                           forward,          // a store's bytes
   input  logic [STORE_ENTRIES-1:0]       forward_store,    // ... whose
+  input  logic [1:0]                     forward_shift,    // ... from its first byte to the load's
   // the store's bytes in the write stage, at the load's first byte
   output logic [STORE_ENTRIES-1:0]       w_forward_store,
+  output logic [1:0]                     w_forward_shift,
   input  logic [63:0]                    forward_data,
   input  logic                           blocked,
   input  store_position_t                blocked_on,       // the store it waits for
@@ -226,6 +228,7 @@ module load_port
   tag_t             a_merged_source;
   logic [31:0]      a_merge_base;                  // the merged register's old value (a descriptor's: the GDT limit)
   descriptor_use_t  a_purpose;
+  logic             a_descriptor;                  // a descriptor's load, not a retry: its index the selector
   logic [15:0]      a_retry_selector;
   logic             a_retry_outside;
   store_position_t  a_store;
@@ -268,6 +271,7 @@ module load_port
                                    producer_in(merged_in_rob, merged_source, all_w_valid, all_w_tag), all_w_result,
                                    load_producer(merged_in_rob, merged_source, w_valid, w_tag), w_value);
     a_purpose <= r_retry ? r_retry_purpose : issue_uop.descriptor_use;
+    a_descriptor <= !r_retry && (issue_uop.x87_format == X87_FORMAT_DESCRIPTOR || issue_uop.descriptor_use != USE_NONE);
     a_retry_selector <= r_retry_selector;
     a_retry_outside <= r_retry_outside;
   end
@@ -276,11 +280,10 @@ module load_port
   logic [31:0] base, index, linear, linear_next, linear_previous, address, offset;
   assign base = bypassed(a_base, a_bypass[0], 1'b0, all_w_result);
   logic [31:0] index_read;               // (a descriptor's: the selector)
-  logic        descriptor, null_selector;
+  logic        null_selector;
   assign index_read = bypassed(a_index, a_bypass[1], 1'b0, all_w_result);
-  assign descriptor = (a_format == X87_FORMAT_DESCRIPTOR || a_purpose != USE_NONE) && !a_retry;
-  assign null_selector = descriptor && index_read[15:2] == '0;
-  assign index = descriptor ? index_read & 32'hFFF8 : index_read;
+  assign null_selector = a_descriptor && index_read[15:2] == '0;
+  assign index = a_descriptor ? index_read & 32'hFFF8 : index_read;
   address_unit u_address (.segment_base(a_segment_base), .base, .index, .scale(a_uop.scale),
                           .displacement(a_uop.immediate), .linear);
   address_unit u_offset (.segment_base(32'd0), .base, .index, .scale(a_uop.scale),
@@ -369,6 +372,7 @@ module load_port
     w_segment_base <= m_segment_base;
     w_forward <= forward;
     w_forward_store <= forward_store;
+    w_forward_shift <= forward_shift;
     w_memory <= data_read_bytes;
     w_tag <= m_tag;
     w_address <= !is_port(m_function) ? m_address : {16'd0, m_address[15:0]};

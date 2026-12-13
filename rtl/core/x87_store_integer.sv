@@ -32,21 +32,21 @@ module x87_store_integer
     else {whole, fraction} = {value.significand, 64'd0} >> (17'sd63 - exponent);
   end
 
-  // rounded, then checked against the format's range: up to 2^(bits-1) - 1, or 2^(bits-1) below zero
+  // rounded, then checked against the format's range: up to 2^(bits-1) - 1, or 2^(bits-1) below zero. Every
+  // value it may take is made beside the round-up, and chosen by it: the integer part or one more, negated
+  // (-(w + 1) is ~w), and the range's check each way
   logic        half, more, up;
-  logic [64:0] rounded;                  // (the carry)
-  logic [64:0] limit;
+  logic [63:0] limit;
   logic        overflow;
   assign half = fraction[63];
   assign more = fraction[62:0] != '0;
   assign up = x87_round_up(rounding, value.sign, whole[0], half, more);
-  assign rounded = 65'(whole) + 65'(up);
-  assign limit = (size == 2'd1 ? 65'h8000 : size == 2'd2 ? 65'h80000000 : 65'h8000000000000000) - 65'(!value.sign);
-  assign overflow = beyond || rounded > limit;
+  assign limit = (size == 2'd1 ? 64'h8000 : size == 2'd2 ? 64'h80000000 : 64'h8000000000000000) - 64'(!value.sign);
+  assign overflow = beyond || (up ? whole >= limit : whole > limit);
 
   logic [63:0] indefinite, signed_value;
   assign indefinite = size == 2'd1 ? 64'h8000 : size == 2'd2 ? 64'h80000000 : 64'h8000000000000000;
-  assign signed_value = value.sign ? -rounded[63:0] : rounded[63:0];
+  assign signed_value = value.sign ? (up ? ~whole : -whole) : (up ? whole + 64'd1 : whole);
   always_comb begin
     raised = '0;
     if (unsupported || special || overflow) begin

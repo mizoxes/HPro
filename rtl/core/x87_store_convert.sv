@@ -21,12 +21,12 @@ module x87_store_convert
   output logic [63:0]  stored,           // (a single in its low half)
   output x87_raised_t  raised
 );
-  // the format: its significand's bits (the integer bit's too), its normals' exponents (the largest: the bias)
-  logic [5:0]         bits;
-  logic signed [16:0] largest, smallest;   // the normals' exponents, unbiased
-  assign bits = m64 ? 6'd53 : 6'd24;
-  assign largest = m64 ? 17'sd1023 : 17'sd127;
-  assign smallest = 17'sd1 - largest;
+  // the format, by the register's exponents (biased, a register denormal's 1): its smallest normal's, its
+  // largest's, and what turns one into the format's field (the field's width: a normal's alone fits)
+  logic [14:0] smallest, largest, rebias;
+  assign smallest = m64 ? 15'd15361 : 15'd16257;
+  assign largest = m64 ? 15'd17406 : 15'd16510;
+  assign rebias = m64 ? 15'd15360 : 15'd16256;
 
   logic sign, quiet, nan, infinity, unsupported, zero;
   assign sign = value.sign;
@@ -37,43 +37,48 @@ module x87_store_convert
   assign quiet = value.significand[62];
   assign zero = value.significand == '0;
 
-  // a number: its exponent, unbiased (a register denormal's is the smallest, its bits all below a double's);
-  // shifted right below the format's smallest normal, its lost bits kept as a sticky bit
-  logic signed [16:0] exponent;          // unbiased
-  logic        tiny;
+  logic [14:0] exponent;                 // biased, a register denormal's the smallest (its bits all below a double's)
+  logic        tiny;                     // below the format's smallest normal
+  assign exponent = value.exponent == '0 ? 15'd1 : value.exponent;
+  assign tiny = exponent < smallest;
+
+  // tiny: shifted right to the smallest normal's exponent, its lost bits kept as a sticky bit
   logic [6:0]  shift;                    // (64 or more: every bit lost)
   logic [63:0] aligned;
   logic        sticky;
-  assign exponent = 17'(value.exponent == '0 ? 15'd1 : value.exponent) - 17'sd16383;
-  assign tiny = exponent < smallest;
   always_comb begin
-    logic signed [16:0] below;
+    logic [14:0] below;
     below = smallest - exponent;
-    shift = !tiny ? 7'd0 : below > 17'sd64 ? 7'd64 : 7'(below);
+    shift = below > 15'd64 ? 7'd64 : 7'(below);
     aligned = shift >= 7'd64 ? 64'd0 : value.significand >> shift;
     sticky = shift >= 7'd64 ? !zero : (value.significand & ~(64'hFFFFFFFFFFFFFFFF << shift)) != '0;
   end
 
-  // rounded at the format's last bit: its bits truncated there, the half below and the rest
-  logic [53:0] truncated, rounded;            // (bits wide, and the carry)
+  // the format's bits before rounding, packed as stored, the exponent's field above the fraction's (a tiny
+  // one's 0, its integer bit the field's lowest), so rounding up carries from one into the other: past a
+  // normal's largest fraction to the next exponent, past a tiny one's to the smallest normal; then the half
+  // below its last bit and the rest
+  logic [62:0] packed_bits, rounded;
   logic        half, more, inexact, up;
   always_comb begin
+    logic [10:0] field;
+    field = 11'(exponent - rebias);
     if (m64) begin
-      truncated = {1'b0, aligned[63:11]};
-      half = aligned[10];
-      more = aligned[9:0] != '0 || sticky;
+      packed_bits = tiny ? {10'd0, aligned[63:11]} : {field[10:0], value.significand[62:11]};
+      half = tiny ? aligned[10] : value.significand[10];
+      more = tiny ? aligned[9:0] != '0 || sticky : value.significand[9:0] != '0;
     end else begin
-      truncated = {30'd0, aligned[63:40]};
-      half = aligned[39];
-      more = aligned[38:0] != '0 || sticky;
+      packed_bits = tiny ? {39'd0, aligned[63:40]} : {32'd0, field[7:0], value.significand[62:40]};
+      half = tiny ? aligned[39] : value.significand[39];
+      more = tiny ? aligned[38:0] != '0 || sticky : value.significand[38:0] != '0;
     end
     inexact = half || more;
-    up = x87_round_up(rounding, sign, truncated[0], half, more);
-    rounded = truncated + 54'(up);
+    up = x87_round_up(rounding, sign, packed_bits[0], half, more);
+    rounded = packed_bits + 63'(up);
   end
 
-  // tiny after rounding: unless just below the smallest normal and rounding to the format's bits there, its
-  // exponent unbounded, carries up to it
+  // the significand's format bits all ones, and rounding up there, its exponent unbounded: carries to the
+  // next exponent (an overflow at the largest; tiny after rounding unless it carries up to the smallest normal)
   logic carries;
   always_comb begin
     if (m64) carries = &value.significand[63:11]
@@ -82,16 +87,13 @@ module x87_store_convert
                           && x87_round_up(rounding, sign, 1'b1, value.significand[39], value.significand[38:0] != '0);
   end
 
-  // the result: a normal's exponent (one more when rounding carries out), beyond the largest an overflow
-  logic signed [16:0] final_exponent;
+  // the result: beyond the largest normal, an overflow
   logic        overflow, to_infinity;
-  logic [63:0] sign_bit, ones, fraction_mask;
-  assign final_exponent = exponent + 17'(rounded[bits]);
-  assign overflow = !tiny && final_exponent > largest;
+  logic [63:0] sign_bit, ones;
+  assign overflow = !tiny && (exponent > largest || exponent == largest && carries);
   assign to_infinity = rounding == 2'd0 || rounding == 2'd1 && sign || rounding == 2'd2 && !sign;
   assign sign_bit = 64'(sign) << (m64 ? 63 : 31);
   assign ones = m64 ? 64'h7FF0000000000000 : 64'h7F800000;
-  assign fraction_mask = m64 ? 64'h000FFFFFFFFFFFFF : 64'h007FFFFF;
   always_comb begin
     raised = '0;
     if (unsupported) begin
@@ -105,10 +107,10 @@ module x87_store_convert
     else begin
       raised.exceptions[X87_PE] = inexact;
       raised.round_up = up;
-      if (tiny) begin                    // (a carry into the exponent field makes the smallest normal)
+      if (tiny) begin
         stored = sign_bit | 64'(rounded);
-        raised.exceptions[X87_UE] = inexact && !(exponent == smallest - 17'sd1 && carries);
-        if (!underflow_masked && !(exponent == smallest - 17'sd1 && carries)) begin
+        raised.exceptions[X87_UE] = inexact && !(exponent == smallest - 15'd1 && carries);
+        if (!underflow_masked && !(exponent == smallest - 15'd1 && carries)) begin
           raised = '0;
           raised.exceptions[X87_UE] = 1'b1;
         end
@@ -121,8 +123,7 @@ module x87_store_convert
           raised = '0;
           raised.exceptions[X87_OE] = 1'b1;
         end
-      end else
-        stored = sign_bit | 64'(final_exponent + largest) << (bits - 6'd1) | 64'(rounded) & fraction_mask;
+      end else stored = sign_bit | 64'(rounded);
     end
   end
 endmodule

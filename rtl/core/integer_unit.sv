@@ -120,7 +120,6 @@ module integer_unit
   string_batch_t by_ecx;                 // the batch ECX makes
   logic          source_faults, destination_faults, first_faults;
   logic          source_second_faults, destination_second_faults;   // (none: an element or a unit is a dword)
-  logic [32:0]   passing;                // the elements from the first whose checks pass, both pointers'
   assign setup = string_setup_t'(uop.immediate[$bits(string_setup_t)-1:0]);
   assign by_ecx = batch_of(c, a, b, setup);
   // (the two checks are an image's too: its first unit's, at a, and its last's: PROTECTION_IMAGE's, below)
@@ -154,28 +153,40 @@ module integer_unit
     elements_within = !setup.direction ? ({1'b0, top} - {1'b0, offset} + 33'd1) >> setup.size
                     : ({1'b0, expand_down ? offset - limit - 32'd1 : offset} >> setup.size) + 33'd1;
   endfunction
+  // The batch is one of four, each made beside the others with ECX after it (less its count, when the batch moves
+  // ECX) and whether it is the one predicted, then chosen (so no adder follows the choice): ECX's; the room of
+  // the pointer whose segment ends first (each pointer's: its elements from the first whose checks pass), when
+  // that is fewer; or the first element alone, when its check fails
+  typedef struct packed {
+    string_batch_t batch;
+    logic [31:0]   ecx;
+    logic          predicted;
+  } batch_choice_t;
+  function automatic batch_choice_t choice(input logic [12:0] count, input logic more);
+    choice.batch = '{pairs: by_ecx.pairs, more: more, count: count};
+    choice.ecx = setup.moves_ecx ? c - 32'(count) : c;
+    choice.predicted = count == setup.predicted.count && more == setup.predicted.more
+                    && !(setup.predicted.pairs && !by_ecx.pairs);
+  endfunction
+  logic [32:0]   source_room, destination_room;
+  logic          source_least, room_limits;   // the source's room is the lesser; ... the lesser is below ECX's
+  batch_choice_t chosen;
   always_comb begin
-    logic [32:0] source_passing, destination_passing;
-    source_passing = setup.sourced ? elements_within(descriptors[setup.source_segment], a) : '1;
-    destination_passing = setup.destined ? elements_within(descriptors[SEGMENT_ES], b) : '1;
-    passing = source_passing < destination_passing ? source_passing : destination_passing;
-    string_batch = by_ecx;
-    if (string_refused) string_batch = '0;
-    else if (first_faults) begin
-      string_batch.count = 13'(by_ecx.count != 13'd0);
-      string_batch.more = 1'b0;
-    end else if (passing < 33'(by_ecx.count)) begin
-      string_batch.count = 13'(passing);
-      string_batch.more = 1'b1;
-    end
+    source_room = setup.sourced ? elements_within(descriptors[setup.source_segment], a) : '1;
+    destination_room = setup.destined ? elements_within(descriptors[SEGMENT_ES], b) : '1;
+    source_least = source_room < destination_room;
+    room_limits = source_least ? source_room < 33'(by_ecx.count) : destination_room < 33'(by_ecx.count);
+    chosen = first_faults ? choice(13'(by_ecx.count != 13'd0), 1'b0)
+           : !room_limits ? choice(by_ecx.count, by_ecx.more)
+           : source_least ? choice(13'(source_room), 1'b1) : choice(13'(destination_room), 1'b1);
+    string_batch = string_refused ? '0 : chosen.batch;
   end
   assign string_setup = sets_up_batch(uop);
   // REP INS or OUTS at CPL above IOPL: #GP(0) unless ECX is 0 (the model's check, in its first element)
   logic string_refused;
   assign string_refused = string_setup && setup.refused && c != 32'd0;
   assign string_mispredicted = string_setup && !string_refused && uop.function_code == 4'(SYSTEM_STRING_CHECK)
-                            && (string_batch.count != setup.predicted.count || string_batch.more != setup.predicted.more
-                                || setup.predicted.pairs && !string_batch.pairs);
+                            && !chosen.predicted;
   // a branch redirects when it goes where fetch didn't: a relative one taken or not against its prediction, an
   // indirect one to a target other than the one predicted (its immediate); to where it goes, or a relative one
   // not taken to its fall-through (commit adds the length: the target stays, for the BTB). A far transfer
@@ -358,8 +369,7 @@ module integer_unit
       KIND_SETCC:   result = {31'd0, condition};
       KIND_SYSTEM:  result = string_refused ? 32'(event_t'{vector_number: VECTOR_GP, has_code: 1'b1, default: '0})
                            : !string_setup ? system_value(system_function_t'(uop.function_code), a, b, tsc)
-                           : string_mispredicted || !setup.moves_ecx || first_faults ? c
-                           : c - 32'(string_batch.count);                                           // ECX
+                           : string_mispredicted || first_faults ? c : chosen.ecx;                // ECX
       KIND_SELECT:  result = condition ? b : a;
       KIND_PROTECTION: if (uop.function_code == 4'(PROTECTION_GATE)) result = gate_event;
                        else if (image) result = image_event;

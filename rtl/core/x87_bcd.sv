@@ -16,9 +16,10 @@
 //           past 10^18 - 1.
 // One micro-op at a time, started in the x87 port's first execute stage, as
 // the divider (one of them at a time: the port's iterative micro-op): its
-// steps (FBLD's 6, FBSTP's 30, waited to 4 at the least) after a setup
-// clock, then the result; the write claimed seven clocks ahead (`claim`),
-// the consumers woken three ahead (`waking`).
+// operands taken, then two setup clocks (FBSTP's integer rounded, then
+// whether it fits), its steps (FBLD's 6, FBSTP's 30, an invalid FBSTP's too: the count
+// is known at the start), then the result; the write claimed seven clocks
+// ahead (`claim`), the consumers woken three ahead (`waking`).
 module x87_bcd
   import hpro_pkg::*;
 (
@@ -39,37 +40,40 @@ module x87_bcd
 );
   localparam logic [63:0] LARGEST = 64'd999_999_999_999_999_999;   // eighteen digits' largest
 
-  // ---- the start: FBSTP's integer (its magnitude), and whether it fits ----
-  logic [63:0] stored, magnitude;
-  x87_raised_t integer_raised;
-  x87_store_integer u_integer (.value(a), .size(2'd3), .rounding, .stored, .raised(integer_raised));
-  assign magnitude = a.sign ? -stored : stored;
+  // ---- the start: the operands taken; the setup's first clock: FBSTP's integer rounded; its second: the
+  // integer's magnitude, and whether it fits ----
+  x87_value_t  a_q, b_q;
+  logic        storing;                    // FBSTP (else FBLD)
+  logic [1:0]  rounding_q;
+  logic [5:0]  steps;
+  logic [63:0] stored, stored_q, magnitude;
+  x87_raised_t integer_raised, integer_raised_q;
+  assign steps = storing ? 6'd30 : 6'd6;
+  x87_store_integer u_integer (.value(a_q), .size(2'd3), .rounding(rounding_q), .stored, .raised(integer_raised));
+  assign magnitude = a_q.sign ? -stored_q : stored_q;
 
   typedef struct packed {
-    logic        storing;                  // FBSTP (else FBLD)
     logic        sign;
     logic        invalid;                  // FBSTP's IE: the indefinite
     x87_raised_t raised;                   // ... its PE and C1
-    logic [5:0]  steps;
   } started_t;
   started_t started, s;
   always_comb begin
-    started.storing = operation == BCD_STORE;
-    started.sign = started.storing ? a.sign : b.sign;
-    started.invalid = started.storing && (integer_raised.exceptions[X87_IE] || magnitude > LARGEST);
+    started.sign = storing ? a_q.sign : b_q.sign;
+    started.invalid = storing && (integer_raised_q.exceptions[X87_IE] || magnitude > LARGEST);
     started.raised = '0;
     if (started.invalid) started.raised.exceptions[X87_IE] = 1'b1;
-    else if (started.storing) begin
-      started.raised.exceptions[X87_PE] = integer_raised.exceptions[X87_PE];
-      started.raised.round_up = integer_raised.round_up;
+    else if (storing) begin
+      started.raised.exceptions[X87_PE] = integer_raised_q.exceptions[X87_PE];
+      started.raised.round_up = integer_raised_q.round_up;
     end
-    started.steps = !started.storing ? 6'd6 : started.invalid ? 6'd0 : 6'd30;
   end
 
   // ---- the state: the clocks to the write; FBLD's digits still to come and its integer; FBSTP's bits still
   // to come and its digits ----
-  logic        running, setting_up;
-  logic [6:0]  to_write;                   // clocks to the write (the setup's: its steps, 4 at the least, + 3)
+  logic        running;
+  logic [1:0]  setting_up;                 // the setup's clocks to come (2 in its first)
+  logic [6:0]  to_write;                   // clocks to the write (the setup's first: its steps + 4)
   logic [71:0] digits;                     // FBLD's from the top; FBSTP's so far
   logic [63:0] binary;                     // FBLD's integer so far; FBSTP's bits from the top (its 60)
   assign busy = running && to_write > 7'd2;   // (its grant two clocks before its start)
@@ -77,7 +81,7 @@ module x87_bcd
   assign waking = running && to_write == 7'd3;
   assign finishing = running && to_write == 7'd1;
   logic stepping;
-  assign stepping = running && !setting_up && to_write >= 7'd3 && to_write <= 7'(s.steps) + 7'd2;
+  assign stepping = running && setting_up == 2'd0 && to_write >= 7'd3 && to_write <= 7'(steps) + 7'd2;
 
   // a step: FBLD's integer × 1000 and its next three digits; FBSTP's digits dabbled and shifted, twice
   function automatic logic [71:0] dabbled(input logic [71:0] bcd, input logic bit_in);
@@ -93,21 +97,33 @@ module x87_bcd
   always_ff @(posedge clk) begin
     if (reset || flush) begin
       running <= 1'b0;
-      setting_up <= 1'b0;
+      setting_up <= 2'd0;
     end else if (start) begin
       running <= 1'b1;
-      setting_up <= 1'b1;
-      to_write <= (started.steps < 6'd4 ? 7'd4 : 7'(started.steps)) + 7'd3;
-      s <= started;
-      digits <= started.storing ? '0 : {b.exponent[7:0], a.significand};
-      binary <= started.storing ? magnitude : '0;
+      setting_up <= 2'd2;
+      to_write <= 7'(operation == BCD_STORE ? 6'd30 : 6'd6) + 7'd4;
     end else if (running) begin
-      setting_up <= 1'b0;
+      if (setting_up != 2'd0) setting_up <= setting_up - 2'd1;
       to_write <= to_write - 7'd1;
       if (finishing) running <= 1'b0;
     end
+    if (start) begin
+      a_q <= a;
+      b_q <= b;
+      storing <= operation == BCD_STORE;
+      rounding_q <= rounding;
+    end
+    if (running && setting_up == 2'd2) begin
+      stored_q <= stored;
+      integer_raised_q <= integer_raised;
+    end
+    if (running && setting_up == 2'd1) begin
+      s <= started;
+      digits <= storing ? '0 : {b_q.exponent[7:0], a_q.significand};
+      binary <= storing ? magnitude : '0;
+    end
     if (stepping)
-      if (s.storing) begin
+      if (storing) begin
         digits <= converted;
         binary <= binary << 2;
       end else begin
@@ -122,7 +138,7 @@ module x87_bcd
     zeros = 6'd63;
     for (int i = 0; i < 64; i++) if (binary[i]) zeros = 6'(63 - i);
     raised = s.raised;
-    if (s.storing) result = s.invalid ? X87_INDEFINITE : '{s.sign, {7'd0, digits[71:64]}, digits[63:0]};
+    if (storing) result = s.invalid ? X87_INDEFINITE : '{s.sign, {7'd0, digits[71:64]}, digits[63:0]};
     else if (binary == '0) result = '{s.sign, 15'd0, 64'd0};
     else result = '{s.sign, 15'd16383 + 15'd63 - 15'(zeros), binary << zeros};
   end

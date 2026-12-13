@@ -83,6 +83,8 @@ module decoder
   output logic [31:0]      direct_target,   // ... a direct one's target
   output logic             backward,     // ... below the instruction's first byte
   output logic [31:0]      next_eip,     // the next instruction's address
+  output logic             immediate_move,   // MOV r32, imm32 (B8h-BFh, or C7h to a register): its one micro-op
+  output logic [31:0]      immediate32,      // ... moves this, the instruction's last dword
   output string_t          string_instruction
 );
   form_t     form;
@@ -252,11 +254,12 @@ module decoder
 
   // the instruction's end: its immediate (it ends the instruction), the next instruction's address, a relative
   // branch's target (its own add, kept off the other paths: rel8 for EB, 70-7F, E0-E3; rel32 for E8, E9, 0F 8x)
-  logic [31:0] immediate8, immediate8_signed, immediate16, immediate32, group_immediate, relative_target;
+  logic [31:0] immediate8, immediate8_signed, immediate16, group_immediate, relative_target;
   assign immediate8 = byte_at(window, length - 4'd1, 1'b0);
   assign immediate8_signed = byte_at(window, length - 4'd1, 1'b1);
   assign immediate16 = word_at(window, length - 4'd2);
   assign immediate32 = dword_at(window, length - 4'd4);
+  assign immediate_move = !two_byte && !operand16 && (opcode[7:3] == 5'b10111 || opcode == 8'hC7 && !memory);
   assign group_immediate = group_size == 2'd0 ? immediate8 : group_size == 2'd1 ? immediate16 : immediate32;
   assign next_eip = eip + 32'(length);
   // (eip + length + displacement: one carry-save step, then one adder, not two in a row; 66h: rel16, and the

@@ -5,6 +5,8 @@
 # no pin limits), one clock at VIVADO_CLOCK_NS, in a non-project run. A block
 # measured this way should register its inputs and outputs, so its Fmax is its
 # own register-to-register paths: the clock's period less its worst slack.
+# Writes WORK/TOP.util and TOP.timing, and TOP.paths: the 1000 worst paths, one
+# an endpoint (the blocks they join: TOP.timing gives only the worst).
 #
 # usage: tools/vivado.sh WORK TOP SOURCES...
 #   VIVADO_PART            the device (default the XCK26; a larger UltraScale+
@@ -59,6 +61,7 @@ phys_opt_design
 route_design
 report_utilization -file $top.util
 report_timing_summary -file $top.timing
+report_timing -max_paths 1000 -nworst 1 -unique_pins -file $top.paths
 write_checkpoint -force $top.routed.dcp
 EOF
 cd "$work" || exit 1

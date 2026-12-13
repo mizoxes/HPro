@@ -656,6 +656,7 @@ module core
   logic [63:0]      forward_data;
   x87_format_t      m_format;
   logic [STORE_ENTRIES-1:0] forward_store, forwarding_store;
+  logic [1:0]               forward_shift, forwarding_shift;
   // (the ROB is read a clock ahead: with the grants' tags, the retry's merged register's)
   assign read_tag[LOAD_READ +: 2] = memory_grant_source[0][1:0];
   assign read_tag[LOAD_READ + 2] = retry_next ? retry_merged_source : memory_grant_source[0][2];
@@ -672,7 +673,8 @@ module core
     .all_w_result(w_result),
     .segment_base, .descriptors, .a_valid(load_a_valid), .a_tag(load_a_tag),
     .data_read_dword, .data_read_next_dword, .data_read_at_head, .data_read_bytes, .data_read_hit, .data_read_held,
-    .m_valid, .m_tag, .m_address, .m_next_dword, .m_previous_dword, .m_size, .m_format, .m_store, .m_load, .forward, .forward_store, .w_forward_store(forwarding_store),
+    .m_valid, .m_tag, .m_address, .m_next_dword, .m_previous_dword, .m_size, .m_format, .m_store, .m_load, .forward, .forward_store, .forward_shift, .w_forward_store(forwarding_store),
+    .w_forward_shift(forwarding_shift),
     .forward_data, .blocked, .blocked_on, .blocked_until_written,
     .w_valid(load_w_valid), .w_tag(load_w_tag), .w_value(load_w_value), .w_bytes(load_w_bytes),
     .w_format(load_w_format), .w_x87_value(load_w_x87_value), .w_raised(load_w_raised), .w_assists(load_w_assists),
@@ -824,7 +826,7 @@ module core
     .copy_data(load_w_bytes),
     .commit_count(stores_committing), .head(store_head), .addressed_before(stores_addressed_before),
     .load_address(m_address), .load_next_dword(m_next_dword), .load_previous_dword(m_previous_dword), .load_size(m_size), .load_format(m_format), .load_store(m_store),
-    .forward, .forward_store, .forwarding_store, .forwarding_offset(load_w_address[1:0]), .forward_data,
+    .forward, .forward_store, .forward_shift, .forwarding_store, .forwarding_shift, .forward_data,
     .blocked, .blocked_on, .blocked_until_written,
     .write(store_write), .write_dword(store_write_dword), .write_lanes(store_write_lanes),
     .write_data(store_write_bytes), .write_unlocks(store_write_unlocks), .write_accepted(store_accepted),

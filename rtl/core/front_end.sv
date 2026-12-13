@@ -364,6 +364,8 @@ module front_end
   branch_t [1:0]         branch;            // each one's branch
   logic [1:0][31:0]      direct_target, next_eip;
   logic [1:0]            backward;
+  logic [1:0]            immediate_move;    // each is MOV r32, imm32 ...
+  logic [1:0][31:0]      immediate32;       // ... of this
   genvar d;
   generate
   for (d = 0; d < 2; d++) begin : g_decoder
@@ -378,7 +380,7 @@ module front_end
       .step(d == 0 ? step : 5'd0), .fetch_base,
       .uops(decoder_uops[d]), .count(decoder_count[d]), .more(decoder_more[d]), .branch(branch[d]),
       .direct_target(direct_target[d]), .backward(backward[d]), .next_eip(next_eip[d]),
-      .flags_after(flags_after[d]), .prefixes_after(prefixes_after[d]),
+      .immediate_move(immediate_move[d]), .immediate32(immediate32[d]), .flags_after(flags_after[d]), .prefixes_after(prefixes_after[d]),
       .string_instruction(string_instruction[d]));
   end
   endgenerate
@@ -390,7 +392,8 @@ module front_end
   assign string_first = aligned[0] ? string_instruction[0] : '0;
   // ECX, ESI and EDI as the instructions decoded leave them, while the last to write each is MOV r, imm32 (a
   // REP's batch is predicted from them: the sequencer's check catches a wrong one, as on a path a restart or a
-  // decode redirect discards)
+  // decode redirect discards). The value is the instruction's last dword, as the decoder finds it (not its
+  // micro-op's immediate, which the branch targets' adders feed)
   localparam register_number_t [2:0] KNOWN = {register_number_t'(7), register_number_t'(6),
                                               register_number_t'(1)};   // (string_sequencer's order)
   logic [2:0]       known;
@@ -405,9 +408,8 @@ module front_end
           for (int r = 0; r < 3; r++)
             if (decode_giving[i] && 3'(k) < count[i] && decoding[i][k].destination.valid
                 && decoding[i][k].destination.number == KNOWN[r]) begin
-              known[r] <= decoding[i][k].kind == KIND_MOVE && decoding[i][k].use_immediate
-                       && decoding[i][k].size == 2'd2;
-              known_value[r] <= decoding[i][k].immediate;
+              known[r] <= immediate_move[i] && !(i == 0 && string_first.valid);
+              known_value[r] <= immediate32[i];
             end
   string_sequencer u_strings (.clk, .reset, .flush(refetch), .instruction(string_first), .advance, .setup(string_setup),
                               .batch(string_batch), .miss(string_miss), .miss_eip(string_miss_eip), .known,
