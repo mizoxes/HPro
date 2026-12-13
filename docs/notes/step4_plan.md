@@ -1166,6 +1166,28 @@ programs in core_random, D21's rows, mutants.
     whole-core check. **Decided: the depth gate back, at every milestone, measured on the target**: the
     synthesized core's worst paths in Vivado (the XCK26's speed grade, build/vivado), each under the stage
     budget for 128 MHz or more (about 7.5 ns); no milestone commits with a path over it.
+    **Built (2026-12-13): decode in two clocks, D1 and D2** (the Pentium Pro's DEC1 and DEC2). The decode
+    clock's 15-17 ns were two halves in a row: a direct branch's target added, its 64K wrap, `backward` and
+    fetch's target compared (15 CARRY8s), then whether the first turns fetch deciding whether the second is
+    given, which the flags, the x87 stack, the return stack, the order state and the queue all waited on. D1:
+    the decoders (and their target adder) and the string sequencer, each passing the decoded flags, the x87
+    stack and the prefixes on as if both were given; registered. D2: the prediction (decode_prediction.sv,
+    out of decoder.sv), giving, the decode redirect (an instruction crossing a turn now a pseudo entry the
+    aligner registers, so every redirect is D2's), the order state, the return stack; registered. A redirect
+    restores D1's flags and stack from D2's (after the turning instruction, or before the crossing one), and
+    empties D1 and D2 at its clock whether or not the queue has room (found: a D2 kept by a full queue gave its
+    younger instructions after the redirect). A decode redirect costs a clock more; no latency changes.
+    Its first `make test` runs found three more, all bugs the old timing hid: (1) an x87 instruction waiting
+    in D1 for FLDENV's stack froze D2 too, with FLDENV's last micro-ops in it: a deadlock; D2 now drains on
+    its own (`drains`: the queue's room; D1 `advance`s with it unless an x87 instruction waits). (2) A second
+    `stack_settles` (a later resteered branch retiring, the stack settled at the first) put commit's x87 stack
+    over one an FNINIT decoded since: commit's stack is now taken only while stale. (3) Two RDTSCs back to
+    back read the counter out of order (the younger's read, sourceless, granted a clock before the older's on
+    the other port: HSoC's check wants each sample after the last): RDTSC's read is now port 0's alone, which
+    grants its oldest. (4) core_latency's FNSAVE; FRSTOR loop: the loop's branch, decoded while the stack was
+    stale after FRSTOR, redirected after the stack had settled, and the redirect put its stale stack back:
+    each entry now carries whether its stack was known, and a redirect from one that wasn't restores the
+    stack as last settled (or, unsettled yet, leaves it stale for the settle to come).
     **Found: Vivado rejects a flop written from two always blocks** (x87_exponential.sv's `negative`;
     Verilator takes it): now one block.
     **Found: the code cache's tags were flops** (one memory of four ways written at a computed way: 10,752

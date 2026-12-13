@@ -48,13 +48,9 @@
 // STI. So are the prefixes an
 // instruction's earlier ones leave (FORM_PREFIX: no micro-op), with the
 // first one's address, the instruction's.
-// A branch is predicted as the model's decoder does (perf/predict.c): a
-// direct jump or call taken, a Jcc, LOOP or JECXZ taken when it goes back;
-// a return to the return stack's top (the front end's); another indirect
-// jump's target is its fall-through (none predicted); unless fetch turned
-// at it, or found an entry for it (step4_plan.md M4a3: below). A branch
-// predicted taken where fetch went on `turns` the front end to its target
-// (a decode redirect). Combinational.
+// A branch's kind and a direct one's target (and whether it goes back) are
+// given for its prediction, the next clock's (decode_prediction.sv).
+// Combinational.
 module decoder
   import hpro_pkg::*;
 #(
@@ -75,8 +71,6 @@ module decoder
   input  x87_stack_t       x87_stack,    // the x87 stack before it (x87_decode.sv)
   input  prefixes_t        prefixes,     // the prefixes before its own
   input  logic [4:0]       step,         // the sequencer's clock within the instruction (0: its first)
-  input  logic [31:0]      return_address,   // the return stack's top
-  input  fetched_t         fetched,      // what fetch predicted for it (step4_plan.md M4a3)
   output uop_t [UOPS_PER_INSTRUCTION-1:0] uops,   // the first `count` are the instruction's, this clock's
   output logic [2:0]       count,
   output logic             more,         // another clock follows (the instruction stays)
@@ -86,9 +80,9 @@ module decoder
   output logic             x87_stack_unknown,   // ... the stack after it its image's (FLDENV, FRSTOR)
   output prefixes_t        prefixes_after,
   output branch_t          branch,       // the instruction's branch (none: no branch)
-  output logic             turns,        // fetch must go on elsewhere than it does: at turn_target
-  output logic             stale,        // what fetch predicted is wrong (its entry to be cleared)
-  output logic [31:0]      turn_target,
+  output logic [31:0]      direct_target,   // ... a direct one's target
+  output logic             backward,     // ... below the instruction's first byte
+  output logic [31:0]      next_eip,     // the next instruction's address
   output string_t          string_instruction
 );
   form_t     form;
@@ -258,7 +252,7 @@ module decoder
 
   // the instruction's end: its immediate (it ends the instruction), the next instruction's address, a relative
   // branch's target (its own add, kept off the other paths: rel8 for EB, 70-7F, E0-E3; rel32 for E8, E9, 0F 8x)
-  logic [31:0] immediate8, immediate8_signed, immediate16, immediate32, group_immediate, next_eip, relative_target;
+  logic [31:0] immediate8, immediate8_signed, immediate16, immediate32, group_immediate, relative_target;
   assign immediate8 = byte_at(window, length - 4'd1, 1'b0);
   assign immediate8_signed = byte_at(window, length - 4'd1, 1'b1);
   assign immediate16 = word_at(window, length - 4'd2);
@@ -277,7 +271,7 @@ module decoder
   assign relative_target = operand16 ? fetch_base + {16'd0, 16'(target - fetch_base)} : target;
   // EIP's: the return address a call pushes; and a far JMP or CALL's target (EA, 9A), predicted in this frame
   // (its offset: the dword, or word with 66h, before the selector: step4_plan.md M6b3)
-  logic [31:0] return_eip, far_offset, direct_target;
+  logic [31:0] return_eip, far_offset;
   logic        far_direct;
   assign return_eip = next_eip - fetch_base;
   assign far_direct = !two_byte && (opcode == 8'hEA || opcode == 8'h9A);
@@ -1211,38 +1205,12 @@ module decoder
       if (locked && placed[k].kind == KIND_STORE_ADDRESS) placed[k].function_code[STORE_UNLOCKS] = 1'b1;
     end
 
-  // the prediction. What fetch predicted holds when fetch turned at a branch of the entry's kind (and a direct
-  // one's target); else it is stale, and the decoder predicts again (the entry to be cleared). Without a turn,
-  // a conditional branch with an entry is predicted not taken (its gshare counter said so: the model predicts by
-  // the counter when there is an entry), and the rest statically: a direct jump or call taken, a relative branch
-  // taken when it goes back (below the instruction's first byte: the model's), a return to the return stack's
-  // top. A turn the decoder predicts (or a stale one) redirects fetch: `turns`, in the instruction's last clock
-  // (its branch's)
-  branch_t branch_kind;                  // the instruction's branch (none: no branch)
-  logic    backward, direct, trusted, by_counter, relative_taken;
+  // the instruction's branch (none: no branch), and whether a direct one goes back (below the instruction's first
+  // byte: the model's)
   always_comb begin
-    branch_kind = BRANCH_NONE;
-    for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) if (3'(k) < count && placed[k].branch != BRANCH_NONE) branch_kind = placed[k].branch;
+    branch = BRANCH_NONE;
+    for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) if (3'(k) < count && placed[k].branch != BRANCH_NONE) branch = placed[k].branch;
   end
-  assign branch = branch_kind;
   assign backward = direct_target < own.eip;
-  assign direct = branch_kind == BRANCH_CONDITIONAL || branch_kind == BRANCH_JUMP || branch_kind == BRANCH_CALL;
-  assign stale = fetched.jumped && !more && (branch_kind != fetched.kind || direct && direct_target != fetched.target);
-  assign trusted = fetched.jumped && !stale;
-  assign by_counter = !fetched.jumped && fetched.note.hit && branch_kind == BRANCH_CONDITIONAL;
-  assign relative_taken = trusted || !by_counter && (branch_kind == BRANCH_JUMP || branch_kind == BRANCH_CALL || backward);
-  assign turns = stale || !fetched.jumped && !more && (direct && relative_taken || branch_kind == BRANCH_RETURN);
-  assign turn_target = direct && relative_taken ? direct_target : branch_kind == BRANCH_RETURN ? return_address
-                     : next_eip;
-  always_comb
-    for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) begin
-      uops[k] = placed[k];
-      if (placed[k].branch != BRANCH_NONE) begin
-        uops[k].predicted_taken = placed[k].kind != KIND_JUMP && relative_taken;
-        uops[k].btb = fetched.note;
-        uops[k].btb.hit = fetched.note.hit && !stale;
-      end
-      if (placed[k].kind == KIND_JUMP)               // (its prediction: an indirect one's where fetch goes on)
-        uops[k].immediate = trusted ? fetched.target : turn_target;
-    end
+  assign uops = placed;
 endmodule

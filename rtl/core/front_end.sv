@@ -3,11 +3,13 @@
 //   align  up to two instructions found at the ring's head, each lined up
 //          (two only when they make four micro-ops at most, and not after a
 //          prefix alone: align.sv);
-//   decode each into its micro-ops, registered as each decoder's (an
+//   D1     decode each into its micro-ops, registered as each decoder's (an
 //          instruction past four micro-ops stays, alone, for as many clocks
 //          as it takes: the sequencer's, decoder.sv; a string instruction's
 //          are string_sequencer.sv's, and the second, if any, goes in its
 //          last clock);
+//   D2     each one's branch predicted (decode_prediction.sv), and given in
+//          program order, registered (the Pentium Pro's DEC1 and DEC2);
 //   queue  placed in order (the first instruction's micro-ops, then the
 //          second's) into the micro-op queue, whose head rename reads.
 // The stages move together, when the queue has room for four. A restart
@@ -26,9 +28,9 @@
 // (fetch_queue.sv), and the aligner follows. A branch the decoder predicts
 // taken where fetch went on, or a turn fetch made that the decoder finds
 // stale (or an instruction crossing a turn: align.sv), turns fetch the
-// clock after it is decoded (a decode redirect, registered): the stages
-// before decode are emptied, the second decoder's instruction dropped
-// after it, and a stale entry cleared. The BTB is trained at commit
+// clock after D2 (a decode redirect, registered): the stages before D2 are
+// emptied, the second instruction in D2 dropped after it, and a stale
+// entry cleared. The BTB is trained at commit
 // (core.sv), a clear from here first. A conditional's direction is gshare's
 // (gshare.sv, step4_plan.md M4b): its row read with the block asked for and
 // the history (a bit for each conditional fetch knows, taken or not), which
@@ -188,9 +190,10 @@ module front_end
                        .writing(arriving), .writing_quarter(arriving_quarter), .writing_block(arriving_block), .history_shift, .history_taken, .turn_call,
                        .turn_return, .turn_return_address);
 
-  // decode moves on when the micro-op queue has room for four micro-ops; the aligned instructions with it,
-  // unless the first has more clocks (moves)
-  logic                  room, advance, hold, moves;
+  // D2 moves on when the micro-op queue has room for four micro-ops (drains); D1 with it unless an x87
+  // instruction waits there (advance: D2 then gives nothing); the aligned instructions with D1, unless the first
+  // has more clocks (moves)
+  logic                  room, drains, advance, hold, moves;
   logic [1:0]            found;
   logic [1:0][15:0][7:0] found_window;
   logic [1:0][3:0]       found_length;
@@ -202,7 +205,8 @@ module front_end
   // (a decode redirect's clock: the instructions decoded are dropped; an x87 instruction waits while the stack is
   // stale, below)
   logic x87_waits;
-  assign advance = room && !restart && !x87_waits;
+  assign drains = room && !restart;
+  assign advance = drains && !x87_waits;
   assign moves = advance && !hold;
   // a 66h alone passed on to the next instruction (ahead66): kept by a prefix alone, dropped by any other
   logic             ahead66;
@@ -271,6 +275,18 @@ module front_end
     else if (moves && found[0]) ahead66 <= passes66(ahead66, found_shape[0], found_window[0][0]);
   end
 
+  // an instruction crossing a turn, as the aligner found it: fetched again from it, past D1
+  typedef struct packed {
+    logic             valid;
+    logic [31:0]      target;
+    code_position_t   cut_tail;
+    logic [$clog2(BTB_SETS)-1:0] btb_set;   // the entry that turned fetch (to clear it)
+    btb_way_t         btb_way;
+  } crossing_t;
+  crossing_t        aligned_crossing, given_crossing;
+  decoded_flags_t   crossing_flags;         // ... the program order's before it, given (D1's then)
+  x87_stack_t       crossing_stack;
+  logic             crossing_stack_known;
   logic [1:0]            aligned;
   logic [1:0][15:0][7:0] aligned_window;
   logic [1:0][3:0]       aligned_length;
@@ -285,6 +301,7 @@ module front_end
   always_ff @(posedge clk) begin
     if (reset || refetch) begin
       aligned <= {1'b0, injects};
+      aligned_crossing.valid <= 1'b0;
       aligned_delivers <= injects;
       aligned_long_form <= flush_assist && long_transfer(flush_form);
       aligned_form <= flush_assist ? flush_form : '0;
@@ -308,17 +325,34 @@ module front_end
       aligned_set <= found_set;
       aligned_way <= found_way;
       for (int i = 0; i < 2; i++) aligned_code_tail[i] <= ring_places[found_last[i][5:4]] + 1'b1;
+      aligned_crossing.valid <= crossing;
+      aligned_crossing.target <= found_address[0];
+      aligned_crossing.cut_tail <= ring_places[found_at[0][5:4]] + 1'b1;
+      aligned_crossing.btb_set <= ring_blocks[ring_head[5:4]][$clog2(BTB_SETS)+3:4]
+                              - $clog2(BTB_SETS)'(ring_jump_crosses[ring_head[5:4]]);
+      aligned_crossing.btb_way <= ring_jump_way[ring_head[5:4]];
     end
   end
 
-  // decode, registered; then placed in order into the queue
+  // decode, in two clocks. The first (D1) decodes the aligned instructions into their micro-ops (a string's are
+  // the string sequencer's), each decoder passing the decoded flags, the x87 stack and the prefixes on to the
+  // next as if both were given; registered. The second (D2) predicts each one's branch (decode_prediction.sv),
+  // gives them in program order (not the second after a first that turns fetch), moves the return stack and
+  // the program order's state, and decides a decode redirect (a turn, or an instruction crossing a turn);
+  // registered; then placed in order into the queue. A decode redirect restores D1's state to the program
+  // order's after the turning instruction (or before the crossing one); in the clock after it D1 and D2 give
+  // nothing (their instructions are younger), and it empties them with the stages before.
   localparam int SLOTS = UOPS_PER_INSTRUCTION;
+  // ---- D1 ----
   uop_t [1:0][SLOTS-1:0] decoder_uops, decoding;   // the decoders'; what each gives (a string: the sequencer's)
   decoded_flags_t        flags;             // the decoded flags before the aligned instructions
   decoded_flags_t [1:0]  flags_after;       // ... after each
   x87_stack_t            x87_stack;         // the x87 stack before them
   x87_stack_t [1:0]      x87_stack_after;   // ... after each
   logic [1:0]            stack_unknown;     // ... unknown after each (FLDENV, FRSTOR: their image's)
+  logic                  stack_stale;       // ... stale (below)
+  logic                  stack_known;       // ... neither stale nor about to be (an image's first clock in D2)
+  x87_stack_t            settled_stack;     // commit's, as it last settled
   logic [1:0]            x87;               // each is an x87 instruction
   prefixes_t             prefixes;          // the prefixes alone before the first (the aligner pairs no
                                             // instruction after a prefix alone: the second has its own)
@@ -328,8 +362,8 @@ module front_end
   logic [1:0]            decoder_more, more;     // ... and another clock follows (the first's: the sequencer's)
   logic [4:0]            step;              // the first's clock within it
   branch_t [1:0]         branch;            // each one's branch
-  logic [1:0]            turns, stale;      // each one turns fetch (its prediction stale or not fetch's)
-  logic [1:0][31:0]      turn_target;
+  logic [1:0][31:0]      direct_target, next_eip;
+  logic [1:0]            backward;
   genvar d;
   generate
   for (d = 0; d < 2; d++) begin : g_decoder
@@ -341,10 +375,10 @@ module front_end
       .x87_stack(d == 0 ? x87_stack : x87_stack_after[0]), .x87_stack_after(x87_stack_after[d]), .x87(x87[d]),
       .x87_stack_unknown(stack_unknown[d]),
       .prefixes(d == 0 ? prefixes : '0),
-      .step(d == 0 ? step : 5'd0), .fetch_base, .return_address(returns[return_top]), .fetched(aligned_fetched[d]),
+      .step(d == 0 ? step : 5'd0), .fetch_base,
       .uops(decoder_uops[d]), .count(decoder_count[d]), .more(decoder_more[d]), .branch(branch[d]),
-      .flags_after(flags_after[d]), .prefixes_after(prefixes_after[d]), .turns(turns[d]), .stale(stale[d]),
-      .turn_target(turn_target[d]),
+      .direct_target(direct_target[d]), .backward(backward[d]), .next_eip(next_eip[d]),
+      .flags_after(flags_after[d]), .prefixes_after(prefixes_after[d]),
       .string_instruction(string_instruction[d]));
   end
   endgenerate
@@ -354,45 +388,22 @@ module front_end
   logic [2:0]            string_count;
   logic                  string_more;
   assign string_first = aligned[0] ? string_instruction[0] : '0;
-  // the first turns fetch: its decoder says so, or it is a string fetch turned at (stale: no branch), in its last
-  // clock
-  logic       first_turns;
-  assign first_turns = string_first.valid ? aligned_fetched[0].jumped && !string_more : turns[0];
-  logic [1:0] giving;                       // each decoder gives its micro-ops this clock (the second, in the
-  assign giving = decode_redirect ? 2'b00   // first's last, and not after a first that turns)
-                : {aligned[1] && !hold && !first_turns, aligned[0]};
-  logic [1:0] turning;                      // ... and turns fetch
-  assign turning = giving & {turns[1], first_turns};
-  // the decode redirect, next clock: the first turning instruction's, else an instruction crossing a turn (the
-  // aligner's: fetched again from it); with the entry to clear
-  always_ff @(posedge clk)
-    if (reset || restart || !advance || decode_redirect) decode_redirect <= 1'b0;
-    else begin
-      decode_redirect <= |turning || moves && crossing;
-      decode_target <= turning[0] ? (string_first.valid ? string_first.next_eip : turn_target[0])
-                     : turning[1] ? turn_target[1] : found_address[0];
-      decode_cut_tail <= turning[0] ? aligned_code_tail[0] : turning[1] ? aligned_code_tail[1]
-                       : ring_places[found_at[0][5:4]] + 1'b1;
-      clearing <= turning[0] ? string_first.valid || stale[0] : turning[1] ? stale[1] : 1'b1;
-      clear_set <= turning[0] ? aligned_set[0] : turning[1] ? aligned_set[1]
-                 : ring_blocks[ring_head[5:4]][$clog2(BTB_SETS)+3:4]
-                   - $clog2(BTB_SETS)'(ring_jump_crosses[ring_head[5:4]]);
-      clear_way <= turning[0] ? aligned_way[0] : turning[1] ? aligned_way[1] : ring_jump_way[ring_head[5:4]];
-    end
   // ECX, ESI and EDI as the instructions decoded leave them, while the last to write each is MOV r, imm32 (a
-  // REP's batch is predicted from them: the sequencer's check catches a wrong one, as on a path a restart
-  // discards)
+  // REP's batch is predicted from them: the sequencer's check catches a wrong one, as on a path a restart or a
+  // decode redirect discards)
   localparam register_number_t [2:0] KNOWN = {register_number_t'(7), register_number_t'(6),
                                               register_number_t'(1)};   // (string_sequencer's order)
   logic [2:0]       known;
   logic [2:0][31:0] known_value;
+  logic [1:0]       decode_giving;          // each decoder gives its micro-ops this clock (the second in the
+                                            // first's last; none in a decode redirect's clock)
   always_ff @(posedge clk)
     if (reset || restart) known <= '0;
     else if (advance)
       for (int i = 0; i < 2; i++)
         for (int k = 0; k < SLOTS; k++)
           for (int r = 0; r < 3; r++)
-            if (giving[i] && 3'(k) < count[i] && decoding[i][k].destination.valid
+            if (decode_giving[i] && 3'(k) < count[i] && decoding[i][k].destination.valid
                 && decoding[i][k].destination.number == KNOWN[r]) begin
               known[r] <= decoding[i][k].kind == KIND_MOVE && decoding[i][k].use_immediate
                        && decoding[i][k].size == 2'd2;
@@ -413,6 +424,111 @@ module front_end
     end
   end
   assign hold = aligned[0] && more[0];
+  assign decode_giving = decode_redirect ? 2'b00 : {aligned[1] && !hold, aligned[0]};
+
+  // ---- D1 to D2 ----
+  typedef struct packed {
+    logic             valid;
+    uop_t [SLOTS-1:0] uops;
+    logic [2:0]       count;
+    logic             first, last;          // its first clock, its last
+    logic             string_instruction;   // a string's (its micro-ops the sequencer's: no branch)
+    branch_t          branch;
+    logic [31:0]      direct_target, next_eip;
+    logic             backward;
+    fetched_t         fetched;
+    logic [$clog2(BTB_SETS)-1:0] btb_set;   // its BTB entry's set and way (to clear it)
+    btb_way_t         btb_way;
+    code_position_t   code_tail;
+    decoded_flags_t   flags_before, flags_after;
+    x87_stack_t       stack_before, stack_after;
+    logic             stack_known;          // ... decoded while the stack was known (not stale: below)
+    logic             stack_unknown;        // FLDENV's or FRSTOR's first clock
+  } given_t;
+  given_t [1:0] given;
+  always_ff @(posedge clk)
+    if (reset || refetch) begin           // (a decode redirect's clock: D2's instructions are younger)
+      given[0].valid <= 1'b0;
+      given[1].valid <= 1'b0;
+      given_crossing.valid <= 1'b0;
+    end else if (drains && !advance) begin
+      given[0].valid <= 1'b0;
+      given[1].valid <= 1'b0;
+      given_crossing.valid <= 1'b0;
+    end else if (advance) begin
+      given_crossing <= aligned_crossing;
+      crossing_flags <= flags;
+      crossing_stack <= x87_stack;
+      crossing_stack_known <= stack_known;
+      for (int i = 0; i < 2; i++) begin
+        given[i].valid <= decode_giving[i];
+        given[i].uops <= decoding[i];
+        given[i].count <= count[i];
+        given[i].first <= i == 1 || step == 5'd0;
+        given[i].last <= !more[i];
+        given[i].string_instruction <= i == 0 && string_first.valid;
+        given[i].branch <= i == 0 && string_first.valid ? BRANCH_NONE : branch[i];
+        given[i].direct_target <= direct_target[i];
+        given[i].next_eip <= next_eip[i];
+        given[i].backward <= backward[i];
+        given[i].fetched <= aligned_fetched[i];
+        given[i].btb_set <= aligned_set[i];
+        given[i].btb_way <= aligned_way[i];
+        given[i].code_tail <= aligned_code_tail[i];
+        given[i].flags_before <= i == 0 ? flags : flags_after[0];
+        given[i].flags_after <= flags_after[i];
+        given[i].stack_before <= i == 0 ? x87_stack : x87_stack_after[0];
+        given[i].stack_after <= x87_stack_after[i];
+        given[i].stack_known <= stack_known;
+        given[i].stack_unknown <= stack_unknown[i] && (i == 1 || step == 5'd0);
+      end
+    end
+
+  // ---- D2 ----
+  uop_t [1:0][SLOTS-1:0] predicted;         // each one's micro-ops, its branch predicted
+  logic [1:0]            turns, stale;      // each one turns fetch (its prediction stale or not fetch's)
+  logic [1:0][31:0]      turn_target;
+  for (genvar i = 0; i < 2; i++) begin : g_prediction
+    decode_prediction u_prediction (.uops(given[i].uops), .last(given[i].last), .branch(given[i].branch),
+      .direct_target(given[i].direct_target), .backward(given[i].backward), .next_eip(given[i].next_eip),
+      .return_address(returns[return_top]), .fetched(given[i].fetched),
+      .predicted(predicted[i]), .turns(turns[i]), .stale(stale[i]), .turn_target(turn_target[i]));
+  end
+  // the first turns fetch: its prediction says so, or it is a string fetch turned at (stale: no branch), in its
+  // last clock (to the next instruction)
+  logic       first_turns;
+  assign first_turns = given[0].string_instruction ? given[0].fetched.jumped && given[0].last : turns[0];
+  logic [1:0] giving;                       // each is given this clock (the second, not after a first that
+  assign giving = decode_redirect ? 2'b00   // turns; none in a decode redirect's clock)
+                : {given[1].valid && !first_turns, given[0].valid};
+  logic [1:0] turning;                      // ... and turns fetch
+  assign turning = giving & {turns[1], first_turns};
+  // the decode redirect, next clock: the first turning instruction's, else an instruction crossing a turn (the
+  // aligner's: fetched again from it); with the entry to clear
+  logic redirecting;
+  assign redirecting = drains && !decode_redirect && (|turning || given_crossing.valid);
+  always_ff @(posedge clk)
+    if (reset || restart || !drains || decode_redirect) decode_redirect <= 1'b0;
+    else begin
+      decode_redirect <= redirecting;
+      decode_target <= turning[0] ? (given[0].string_instruction ? given[0].next_eip : turn_target[0])
+                     : turning[1] ? turn_target[1] : given_crossing.target;
+      decode_cut_tail <= turning[0] ? given[0].code_tail : turning[1] ? given[1].code_tail
+                       : given_crossing.cut_tail;
+      clearing <= turning[0] ? given[0].string_instruction || stale[0] : turning[1] ? stale[1] : 1'b1;
+      clear_set <= turning[0] ? given[0].btb_set : turning[1] ? given[1].btb_set : given_crossing.btb_set;
+      clear_way <= turning[0] ? given[0].btb_way : turning[1] ? given[1].btb_way : given_crossing.btb_way;
+    end
+  // D1's state at a decode redirect: the program order's after the turning instruction, or before the crossing one
+  decoded_flags_t redirect_flags;
+  x87_stack_t     redirect_stack;
+  assign redirect_flags = turning[0] ? given[0].flags_after : turning[1] ? given[1].flags_after
+                        : crossing_flags;
+  // (the stack after an instruction decoded while it was stale is the one settled since, if any: the stack is
+  // stale still otherwise, and settles later)
+  assign redirect_stack = turning[0] ? (given[0].stack_known ? given[0].stack_after : settled_stack)
+                        : turning[1] ? (given[1].stack_known ? given[1].stack_after : settled_stack)
+                        : crossing_stack_known ? crossing_stack : settled_stack;
   // the program order's state before each instruction given (its micro-ops are given it), and after them (an
   // instruction's branch is its only micro-op that moves it); the code lines' tail is the instruction's own
   history_t                   order_history;
@@ -422,37 +538,43 @@ module front_end
   always_comb begin
     order_after.history = order_history;
     order_after.return_top = order_top;
-    order_after.flags = flags;
+    order_after.flags = given[0].flags_before;
     order_after.code_tail = '0;
     for (int i = 0; i < 2; i++) begin
       front_before[i] = order_after;
-      front_before[i].flags = i == 0 ? flags : flags_after[0];
-      front_before[i].code_tail = aligned_code_tail[i];
+      front_before[i].flags = given[i].flags_before;
+      front_before[i].code_tail = given[i].code_tail;
       for (int k = 0; k < SLOTS; k++)
-        if (giving[i] && 3'(k) < count[i])
-          order_after = front_after(order_after, decoding[i][k], decoding[i][k].predicted_taken);
+        if (giving[i] && 3'(k) < given[i].count)
+          order_after = front_after(order_after, predicted[i][k], predicted[i][k].predicted_taken);
     end
   end
   always_ff @(posedge clk)
     if (reset) {order_history, order_top} <= '0;
     else if (flush) {order_history, order_top} <= {flush_history, flush_return_top};
     else if (resteer) {order_history, order_top} <= {resteer_state.history, resteer_state.return_top};
-    else if (advance) {order_history, order_top} <= {order_after.history, order_after.return_top};
+    else if (drains) {order_history, order_top} <= {order_after.history, order_after.return_top};
   uop_t [1:0][SLOTS-1:0] decoded;
   logic [1:0]            decoded_valid;
   logic [1:0][2:0]       decoded_count;
   always_ff @(posedge clk) begin
     if (reset || restart) decoded_valid <= '0;
-    else if (advance) begin
+    else if (drains) begin
       decoded_valid <= giving;
-      if (giving[0] && !hold) flags <= giving[1] ? flags_after[1] : flags_after[0];
-      if (giving[0] && !hold) x87_stack <= giving[1] ? x87_stack_after[1] : x87_stack_after[0];
-      if (giving[0] && !hold) prefixes <= giving[1] ? prefixes_after[1] : prefixes_after[0];
-      decoded <= decoding;
+      decoded <= predicted;
       for (int i = 0; i < 2; i++)
         for (int k = 0; k < SLOTS; k++) decoded[i][k].front <= front_before[i];
-      decoded_count <= count;
+      decoded_count <= {given[1].count, given[0].count};
     end
+  end
+  // D1's state: moved by the instructions it gives, restored at a decode redirect
+  always_ff @(posedge clk) begin
+    if (advance && decode_giving[0] && !hold) begin
+      flags <= decode_giving[1] ? flags_after[1] : flags_after[0];
+      x87_stack <= decode_giving[1] ? x87_stack_after[1] : x87_stack_after[0];
+      prefixes <= decode_giving[1] ? prefixes_after[1] : prefixes_after[0];
+    end
+    if (redirecting) {flags, x87_stack} <= {redirect_flags, redirect_stack};
     if (reset || refetch) step <= 5'd0;
     else if (advance) step <= hold ? step + 5'd1 : 5'd0;
     if (reset) flags <= '0;
@@ -460,42 +582,39 @@ module front_end
     else if (resteer) flags <= resteer_state.flags;
     if (reset || refetch) prefixes <= '0;
     if (reset) x87_stack <= X87_STACK_RESET;
-    else if (flush || stack_settles) x87_stack <= flush_stack;
+    else if (flush || stack_settles && stack_stale) x87_stack <= flush_stack;
   end
   // The x87 stack after a resteer: a branch carries no stack (35 bits in every micro-op), so the decoders' is stale
   // until the branch retires; meanwhile no x87 instruction is decoded (rename waits for that retirement anyway),
   // and the back end's flush gives them commit's, the branch's own (step4_plan.md M5). So from FLDENV's or
-  // FRSTOR's first clock, its stack its image's, until its tag word commits (`stack_settles`, which gives them
-  // commit's: M5d4); which may come before its last clock (it waits for none of them; none is paired with it,
-  // a routine counting four: align.sv)
-  logic stack_stale;
-  always_ff @(posedge clk)
+  // FRSTOR's first clock given in D2, its stack its image's, until its tag word commits (`stack_settles`, which
+  // gives them commit's: M5d4); which may come before its last clock (it waits for none of them; none is paired
+  // with it, a routine counting four: align.sv). Commit's stack is taken only while stale: a later settle (a
+  // second resteered branch's, the stack settled at the first) would drop the x87 instructions decoded since
+  always_ff @(posedge clk) begin
     if (reset || flush) stack_stale <= 1'b0;
-    else if (resteer || advance && giving[0] && stack_unknown[0] && step == 5'd0) stack_stale <= 1'b1;
+    else if (resteer || drains && giving[0] && given[0].stack_unknown) stack_stale <= 1'b1;
     else if (stack_settles) stack_stale <= 1'b0;
-  assign x87_waits = stack_stale && |(aligned & x87 & {1'b1, step == 5'd0});
-  // a decode redirect decided this clock (turning, or an instruction crossing a turn, fetched again from it): the
-  // return stack's top and the history become the program order's after the instructions given, and the arriving
-  // block's turn is dropped
-  logic redirecting;
-  assign redirecting = advance && (|turning || moves && crossing) && !decode_redirect;
+    if (stack_settles) settled_stack <= flush_stack;
+  end
+  assign stack_known = !(stack_stale || given[0].valid && given[0].stack_unknown);
+  assign x87_waits = !stack_known && |(aligned & x87 & {1'b1, step == 5'd0});
   // the return stack: the calls and returns given that fetch didn't turn at (in order: a redirect's, all of them,
   // at their places in program order), then the arriving block's turn (younger), unless a redirect drops it.
-  // An instruction has one branch at most (a string none), so the stack moves once an instruction, by the
-  // decoder's kind, off the micro-op slots (a string's count comes late); a redirect's places are the program
-  // order's (front_before[i].return_top, from order_top and the first's move)
+  // An instruction has one branch at most (a string none), so the stack moves once an instruction, by its kind
+  // (D1's, off the micro-op slots); a redirect's places are the program order's (front_before[i].return_top,
+  // from order_top and the first's move)
   logic [1:0] pushes, pops;
   always_comb
     for (int i = 0; i < 2; i++) begin
-      automatic branch_t kind = i == 0 && string_first.valid ? BRANCH_NONE : branch[i];
-      pushes[i] = giving[i] && calls_kind(kind);
-      pops[i] = giving[i] && kind == BRANCH_RETURN;
+      pushes[i] = giving[i] && calls_kind(given[i].branch);
+      pops[i] = giving[i] && given[i].branch == BRANCH_RETURN;
     end
-  // a decoded call's push is written the clock after (`pending`: its place and address, from flops: the decode
-  // is a long path), before that clock's own writes (younger). Nothing on the right path reads the entry
-  // meanwhile: after a redirect that clock refetches (nothing decodes or arrives), and without one the push is an
-  // indirect call's that fetch went on past (the instructions after it are the wrong path until it executes). A
-  // restart drops it (a flush's stack is commit's; a resteer's branch is older than anything decoding)
+  // a decoded call's push is written the clock after (`pending`: its place and address, from flops: D2 is a long
+  // path), before that clock's own writes (younger). Nothing on the right path reads the entry meanwhile: after a
+  // redirect that clock refetches (nothing decodes or arrives), and without one the push is an indirect call's
+  // that fetch went on past (the instructions after it are the wrong path until it executes). A restart drops it
+  // (a flush's stack is commit's; a resteer's branch is older than anything decoding)
   logic [1:0]                       pending;
   logic [1:0][$clog2(RETURNS)-1:0]  pending_at;
   logic [1:0][31:0]                 pending_address;
@@ -514,9 +633,9 @@ module front_end
     else begin
       automatic logic [$clog2(RETURNS)-1:0] top = return_top;
       for (int i = 0; i < 2; i++) if (pending[i]) returns[pending_at[i]] <= pending_address[i];
-      if (advance)
+      if (drains)
         for (int i = 0; i < 2; i++)
-          if (redirecting || !(aligned_fetched[i].jumped && !stale[i])) begin
+          if (redirecting || !(given[i].fetched.jumped && !stale[i])) begin
             automatic logic [$clog2(RETURNS)-1:0] at = !redirecting ? top
                                                      : i == 0 ? order_top
                                                      : order_top + $clog2(RETURNS)'(pushes[0]) - $clog2(RETURNS)'(pops[0]);
@@ -524,7 +643,7 @@ module front_end
               top = at + 1'b1;
               pending[i] <= 1'b1;
               pending_at[i] <= top;
-              pending_address[i] <= aligned_eip[i] + 32'(aligned_length[i]);   // (the byte after it)
+              pending_address[i] <= given[i].next_eip;   // (the byte after it)
             end else if (pops[i]) top = at - 1'b1;
           end
       if (redirecting) top = order_after.return_top;
@@ -555,7 +674,7 @@ module front_end
         placed[i] = decoded[1][2'(i - int'(decoded_count[0]))];
       end
   uop_queue #(.WRITES(SLOTS), .READS(READS)) u_uops (
-    .clk, .reset, .flush(restart), .write(advance ? placed_valid : '0), .write_uop(placed),
+    .clk, .reset, .flush(restart), .write(drains ? placed_valid : '0), .write_uop(placed),
     .room, .head_valid, .head_uop, .read_count);
 
 endmodule

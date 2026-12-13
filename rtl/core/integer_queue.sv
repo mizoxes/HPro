@@ -3,7 +3,9 @@
 // sources are on their way, then issues them: port 0 its oldest ready one,
 // port 1 its oldest ready one that only it may take, else its youngest
 // (unless that is port 0's): the two picks side by side, not one after the
-// other. Shifts and LEA are port 0's (the unit with the shifter), divides
+// other. Shifts and LEA are port 0's (the unit with the shifter), and
+// RDTSC's read of the counter (so successive RDTSCs read it in program
+// order: port 0 grants its oldest, and the read has no source), divides
 // port 1's (the divider's); the others go where they are picked (a port
 // given at the write left one port idle while the other had two ready: 8
 // SCAS 12 clocks, the P6's 9). Up to WIDTH are written a clock, in program order,
@@ -74,6 +76,9 @@ module integer_queue
   localparam int WRITER = $clog2(WIDTH + 1);
 
   logic [ENTRIES-1:0]             either;         // may use either port
+  function automatic logic reads_counter(input uop_t uop);   // RDTSC's first micro-op
+    return uop.kind == KIND_SYSTEM && system_function_t'(uop.function_code) == SYSTEM_TSC_LOW;
+  endfunction
   logic [ENTRIES-1:0]             port;           // ... else its port (two)
   tag_t                           tag [ENTRIES];
   logic [ENTRIES-1:0][2:0]        in_rob, ready;
@@ -255,7 +260,7 @@ module integer_queue
           automatic int k = int'(writer[i]);
           valid[i] <= 1'b1;
           either[i] <= write_uop[k].kind != KIND_SHIFT && write_uop[k].kind != KIND_LEA
-                    && write_uop[k].kind != KIND_DIVIDE;
+                    && write_uop[k].kind != KIND_DIVIDE && !reads_counter(write_uop[k]);
           port[i] <= write_uop[k].kind == KIND_DIVIDE;
           one_clock[i] <= !long_latency(write_uop[k]);
           multiply[i] <= write_uop[k].kind == KIND_MULTIPLY;
