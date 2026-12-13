@@ -114,15 +114,25 @@ module integer_unit
   logic          string_setup, string_mispredicted;
   string_batch_t by_ecx;                 // the batch ECX makes
   logic          source_faults, destination_faults, first_faults;
-  logic          source_second_faults, destination_second_faults;   // (none: an element is at most a dword)
+  logic          source_second_faults, destination_second_faults;   // (none: an element or a unit is a dword)
   logic [32:0]   passing;                // the elements from the first whose checks pass, both pointers'
   assign setup = string_setup_t'(uop.immediate[$bits(string_setup_t)-1:0]);
   assign by_ecx = batch_of(c, a, b, setup);
-  segment_check u_source_check (.descriptor(descriptors[setup.source_segment]), .offset(a), .size(setup.size),
-                                .write(1'b0), .faults(source_faults),
+  // (the two checks are an image's too: its first unit's, at a, and its last's: PROTECTION_IMAGE's, below)
+  image_check_t image_check;
+  logic         image;
+  logic [1:0]   unit_size;
+  logic [31:0]  last_unit;
+  assign image = uop.kind == KIND_PROTECTION && uop.function_code == 4'(PROTECTION_IMAGE);
+  assign image_check = image_check_t'(uop.immediate);
+  assign unit_size = image_check.dwords ? 2'd2 : 2'd1;
+  assign last_unit = a + 32'(image_check.extent) - (image_check.dwords ? 32'd3 : 32'd1);
+  segment_check u_source_check (.descriptor(descriptors[image ? uop.segment : setup.source_segment]), .offset(a),
+                                .size(image ? unit_size : setup.size), .write(1'b0), .faults(source_faults),
                                 .second_faults(source_second_faults));
-  segment_check u_destination_check (.descriptor(descriptors[SEGMENT_ES]), .offset(b), .size(setup.size),
-                                     .write(setup.destination_written), .faults(destination_faults),
+  segment_check u_destination_check (.descriptor(descriptors[image ? uop.segment : SEGMENT_ES]),
+                                     .offset(image ? last_unit : b), .size(image ? unit_size : setup.size),
+                                     .write(!image && setup.destination_written), .faults(destination_faults),
                                      .second_faults(destination_second_faults));
   assign first_faults = setup.sourced && source_faults || setup.destined && destination_faults;
   // the elements from one at `offset` (its check passing) up to the segment's bound in the pointer's direction:
@@ -131,7 +141,7 @@ module integer_unit
   function automatic logic [32:0] elements_within(input descriptor_t d, input logic [31:0] offset);
     logic        expand_down;
     logic [31:0] limit, top;
-    expand_down = !d.high[11] && d.high[10];
+    expand_down = expands_down(d);
     limit = limit_of(d);
     top = expand_down ? (d.high[22] ? 32'hFFFF_FFFF : 32'h0000_FFFF) : limit;
     elements_within = !setup.direction ? ({1'b0, top} - {1'b0, offset} + 33'd1) >> setup.size
@@ -191,8 +201,19 @@ module integer_unit
     else if (!a[31]) gate_event.vector_number = VECTOR_NP;
     else gate_faults = 1'b0;
   end
+  // PROTECTION_IMAGE's event: a unit of the image fails its check, as the model reads it unit by unit, when its
+  // first or last does, or one lies across 4 G (the offset wraps, as the model's: an image across 4 G whose
+  // first and last units pass is in a flat segment, every unit within, as no other bound allows both)
+  logic         image_crosses, image_aligned, image_faults;
+  event_t       image_event;
+  assign image_crosses = {1'b0, a} + 33'(image_check.extent) > 33'h0_FFFF_FFFF;
+  assign image_aligned = image_check.dwords ? a[1:0] == 2'd0 : !a[0];
+  assign image_faults = source_faults || destination_faults || image_crosses && !image_aligned;
+  assign image_event = '{vector_number: uop.segment == SEGMENT_SS ? VECTOR_SS : VECTOR_GP, has_code: 1'b1,
+                         default: '0};
   assign raises = uop.kind == KIND_EVENT && (!uop.function_code[EVENT_ON_OVERFLOW] || flags_in[OF])
-               || uop.kind == KIND_PROTECTION && uop.function_code == 4'(PROTECTION_GATE) && gate_faults;
+               || uop.kind == KIND_PROTECTION && uop.function_code == 4'(PROTECTION_GATE) && gate_faults
+               || image && image_faults;
 
   // KIND_SYSTEM's value: CPUID's register for the leaf (leaf 0: the highest leaf, 1, and "HSoC-486-CPU" in EBX,
   // EDX, ECX; leaf 1: family 4 model 8, an FPU and the TSC; others 0), a half of the counter, or CR0 or CR3 as
@@ -306,6 +327,7 @@ module integer_unit
                            : c - 32'(string_batch.count);                                           // ECX
       KIND_SELECT:  result = condition ? b : a;
       KIND_PROTECTION: if (uop.function_code == 4'(PROTECTION_GATE)) result = gate_event;
+                       else if (image) result = image_event;
                        else {flags[ZF], result} = protection(protection_function_t'(uop.function_code), a, b);
       KIND_BIT:     begin result = bit_writes ? bit_result : a; flags = bit_flags; end
       KIND_EVENT:   result = b;

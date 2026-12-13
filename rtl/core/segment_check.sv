@@ -23,7 +23,7 @@ module segment_check
   assign present = descriptor.high[15];
   assign code = descriptor.high[11];
   assign readable_or_writable = descriptor.high[9];   // (code: readable; data: writable)
-  assign expand_down = !code && descriptor.high[10];
+  assign expand_down = expands_down(descriptor);
   assign big = descriptor.high[22];
   assign limit = limit_of(descriptor);
   function automatic logic outside(input logic [31:0] first, input logic [1:0] bytes_size);

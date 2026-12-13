@@ -166,10 +166,14 @@ package hpro_pkg;
                             PROTECTION_LIMIT,   // a descriptor's limit from its low (a) and high (b) dwords, G applied
                             PROTECTION_ARPL,    // a with b's RPL when a's is lower, and ZF so; else a, ZF clear
                             PROTECTION_BUSY,    // a TSS descriptor's high dword (a) with its busy bit set (LTR)
-                            PROTECTION_GATE     // a delivery's gate checked (step4_plan.md M6c2b): its dword at
+                            PROTECTION_GATE,    // a delivery's gate checked (step4_plan.md M6c2b): its dword at
                                                 // byte 2 (a: the type, DPL and P above the selector) against the
                                                 // IDT's limit (b) and CPL, for the immediate's gate_check_t; it
                                                 // raises #GP or #NP (its value the event_t)
+                            PROTECTION_IMAGE    // an x87 image loaded (FLDENV's, FRSTOR's: M6c3c) checked before
+                                                // any of it applies: its units at offset a, through the micro-op's
+                                                // segment, for the immediate's image_check_t; it raises #GP(0), or
+                                                // #SS(0) through SS, as the model's first failing unit would
                            } protection_function_t;
   typedef struct packed {
     logic [21:0] unused;
@@ -177,6 +181,11 @@ package hpro_pkg;
     logic        external;               // an exception's or an interrupt's: EXT set in the error code
     logic [7:0]  vector_number;
   } gate_check_t;
+  typedef struct packed {
+    logic [23:0] unused;
+    logic        dwords;                 // its units: dwords (else words: a 16-bit image's, as the model reads it)
+    logic [6:0]  extent;                 // its bytes less one
+  } image_check_t;
   // an event, as a raising micro-op's value carries it to retirement (KIND_EVENT's immediate; #DE's: 0) and the
   // front end's delivery takes it: its vector and error code; a trap's pushed EIP is its instruction's next one
   typedef struct packed {
@@ -494,6 +503,10 @@ package hpro_pkg;
   // ... its limit, in bytes (G scales it by 4 K)
   function automatic logic [31:0] limit_of(input descriptor_t d);
     limit_of = d.high[23] ? {d.high[19:16], d.low[15:0], 12'hFFF} : {12'd0, d.high[19:16], d.low[15:0]};
+  endfunction
+  // ... whether it is expand-down data
+  function automatic logic expands_down(input descriptor_t d);
+    expands_down = !d.high[11] && d.high[10];
   endfunction
   localparam descriptor_t FLAT_CODE = '{high: 32'h00CF_9B00, low: 32'h0000_FFFF};   // reset's CS (spec §2)
   localparam descriptor_t FLAT_DATA = '{high: 32'h00CF_9300, low: 32'h0000_FFFF};   // ... and the others
@@ -844,6 +857,11 @@ package hpro_pkg;
   function automatic logic sets_up_batch(input uop_t uop);
     sets_up_batch = uop.kind == KIND_SYSTEM && (uop.function_code == 4'(SYSTEM_STRING_SETUP)
                                                 || uop.function_code == 4'(SYSTEM_STRING_CHECK));
+  endfunction
+  // ... or an image's check: each reads segments' hidden parts as committed
+  function automatic logic reads_hidden_parts(input uop_t uop);
+    reads_hidden_parts = sets_up_batch(uop)
+                      || uop.kind == KIND_PROTECTION && uop.function_code == 4'(PROTECTION_IMAGE);
   endfunction
   function automatic logic reads_destination(input uop_t uop);
     reads_destination = uop.kind == KIND_LOAD && uop.function_code[LOAD_MERGES]

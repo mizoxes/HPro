@@ -15,16 +15,20 @@
 // ST(2q + 1)'s upper six bytes (X87_JOIN's cuts, into the x87 temporary).
 // FNSTENV then masks every exception (the host's), and FNSAVE initializes,
 // as FNINIT (its effect, x87_decode).
-// A load loads CW as FLDCW does; the rest of the header into the temporary,
-// each word applied to the state as its load commits (its x87_state); the
-// registers into the fixed names, name i ST(i)'s (FRSTOR's status word gives
-// slot TOP + i that name): their 80 bytes as eight-byte windows from a dword
-// at the image's address (the windows at 28, or 12, on), each register
-// spliced from the two it lies in (X87_JOIN), a window going into the name of
-// the register it begins, else the x87 temporary; or, in the long form (an
-// image not 4-aligned: its windows take the assist, the first window first,
-// before the header, so nothing of it has retired then), each register as
-// FLD m80's long form loads it. Combinational.
+// A load is checked first, whole (its offset, then PROTECTION_IMAGE: a unit
+// that would fault raises the event before any of it applies, as the model
+// reads it all first); it then loads CW as FLDCW does; the rest of the
+// header into the temporary, each word applied to the state as its load
+// commits (its x87_state); the registers into the fixed names, name i
+// ST(i)'s (FRSTOR's status word gives slot TOP + i that name): their 80
+// bytes as eight-byte windows from a dword at the image's address (the
+// windows at 28, or 12, on: the 16-bit image's last a word, the two bytes of
+// ST(7) it holds), each register spliced from the two it lies in
+// (X87_JOIN), a window going into the name of the register it begins, else
+// the x87 temporary; or, in the long form (an image not 4-aligned: its
+// windows take the assist, the first window first, before the header, so
+// nothing of it has retired then), each register as FLD m80's long form
+// loads it. Combinational.
 module x87_image
   import hpro_pkg::*;
 (
@@ -170,7 +174,8 @@ module x87_image
     for (int j = 0; j < 11; j++)
       if (j < windows) begin
         if (position == m)
-          spliced = load(32'(windows_at + 8 * j), 2'd3, window_register(j), X87_FORMAT_SIGNIFICAND);
+          spliced = load(32'(windows_at + 8 * j), operand16 && j == windows - 1 ? 2'd1 : 2'd3, window_register(j),
+                         X87_FORMAT_SIGNIFICAND);
         position++;
         for (int r = 0; r < 8; r++)
           if (window_of(r) + 1 == j) begin
@@ -189,9 +194,33 @@ module x87_image
       header.x87_state = registers && w == 1 ? STATE_STATUS_RESTORED : x87_state_t'(w);
     end
   endfunction
-  // a load's nth micro-op: FRSTOR's first window (0), the header (1 to 7), the rest of its registers'; else
-  // the header (0 to 6), then in the long form register r's four (7 + 4r on): the significand's low dword into
-  // the temporary, its high one merged into the x87 temporary, the sign and exponent's word into name r, joined
+  // the image's check: its offset into the temporary, then its units checked (image_check_t)
+  localparam int CHECKS = 2;
+  function automatic uop_t checked(input int n);
+    checked = '0;
+    if (n == 0) begin
+      checked.kind = KIND_LEA;
+      checked.size = 2'd2;
+      checked.destination = TEMPORARY_REGISTER;
+      checked.source_a = modrm_address.source_a;
+      checked.source_b = modrm_address.source_b;
+      checked.scale = modrm_address.scale;
+      checked.immediate = modrm_address.immediate;
+    end else begin
+      checked.kind = KIND_PROTECTION;
+      checked.function_code = 4'(PROTECTION_IMAGE);
+      checked.size = 2'd2;
+      checked.source_a = TEMPORARY_REGISTER;
+      checked.segment = modrm_address.segment;
+      checked.immediate = image_check_t'{dwords: !operand16, extent: registers ? (operand16 ? 7'd93 : 7'd107)
+                                                                                : (operand16 ? 7'd13 : 7'd27),
+                                         default: '0};
+    end
+  endfunction
+  // a load's nth micro-op after its checks: FRSTOR's first window (0), the header (1 to 7), the rest of its
+  // registers'; else the header (0 to 6), then in the long form register r's four (7 + 4r on): the
+  // significand's low dword into the temporary, its high one merged into the x87 temporary, the sign and
+  // exponent's word into name r, joined
   function automatic uop_t loaded(input int n);
     if (registers && !long_form) loaded = n == 0 ? spliced(0) : n <= LOADED_HEADER ? header(n - 1) : spliced(n - LOADED_HEADER);
     else if (n < LOADED_HEADER) loaded = header(n);
@@ -213,10 +242,11 @@ module x87_image
   // the clock's: the next four of the image's micro-ops
   int total, first;
   assign total = stores ? STORED_HEADER + 1 + (registers ? 48 : 0)
-               : LOADED_HEADER + (!registers ? 0 : long_form ? 32 : windows + 8);
+               : CHECKS + LOADED_HEADER + (!registers ? 0 : long_form ? 32 : windows + 8);
   assign first = 4 * int'(step);
   always_comb
-    for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) uops[k] = stores ? stored(first + k) : loaded(first + k);
+    for (int k = 0; k < UOPS_PER_INSTRUCTION; k++)
+      uops[k] = stores ? stored(first + k) : first + k < CHECKS ? checked(first + k) : loaded(first + k - CHECKS);
   assign count = total - first < 4 ? 3'(total - first) : 3'd4;
   assign more = total - first > 4;
 endmodule

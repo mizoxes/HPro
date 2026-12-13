@@ -91,14 +91,15 @@ And M6b's segment loads:
   access is checked as two dwords, a store whose second alone fails taking
   the assist; FNSAVE's registers go out as dwords cut across register
   pairs; an instruction's raised flags and data pointer apply as it ends;
-  and a store its own unmasked exception suppresses is never checked.
+  and a store its own unmasked exception suppresses is never checked. An
+  x87 image loaded (M6c3c) is checked whole before any of it applies, as
+  the model reads it all first: its first and last units, and 4 G's wrap.
 
 Still to come:
 - **The other events at retirement**: privilege changes, the double fault,
   interrupts, #DB, page misses.
 - **Protection**: a far CALL's and a delivery's frame checked whole;
-  privilege levels. A fault
-  inside an x87 image leaves none of its loaded words applied (M5d4).
+  privilege levels.
 - **Paging** with HSoC's TLBs (a 32-entry 4-way TLB and a 4-entry code TLB)
   and walker. The code cache's tags become physical.
 - **The DR registers**, debug breakpoints, and the test registers.

@@ -381,10 +381,11 @@ module core
   logic [SEGMENTS-1:0]      segment_loading;   // a segment load is in flight: its selector's move (COMMIT_SEGMENT,
   tag_t [SEGMENTS-1:0]      loading_tag;       // the youngest's) has not committed
   // a memory micro-op whose segment a load in flight writes, or one older in its clock, waits (the P6's rule);
-  // so does a REP string's setup or check while any does (it reads two segments' hidden parts: M6c3a)
+  // so does a REP string's setup or check, or an x87 image's check, while any does (each reads segments' hidden
+  // parts: M6c3a, M6c3c)
   function automatic logic segment_waits(input uop_t u, input logic [SEGMENTS-1:0] loading);
     segment_waits = is_memory(u.kind) && u.segment != SEGMENT_LINEAR && loading[u.segment]
-                 || sets_up_batch(u) && |loading;
+                 || reads_hidden_parts(u) && |loading;
   endfunction
   always_comb begin
     logic going;

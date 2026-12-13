@@ -1007,6 +1007,19 @@ programs in core_random, D21's rows, mutants.
     For paging (M6e) the image's pages must be touched first too: a checking load of its last unit before the
     first that applies (the image spans two pages at most; the first unit's own load comes before any
     applied word).
+  - **M6c3c built (2026-12-13)**, as designed: x87_image.sv's loads begin with a LEA of the image's offset
+    and PROTECTION_IMAGE (image_check_t: its extent, its units dwords or words); the integer unit's two
+    segment_checks take the first and last units (`reads_hidden_parts` makes it wait at rename as a string's
+    setup does); `expands_down` joins `limit_of` in hpro_pkg. Latency: FRSTOR 19.32 -> 21.00 clocks (bound
+    24), FLDENV 14 -> 12. Checks: tb/core/image_loads.asm (core_system, 8 buses): images ending at SMALL0's
+    limit (the 16-bit FRSTOR's too), crossing it in the header or the registers, 4-aligned and not, ES
+    loaded just before; through SS (#SS); expand-down DOWN0, at and below its limit and across 4 G; across
+    4 G in a flat segment, with every unit within and with one across. The flat test fell away (its mutant
+    survived as an equivalent): an image across 4 G whose first and last units pass is in a flat segment, as
+    an expand-up limit below FFFFFFFFh fails its first unit and an expand-down one its last, so the check is
+    the two units and a unit across 4 G. Mutants (build/m6/mutants_m6c3c.sh, _again): 10, 9 caught and the
+    equivalent one gone (the 16-bit last window's after image_loads gained a 4-aligned 16-bit FRSTOR near the
+    limit: the image at FA2h had taken the long form).
 - **M6d: external interrupts** (stage D): INTR (two INTA cycles) and NMI taken between instructions, the STI and
   MOV SS shadows, HLT woken; the testbench's injection told to the model at the same instruction.
 - **M6e: paging** (stage E, docs/notes/paging.md): CR0.PG, the TLB and the walker (HSoC's), #PF with CR2, A and
