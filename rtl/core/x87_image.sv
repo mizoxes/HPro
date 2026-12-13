@@ -8,10 +8,13 @@
 // A store takes each header word into a temporary, then stores it: CW from
 // the control register (its upper half ORed in), the rest made as they
 // commit (KIND_X87_STATE), two at a time (the temporary and the second), so
-// each pair's wait for its commit is one; a register's significand as two
-// dwords, then its sign and exponent's word, as they are (FSTP m80's long
-// form's). FNSTENV then masks every exception (the host's), and FNSAVE
-// initializes, as FNINIT (its effect, x87_decode).
+// each pair's wait for its commit is one; the registers as the model's
+// dwords (a fault keeps the stores before it, D84): two registers' twenty
+// bytes as five, ST(2q)'s significand's two as they are, then two cut from
+// its sign and exponent's word and ST(2q + 1)'s significand, and one from
+// ST(2q + 1)'s upper six bytes (X87_JOIN's cuts, into the x87 temporary).
+// FNSTENV then masks every exception (the host's), and FNSAVE initializes,
+// as FNINIT (its effect, x87_decode).
 // A load loads CW as FLDCW does; the rest of the header into the temporary,
 // each word applied to the state as its load commits (its x87_state); the
 // registers into the fixed names, name i ST(i)'s (FRSTOR's status word gives
@@ -126,8 +129,9 @@ module x87_image
   endfunction
 
   // a store's nth micro-op: CW into the temporary, its address and data (0 to 2); header words 2p + 1 and 2p + 2
-  // made into the temporary and the second, then their addresses and datas (3 + 6p on); register r's three
-  // addresses and datas (21 + 6r on); the control word's change
+  // made into the temporary and the second, then their addresses and datas (3 + 6p on); registers 2q and
+  // 2q + 1's twelve (21 + 12q on: their dwords' addresses and datas, the cuts before the third and the fifth);
+  // the control word's change
   localparam int STORED_HEADER = 21;
   function automatic uop_t stored(input int n);
     if (n < 3) begin
@@ -141,12 +145,19 @@ module x87_image
       stored = part < 2 ? made(x87_state_t'(w), temporary) : access(KIND_STORE_ADDRESS, word_at(w), word_size);
       if (part == 3 || part == 5) stored = store_data(stored, NO_REGISTER, temporary, X87_FORMAT_NONE);
     end else if (registers && n < STORED_HEADER + 48) begin
-      automatic int r = (n - STORED_HEADER) / 6, piece = (n - STORED_HEADER) % 6 / 2;
-      stored = access(KIND_STORE_ADDRESS, piece_at(r, piece), piece == 2 ? 2'd1 : 2'd2);
-      if ((n - STORED_HEADER) % 2 == 1)
-        stored = store_data(stored, name_register(stack.names[stack.top + 3'(r)]), CONTROL_REGISTER,
-                            piece == 0 ? X87_FORMAT_SIGNIFICAND_LOW
-                          : piece == 1 ? X87_FORMAT_SIGNIFICAND_HIGH : X87_FORMAT_SIGN_EXPONENT);
+      automatic int q = (n - STORED_HEADER) / 12, part = (n - STORED_HEADER) % 12;
+      automatic register_t even = name_register(stack.names[stack.top + 3'(2 * q)]);
+      automatic register_t odd = name_register(stack.names[stack.top + 3'(2 * q + 1)]);
+      automatic int k = part - int'(part > 4) - int'(part > 9), d = k / 2;   // (the store's micro-op, its dword)
+      if (part == 4 || part == 9)        // the cut: ST(2q)'s bytes 8 to 15 on (byte 2 × 4), or ST(2q + 1)'s 6 on
+        stored = x87_operation(X87_JOIN, X87_TEMPORARY_REGISTER, part == 4 ? even : odd, odd,
+                               32'(1 << JOIN_CUTS | (part == 4 ? 4 : 3) << 5));
+      else begin
+        stored = access(KIND_STORE_ADDRESS, piece_at(2 * q, 0) + 32'(4 * d), 2'd2);
+        if (k % 2 == 1)
+          stored = store_data(stored, d < 2 ? even : X87_TEMPORARY_REGISTER, CONTROL_REGISTER,
+                              d % 2 == 0 ? X87_FORMAT_SIGNIFICAND_LOW : X87_FORMAT_SIGNIFICAND_HIGH);
+      end
     end else stored = control(CONTROL_REGISTER, registers ? 32'h037F : 32'h003F, registers);
   endfunction
 

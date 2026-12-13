@@ -85,7 +85,13 @@ And M6b's segment loads:
   a REP string (M6c3a) comes only at a batch's first element: the setup
   ends each batch before the first element whose segment check would fail,
   so the registers have moved for the batches before it, as the model's
-  element-by-element string leaves them.
+  element-by-element string leaves them. An instruction that stores
+  several times (M6c3b) writes the model's dwords in the model's order, so a
+  fault keeps exactly the stores before it (HSoC's D84): an eight-byte
+  access is checked as two dwords, a store whose second alone fails taking
+  the assist; FNSAVE's registers go out as dwords cut across register
+  pairs; an instruction's raised flags and data pointer apply as it ends;
+  and a store its own unmasked exception suppresses is never checked.
 
 Still to come:
 - **The other events at retirement**: privilege changes, the double fault,

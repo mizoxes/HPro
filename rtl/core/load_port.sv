@@ -334,10 +334,10 @@ module load_port
   // memory: the segment's check; a miss when a dword the load needs isn't in the cache and no store covers
   // the load; the oldest load's retry, when its head access isn't held; IN, OUT and a locked load, else
   logic faults, needs_next, missed, stopped;
-  logic segment_faults;
+  logic segment_faults, second_faults;
   segment_check u_check (.descriptor(descriptors[m_segment == SEGMENT_LINEAR ? SEGMENT_ES : m_segment]),
-                         .offset(m_offset), .size(m_size), .write(1'b0), .faults(segment_faults));
-  assign faults = m_checked && segment_faults;
+                         .offset(m_offset), .size(m_size), .write(1'b0), .faults(segment_faults), .second_faults);
+  assign faults = m_checked && (segment_faults || second_faults);
   assign needs_next = m_size == 2'd3 || (m_size == 2'd2 ? m_address[1:0] != 2'd0 : m_size == 2'd1 && m_address[1:0] == 2'd3);
   assign missed = m_at_head ? !data_read_held
                             : m_function != LOAD_MEMORY || !forward && !(data_read_hit[0] && (data_read_hit[1] || !needs_next));

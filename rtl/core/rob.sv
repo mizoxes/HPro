@@ -56,7 +56,8 @@
 // none of their values, nor the stack's change, nor their stores), and the
 // instruction refetches the next, as a code write's does; so does one that
 // raises `unchanged` (a trigonometric instruction out of range: its C2
-// alone).
+// alone). A suppressed store raises no segment fault (the model checks none):
+// a store address's fault waits for the data after it when that converts.
 // The x87's results (80 bits, step4_plan.md M5) are kept beside the others
 // in a RAM of their own, written by the x87 port and the load port, read by
 // the x87 port's operands and by retirement; and, read by retirement, the
@@ -366,6 +367,11 @@ module rob
   // a load of CS (nor the clock after that: code_settling), and not one that takes the assist or raises an event
   logic [RETIRES-1:0][ROB_INDEX-1:0] oldest;
   logic code_settling, code_settling_next;
+  // a store's data's unmasked exception that suppresses it (IE, OE or UE: the x87's rule)
+  function automatic logic suppresses(input x87_raised_t data_raised, input logic [5:0] masks);
+    automatic logic [5:0] unmasked = data_raised.exceptions & ~masks;
+    suppresses = unmasked[X87_IE] || unmasked[X87_OE] || unmasked[X87_UE];
+  endfunction
   always_ff @(posedge clk) code_settling <= !reset && code_settling_next;
   always_comb begin
     logic       going, written, keeps;
@@ -389,21 +395,32 @@ module rob
     for (int k = 0; k < RETIRES; k++) begin
       automatic result_t result;
       automatic logic past_limit, loads_code;
+      automatic int   n = (k + 1) % RETIRES;
+      automatic logic converts, suppressed, faulting, deferred;
       retire_tag[k] = head + tag_t'(k);
       oldest[k] = entry(retire_tag[k]);
       result = result_of(result_read[READS + k], oldest[k]);
       past_limit = allocated_read[k].fetched_last > code_bound && !newborn(oldest[k]);
       loads_code = allocated_read[k].commit_action.kind == COMMIT_SEGMENT
                 && allocated_read[k].commit_action.segment == SEGMENT_CS;
+      // a store's fault and its data: an x87 store's data, the micro-op after its address, converts and raises;
+      // its own unmasked exception suppresses the store, and with it the fault (the model checks no store it
+      // suppresses), as one earlier in the instruction does (`keeps`); the fault waits for that data, seen done
+      // in the next slot (the last slot's: a clock later)
+      converts = k + 1 < RETIRES && allocated_read[n].store && allocated_read[n].raises;
+      suppressed = keeps || converts && valid[oldest[n]] && done[oldest[n]] && suppresses(raised_read[n], masks);
+      faulting = faults[oldest[k]] && !suppressed;
+      deferred = faulting && !allocated_read[k].last
+              && (k + 1 == RETIRES || converts && !(valid[oldest[n]] && done[oldest[n]]));
       if (going && valid[oldest[k]] && done[oldest[k]] && assists[oldest[k]] && !faults[oldest[k]]
           && !events[oldest[k]] && !past_limit) begin
         assist = 1'b1;
         assist_eip = allocated_read[k].eip;
       end
-      if (going && valid[oldest[k]] && (past_limit || done[oldest[k]] && (events[oldest[k]] || faults[oldest[k]])))
+      if (going && valid[oldest[k]] && (past_limit || done[oldest[k]] && (events[oldest[k]] || faulting && !deferred)))
       begin
         event_raised = 1'b1;
-        event_value = past_limit || faults[oldest[k]]
+        event_value = past_limit || faulting
                     ? '{vector_number: !past_limit && allocated_read[k].segment == SEGMENT_SS ? VECTOR_SS
                                                                                             : VECTOR_GP,
                         has_code: 1'b1, default: '0}
@@ -411,8 +428,8 @@ module rob
         event_eip = allocated_read[k].eip;
         event_length = allocated_read[k].length;
       end
-      going = going && valid[oldest[k]] && done[oldest[k]] && !assists[oldest[k]] && !events[oldest[k]]
-           && !faults[oldest[k]] && !past_limit
+      going = going && valid[oldest[k]] && done[oldest[k]] && !(assists[oldest[k]] && !faults[oldest[k]])
+           && !events[oldest[k]] && !faulting && !past_limit
            && !((ended || k > 1) && allocated_read[k].state_made);
       ended = ended || allocated_read[k].last;
       retire[k] = going;
@@ -423,7 +440,7 @@ module rob
       before_result = !allocated_read[k].store && !allocated_read[k].load
                    && (unmasked[X87_IE] || unmasked[X87_DE] || unmasked[X87_ZE]);
       keeps = keeps || retire_raised[k].unchanged || before_result
-                    || (allocated_read[k].store ? unmasked[X87_IE] || unmasked[X87_OE] || unmasked[X87_UE]
+                    || (allocated_read[k].store ? suppresses(retire_raised[k], masks)
                     : allocated_read[k].load && unmasked[X87_IE]);
       if (before_result) begin
         retire_raised[k].exceptions[X87_OE] = 1'b0;

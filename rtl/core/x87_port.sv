@@ -172,13 +172,16 @@ module x87_port
 
   logic [127:0] windows;                 // a splice's (X87_JOIN): b's significand above a's, from its byte
   assign windows = {operand[1].significand, operand[0].significand} >> {e_uop.immediate[2:1], 4'd0};
+  logic [159:0] cut;                     // a cut's (X87_JOIN): b above a, from its byte
+  assign cut = {operand[1], operand[0]} >> {e_uop.immediate[7:5], 4'd0};
   x87_value_t result;
   always_comb begin
     result = operand[1];
     case (e_uop.function_code)
       4'(X87_SIGN):        result.sign = !e_uop.immediate[0] && !operand[1].sign;
       4'(X87_CONSTANT):    result = pushes_one ? tangent_one : '{1'b0, constant.exponent, constant.truncated + 64'(rounds_up)};
-      4'(X87_JOIN):        if (e_uop.immediate[JOIN_SPLICES]) result = windows[79:0];
+      4'(X87_JOIN):        if (e_uop.immediate[JOIN_CUTS]) result = '{significand: cut[63:0], default: '0};
+                           else if (e_uop.immediate[JOIN_SPLICES]) result = windows[79:0];
                            else result.significand = operand[0].significand;
       4'(X87_STACK_FAULT): result = X87_INDEFINITE;
       default: ;                             // X87_MOVE; the compares (no value)

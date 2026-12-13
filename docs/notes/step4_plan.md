@@ -964,6 +964,49 @@ programs in core_random, D21's rows, mutants.
     ECX moved past a faulting first element, an element with ECX 0, expand-down going down, a 16-bit
     expand-down top, the destination's write check, the source's bound and first element, the setup's wait,
     the bound's direction; the delivery's EFLAGS without the flags in flight).
+  - **M6c3b built (2026-12-13): D84's stores, the eight-byte accesses, a suppressed store.** The model writes
+    an instruction's stores in order, dword by dword (or word by word), and a fault keeps those before it with
+    the registers and the x87 state restored; the bench compares the two whole memories at the end, so HPro
+    must write exactly the model's bytes. *Decided*, each the smallest change that gives the model's bytes:
+    - *An eight-byte access is the model's two dwords*, each checked (segment_check.sv's `second_faults`,
+      the second at offset + 4 wrapping at 4 G, as the model's offset does: eight bytes at FFFFFFFCh of a
+      4 G segment pass). A load faults if either does; a store whose second alone fails takes the assist, as
+      one not 4-aligned does, and its long form's dword stores keep the first. (FST, FISTP m64; FSTP m80 and
+      FBSTP, whose word after the eight bytes is its own store.)
+    - *FNSAVE's registers are stored as the model's dwords*: a register pair's twenty bytes as five dwords,
+      ST(2q)'s significand as it is, then two dwords cut from ST(2q)'s sign and exponent and ST(2q + 1)'s
+      significand, and one from ST(2q + 1)'s upper six bytes (X87_JOIN's new cut: `{b, a}` from a's byte
+      2 × immediate[7:5], into the x87 temporary). The pieces as they were (two dwords and a word a
+      register) sit two bytes off the model's dwords for every odd register, so a limit inside the register
+      area kept other bytes. Five stores and two cuts a pair against six stores: FNSAVE 40.67 -> 36.67 clocks
+      (bound 47).
+    - *An instruction's raised flags and data pointer apply as its last micro-op commits* (core.sv's held
+      `committed_raised`, `committed_pointed`, as C1's round-up already was; a flush drops them), so a fault
+      after the first store leaves the x87's state as it was.
+    - *A store its own unmasked exception suppresses is not checked* (the model's `suppressed` writes nothing
+      and so checks nothing; found reading fpu.c: it predates M6c). rob.sv: a store address's fault is
+      nothing once its instruction keeps (FBSTP's conversion first, a long form's first data), and waits for
+      the converting data right after it (FST, FIST), whose unmasked IE, OE or UE suppresses it; at the last
+      retire slot it waits a clock to see that data.
+    SGDT and SIDT (the word, then the dword) and FNSTENV (its words in order) already stored as the model.
+    PUSHA's mid-fault case needs a stack other than the handler's: M6c4's. Checks: tb/core/multiple_stores.asm
+    (core_system, 8 buses). Mutants (build/m6/mutants_m6c3b.sh, _again): 13, all caught (two after
+    multiple_stores gained FLD and FILD m64 with their second dword past the limit, and the suppressed store's
+    address in each retire slot behind a DIV).
+  - **M6c3c's design (2026-12-13): an image loaded across a limit applies none of it.** The model reads
+    FLDENV's and FRSTOR's whole image first (dwords, or words for a 16-bit image), each checked, so a fault
+    applies nothing; HPro applies each word as its load commits. *Decided: one check over the image before
+    any load* (PROTECTION_IMAGE in the integer unit, after a LEA of its offset), not a checking load per
+    unit (27 of them would take FRSTOR past its bound, 19.3 of 24 clocks). The image is within its bounds as
+    the model's units each are when its first and last units are and it does not cross 4 G; across 4 G only
+    a flat segment (expand-up, limit FFFFFFFFh) passes, and only with no unit straddling 4 G (the offset
+    aligned to the unit). The integer unit's two segment_checks (M6c3a's string checks) check the two units;
+    the check waits at rename while a segment load is in flight, as a string's setup does. *Found on the
+    way*: the 16-bit FRSTOR's last window (eight bytes at 92) reads six bytes past its 94-byte image, so an
+    image ending at the limit faulted where the model's doesn't (M5d4's); its last window becomes a word.
+    For paging (M6e) the image's pages must be touched first too: a checking load of its last unit before the
+    first that applies (the image spans two pages at most; the first unit's own load comes before any
+    applied word).
 - **M6d: external interrupts** (stage D): INTR (two INTA cycles) and NMI taken between instructions, the STI and
   MOV SS shadows, HLT woken; the testbench's injection told to the model at the same instruction.
 - **M6e: paging** (stage E, docs/notes/paging.md): CR0.PG, the TLB and the walker (HSoC's), #PF with CR2, A and

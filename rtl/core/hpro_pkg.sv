@@ -633,7 +633,10 @@ package hpro_pkg;
                             X87_JOIN,              // a's significand under b's sign and exponent (FLD m80's); or,
                                                    // the immediate's bit 3 set (JOIN_SPLICES), the ten bytes from
                                                    // byte 2 × its bits 2:1 on of b's significand above a's
-                                                   // (FRSTOR's registers from eight-byte windows: x87_image.sv)
+                                                   // (FRSTOR's registers from eight-byte windows: x87_image.sv);
+                                                   // or, its bit 4 set (JOIN_CUTS), the significand the eight
+                                                   // bytes from byte 2 × its bits 7:5 on of b above a (FNSAVE's
+                                                   // dwords across two registers)
                             X87_ADD,               // a + b (x87_adder.sv: three clocks, rounded by PC and RC)
                             X87_SUBTRACT,          // a - b
                             X87_COMPARE,           // a against b: the condition codes (x87_compare.sv: FCOM)
@@ -656,6 +659,7 @@ package hpro_pkg;
                            } x87_function_t;
 
   localparam int JOIN_SPLICES = 3;
+  localparam int JOIN_CUTS = 4;
   typedef enum logic [1:0] {DIVIDER_QUOTIENT,      // a / b (FDIV)
                             DIVIDER_ROOT,          // a's root (FSQRT)
                             DIVIDER_REMAINDER,     // a's partial remainder by b, the quotient truncated (FPREM)

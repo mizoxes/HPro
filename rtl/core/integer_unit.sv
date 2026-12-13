@@ -114,13 +114,16 @@ module integer_unit
   logic          string_setup, string_mispredicted;
   string_batch_t by_ecx;                 // the batch ECX makes
   logic          source_faults, destination_faults, first_faults;
+  logic          source_second_faults, destination_second_faults;   // (none: an element is at most a dword)
   logic [32:0]   passing;                // the elements from the first whose checks pass, both pointers'
   assign setup = string_setup_t'(uop.immediate[$bits(string_setup_t)-1:0]);
   assign by_ecx = batch_of(c, a, b, setup);
   segment_check u_source_check (.descriptor(descriptors[setup.source_segment]), .offset(a), .size(setup.size),
-                                .write(1'b0), .faults(source_faults));
+                                .write(1'b0), .faults(source_faults),
+                                .second_faults(source_second_faults));
   segment_check u_destination_check (.descriptor(descriptors[SEGMENT_ES]), .offset(b), .size(setup.size),
-                                     .write(setup.destination_written), .faults(destination_faults));
+                                     .write(setup.destination_written), .faults(destination_faults),
+                                     .second_faults(destination_second_faults));
   assign first_faults = setup.sourced && source_faults || setup.destined && destination_faults;
   // the elements from one at `offset` (its check passing) up to the segment's bound in the pointer's direction:
   // up, to the limit or an expand-down segment's top (the bound less the offset, plus one, by the size); down,

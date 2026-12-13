@@ -151,6 +151,12 @@ module core
   logic             architectural_rounded_up, committed_rounded_up;   // the committing instruction's micro-ops so
                                                                         // far rounded up: its C1 (FBSTP's from its
                                                                         // first, its codes from its last)
+  // ... and what they raised (SF and the exceptions) and the data pointer they gave, applied as its last commits:
+  // an event in it leaves the x87's state as it was (as one after its first store does: D84)
+  logic [6:0]       architectural_raised, committed_raised;
+  logic             architectural_pointed, committed_pointed;
+  logic [31:0]      pointed_fdp, committed_pointed_fdp;
+  logic [15:0]      pointed_fds, committed_pointed_fds;
   // the architectural status word (FNSTSW's value as it commits): TOP from the stack, and ES and B set while an
   // exception flag is set whose mask bit is clear (the host's x87 derives them so: FLDCW can raise them)
   logic [15:0] status_word /* verilator public_flat_rd */;
@@ -193,14 +199,22 @@ module core
     {committed_fip, committed_fdp, committed_fop} = {architectural_fip, architectural_fdp, architectural_fop};
     {committed_fcs, committed_fds} = {architectural_fcs, architectural_fds};
     committed_rounded_up = architectural_rounded_up;
+    {committed_raised, committed_pointed} = {architectural_raised, architectural_pointed};
+    {committed_pointed_fdp, committed_pointed_fds} = {pointed_fdp, pointed_fds};
     for (int s = 0; s < SEGMENTS; s++) selectors[s] = architectural[SELECTOR + s][15:0];
     for (int k = 0; k < WIDTH; k++) begin
       if (committing[k] && commit_action[k].kind == COMMIT_SEGMENT)   // (a segment load's, in this clock's order)
         selectors[commit_action[k].segment] = commit_value[k][15:0];
-      if (committing[k]) committed_status[6:0] = committed_status[6:0] | {commit_raised[k].stack_fault, commit_raised[k].exceptions};
+      if (committing[k]) committed_raised = committed_raised | {commit_raised[k].stack_fault, commit_raised[k].exceptions};
       if (committing[k]) committed_rounded_up = committed_rounded_up || commit_raised[k].round_up;
       if (committing[k] && commit_data_pointer[k])
-        {committed_fdp, committed_fds} = {commit_offset[k], selectors[commit_segment[k]]};
+        {committed_pointed, committed_pointed_fdp, committed_pointed_fds} = {1'b1, commit_offset[k],
+                                                                             selectors[commit_segment[k]]};
+      if (committing[k] && commit_last[k]) begin
+        committed_status[6:0] = committed_status[6:0] | committed_raised;
+        if (committed_pointed) {committed_fdp, committed_fds} = {committed_pointed_fdp, committed_pointed_fds};
+        {committed_raised, committed_pointed} = '0;
+      end
       // an image's word, loaded (FLDENV, FRSTOR): the status word's kept bits and TOP (FRSTOR's: slot TOP + i
       // then holds name i, which its register i is loaded into), the empty slots, the pointers
       if (committing[k] && !commit_state_made[k])
@@ -667,17 +681,19 @@ module core
     .a_segment_base(address_segment_base), .a_assists(address_assists), .a_offset(address_offset),
     .a_segment(address_segment));
   // its done a clock later (M4d2), with whether its lines are code lines in flight (compared from flops), and
-  // whether its segment's check fails (segment_check.sv: a write)
+  // whether its segment's check fails (segment_check.sv: a write); an eight-byte store whose second dword alone
+  // fails takes the assist, as one not 4-aligned does: its long form's dword stores keep the first (D84)
   logic             address_done;
   tag_t             address_done_tag;
   logic [31:0]      done_address;
   logic             done_data_pointer;           // an x87 store's: its offset, FDP's
   logic [31:0]      done_segment_base;
-  logic             done_assists;                // eight bytes not 4-aligned: the assist
+  logic             done_misaligned;             // eight bytes not 4-aligned
+  logic             done_assists;
   logic [1:0]       done_size;
   logic [31:0]      done_offset;
   segment_t         done_segment;
-  logic             done_segment_faults, done_faults;
+  logic             done_segment_faults, done_second_faults, done_faults;
   logic [4:0]       done_last;   // the store's last byte from its line's start (16 or more: the next line)
   always_ff @(posedge clk) begin
     address_done <= !reset && !flush && address_valid;
@@ -685,14 +701,16 @@ module core
     done_address <= store_address;
     done_data_pointer <= !reset && !flush && address_valid && address_data_pointer;
     done_segment_base <= address_segment_base;
-    done_assists <= address_assists;
+    done_misaligned <= address_assists;
     done_size <= store_size;
     done_offset <= address_offset;
     done_segment <= address_segment;
   end
   segment_check u_store_check (.descriptor(descriptors[done_segment == SEGMENT_LINEAR ? SEGMENT_ES : done_segment]),
-                               .offset(done_offset), .size(done_size), .write(1'b1), .faults(done_segment_faults));
+                               .offset(done_offset), .size(done_size), .write(1'b1), .faults(done_segment_faults),
+                               .second_faults(done_second_faults));
   assign done_faults = done_segment != SEGMENT_LINEAR && done_segment_faults;
+  assign done_assists = done_misaligned || done_segment != SEGMENT_LINEAR && done_second_faults;
   assign done_last = {1'b0, done_address[3:0]} + (5'd1 << done_size) - 5'd1;
   assign done_lines[0] = done_address[31:4];
   assign done_lines[1] = done_address[31:4] + 28'(done_last[4]);
@@ -1009,6 +1027,7 @@ module core
       {architectural_status, architectural_fip, architectural_fdp, architectural_fop} <= '0;
       {architectural_fcs, architectural_fds} <= '0;
       architectural_rounded_up <= 1'b0;
+      {architectural_raised, architectural_pointed} <= '0;
       architectural_decoded_flags <= '0;
       descriptors <= {FLAT_DATA, FLAT_DATA, FLAT_DATA, FLAT_DATA, FLAT_CODE, FLAT_DATA};   // (GS ... ES)
       task_descriptor <= '0;
@@ -1029,6 +1048,8 @@ module core
       {architectural_fip, architectural_fdp, architectural_fop} <= {committed_fip, committed_fdp, committed_fop};
       {architectural_fcs, architectural_fds} <= {committed_fcs, committed_fds};
       architectural_rounded_up <= committed_rounded_up && !flush;   // (an assist's: its instruction again)
+      {architectural_raised, architectural_pointed} <= flush ? '0 : {committed_raised, committed_pointed};
+      {pointed_fdp, pointed_fds} <= {committed_pointed_fdp, committed_pointed_fds};
     end
   end
 
