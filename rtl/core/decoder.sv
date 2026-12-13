@@ -1106,7 +1106,7 @@ module decoder
                        .frame_size({window[at + 4'd2], window[at + 4'd1]}), .level(window[at + 4'd3][4:0]),
                        .far_offset, .last_word(immediate16[15:0]), .return_eip,
                        .delivers(delivers || !two_byte && (opcode == 8'hCC || opcode == 8'hCD)),
-                       .delivery(delivers ? delivery : '{vector_number: opcode[0] ? immediate8[7:0] : VECTOR_BP,
+                       .delivery(delivers ? delivery : delivery_t'{vector_number: opcode[0] ? immediate8[7:0] : VECTOR_BP,
                                                          software: 1'b1, eip: return_eip, default: '0}),
                        .flags_image(image_of(flags)),
                        .uops(integer_uops), .count(integer_count), .more(integer_more));

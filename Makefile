@@ -379,7 +379,8 @@ core_directed: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@for p in $(DIRECTED_HSOC) $(DIRECTED_H86); do for s in 0 1 2 3; do \
 	  $(BUILD)/core_tb/Vcore $(BUILD)/core_directed/$$p.bin $$s > /dev/null || { echo "core_directed: $$p failed on bus seed $$s"; exit 1; }; \
 	done; done; echo "core_directed: $(words $(DIRECTED_HSOC) $(DIRECTED_H86)) programs passed on 4 buses"
-# core_fo4: the whole core in FO4 (spec §3 rule 1, D4): sv2v first (Yosys reads too little SystemVerilog), the
+# core_fo4: the whole core in FO4 (spec §3 rule 1, D4): sv2v first (Yosys reads too little SystemVerilog; then
+# tools/split_literals.py, as the x87's tables are numbers too long for Yosys's scanner), the
 # block RAMs and the DSP multipliers as black boxes timed as flops (rtl/lib/fo4). ABC's figure is the authority;
 # tools/paths.py lists the slow paths. (ABC's "constant-0 drivers added" are the read multiplexers' entries
 # past the 12 of the micro-op and load queues: never read.)
@@ -388,9 +389,23 @@ SV2V ?= $(HOME)/tools/sv2v/sv2v-Linux/sv2v
 core_fo4:
 	@mkdir -p $(BUILD)/fo4
 	@$(SV2V) -I rtl $(filter-out $(CORE_LIBRARY),$(CORE_SOURCES)) $(subst rtl/lib/,rtl/lib/fo4/,$(CORE_LIBRARY)) \
-	  > $(BUILD)/fo4/core.v
+	  | python3 tools/split_literals.py > $(BUILD)/fo4/core.v
 	@tools/timing.sh $(BUILD)/fo4 core $(BUILD)/fo4/core.v
 	@python3 tools/paths.py $(BUILD)/fo4/core.json 4500 12 | head -13
+# blocks_fo4: each block of the core in FO4, alone (D10's depth gate at every milestone, with Vivado's on the
+# whole core: step4_plan.md, 2026-12-13): a block's own paths, its inputs arriving at the clock and its outputs
+# due at it (a path from one block into another is Vivado's to time). Each entry is a block, then the core's
+# values of the parameters where they aren't the module's own (an integer port with the shifter, one with the
+# divider); tools/fo4_blocks.sh runs them, one after the other.
+FO4_BLOCKS := front_end rename integer_queue memory_queue:ENTRIES=16 integer_port:SHIFTER=1 integer_port:DIVIDER=1 \
+              load_port store_address_port store_data_port x87_queue x87_port store_queue load_queue code_cache \
+              data_memory rob:READS=13,X87_READS=3
+.PHONY: blocks_fo4
+blocks_fo4:
+	@mkdir -p $(BUILD)/fo4_blocks
+	@$(SV2V) -I rtl $(filter-out $(CORE_LIBRARY),$(CORE_SOURCES)) $(subst rtl/lib/,rtl/lib/fo4/,$(CORE_LIBRARY)) \
+	  | python3 tools/split_literals.py > $(BUILD)/fo4_blocks/core.v
+	@tools/fo4_blocks.sh $(BUILD)/fo4_blocks $(FO4_BLOCKS)
 # core_latency: each instruction's latency against the Pentium Pro's (D3, D21: tools/latency.py)
 .PHONY: core_latency
 core_latency: $(BUILD)/core_tb/Vcore $(BUILD)/hasm

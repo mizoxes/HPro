@@ -1165,7 +1165,32 @@ programs in core_random, D21's rows, mutants.
     return stack, M5's x87 stack and M6's strings and routines all landed in the decode clock with no
     whole-core check. **Decided: the depth gate back, at every milestone, measured on the target**: the
     synthesized core's worst paths in Vivado (the XCK26's speed grade, build/vivado), each under the stage
-    budget for 128 MHz or more (about 7.5 ns); no milestone commits with a path over it.
+    budget for 128 MHz or more (about 7.5 ns); no milestone commits with a path over it. **Decided too (the
+    user, 2026-12-13): FO4 counted again, block by block** (`make blocks_fo4`, tools/fo4_blocks.sh: each of
+    the core's blocks through tools/timing.sh alone, its inputs at the clock, its outputs due at it), so the
+    depth carries to silicon as well as to the XCK26: Vivado's nanoseconds are the FPGA's (two-thirds of a path
+    routing), FO4 the gates'. Both gates at every milestone: Vivado for the paths between blocks, FO4 for each
+    block's own, against D10's 20-25.
+    **Built (2026-12-13): the routine's lists as tables (D10).** The 18.4 ns path was the routine's: each long
+    list (a segment load's, a ring change's, a protection instruction's) placed its micro-ops at `n++`, an
+    `int` bumped item by item under each condition, 15 adders in a row, then every place compared with the
+    clock's. Each list is now named items, each made from the instruction as it stands, and its order a
+    function of its form alone (which instruction, the assists' long forms, an error code), evaluated for
+    every form as the design is built: a table looked up, then the clock's items chosen. Alone in Vivado: 11.6
+    ns (42 levels) and 17,018 LUTs before, 4.1 ns (14 levels) and 4,468 LUTs after. Narrowing `n` alone gave
+    9.0 ns at 34,399 LUTs (measured, dropped). x87_image (FNSAVE, FRSTOR, FNSTENV, FLDENV) likewise: every
+    micro-op made at its fixed place, the clock's chosen by step (FRSTOR's splices made for each image size,
+    then chosen). Both checked against the old modules on random inputs, every clock (build/routine_equivalence,
+    build/x87_image_equivalence: 0 of 1,000,000 instructions and 0 of 300,000 images differ). Measured with the
+    new routine (the old x87_image still in): 83.9 MHz routed on the ZU7EV (from 53.8), 166,015 LUTs (from
+    175,352); the worst path then x87_image's, its micro-op's place divided by 6 and 12 as it decodes (11.9 ns,
+    41 levels), which the rewrite removes. FRSTOR's splice order is a table too (Yosys took over five minutes
+    on the loop that searched it, 38 s on the table).
+    **Found on the way: what Yosys can't read** (the FO4 flow, after sv2v): a field selected from a call's
+    result (now a local), an untyped assignment pattern in a port connection (now typed), numbers of tens of
+    thousands of digits (the x87's tables: tools/split_literals.py splits them), and a call with constant
+    arguments that reaches a function reading the module's signals (Yosys folds it, and fails): the routine's
+    and x87_image's helpers now read only their arguments.
     **Built (2026-12-13): decode in two clocks, D1 and D2** (the Pentium Pro's DEC1 and DEC2). The decode
     clock's 15-17 ns were two halves in a row: a direct branch's target added, its 64K wrap, `backward` and
     fetch's target compared (15 CARRY8s), then whether the first turns fetch deciding whether the second is
@@ -1188,6 +1213,12 @@ programs in core_random, D21's rows, mutants.
     stale after FRSTOR, redirected after the stack had settled, and the redirect put its stale stack back:
     each entry now carries whether its stack was known, and a redirect from one that wasn't restores the
     stack as last settled (or, unsettled yet, leaves it stale for the settle to come).
+    **Measured (2026-12-13): 53.8 MHz** routed on the ZU7EV at 7 ns (175,352 LUTs, 52,952 registers), not the
+    ~75 the synthesized netlist's next paths suggested: the worst path is now D1's alone, 18.4 ns, 38 levels
+    (aligned_shape → about 5 ns of decode → nine adders in a row, 5.2 to 12.3 ns → a micro-op's destination
+    → `known_value`'s enable). Next: name those adders (the front end synthesized alone, its hierarchy kept:
+    vivado.sh now writes the synthesized netlist's worst paths, net by net, $top.synth.paths) and take them
+    off D1's path.
     **Found: Vivado rejects a flop written from two always blocks** (x87_exponential.sv's `negative`;
     Verilator takes it): now one block.
     **Found: the code cache's tags were flops** (one memory of four ways written at a computed way: 10,752

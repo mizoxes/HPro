@@ -19,7 +19,13 @@
 #   VIVADO_MEMORY_GB       its virtual memory cap (default 12: the machine has 15)
 #   VIVADO_SYNTHESIS_ONLY  set: stop after synthesis (its utilization report,
 #                          $top.synth.util, gives each block's LUTs: -hierarchical;
-#                          $top.synth.dcp is the netlist, for Vivado to go on from)
+#                          $top.synth.paths its worst paths, net by net, before
+#                          placement; $top.synth.dcp is the netlist, for Vivado
+#                          to go on from)
+#   VIVADO_COMBINATIONAL   set: time a block that doesn't register its inputs
+#                          and outputs, as if registers drove and took them (its
+#                          ports' delays 0): its paths through, input to output
+#                          (a block without a clk port, a clock of no port)
 #   VIVADO_FLATTEN         synth_design's -flatten_hierarchy (default rebuilt;
 #                          none keeps the blocks apart: less memory, no
 #                          optimization across them)
@@ -33,8 +39,17 @@ cat > "$work/$top.tcl" <<EOF
 set_param general.maxThreads 1
 read_verilog -sv {$sources}
 synth_design -top $top -part ${VIVADO_PART:-xck26-sfvc784-2LV-c} -mode out_of_context -flatten_hierarchy ${VIVADO_FLATTEN:-rebuilt} -include_dirs {$(realpath rtl) $(realpath rtl/core)}
-create_clock -name clk -period $clock_ns [get_ports clk]
+if {[llength [get_ports -quiet clk]]} {
+  create_clock -name clk -period $clock_ns [get_ports clk]
+} else {
+  create_clock -name clk -period $clock_ns
+}
+if {"${VIVADO_COMBINATIONAL:-}" ne ""} {
+  set_input_delay 0 -clock clk [get_ports -filter {DIRECTION == IN && NAME != clk}]
+  set_output_delay 0 -clock clk [all_outputs]
+}
 report_utilization -hierarchical -file $top.synth.util
+report_timing -max_paths 20 -nworst 1 -unique_pins -input_pins -file $top.synth.paths
 write_checkpoint -force $top.synth.dcp
 if {"${VIVADO_SYNTHESIS_ONLY:-}" ne ""} { exit }
 set_param general.maxThreads ${VIVADO_THREADS:-4}

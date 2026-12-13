@@ -96,7 +96,9 @@
 //                          form (transfer_form_t) it is read as dwords, its
 //                          bit set locked, and the values its sequence's
 //                          registers held read again.
-// Combinational.
+// Combinational. Its helper functions read only their arguments (Yosys,
+// which counts FO4, cannot fold a call that reaches one reading the module's
+// signals).
 module routine
   import hpro_pkg::*;
 (
@@ -136,14 +138,17 @@ module routine
   localparam register_t EBP = full_register(5);
   localparam register_t GDT_BASE_REGISTER = full_register(GDT_BASE);
   localparam register_t IDT_BASE_REGISTER = full_register(IDT_BASE);
+  localparam register_t CS_SELECTOR = full_register(SELECTOR + int'(SEGMENT_CS));
+  localparam register_t SS_SELECTOR = full_register(SELECTOR + int'(SEGMENT_SS));
 
   logic [1:0]  size;                   // the operand's: a word with 66h, else a dword
   logic [31:0] bytes;                  // ... in bytes: the stack's step
   assign size = operand16 ? 2'd1 : 2'd2;
   assign bytes = operand16 ? 32'd2 : 32'd4;
-  // n stack slots in bytes (a shift: a multiply would be a DSP block in the decoder's clock)
-  function automatic logic [31:0] stack_bytes(input logic [31:0] n);
-    stack_bytes = operand16 ? n << 1 : n << 2;
+  // n stack slots in bytes, of words (66h) or dwords (a shift: a multiply would be a DSP block in the decoder's
+  // clock)
+  function automatic logic [31:0] stack_bytes(input logic [31:0] n, input logic words);
+    stack_bytes = words ? n << 1 : n << 2;
   endfunction
   function automatic register_t gpr(input logic [2:0] number);
     gpr.valid = 1'b1;
@@ -163,8 +168,9 @@ module routine
     lea.scale = scale;
     lea.immediate = offset;
   endfunction
-  function automatic uop_t stack_access(input kind_t kind, input register_t base, input logic [31:0] offset);
-    stack_access = lea(NO_REGISTER, base, NO_REGISTER, 2'd0, offset, size);
+  function automatic uop_t stack_access(input kind_t kind, input register_t base, input logic [31:0] offset,
+                                        input logic [1:0] at_size);
+    stack_access = lea(NO_REGISTER, base, NO_REGISTER, 2'd0, offset, at_size);
     stack_access.kind = kind;
     stack_access.segment = SEGMENT_SS;
   endfunction
@@ -181,8 +187,9 @@ module routine
     data_of.scale = 2'd0;
   endfunction
   // the k-th micro-op of a store's address and data pairs below ESP: the address at even k, the data odd
-  function automatic uop_t push_part(input logic data, input logic [31:0] offset, input register_t value);
-    push_part = stack_access(KIND_STORE_ADDRESS, ESP, offset);
+  function automatic uop_t push_part(input logic data, input logic [31:0] offset, input register_t value,
+                                     input logic [1:0] at_size);
+    push_part = stack_access(KIND_STORE_ADDRESS, ESP, offset, at_size);
     if (data) push_part = data_of(push_part, value);
   endfunction
   // a frame's stack checked whole before its first store (PROTECTION_IMAGE through SS: the model writes none of
@@ -302,17 +309,15 @@ module routine
     descriptor_access.segment = SEGMENT_LINEAR;
   endfunction
   // an event's gate: IDTR's base plus the vector's offset and `offset`
-  function automatic uop_t gate_access(input logic [31:0] offset, input logic [1:0] at_size);
-    gate_access = lea(NO_REGISTER, IDT_BASE_REGISTER, NO_REGISTER, 2'd0,
-                      {21'd0, delivery.vector_number, 3'd0} + offset, at_size);
+  function automatic uop_t gate_access(input logic [7:0] vector, input logic [31:0] offset, input logic [1:0] at_size);
+    gate_access = lea(NO_REGISTER, IDT_BASE_REGISTER, NO_REGISTER, 2'd0, {21'd0, vector, 3'd0} + offset, at_size);
     gate_access.kind = KIND_LOAD;
     gate_access.segment = SEGMENT_LINEAR;
   endfunction
   // the delivery's frame: a dword `below` bytes under ESP (a 32-bit gate's, whatever the operand size)
   function automatic uop_t frame_part(input logic data, input logic [31:0] below, input register_t value,
                                       input logic [31:0] constant);
-    frame_part = stack_access(KIND_STORE_ADDRESS, ESP, -below);
-    frame_part.size = 2'd2;
+    frame_part = stack_access(KIND_STORE_ADDRESS, ESP, -below, 2'd2);
     if (data) begin
       frame_part = data_of(frame_part, value);
       frame_part.use_immediate = !value.valid;
@@ -320,19 +325,19 @@ module routine
     end
   endfunction
   // a delivery's gate checked (PROTECTION_GATE: its dword at byte 2, in the third temporary)
-  function automatic uop_t gate_checked();
+  function automatic uop_t gate_checked(input delivery_t of);
     gate_checked = '0;
     gate_checked.kind = KIND_PROTECTION;
     gate_checked.function_code = 4'(PROTECTION_GATE);
     gate_checked.size = 2'd2;
     gate_checked.source_a = TEMPORARY3_REGISTER;
     gate_checked.source_b = full_register(IDT_LIMIT);
-    gate_checked.immediate = gate_check_t'{software: delivery.software, external: !delivery.software,
-                                           vector_number: delivery.vector_number, default: '0};
+    gate_checked.immediate = gate_check_t'{software: of.software, external: !of.software,
+                                           vector_number: of.vector_number, default: '0};
   endfunction
   // ... its offset into the temporary: its high word, shifted, its low word merged
-  function automatic uop_t [2:0] gate_offset();
-    gate_offset[0] = load_into(gate_access(32'd6, 2'd1), TEMPORARY_REGISTER, 1'b0);
+  function automatic uop_t [2:0] gate_offset(input logic [7:0] vector);
+    gate_offset[0] = load_into(gate_access(vector, 32'd6, 2'd1), TEMPORARY_REGISTER, 1'b0);
     gate_offset[1] = '0;
     gate_offset[1].kind = KIND_SHIFT;
     gate_offset[1].function_code = 4'd4;   // (SHL's; the flags untouched)
@@ -341,38 +346,39 @@ module routine
     gate_offset[1].source_a = TEMPORARY_REGISTER;
     gate_offset[1].use_immediate = 1'b1;
     gate_offset[1].immediate = 32'd16;
-    gate_offset[2] = load_into(gate_access(32'd0, 2'd1), TEMPORARY_REGISTER, 1'b1);
+    gate_offset[2] = load_into(gate_access(vector, 32'd0, 2'd1), TEMPORARY_REGISTER, 1'b1);
   endfunction
-  // ... EFLAGS to push (RF set by a fault's) into `destination`, read in flight
-  function automatic uop_t pushed_flags(input register_t destination);
+  // ... EFLAGS to push (`image`: RF set by a fault's) into `destination`, read in flight
+  function automatic uop_t pushed_flags(input register_t destination, input logic [31:0] image);
     pushed_flags = '0;
     pushed_flags.kind = KIND_FLAGS;
     pushed_flags.function_code = 4'(FLAGS_PUSHF);
     pushed_flags.size = 2'd2;
     pushed_flags.reads_flags = 1'b1;
     pushed_flags.destination = destination;
-    pushed_flags.immediate = flags_image | 32'(delivery.fault) << 16;
+    pushed_flags.immediate = image;
   endfunction
   // ... the handler's flags from the pushed (a): an interrupt gate's IF cleared (its type's bit 0 at the gate's
   // dword's bit 24, in the third temporary); RF cleared (M6f: TF)
-  function automatic uop_t handler_flags(input register_t pushed);
+  function automatic uop_t handler_flags(input register_t pushed, input logic [31:0] image);
     handler_flags = '0;
     handler_flags.kind = KIND_FLAGS;
     handler_flags.function_code = 4'(FLAGS_HANDLER);
     handler_flags.size = 2'd2;
     handler_flags.source_a = pushed;
     handler_flags.source_b = TEMPORARY3_REGISTER;
-    handler_flags.immediate = flags_image;
+    handler_flags.immediate = image;
     handler_flags.writes_decoded_flags = 1'b1;
   endfunction
   // ... IRET's EFLAGS from the popped (a), by the masks of the level it ran at
-  function automatic uop_t returned_flags(input register_t popped);
+  function automatic uop_t returned_flags(input register_t popped, input logic [1:0] at_size,
+                                          input logic [31:0] image);
     returned_flags = '0;
     returned_flags.kind = KIND_FLAGS;
     returned_flags.function_code = 4'(FLAGS_LOAD);
-    returned_flags.size = size;
+    returned_flags.size = at_size;
     returned_flags.source_a = popped;
-    returned_flags.immediate = flags_image;
+    returned_flags.immediate = image;
     returned_flags.writes_flags = 1'b1;
     returned_flags.writes_decoded_flags = 1'b1;
   endfunction
@@ -391,134 +397,213 @@ module routine
     move.use_immediate = !from.valid;
     move.immediate = value;
   endfunction
-  localparam register_t CS_SELECTOR = full_register(SELECTOR + int'(SEGMENT_CS));
+  // the always-redirecting jump to a register's linear address (fetch and the decoded flags start again from
+  // commit's): a handler's, a return's
+  function automatic uop_t always_jump(input register_t to);
+    always_jump = '0;
+    always_jump.kind = KIND_JUMP;
+    always_jump.function_code[JUMP_ALWAYS] = 1'b1;
+    always_jump.size = 2'd2;
+    always_jump.source_a = to;
+  endfunction
   logic [31:0] frame;                  // a delivery's frame bytes: EFLAGS, CS, EIP, and an error code
+  logic [31:0] pushed_image;           // ... its EFLAGS pushed (RF set by a fault)
   assign frame = delivery.has_code ? 32'd16 : 32'd12;
+  assign pushed_image = flags_image | 32'(delivery.fault) << 16;
   // the offset (through the segment as it was, before the selector's move): before the descriptor in the
   // short form, as the model reads every operand before it checks; after it in the long form (which clobbers
   // the temporary; its short form ran the same reads first)
-  logic loads_offset, offset_first;
+  logic loads_offset;
   uop_t offset_load;
-  assign offset_first = !long_form;
   always_comb begin
     loads_offset = pointer_in_memory || far_return || returns_from_interrupt;
-    offset_load = load_into(stack_access(KIND_LOAD, ESP, 32'd0), TEMPORARY_REGISTER, 1'b0);
+    offset_load = load_into(stack_access(KIND_LOAD, ESP, 32'd0, size), TEMPORARY_REGISTER, 1'b0);
     if (pointer_in_memory) begin
       offset_load = load_into(modrm_address, TEMPORARY_REGISTER, 1'b0);
       offset_load.kind = KIND_LOAD;
       offset_load.size = size;
     end
   end
-  uop_t [31:0] segment_uops;           // (every step's four in range)
-  logic [4:0]  segment_count;
-  always_comb begin
+
+  // The long sequences (a segment load's, a ring change's, a protection instruction's) are lists of items, each
+  // a micro-op made from the instruction as it stands. Which items a list holds, in which order, depends on its
+  // form alone (the instruction, the assist's long forms, an error code): each list's order is a function of
+  // its form, evaluated for every form as the design is built, into a table; a clock's micro-ops are its form's
+  // items at the clock's places (step4_plan.md, 2026-12-13: the places counted item by item as the instruction
+  // decoded were 15 adders in a row, the decode clock's longest path).
+
+  // a segment load's list, the segment loaded by
+  typedef enum logic [3:0] {BY_MOVE, BY_MOVE_FROM_MEMORY, BY_POP, BY_POINTER, BY_JUMP, BY_CALL, BY_JUMP_INDIRECT,
+                            BY_CALL_INDIRECT, BY_RETURN, BY_IRET, BY_DELIVERY} segment_kind_t;
+  typedef struct packed {
+    segment_kind_t kind;
+    logic          long_form;          // the descriptor's accessed bit set in the assist's long form
+    logic          has_code;           // a delivery's error code pushed
+  } segment_form_t;
+  typedef enum logic [5:0] {
+    SEG_NONE, SEG_POPPED_SELECTOR, SEG_STACK_SELECTOR, SEG_MODRM_SELECTOR, SEG_DIRECT_SELECTOR, SEG_GATE,
+    SEG_GATE_CHECKED, SEG_OFFSET, SEG_EFLAGS_CHECKED, SEG_WHOLE, SEG_HIGH_CHECKED, SEG_SET[5], SEG_LOW, SEG_HIGH,
+    SEG_BASE, SEG_GATE_OFFSET[3], SEG_HANDLER_ADDRESS, SEG_PUSHED_FLAGS, SEG_FRAME_CHECKED, SEG_FRAME[8],
+    SEG_POPPED_EFLAGS, SEG_FLAGS, SEG_DIRECT_OFFSET, SEG_CALL_CHECKED, SEG_CALL[4], SEG_SELECTOR_REGISTER,
+    SEG_STACK_MOVE, SEG_POINTER_REGISTER, SEG_HANDLER_JUMP, SEG_FAR_JUMP, SEG_ITEMS
+  } segment_item_t;
+  typedef struct packed {
+    logic [4:0]           count;
+    segment_item_t [31:0] items;       // (eight clocks of four)
+  } segment_order_t;
+  function automatic segment_order_t segment_order(input segment_form_t of);
+    automatic logic by_pop = of.kind == BY_POP, by_return = of.kind == BY_RETURN, by_iret = of.kind == BY_IRET;
+    automatic logic by_delivery = of.kind == BY_DELIVERY, by_pointer = of.kind == BY_POINTER;
+    automatic logic by_direct = of.kind == BY_JUMP || of.kind == BY_CALL;
+    automatic logic by_indirect = of.kind == BY_JUMP_INDIRECT || of.kind == BY_CALL_INDIRECT;
+    automatic logic by_call = of.kind == BY_CALL || of.kind == BY_CALL_INDIRECT;
+    automatic logic pointer_read = by_pointer || by_indirect;            // (the offset, then the selector)
+    automatic logic offset_read = pointer_read || by_return || by_iret;
+    automatic logic to_handler = by_delivery || by_iret;                  // (the jump: always redirecting)
     automatic int n = 0;
-    automatic uop_t [4:0] sets;          // (the long form's)
-    automatic uop_t [1:0] read;
-    automatic uop_t [2:0] offset_of_gate = gate_offset();
-    sets = accessed_set(selector, TEMPORARY2_REGISTER, TEMPORARY_REGISTER);
-    read = halves(TEMPORARY2_REGISTER, TEMPORARY_REGISTER);
-    segment_uops = '0;
+    segment_order = '0;
     // the selector
-    if (pops_segment) segment_uops[n++] = load_into(stack_access(KIND_LOAD, ESP, 32'd0), TEMPORARY3_REGISTER, 1'b0);
-    if (far_return) begin
-      segment_uops[n] = load_into(stack_access(KIND_LOAD, ESP, bytes), TEMPORARY3_REGISTER, 1'b0);
-      segment_uops[n++].size = 2'd1;
+    if (by_pop) segment_order.items[n++] = SEG_POPPED_SELECTOR;
+    if (by_return) segment_order.items[n++] = SEG_STACK_SELECTOR;
+    if (of.kind == BY_MOVE_FROM_MEMORY || pointer_read) segment_order.items[n++] = SEG_MODRM_SELECTOR;
+    if (by_direct) segment_order.items[n++] = SEG_DIRECT_SELECTOR;
+    if (by_delivery) begin             // (the dword at the gate's byte 2: the selector, the gate's type above it)
+      segment_order.items[n++] = SEG_GATE;
+      segment_order.items[n++] = SEG_GATE_CHECKED;
     end
-    if (moves_segment && memory || pointer_in_memory) begin
-      segment_uops[n] = load_into(modrm_address, TEMPORARY3_REGISTER, 1'b0);
-      segment_uops[n].kind = KIND_LOAD;
-      segment_uops[n].size = 2'd1;
-      if (pointer_in_memory) segment_uops[n].immediate = modrm_address.immediate + bytes;
-      n++;
-    end
-    if (far_direct) segment_uops[n++] = move(TEMPORARY3_REGISTER, NO_REGISTER, 32'(last_word), 2'd2);
-    if (delivers) begin              // (the dword at the gate's byte 2: the selector, the gate's type above it)
-      segment_uops[n++] = load_into(gate_access(32'd2, 2'd2), TEMPORARY3_REGISTER, 1'b0);
-      segment_uops[n++] = gate_checked();
-    end
-    if (returns_from_interrupt) begin
-      segment_uops[n] = load_into(stack_access(KIND_LOAD, ESP, bytes), TEMPORARY3_REGISTER, 1'b0);
-      segment_uops[n++].size = 2'd1;
-    end
-    if (loads_offset && offset_first) segment_uops[n++] = offset_load;
-    if (returns_from_interrupt && offset_first)   // (EFLAGS's read checked too, before the descriptor)
-      segment_uops[n++] = load_into(stack_access(KIND_LOAD, ESP, stack_bytes(32'd2)), NO_REGISTER, 1'b0);
+    if (by_iret) segment_order.items[n++] = SEG_STACK_SELECTOR;
+    if (offset_read && !of.long_form) segment_order.items[n++] = SEG_OFFSET;
+    if (by_iret && !of.long_form) segment_order.items[n++] = SEG_EFLAGS_CHECKED;   // (before the descriptor)
     // the descriptor, checked, and its base into the second temporary
-    if (!long_form) segment_uops[n++] = whole(selector, purpose, TEMPORARY2_REGISTER);
-    else begin                       // the accessed bit set by a locked read-modify-write, then two dwords
-      segment_uops[n++] = checked_high(selector, purpose);
-      for (int i = 0; i < 5; i++) segment_uops[n++] = sets[i];
-      segment_uops[n++] = read[0];
-      segment_uops[n] = read[1];
-      segment_uops[n++].destination = TEMPORARY2_REGISTER;
-      segment_uops[n] = system(SYSTEM_DESCRIPTOR_BASE, TEMPORARY2_REGISTER, TEMPORARY_REGISTER);
-      segment_uops[n++].source_b = TEMPORARY2_REGISTER;
+    if (!of.long_form) segment_order.items[n++] = SEG_WHOLE;
+    else begin                         // the accessed bit set by a locked read-modify-write, then two dwords
+      segment_order.items[n++] = SEG_HIGH_CHECKED;
+      for (int i = 0; i < 5; i++) segment_order.items[n++] = segment_item_t'(int'(SEG_SET0) + i);
+      segment_order.items[n++] = SEG_LOW;
+      segment_order.items[n++] = SEG_HIGH;
+      segment_order.items[n++] = SEG_BASE;
     end
-    if (loads_offset && !offset_first) segment_uops[n++] = offset_load;
-    if (delivers) for (int i = 0; i < 3; i++) segment_uops[n++] = offset_of_gate[i];
-    if (enters_handler)              // the handler's (the return's) linear address
-      segment_uops[n++] = lea(TEMPORARY_REGISTER, TEMPORARY_REGISTER, TEMPORARY2_REGISTER, 2'd0, 32'd0, 2'd2);
-    if (delivers) begin              // EFLAGS (RF set by a fault), CS and EIP pushed, and the error code
-      segment_uops[n++] = pushed_flags(TEMPORARY2_REGISTER);
-      segment_uops[n++] = frame_checked(ESP, frame, 1'b1);
-      segment_uops[n++] = frame_part(1'b0, 32'd4, NO_REGISTER, 32'd0);   // (each store's data right after its
-      segment_uops[n++] = frame_part(1'b1, 32'd4, TEMPORARY2_REGISTER, 32'd0);   // address: the store queue's)
-      segment_uops[n++] = frame_part(1'b0, 32'd8, NO_REGISTER, 32'd0);
-      segment_uops[n++] = frame_part(1'b1, 32'd8, CS_SELECTOR, 32'd0);
-      segment_uops[n++] = frame_part(1'b0, 32'd12, NO_REGISTER, 32'd0);
-      segment_uops[n++] = frame_part(1'b1, 32'd12, NO_REGISTER, delivery.eip);
-      if (delivery.has_code) begin
-        segment_uops[n++] = frame_part(1'b0, 32'd16, NO_REGISTER, 32'd0);
-        segment_uops[n++] = frame_part(1'b1, 32'd16, NO_REGISTER, {16'd0, delivery.code});
-      end
+    if (offset_read && of.long_form) segment_order.items[n++] = SEG_OFFSET;
+    if (by_delivery) for (int i = 0; i < 3; i++) segment_order.items[n++] = segment_item_t'(int'(SEG_GATE_OFFSET0) + i);
+    if (to_handler) segment_order.items[n++] = SEG_HANDLER_ADDRESS;
+    if (by_delivery) begin             // EFLAGS (RF set by a fault), CS and EIP pushed, and the error code
+      segment_order.items[n++] = SEG_PUSHED_FLAGS;
+      segment_order.items[n++] = SEG_FRAME_CHECKED;
+      for (int i = 0; i < (of.has_code ? 8 : 6); i++) segment_order.items[n++] = segment_item_t'(int'(SEG_FRAME0) + i);
     end
-    if (returns_from_interrupt)      // EFLAGS popped
-      segment_uops[n++] = load_into(stack_access(KIND_LOAD, ESP, stack_bytes(32'd2)), TEMPORARY2_REGISTER, 1'b0);
-    if (enters_handler)              // the flags: IRET's popped, a delivery's
-      segment_uops[n++] = returns_from_interrupt ? returned_flags(TEMPORARY2_REGISTER)
-                                                 : handler_flags(TEMPORARY2_REGISTER);
-    if (far_direct) segment_uops[n++] = move(TEMPORARY_REGISTER, NO_REGISTER, far_offset, 2'd2);
-    if (far_call) begin              // CS and EIP pushed (CS's selector as it was)
-      segment_uops[n++] = frame_checked(ESP, stack_bytes(32'd2), !operand16);
-      segment_uops[n++] = push_part(1'b0, -bytes, NO_REGISTER);
-      segment_uops[n++] = push_part(1'b1, -bytes, CS_SELECTOR);
-      segment_uops[n++] = push_part(1'b0, -stack_bytes(32'd2), NO_REGISTER);
-      segment_uops[n] = push_part(1'b1, -stack_bytes(32'd2), NO_REGISTER);
-      segment_uops[n].use_immediate = 1'b1;
-      segment_uops[n++].immediate = return_eip;
+    if (by_iret) segment_order.items[n++] = SEG_POPPED_EFLAGS;
+    if (to_handler) segment_order.items[n++] = SEG_FLAGS;
+    if (by_direct) segment_order.items[n++] = SEG_DIRECT_OFFSET;
+    if (by_call) begin                 // CS and EIP pushed (CS's selector as it was)
+      segment_order.items[n++] = SEG_CALL_CHECKED;
+      for (int i = 0; i < 4; i++) segment_order.items[n++] = segment_item_t'(int'(SEG_CALL0) + i);
     end
+    segment_order.items[n++] = SEG_SELECTOR_REGISTER;
+    if (by_pop || by_call || by_delivery || by_iret || by_return) segment_order.items[n++] = SEG_STACK_MOVE;
+    if (by_pointer) segment_order.items[n++] = SEG_POINTER_REGISTER;
+    if (to_handler) segment_order.items[n++] = SEG_HANDLER_JUMP;
+    else if (by_direct || by_indirect || by_return) segment_order.items[n++] = SEG_FAR_JUMP;
+    segment_order.count = 5'(n);
+  endfunction
+  localparam int SEGMENT_FORMS = 2 ** $bits(segment_form_t);
+  typedef segment_order_t [SEGMENT_FORMS-1:0] segment_orders_t;
+  function automatic segment_orders_t every_segment_order();
+    for (logic [$bits(segment_form_t):0] f = '0; int'(f) < SEGMENT_FORMS; f++)
+      every_segment_order[f] = segment_order(segment_form_t'(f[$bits(segment_form_t)-1:0]));
+  endfunction
+  localparam segment_orders_t SEGMENT_ORDERS = every_segment_order();
+  segment_kind_t  segment_kind;
+  segment_order_t segment_listed;
+  assign segment_kind = delivers ? BY_DELIVERY : returns_from_interrupt ? BY_IRET : far_return ? BY_RETURN
+                      : far_direct ? (far_call ? BY_CALL : BY_JUMP)
+                      : far_indirect ? (far_call ? BY_CALL_INDIRECT : BY_JUMP_INDIRECT)
+                      : far_pointer ? BY_POINTER : pops_segment ? BY_POP : memory ? BY_MOVE_FROM_MEMORY : BY_MOVE;
+  assign segment_listed = SEGMENT_ORDERS[{segment_kind, long_form, delivery.has_code}];
+  uop_t segment_items [SEG_ITEMS];
+  always_comb begin
+    automatic uop_t [4:0] sets = accessed_set(selector, TEMPORARY2_REGISTER, TEMPORARY_REGISTER);
+    automatic uop_t [1:0] read = halves(TEMPORARY2_REGISTER, TEMPORARY_REGISTER);
+    automatic uop_t [2:0] offset_of_gate = gate_offset(delivery.vector_number);
+    automatic uop_t       modrm_selector = load_into(modrm_address, TEMPORARY3_REGISTER, 1'b0);
+    automatic logic [31:0] stack_move;  // the stack's move: a pop's, a far CALL's, a delivery's, IRET's, RETF's
+    modrm_selector.kind = KIND_LOAD;
+    modrm_selector.size = 2'd1;
+    if (pointer_in_memory) modrm_selector.immediate = modrm_address.immediate + bytes;
+    case (segment_kind)
+      BY_POP:                    stack_move = bytes;
+      BY_CALL, BY_CALL_INDIRECT: stack_move = -stack_bytes(32'd2, operand16);
+      BY_DELIVERY:               stack_move = -frame;
+      BY_IRET:                   stack_move = stack_bytes(32'd3, operand16);
+      default:                   stack_move = stack_bytes(32'd2, operand16) + (opcode[0] ? 32'd0 : 32'(last_word));
+    endcase                      // (RETF imm16, CA: the bytes it pops too)
+    segment_items[SEG_NONE] = '0;
+    segment_items[SEG_POPPED_SELECTOR] = load_into(stack_access(KIND_LOAD, ESP, 32'd0, size), TEMPORARY3_REGISTER,
+                                                   1'b0);
+    segment_items[SEG_STACK_SELECTOR] = load_into(stack_access(KIND_LOAD, ESP, bytes, 2'd1), TEMPORARY3_REGISTER,
+                                                  1'b0);
+    segment_items[SEG_MODRM_SELECTOR] = modrm_selector;
+    segment_items[SEG_DIRECT_SELECTOR] = move(TEMPORARY3_REGISTER, NO_REGISTER, 32'(last_word), 2'd2);
+    segment_items[SEG_GATE] = load_into(gate_access(delivery.vector_number, 32'd2, 2'd2), TEMPORARY3_REGISTER, 1'b0);
+    segment_items[SEG_GATE_CHECKED] = gate_checked(delivery);
+    segment_items[SEG_OFFSET] = offset_load;
+    segment_items[SEG_EFLAGS_CHECKED] = load_into(stack_access(KIND_LOAD, ESP, stack_bytes(32'd2, operand16), size),
+                                                  NO_REGISTER, 1'b0);
+    segment_items[SEG_WHOLE] = whole(selector, purpose, TEMPORARY2_REGISTER);
+    segment_items[SEG_HIGH_CHECKED] = checked_high(selector, purpose);
+    for (int i = 0; i < 5; i++) segment_items[int'(SEG_SET0) + i] = sets[i];
+    segment_items[SEG_LOW] = read[0];
+    segment_items[SEG_HIGH] = read[1];
+    segment_items[SEG_HIGH].destination = TEMPORARY2_REGISTER;
+    segment_items[SEG_BASE] = system(SYSTEM_DESCRIPTOR_BASE, TEMPORARY2_REGISTER, TEMPORARY_REGISTER);
+    segment_items[SEG_BASE].source_b = TEMPORARY2_REGISTER;
+    for (int i = 0; i < 3; i++) segment_items[int'(SEG_GATE_OFFSET0) + i] = offset_of_gate[i];
+    // the handler's (the return's) linear address
+    segment_items[SEG_HANDLER_ADDRESS] = lea(TEMPORARY_REGISTER, TEMPORARY_REGISTER, TEMPORARY2_REGISTER, 2'd0,
+                                             32'd0, 2'd2);
+    segment_items[SEG_PUSHED_FLAGS] = pushed_flags(TEMPORARY2_REGISTER, pushed_image);
+    segment_items[SEG_FRAME_CHECKED] = frame_checked(ESP, frame, 1'b1);
+    // (each store's data right after its address: the store queue's)
+    segment_items[SEG_FRAME0] = frame_part(1'b0, 32'd4, NO_REGISTER, 32'd0);
+    segment_items[SEG_FRAME1] = frame_part(1'b1, 32'd4, TEMPORARY2_REGISTER, 32'd0);
+    segment_items[SEG_FRAME2] = frame_part(1'b0, 32'd8, NO_REGISTER, 32'd0);
+    segment_items[SEG_FRAME3] = frame_part(1'b1, 32'd8, CS_SELECTOR, 32'd0);
+    segment_items[SEG_FRAME4] = frame_part(1'b0, 32'd12, NO_REGISTER, 32'd0);
+    segment_items[SEG_FRAME5] = frame_part(1'b1, 32'd12, NO_REGISTER, delivery.eip);
+    segment_items[SEG_FRAME6] = frame_part(1'b0, 32'd16, NO_REGISTER, 32'd0);
+    segment_items[SEG_FRAME7] = frame_part(1'b1, 32'd16, NO_REGISTER, {16'd0, delivery.code});
+    segment_items[SEG_POPPED_EFLAGS] = load_into(stack_access(KIND_LOAD, ESP, stack_bytes(32'd2, operand16), size),
+                                                 TEMPORARY2_REGISTER, 1'b0);
+    // the flags: IRET's popped, a delivery's
+    segment_items[SEG_FLAGS] = returns_from_interrupt ? returned_flags(TEMPORARY2_REGISTER, size, flags_image)
+                                                      : handler_flags(TEMPORARY2_REGISTER, flags_image);
+    segment_items[SEG_DIRECT_OFFSET] = move(TEMPORARY_REGISTER, NO_REGISTER, far_offset, 2'd2);
+    segment_items[SEG_CALL_CHECKED] = frame_checked(ESP, stack_bytes(32'd2, operand16), !operand16);
+    segment_items[SEG_CALL0] = push_part(1'b0, -bytes, NO_REGISTER, size);
+    segment_items[SEG_CALL1] = push_part(1'b1, -bytes, CS_SELECTOR, size);
+    segment_items[SEG_CALL2] = push_part(1'b0, -stack_bytes(32'd2, operand16), NO_REGISTER, size);
+    segment_items[SEG_CALL3] = push_part(1'b1, -stack_bytes(32'd2, operand16), NO_REGISTER, size);
+    segment_items[SEG_CALL3].use_immediate = 1'b1;
+    segment_items[SEG_CALL3].immediate = return_eip;
     // the selector's register (a word, merged: its upper half stays 0); a far JMP's or CALL's with CPL's RPL
     if (far_direct || far_indirect || delivers) begin
-      segment_uops[n] = system(SYSTEM_CODE_SELECTOR, CS_SELECTOR, selector);
-      segment_uops[n].source_b = CS_SELECTOR;
-    end else segment_uops[n] = move(full_register(SELECTOR + int'(loaded)), selector, 32'd0, 2'd1);
-    segment_uops[n++].commit_action = '{kind: COMMIT_SEGMENT, segment: loaded};
-    if (pops_segment) segment_uops[n++] = lea(ESP, ESP, NO_REGISTER, 2'd0, bytes, 2'd2);
-    if (far_call) segment_uops[n++] = lea(ESP, ESP, NO_REGISTER, 2'd0, -stack_bytes(32'd2), 2'd2);
-    if (delivers) segment_uops[n++] = lea(ESP, ESP, NO_REGISTER, 2'd0, -frame, 2'd2);
-    if (returns_from_interrupt) segment_uops[n++] = lea(ESP, ESP, NO_REGISTER, 2'd0, stack_bytes(32'd3), 2'd2);
-    if (far_return)                  // (RETF imm16, CA: the bytes it pops too)
-      segment_uops[n++] = lea(ESP, ESP, NO_REGISTER, 2'd0, stack_bytes(32'd2) + (opcode[0] ? 32'd0 : 32'(last_word)), 2'd2);
-    if (far_pointer) segment_uops[n++] = move(gpr(reg_field), TEMPORARY_REGISTER, 32'd0, size);
-    if (enters_handler) begin        // the jump: to the handler's (the return's) linear address, always
-      segment_uops[n] = '0;          // redirecting (fetch and the decoded flags start again from commit's)
-      segment_uops[n].kind = KIND_JUMP;
-      segment_uops[n].function_code[JUMP_ALWAYS] = 1'b1;
-      segment_uops[n].size = 2'd2;
-      segment_uops[n++].source_a = TEMPORARY_REGISTER;
-    end else if (far_transfer) begin // the jump: to the new base plus the target, predicted as a near one's
-      segment_uops[n] = '0;
-      segment_uops[n].kind = KIND_JUMP;
-      segment_uops[n].function_code[JUMP_FAR] = 1'b1;
-      segment_uops[n].size = size;
-      segment_uops[n].source_a = TEMPORARY_REGISTER;
-      segment_uops[n].source_b = TEMPORARY2_REGISTER;
-      segment_uops[n++].branch = far_return ? BRANCH_RETURN
-                               : far_direct ? (far_call ? BRANCH_CALL : BRANCH_JUMP)
-                               : far_call ? BRANCH_INDIRECT_CALL : BRANCH_INDIRECT;
-    end
-    segment_count = 5'(n);
+      segment_items[SEG_SELECTOR_REGISTER] = system(SYSTEM_CODE_SELECTOR, CS_SELECTOR, selector);
+      segment_items[SEG_SELECTOR_REGISTER].source_b = CS_SELECTOR;
+    end else segment_items[SEG_SELECTOR_REGISTER] = move(full_register(SELECTOR + int'(loaded)), selector, 32'd0, 2'd1);
+    segment_items[SEG_SELECTOR_REGISTER].commit_action = '{kind: COMMIT_SEGMENT, segment: loaded};
+    segment_items[SEG_STACK_MOVE] = lea(ESP, ESP, NO_REGISTER, 2'd0, stack_move, 2'd2);
+    segment_items[SEG_POINTER_REGISTER] = move(gpr(reg_field), TEMPORARY_REGISTER, 32'd0, size);
+    // the jump: to the handler's (the return's) linear address, always redirecting; a far transfer's to the new
+    // base plus the target, predicted as a near one's
+    segment_items[SEG_HANDLER_JUMP] = always_jump(TEMPORARY_REGISTER);
+    segment_items[SEG_FAR_JUMP] = '0;
+    segment_items[SEG_FAR_JUMP].kind = KIND_JUMP;
+    segment_items[SEG_FAR_JUMP].function_code[JUMP_FAR] = 1'b1;
+    segment_items[SEG_FAR_JUMP].size = size;
+    segment_items[SEG_FAR_JUMP].source_a = TEMPORARY_REGISTER;
+    segment_items[SEG_FAR_JUMP].source_b = TEMPORARY2_REGISTER;
+    segment_items[SEG_FAR_JUMP].branch = far_return ? BRANCH_RETURN
+                                       : far_direct ? (far_call ? BRANCH_CALL : BRANCH_JUMP)
+                                       : far_call ? BRANCH_INDIRECT_CALL : BRANCH_INDIRECT;
   end
 
   // the ring-change forms (step4_plan.md M6c4), once the CS descriptor's load took the assist (a delivery above
@@ -530,7 +615,6 @@ module routine
   // fifth, read again after it. A delivery's to an inner level: the third holds the gate's dword (its selector
   // made the handler's level), the fourth the new ESP, the fifth SS's selector (both from the TSS's field for
   // the level), the second the frame's linear top; the frame stored linear before SS, ESP and CS move
-  localparam register_t SS_SELECTOR = full_register(SELECTOR + int'(SEGMENT_SS));
   logic           ring_form;
   logic [31:0]    popped_bytes;        // RETF imm16's (CA)
   logic [31:0]    outer_at;            // the outer ESP's place above ESP: past the frame
@@ -539,13 +623,13 @@ module routine
   assign ring_form = form.ring_change && (far_return || returns_from_interrupt || delivers)
                   || delivers && inward_expected && cpl != 2'd0 && !long_form && form == '0;   // (predicted)
   assign popped_bytes = far_return && !opcode[0] ? 32'(last_word) : 32'd0;
-  assign outer_at = stack_bytes(returns_from_interrupt ? 32'd3 : 32'd2) + popped_bytes;
+  assign outer_at = stack_bytes(returns_from_interrupt ? 32'd3 : 32'd2, operand16) + popped_bytes;
   assign inner_frame = frame + 32'd8;
   assign inner_handler = delivery.software ? USE_INNER_HANDLER : USE_INNER_HANDLER_EXTERNAL;
   assign inner_stack = delivery.software ? USE_INNER_STACK : USE_INNER_STACK_EXTERNAL;
-  // a stack check (PROTECTION_STACK_LEVEL, _TASK_STACK, _ROOM) of a and b, raising `vector`
+  // a stack check (PROTECTION_STACK_LEVEL, _TASK_STACK, _ROOM) of a and b, its immediate `check` (below)
   function automatic uop_t stack_checked(input protection_function_t which, input register_t destination,
-                                         input register_t a, input register_t b, input logic [7:0] vector);
+                                         input register_t a, input register_t b, input stack_check_t check);
     stack_checked = '0;
     stack_checked.kind = KIND_PROTECTION;
     stack_checked.function_code = 4'(which);
@@ -553,9 +637,16 @@ module routine
     stack_checked.destination = destination;
     stack_checked.source_a = a;
     stack_checked.source_b = b;
-    stack_checked.immediate = stack_check_t'{frame_bytes: 5'(inner_frame), external: delivers && !delivery.software,
-                                             vector_number: vector, default: '0};
+    stack_checked.immediate = check;
   endfunction
+  // ... raising #GP, #TS or #SS (the frame's bytes, and whether the event is external, for each)
+  stack_check_t raising_gp, raising_ts, raising_ss;
+  assign raising_gp = '{frame_bytes: 5'(inner_frame), external: delivers && !delivery.software,
+                        vector_number: VECTOR_GP, default: '0};
+  assign raising_ts = '{frame_bytes: 5'(inner_frame), external: delivers && !delivery.software,
+                        vector_number: VECTOR_TS, default: '0};
+  assign raising_ss = '{frame_bytes: 5'(inner_frame), external: delivers && !delivery.software,
+                        vector_number: VECTOR_SS, default: '0};
   // a linear load (the TSS's field) at a register plus `offset`
   function automatic uop_t linear_load(input register_t destination, input register_t at, input logic [31:0] offset,
                                        input logic [1:0] at_size);
@@ -575,157 +666,235 @@ module routine
       frame_store.immediate = constant;
     end
   endfunction
-  uop_t [55:0] ring_uops;
-  logic [5:0]  ring_count;
-  always_comb begin
+  typedef enum logic [1:0] {OUTWARD_RETURN, OUTWARD_IRET, INWARD_DELIVERY} ring_kind_t;
+  typedef struct packed {
+    ring_kind_t kind;
+    logic       code_long;             // CS's descriptor in the assist's long form
+    logic       stack_long;            // ... SS's
+    logic       has_code;              // a delivery's error code pushed
+  } ring_form_t;
+  typedef enum logic [6:0] {
+    RING_NONE, RING_OFFSET, RING_SELECTOR, RING_EFLAGS, RING_CODE_WHOLE, RING_CODE_HIGH, RING_CODE_SET[5],
+    RING_SECOND_LOW, RING_SECOND_HIGH, RING_DESCRIPTOR_BASE, RING_LINEAR, RING_OUTER_ESP, RING_OUTER_SELECTOR,
+    RING_OUTER_LEVEL, RING_OUTER_WHOLE, RING_OUTER_HIGH, RING_OUTER_SET[5], RING_FIFTH_LOW, RING_FIFTH_HIGH,
+    RING_RETURNED_FLAGS, RING_OUTER_SS, RING_OUTER_ESP_MOVE, RING_CODE_STAGED, RING_CODE_OFFSET, RING_GATE,
+    RING_GATE_CHECKED, RING_HANDLER_WHOLE, RING_HANDLER_HIGH, RING_HANDLER_CHECKED, RING_HANDLER_SELECTOR,
+    RING_TASK_STACK, RING_INNER_ESP, RING_INNER_SELECTOR, RING_INNER_LEVEL, RING_INNER_WHOLE, RING_INNER_HIGH,
+    RING_INNER_SET[5], RING_STACK_OFFSET, RING_ROOM, RING_DIFFERENCE, RING_DIFFERENCE_LEVEL, RING_STACK_BASE,
+    RING_FRAME_TOP, RING_PUSHED_FLAGS, RING_FRAME[12], RING_HANDLER_FLAGS, RING_INNER_SS, RING_INNER_ESP_MOVE,
+    RING_HANDLER_BASE, RING_HANDLER_OFFSET, RING_GATE_OFFSET[3], RING_HANDLER_LINEAR, RING_CS, RING_JUMP, RING_ITEMS
+  } ring_item_t;
+  typedef struct packed {
+    logic [5:0]        count;
+    ring_item_t [55:0] items;          // (fourteen clocks of four)
+  } ring_order_t;
+  function automatic ring_order_t ring_order(input ring_form_t of);
+    automatic logic iret = of.kind == OUTWARD_IRET;
     automatic int n = 0;
-    automatic uop_t      outer_esp = load_into(stack_access(KIND_LOAD, ESP, outer_at), TEMPORARY_REGISTER, 1'b0);
-    automatic uop_t      eflags = load_into(stack_access(KIND_LOAD, ESP, stack_bytes(32'd2)), TEMPORARY5_REGISTER,
-                                            1'b0);
+    ring_order = '0;
+    if (of.kind != INWARD_DELIVERY) begin
+      // the frame, in the model's order: the offset, CS's selector, EFLAGS
+      ring_order.items[n++] = RING_OFFSET;
+      ring_order.items[n++] = RING_SELECTOR;
+      if (iret) ring_order.items[n++] = RING_EFLAGS;
+      // CS's descriptor checked, its base into the second temporary; the linear address
+      if (!of.code_long) ring_order.items[n++] = RING_CODE_WHOLE;
+      else begin
+        ring_order.items[n++] = RING_CODE_HIGH;
+        for (int i = 0; i < 5; i++) ring_order.items[n++] = ring_item_t'(int'(RING_CODE_SET0) + i);
+        ring_order.items[n++] = RING_SECOND_LOW;
+        ring_order.items[n++] = RING_SECOND_HIGH;
+        ring_order.items[n++] = RING_DESCRIPTOR_BASE;
+      end
+      ring_order.items[n++] = RING_LINEAR;
+      // the outer stack: ESP, SS's selector, its level (CS's), its descriptor checked and staged
+      ring_order.items[n++] = RING_OUTER_ESP;
+      ring_order.items[n++] = RING_OUTER_SELECTOR;
+      ring_order.items[n++] = RING_OUTER_LEVEL;
+      if (!of.stack_long) ring_order.items[n++] = RING_OUTER_WHOLE;
+      else begin
+        ring_order.items[n++] = RING_OUTER_HIGH;
+        for (int i = 0; i < 5; i++) ring_order.items[n++] = ring_item_t'(int'(RING_OUTER_SET0) + i);
+        ring_order.items[n++] = RING_FIFTH_LOW;
+        ring_order.items[n++] = RING_FIFTH_HIGH;
+        ring_order.items[n++] = RING_OUTER_ESP;   // (read again: the first and fifth temporaries were the bit's)
+        if (iret) ring_order.items[n++] = RING_EFLAGS;
+      end
+      // nothing left to fault: EFLAGS (POPF's), SS, ESP, CS (its descriptor staged again), the jump
+      if (iret) ring_order.items[n++] = RING_RETURNED_FLAGS;
+      ring_order.items[n++] = RING_OUTER_SS;
+      ring_order.items[n++] = RING_OUTER_ESP_MOVE;
+      if (!of.code_long) ring_order.items[n++] = RING_CODE_STAGED;
+      else begin
+        ring_order.items[n++] = RING_CODE_OFFSET;
+        ring_order.items[n++] = RING_FIFTH_LOW;
+        ring_order.items[n++] = RING_FIFTH_HIGH;
+      end
+    end else begin
+      // the gate; the handler's descriptor checked (as a handler's), its high dword into the temporary; the
+      // gate's selector made the handler's level (its DPL)
+      ring_order.items[n++] = RING_GATE;
+      ring_order.items[n++] = RING_GATE_CHECKED;
+      if (!of.code_long) begin
+        ring_order.items[n++] = RING_HANDLER_WHOLE;
+        ring_order.items[n++] = RING_HANDLER_HIGH;
+      end else begin
+        ring_order.items[n++] = RING_HANDLER_CHECKED;
+        for (int i = 0; i < 5; i++) ring_order.items[n++] = ring_item_t'(int'(RING_CODE_SET0) + i);   // (its high
+      end                                                                                           // dword left in
+      ring_order.items[n++] = RING_HANDLER_SELECTOR;                                                // the temporary)
+      // the TSS's SS:ESP for the level; SS's level and descriptor checked
+      ring_order.items[n++] = RING_TASK_STACK;
+      ring_order.items[n++] = RING_INNER_ESP;
+      ring_order.items[n++] = RING_INNER_SELECTOR;
+      ring_order.items[n++] = RING_INNER_LEVEL;
+      if (!of.stack_long) ring_order.items[n++] = RING_INNER_WHOLE;
+      else begin
+        ring_order.items[n++] = RING_INNER_HIGH;
+        for (int i = 0; i < 5; i++) ring_order.items[n++] = ring_item_t'(int'(RING_INNER_SET0) + i);
+      end
+      // the frame's room: the descriptor's dwords (staged), the check, its TI made a difference from SS's
+      ring_order.items[n++] = RING_STACK_OFFSET;
+      ring_order.items[n++] = RING_SECOND_LOW;
+      ring_order.items[n++] = RING_SECOND_HIGH;
+      ring_order.items[n++] = RING_ROOM;
+      ring_order.items[n++] = RING_DIFFERENCE;
+      ring_order.items[n++] = RING_DIFFERENCE_LEVEL;
+      // nothing left to fault: the frame's linear top (the stack's base plus the new ESP), the frame stored
+      if (!of.stack_long) ring_order.items[n++] = RING_STACK_BASE;
+      else begin
+        ring_order.items[n++] = RING_STACK_OFFSET;
+        ring_order.items[n++] = RING_SECOND_LOW;
+        ring_order.items[n++] = RING_SECOND_HIGH;
+        ring_order.items[n++] = RING_DESCRIPTOR_BASE;
+      end
+      ring_order.items[n++] = RING_FRAME_TOP;
+      ring_order.items[n++] = RING_PUSHED_FLAGS;
+      for (int i = 0; i < (of.has_code ? 12 : 10); i++) ring_order.items[n++] = ring_item_t'(int'(RING_FRAME0) + i);
+      // the flags, SS, ESP, CS (its descriptor staged again, its base), the handler's linear address
+      ring_order.items[n++] = RING_HANDLER_FLAGS;
+      ring_order.items[n++] = RING_INNER_SS;
+      ring_order.items[n++] = RING_INNER_ESP_MOVE;
+      if (!of.code_long) ring_order.items[n++] = RING_HANDLER_BASE;
+      else begin
+        ring_order.items[n++] = RING_HANDLER_OFFSET;
+        ring_order.items[n++] = RING_SECOND_LOW;
+        ring_order.items[n++] = RING_SECOND_HIGH;
+        ring_order.items[n++] = RING_DESCRIPTOR_BASE;
+      end
+      for (int i = 0; i < 3; i++) ring_order.items[n++] = ring_item_t'(int'(RING_GATE_OFFSET0) + i);
+      ring_order.items[n++] = RING_HANDLER_LINEAR;
+    end
+    ring_order.items[n++] = RING_CS;
+    ring_order.items[n++] = RING_JUMP;
+    ring_order.count = 6'(n);
+  endfunction
+  localparam int RING_FORMS = 2 ** $bits(ring_form_t);
+  typedef ring_order_t [RING_FORMS-1:0] ring_orders_t;
+  function automatic ring_orders_t every_ring_order();
+    for (logic [$bits(ring_form_t):0] f = '0; int'(f) < RING_FORMS; f++)
+      every_ring_order[f] = ring_order(ring_form_t'(f[$bits(ring_form_t)-1:0]));
+  endfunction
+  localparam ring_orders_t RING_ORDERS = every_ring_order();
+  ring_kind_t  ring_kind;
+  ring_order_t ring_listed;
+  assign ring_kind = delivers ? INWARD_DELIVERY : returns_from_interrupt ? OUTWARD_IRET : OUTWARD_RETURN;
+  assign ring_listed = RING_ORDERS[{ring_kind, form.code_long, form.stack_long, delivery.has_code}];
+  uop_t ring_items [RING_ITEMS];
+  always_comb begin
     automatic uop_t [4:0] code_sets = accessed_set(TEMPORARY3_REGISTER, TEMPORARY2_REGISTER, TEMPORARY_REGISTER);
     automatic uop_t [4:0] outer_sets = accessed_set(TEMPORARY2_REGISTER, TEMPORARY5_REGISTER, TEMPORARY_REGISTER);
     automatic uop_t [4:0] inner_sets = accessed_set(TEMPORARY5_REGISTER, TEMPORARY2_REGISTER, TEMPORARY_REGISTER);
     automatic uop_t [1:0] at_second = halves(TEMPORARY2_REGISTER, TEMPORARY_REGISTER);
     automatic uop_t [1:0] at_fifth = halves(TEMPORARY5_REGISTER, TEMPORARY_REGISTER);
-    automatic uop_t [2:0] offset_of_gate = gate_offset();
-    automatic uop_t       descriptor_base = system(SYSTEM_DESCRIPTOR_BASE, TEMPORARY2_REGISTER, TEMPORARY_REGISTER);
-    descriptor_base.source_b = TEMPORARY2_REGISTER;
-    for (int i = 0; i < $size(ring_uops); i++) ring_uops[i] = '0;
-    if (!delivers) begin
-      // the frame, in the model's order: the offset, CS's selector, EFLAGS
-      ring_uops[n++] = load_into(stack_access(KIND_LOAD, ESP, 32'd0), TEMPORARY4_REGISTER, 1'b0);
-      ring_uops[n] = load_into(stack_access(KIND_LOAD, ESP, bytes), TEMPORARY3_REGISTER, 1'b0);
-      ring_uops[n++].size = 2'd1;
-      if (returns_from_interrupt) ring_uops[n++] = eflags;
-      // CS's descriptor checked, its base into the second temporary; the linear address
-      if (!form.code_long) ring_uops[n++] = whole(TEMPORARY3_REGISTER, USE_OUTER_RETURN, TEMPORARY2_REGISTER);
-      else begin
-        ring_uops[n++] = checked_high(TEMPORARY3_REGISTER, USE_OUTER_RETURN);
-        for (int i = 0; i < 5; i++) ring_uops[n++] = code_sets[i];
-        ring_uops[n++] = at_second[0];
-        ring_uops[n] = at_second[1];
-        ring_uops[n++].destination = TEMPORARY2_REGISTER;
-        ring_uops[n++] = descriptor_base;
-      end
-      ring_uops[n++] = lea(TEMPORARY4_REGISTER, TEMPORARY4_REGISTER, TEMPORARY2_REGISTER, 2'd0, 32'd0, 2'd2);
-      // the outer stack: ESP, SS's selector, its level (CS's), its descriptor checked and staged
-      ring_uops[n++] = outer_esp;
-      ring_uops[n] = load_into(stack_access(KIND_LOAD, ESP, outer_at + bytes), TEMPORARY2_REGISTER, 1'b0);
-      ring_uops[n++].size = 2'd1;
-      ring_uops[n++] = stack_checked(PROTECTION_STACK_LEVEL, NO_REGISTER, TEMPORARY2_REGISTER, TEMPORARY3_REGISTER,
-                                     VECTOR_GP);
-      if (!form.stack_long) ring_uops[n++] = whole(TEMPORARY2_REGISTER, USE_OUTER_STACK, NO_REGISTER);
-      else begin
-        ring_uops[n++] = checked_high(TEMPORARY2_REGISTER, USE_OUTER_STACK);
-        for (int i = 0; i < 5; i++) ring_uops[n++] = outer_sets[i];
-        ring_uops[n++] = at_fifth[0];
-        ring_uops[n++] = at_fifth[1];
-        ring_uops[n++] = outer_esp;    // (read again: the first and fifth temporaries were the bit's)
-        if (returns_from_interrupt) ring_uops[n++] = eflags;
-      end
-      // nothing left to fault: EFLAGS (POPF's), SS, ESP, CS (its descriptor staged again), the jump
-      if (returns_from_interrupt) ring_uops[n++] = returned_flags(TEMPORARY5_REGISTER);
-      ring_uops[n] = move(SS_SELECTOR, TEMPORARY2_REGISTER, 32'd0, 2'd1);
-      ring_uops[n++].commit_action = '{kind: COMMIT_SEGMENT, segment: SEGMENT_SS};
-      ring_uops[n++] = lea(ESP, TEMPORARY_REGISTER, NO_REGISTER, 2'd0, popped_bytes, 2'd2);
-      if (!form.code_long) ring_uops[n++] = whole(TEMPORARY3_REGISTER, USE_NONE, NO_REGISTER);
-      else begin
-        ring_uops[n++] = system(SYSTEM_DESCRIPTOR_OFFSET, TEMPORARY5_REGISTER, TEMPORARY3_REGISTER);
-        ring_uops[n++] = at_fifth[0];
-        ring_uops[n++] = at_fifth[1];
-      end
-    end else begin
-      // the gate; the handler's descriptor checked (as a handler's), its high dword into the temporary; the
-      // gate's selector made the handler's level (its DPL)
-      ring_uops[n++] = load_into(gate_access(32'd2, 2'd2), TEMPORARY3_REGISTER, 1'b0);
-      ring_uops[n++] = gate_checked();
-      if (!form.code_long) begin
-        ring_uops[n++] = whole(TEMPORARY3_REGISTER, inner_handler, NO_REGISTER);
-        ring_uops[n] = checked_high(TEMPORARY3_REGISTER, inner_handler);
-        ring_uops[n++].destination = TEMPORARY_REGISTER;
-      end else begin
-        ring_uops[n++] = checked_high(TEMPORARY3_REGISTER, inner_handler);
-        for (int i = 0; i < 5; i++) ring_uops[n++] = code_sets[i];   // (its high dword left in the temporary)
-      end
-      ring_uops[n] = system(SYSTEM_HANDLER_SELECTOR, TEMPORARY3_REGISTER, TEMPORARY3_REGISTER);
-      ring_uops[n++].source_b = TEMPORARY_REGISTER;
-      // the TSS's SS:ESP for the level; SS's level and descriptor checked
-      ring_uops[n++] = stack_checked(PROTECTION_TASK_STACK, TEMPORARY2_REGISTER, TEMPORARY3_REGISTER,
-                                     full_register(TASK_SELECTOR), VECTOR_TS);
-      ring_uops[n++] = linear_load(TEMPORARY4_REGISTER, TEMPORARY2_REGISTER, 32'd0, 2'd2);
-      ring_uops[n++] = linear_load(TEMPORARY5_REGISTER, TEMPORARY2_REGISTER, 32'd4, 2'd1);
-      ring_uops[n++] = stack_checked(PROTECTION_STACK_LEVEL, NO_REGISTER, TEMPORARY5_REGISTER, TEMPORARY3_REGISTER,
-                                     VECTOR_TS);
-      if (!form.stack_long) ring_uops[n++] = whole(TEMPORARY5_REGISTER, inner_stack, NO_REGISTER);
-      else begin
-        ring_uops[n++] = checked_high(TEMPORARY5_REGISTER, inner_stack);
-        for (int i = 0; i < 5; i++) ring_uops[n++] = inner_sets[i];
-      end
-      // the frame's room: the descriptor's dwords (staged), the check, its TI made a difference from SS's
-      ring_uops[n++] = system(SYSTEM_DESCRIPTOR_OFFSET, TEMPORARY2_REGISTER, TEMPORARY5_REGISTER);
-      ring_uops[n++] = at_second[0];
-      ring_uops[n] = at_second[1];
-      ring_uops[n++].destination = TEMPORARY2_REGISTER;
-      ring_uops[n++] = stack_checked(PROTECTION_ROOM, TEMPORARY_REGISTER, TEMPORARY4_REGISTER, TEMPORARY2_REGISTER,
-                                     VECTOR_SS);
-      ring_uops[n] = '0;               // (XOR, the flags unwritten)
-      ring_uops[n].kind = KIND_ALU;
-      ring_uops[n].function_code = 4'd6;
-      ring_uops[n].size = 2'd2;
-      ring_uops[n].destination = TEMPORARY_REGISTER;
-      ring_uops[n].source_a = TEMPORARY_REGISTER;
-      ring_uops[n++].source_b = TEMPORARY5_REGISTER;
-      ring_uops[n++] = stack_checked(PROTECTION_STACK_LEVEL, NO_REGISTER, TEMPORARY5_REGISTER, TEMPORARY_REGISTER,
-                                     VECTOR_SS);
-      // nothing left to fault: the frame's linear top (the stack's base plus the new ESP), the frame stored
-      if (!form.stack_long) ring_uops[n++] = whole(TEMPORARY5_REGISTER, USE_NONE, TEMPORARY2_REGISTER);
-      else begin
-        ring_uops[n++] = system(SYSTEM_DESCRIPTOR_OFFSET, TEMPORARY2_REGISTER, TEMPORARY5_REGISTER);
-        ring_uops[n++] = at_second[0];
-        ring_uops[n] = at_second[1];
-        ring_uops[n++].destination = TEMPORARY2_REGISTER;
-        ring_uops[n++] = descriptor_base;
-      end
-      ring_uops[n++] = lea(TEMPORARY2_REGISTER, TEMPORARY2_REGISTER, TEMPORARY4_REGISTER, 2'd0, 32'd0, 2'd2);
-      ring_uops[n++] = pushed_flags(TEMPORARY_REGISTER);
-      ring_uops[n++] = frame_store(1'b0, 32'd4, NO_REGISTER, 32'd0);
-      ring_uops[n++] = frame_store(1'b1, 32'd4, SS_SELECTOR, 32'd0);
-      ring_uops[n++] = frame_store(1'b0, 32'd8, NO_REGISTER, 32'd0);
-      ring_uops[n++] = frame_store(1'b1, 32'd8, ESP, 32'd0);
-      ring_uops[n++] = frame_store(1'b0, 32'd12, NO_REGISTER, 32'd0);
-      ring_uops[n++] = frame_store(1'b1, 32'd12, TEMPORARY_REGISTER, 32'd0);
-      ring_uops[n++] = frame_store(1'b0, 32'd16, NO_REGISTER, 32'd0);
-      ring_uops[n++] = frame_store(1'b1, 32'd16, CS_SELECTOR, 32'd0);
-      ring_uops[n++] = frame_store(1'b0, 32'd20, NO_REGISTER, 32'd0);
-      ring_uops[n++] = frame_store(1'b1, 32'd20, NO_REGISTER, delivery.eip);
-      if (delivery.has_code) begin
-        ring_uops[n++] = frame_store(1'b0, 32'd24, NO_REGISTER, 32'd0);
-        ring_uops[n++] = frame_store(1'b1, 32'd24, NO_REGISTER, {16'd0, delivery.code});
-      end
-      // the flags, SS, ESP, CS (its descriptor staged again, its base), the handler's linear address
-      ring_uops[n++] = handler_flags(TEMPORARY_REGISTER);
-      ring_uops[n] = move(SS_SELECTOR, TEMPORARY5_REGISTER, 32'd0, 2'd1);
-      ring_uops[n++].commit_action = '{kind: COMMIT_SEGMENT, segment: SEGMENT_SS};
-      ring_uops[n++] = lea(ESP, TEMPORARY4_REGISTER, NO_REGISTER, 2'd0, -inner_frame, 2'd2);
-      if (!form.code_long) ring_uops[n++] = whole(TEMPORARY3_REGISTER, USE_NONE, TEMPORARY2_REGISTER);
-      else begin
-        ring_uops[n++] = system(SYSTEM_DESCRIPTOR_OFFSET, TEMPORARY2_REGISTER, TEMPORARY3_REGISTER);
-        ring_uops[n++] = at_second[0];
-        ring_uops[n] = at_second[1];
-        ring_uops[n++].destination = TEMPORARY2_REGISTER;
-        ring_uops[n++] = descriptor_base;
-      end
-      for (int i = 0; i < 3; i++) ring_uops[n++] = offset_of_gate[i];
-      ring_uops[n++] = lea(TEMPORARY4_REGISTER, TEMPORARY_REGISTER, TEMPORARY2_REGISTER, 2'd0, 32'd0, 2'd2);
-    end
-    ring_uops[n] = move(CS_SELECTOR, TEMPORARY3_REGISTER, 32'd0, 2'd1);
-    ring_uops[n++].commit_action = '{kind: COMMIT_SEGMENT, segment: SEGMENT_CS};
-    ring_uops[n] = '0;
-    ring_uops[n].kind = KIND_JUMP;
-    ring_uops[n].function_code[JUMP_ALWAYS] = 1'b1;
-    ring_uops[n].size = 2'd2;
-    ring_uops[n++].source_a = TEMPORARY4_REGISTER;
-    ring_count = 6'(n);
+    automatic uop_t [2:0] offset_of_gate = gate_offset(delivery.vector_number);
+    ring_items[RING_NONE] = '0;
+    ring_items[RING_OFFSET] = load_into(stack_access(KIND_LOAD, ESP, 32'd0, size), TEMPORARY4_REGISTER, 1'b0);
+    ring_items[RING_SELECTOR] = load_into(stack_access(KIND_LOAD, ESP, bytes, 2'd1), TEMPORARY3_REGISTER, 1'b0);
+    ring_items[RING_EFLAGS] = load_into(stack_access(KIND_LOAD, ESP, stack_bytes(32'd2, operand16), size),
+                                        TEMPORARY5_REGISTER, 1'b0);
+    ring_items[RING_CODE_WHOLE] = whole(TEMPORARY3_REGISTER, USE_OUTER_RETURN, TEMPORARY2_REGISTER);
+    ring_items[RING_CODE_HIGH] = checked_high(TEMPORARY3_REGISTER, USE_OUTER_RETURN);
+    for (int i = 0; i < 5; i++) ring_items[int'(RING_CODE_SET0) + i] = code_sets[i];
+    ring_items[RING_SECOND_LOW] = at_second[0];
+    ring_items[RING_SECOND_HIGH] = at_second[1];
+    ring_items[RING_SECOND_HIGH].destination = TEMPORARY2_REGISTER;
+    ring_items[RING_DESCRIPTOR_BASE] = system(SYSTEM_DESCRIPTOR_BASE, TEMPORARY2_REGISTER, TEMPORARY_REGISTER);
+    ring_items[RING_DESCRIPTOR_BASE].source_b = TEMPORARY2_REGISTER;
+    ring_items[RING_LINEAR] = lea(TEMPORARY4_REGISTER, TEMPORARY4_REGISTER, TEMPORARY2_REGISTER, 2'd0, 32'd0, 2'd2);
+    ring_items[RING_OUTER_ESP] = load_into(stack_access(KIND_LOAD, ESP, outer_at, size), TEMPORARY_REGISTER, 1'b0);
+    ring_items[RING_OUTER_SELECTOR] = load_into(stack_access(KIND_LOAD, ESP, outer_at + bytes, 2'd1),
+                                                TEMPORARY2_REGISTER, 1'b0);
+    ring_items[RING_OUTER_LEVEL] = stack_checked(PROTECTION_STACK_LEVEL, NO_REGISTER, TEMPORARY2_REGISTER,
+                                                 TEMPORARY3_REGISTER, raising_gp);
+    ring_items[RING_OUTER_WHOLE] = whole(TEMPORARY2_REGISTER, USE_OUTER_STACK, NO_REGISTER);
+    ring_items[RING_OUTER_HIGH] = checked_high(TEMPORARY2_REGISTER, USE_OUTER_STACK);
+    for (int i = 0; i < 5; i++) ring_items[int'(RING_OUTER_SET0) + i] = outer_sets[i];
+    ring_items[RING_FIFTH_LOW] = at_fifth[0];
+    ring_items[RING_FIFTH_HIGH] = at_fifth[1];
+    ring_items[RING_RETURNED_FLAGS] = returned_flags(TEMPORARY5_REGISTER, size, flags_image);
+    ring_items[RING_OUTER_SS] = move(SS_SELECTOR, TEMPORARY2_REGISTER, 32'd0, 2'd1);
+    ring_items[RING_OUTER_SS].commit_action = '{kind: COMMIT_SEGMENT, segment: SEGMENT_SS};
+    ring_items[RING_OUTER_ESP_MOVE] = lea(ESP, TEMPORARY_REGISTER, NO_REGISTER, 2'd0, popped_bytes, 2'd2);
+    ring_items[RING_CODE_STAGED] = whole(TEMPORARY3_REGISTER, USE_NONE, NO_REGISTER);
+    ring_items[RING_CODE_OFFSET] = system(SYSTEM_DESCRIPTOR_OFFSET, TEMPORARY5_REGISTER, TEMPORARY3_REGISTER);
+    ring_items[RING_GATE] = load_into(gate_access(delivery.vector_number, 32'd2, 2'd2), TEMPORARY3_REGISTER, 1'b0);
+    ring_items[RING_GATE_CHECKED] = gate_checked(delivery);
+    ring_items[RING_HANDLER_WHOLE] = whole(TEMPORARY3_REGISTER, inner_handler, NO_REGISTER);
+    ring_items[RING_HANDLER_HIGH] = checked_high(TEMPORARY3_REGISTER, inner_handler);
+    ring_items[RING_HANDLER_HIGH].destination = TEMPORARY_REGISTER;
+    ring_items[RING_HANDLER_CHECKED] = checked_high(TEMPORARY3_REGISTER, inner_handler);
+    ring_items[RING_HANDLER_SELECTOR] = system(SYSTEM_HANDLER_SELECTOR, TEMPORARY3_REGISTER, TEMPORARY3_REGISTER);
+    ring_items[RING_HANDLER_SELECTOR].source_b = TEMPORARY_REGISTER;
+    ring_items[RING_TASK_STACK] = stack_checked(PROTECTION_TASK_STACK, TEMPORARY2_REGISTER, TEMPORARY3_REGISTER,
+                                                full_register(TASK_SELECTOR), raising_ts);
+    ring_items[RING_INNER_ESP] = linear_load(TEMPORARY4_REGISTER, TEMPORARY2_REGISTER, 32'd0, 2'd2);
+    ring_items[RING_INNER_SELECTOR] = linear_load(TEMPORARY5_REGISTER, TEMPORARY2_REGISTER, 32'd4, 2'd1);
+    ring_items[RING_INNER_LEVEL] = stack_checked(PROTECTION_STACK_LEVEL, NO_REGISTER, TEMPORARY5_REGISTER,
+                                                 TEMPORARY3_REGISTER, raising_ts);
+    ring_items[RING_INNER_WHOLE] = whole(TEMPORARY5_REGISTER, inner_stack, NO_REGISTER);
+    ring_items[RING_INNER_HIGH] = checked_high(TEMPORARY5_REGISTER, inner_stack);
+    for (int i = 0; i < 5; i++) ring_items[int'(RING_INNER_SET0) + i] = inner_sets[i];
+    ring_items[RING_STACK_OFFSET] = system(SYSTEM_DESCRIPTOR_OFFSET, TEMPORARY2_REGISTER, TEMPORARY5_REGISTER);
+    ring_items[RING_ROOM] = stack_checked(PROTECTION_ROOM, TEMPORARY_REGISTER, TEMPORARY4_REGISTER,
+                                          TEMPORARY2_REGISTER, raising_ss);
+    ring_items[RING_DIFFERENCE] = '0;   // (XOR, the flags unwritten)
+    ring_items[RING_DIFFERENCE].kind = KIND_ALU;
+    ring_items[RING_DIFFERENCE].function_code = 4'd6;
+    ring_items[RING_DIFFERENCE].size = 2'd2;
+    ring_items[RING_DIFFERENCE].destination = TEMPORARY_REGISTER;
+    ring_items[RING_DIFFERENCE].source_a = TEMPORARY_REGISTER;
+    ring_items[RING_DIFFERENCE].source_b = TEMPORARY5_REGISTER;
+    ring_items[RING_DIFFERENCE_LEVEL] = stack_checked(PROTECTION_STACK_LEVEL, NO_REGISTER, TEMPORARY5_REGISTER,
+                                                      TEMPORARY_REGISTER, raising_ss);
+    ring_items[RING_STACK_BASE] = whole(TEMPORARY5_REGISTER, USE_NONE, TEMPORARY2_REGISTER);
+    ring_items[RING_FRAME_TOP] = lea(TEMPORARY2_REGISTER, TEMPORARY2_REGISTER, TEMPORARY4_REGISTER, 2'd0, 32'd0,
+                                     2'd2);
+    ring_items[RING_PUSHED_FLAGS] = pushed_flags(TEMPORARY_REGISTER, pushed_image);
+    ring_items[RING_FRAME0] = frame_store(1'b0, 32'd4, NO_REGISTER, 32'd0);
+    ring_items[RING_FRAME1] = frame_store(1'b1, 32'd4, SS_SELECTOR, 32'd0);
+    ring_items[RING_FRAME2] = frame_store(1'b0, 32'd8, NO_REGISTER, 32'd0);
+    ring_items[RING_FRAME3] = frame_store(1'b1, 32'd8, ESP, 32'd0);
+    ring_items[RING_FRAME4] = frame_store(1'b0, 32'd12, NO_REGISTER, 32'd0);
+    ring_items[RING_FRAME5] = frame_store(1'b1, 32'd12, TEMPORARY_REGISTER, 32'd0);
+    ring_items[RING_FRAME6] = frame_store(1'b0, 32'd16, NO_REGISTER, 32'd0);
+    ring_items[RING_FRAME7] = frame_store(1'b1, 32'd16, CS_SELECTOR, 32'd0);
+    ring_items[RING_FRAME8] = frame_store(1'b0, 32'd20, NO_REGISTER, 32'd0);
+    ring_items[RING_FRAME9] = frame_store(1'b1, 32'd20, NO_REGISTER, delivery.eip);
+    ring_items[RING_FRAME10] = frame_store(1'b0, 32'd24, NO_REGISTER, 32'd0);
+    ring_items[RING_FRAME11] = frame_store(1'b1, 32'd24, NO_REGISTER, {16'd0, delivery.code});
+    ring_items[RING_HANDLER_FLAGS] = handler_flags(TEMPORARY_REGISTER, flags_image);
+    ring_items[RING_INNER_SS] = move(SS_SELECTOR, TEMPORARY5_REGISTER, 32'd0, 2'd1);
+    ring_items[RING_INNER_SS].commit_action = '{kind: COMMIT_SEGMENT, segment: SEGMENT_SS};
+    ring_items[RING_INNER_ESP_MOVE] = lea(ESP, TEMPORARY4_REGISTER, NO_REGISTER, 2'd0, -inner_frame, 2'd2);
+    ring_items[RING_HANDLER_BASE] = whole(TEMPORARY3_REGISTER, USE_NONE, TEMPORARY2_REGISTER);
+    ring_items[RING_HANDLER_OFFSET] = system(SYSTEM_DESCRIPTOR_OFFSET, TEMPORARY2_REGISTER, TEMPORARY3_REGISTER);
+    for (int i = 0; i < 3; i++) ring_items[int'(RING_GATE_OFFSET0) + i] = offset_of_gate[i];
+    ring_items[RING_HANDLER_LINEAR] = lea(TEMPORARY4_REGISTER, TEMPORARY_REGISTER, TEMPORARY2_REGISTER, 2'd0, 32'd0,
+                                          2'd2);
+    ring_items[RING_CS] = move(CS_SELECTOR, TEMPORARY3_REGISTER, 32'd0, 2'd1);
+    ring_items[RING_CS].commit_action = '{kind: COMMIT_SEGMENT, segment: SEGMENT_CS};
+    ring_items[RING_JUMP] = always_jump(TEMPORARY4_REGISTER);
   end
 
   // the protection instructions' (0F 00 /3 to /5, 0F 02, 0F 03), step4_plan.md M6b4
@@ -747,59 +916,101 @@ module routine
     protection.source_a = a;
     protection.source_b = b;
   endfunction
-  uop_t [15:0] protection_uops;
-  logic [4:0] protection_count;
-  always_comb begin
+  typedef enum logic [1:0] {PROBE_LAR, PROBE_LSL, PROBE_VERIFY, TASK_LOAD} protection_kind_t;
+  typedef struct packed {
+    protection_kind_t kind;
+    logic             memory;          // the selector a word in memory
+  } protection_form_t;
+  typedef enum logic [4:0] {
+    PROT_NONE, PROT_SELECTOR, PROT_OFFSET, PROT_HIGH, PROT_LEVEL, PROT_REACH, PROT_LOW, PROT_LIMIT, PROT_PROBE,
+    PROT_REGISTER, PROT_TASK_HIGH, PROT_TASK_OFFSET, PROT_TASK_LOCKED, PROT_BUSY, PROT_TASK_ADDRESS, PROT_TASK_DATA,
+    PROT_TASK_LOW, PROT_TASK_REGISTER, PROT_ITEMS
+  } protection_item_t;
+  typedef struct packed {
+    logic [4:0]              count;
+    protection_item_t [15:0] items;    // (four clocks of four)
+  } protection_order_t;
+  function automatic protection_order_t protection_order(input protection_form_t of);
     automatic int n = 0;
-    protection_uops = '0;
-    if (memory) begin                  // the selector, a word
-      protection_uops[n] = load_into(modrm_address, TEMPORARY_REGISTER, 1'b0);
-      protection_uops[n].kind = KIND_LOAD;
-      protection_uops[n++].size = 2'd1;
-    end
-    if (probes) begin
-      protection_uops[n++] = protection(PROTECTION_OFFSET, TEMPORARY3_REGISTER, probed,
-                                        full_register(GDT_LIMIT));
-      protection_uops[n++] = load_into(descriptor_access(KIND_LOAD, TEMPORARY3_REGISTER, 32'd4, 2'd2),
-                                       TEMPORARY2_REGISTER, 1'b0);
-      protection_uops[n++] = protection(PROTECTION_LEVEL, TEMPORARY_REGISTER, probed, CS_SELECTOR);
-      protection_uops[n++] = protection(PROTECTION_REACH, TEMPORARY_REGISTER, TEMPORARY_REGISTER,
-                                        TEMPORARY3_REGISTER);
-      if (lsl) begin
-        protection_uops[n++] = load_into(descriptor_access(KIND_LOAD, TEMPORARY3_REGISTER, 32'd0, 2'd2),
-                                         TEMPORARY3_REGISTER, 1'b0);
-        protection_uops[n++] = protection(PROTECTION_LIMIT, TEMPORARY3_REGISTER, TEMPORARY3_REGISTER,
-                                          TEMPORARY2_REGISTER);
+    protection_order = '0;
+    if (of.memory) protection_order.items[n++] = PROT_SELECTOR;
+    if (of.kind != TASK_LOAD) begin
+      protection_order.items[n++] = PROT_OFFSET;
+      protection_order.items[n++] = PROT_HIGH;
+      protection_order.items[n++] = PROT_LEVEL;
+      protection_order.items[n++] = PROT_REACH;
+      if (of.kind == PROBE_LSL) begin
+        protection_order.items[n++] = PROT_LOW;
+        protection_order.items[n++] = PROT_LIMIT;
       end
-      protection_uops[n] = protection(lar ? PROTECTION_LAR : lsl ? PROTECTION_LSL
-                                      : reg_field[0] ? PROTECTION_VERW : PROTECTION_VERR,
-                                      lar ? TEMPORARY2_REGISTER : NO_REGISTER, TEMPORARY2_REGISTER,
-                                      TEMPORARY_REGISTER);
-      protection_uops[n].reads_flags = 1'b1;       // (ZF alone written: the rest kept)
-      protection_uops[n++].writes_flags = 1'b1;
-      if (lar || lsl) begin            // the register, with ZF set (JZ's condition)
-        protection_uops[n] = move(gpr(reg_field), lar ? TEMPORARY2_REGISTER : TEMPORARY3_REGISTER, 32'd0, size);
-        protection_uops[n].kind = KIND_SELECT;
-        protection_uops[n].function_code = 4'h4;
-        protection_uops[n].source_a = gpr(reg_field);
-        protection_uops[n++].reads_flags = 1'b1;
-      end
+      protection_order.items[n++] = PROT_PROBE;
+      if (of.kind == PROBE_LAR || of.kind == PROBE_LSL) protection_order.items[n++] = PROT_REGISTER;
     end else begin                     // LTR: the busy bit set by a locked read-modify-write
-      protection_uops[n++] = checked_high(probed, USE_TASK);
-      protection_uops[n++] = system(SYSTEM_DESCRIPTOR_OFFSET, TEMPORARY2_REGISTER, probed);
-      protection_uops[n++] = locked_high(TEMPORARY3_REGISTER, TEMPORARY2_REGISTER);
-      protection_uops[n++] = staged(protection(PROTECTION_BUSY, TEMPORARY3_REGISTER, TEMPORARY3_REGISTER,
-                                               NO_REGISTER), COMMIT_DESCRIPTOR_HIGH);
-      protection_uops[n] = descriptor_access(KIND_STORE_ADDRESS, TEMPORARY2_REGISTER, 32'd4, 2'd2);
-      protection_uops[n++].function_code[STORE_UNLOCKS] = 1'b1;
-      protection_uops[n++] = data_of(descriptor_access(KIND_STORE_ADDRESS, TEMPORARY2_REGISTER, 32'd4, 2'd2),
-                                     TEMPORARY3_REGISTER);
-      protection_uops[n++] = staged(load_into(descriptor_access(KIND_LOAD, TEMPORARY2_REGISTER, 32'd0, 2'd2),
-                                              NO_REGISTER, 1'b0), COMMIT_DESCRIPTOR_LOW);
-      protection_uops[n] = move(full_register(TASK_SELECTOR), probed, 32'd0, 2'd1);
-      protection_uops[n++].commit_action = '{kind: COMMIT_TASK, segment: SEGMENT_LINEAR};
+      protection_order.items[n++] = PROT_TASK_HIGH;
+      protection_order.items[n++] = PROT_TASK_OFFSET;
+      protection_order.items[n++] = PROT_TASK_LOCKED;
+      protection_order.items[n++] = PROT_BUSY;
+      protection_order.items[n++] = PROT_TASK_ADDRESS;
+      protection_order.items[n++] = PROT_TASK_DATA;
+      protection_order.items[n++] = PROT_TASK_LOW;
+      protection_order.items[n++] = PROT_TASK_REGISTER;
     end
-    protection_count = 5'(n);
+    protection_order.count = 5'(n);
+  endfunction
+  localparam int PROTECTION_FORMS = 2 ** $bits(protection_form_t);
+  typedef protection_order_t [PROTECTION_FORMS-1:0] protection_orders_t;
+  function automatic protection_orders_t every_protection_order();
+    for (logic [$bits(protection_form_t):0] f = '0; int'(f) < PROTECTION_FORMS; f++)
+      every_protection_order[f] = protection_order(protection_form_t'(f[$bits(protection_form_t)-1:0]));
+  endfunction
+  localparam protection_orders_t PROTECTION_ORDERS = every_protection_order();
+  protection_kind_t  protection_kind;
+  protection_order_t protection_listed;
+  assign protection_kind = lar ? PROBE_LAR : lsl ? PROBE_LSL : verifies ? PROBE_VERIFY : TASK_LOAD;
+  assign protection_listed = PROTECTION_ORDERS[{protection_kind, memory}];
+  uop_t protection_items [PROT_ITEMS];
+  always_comb begin
+    protection_items[PROT_NONE] = '0;
+    protection_items[PROT_SELECTOR] = load_into(modrm_address, TEMPORARY_REGISTER, 1'b0);   // (a word)
+    protection_items[PROT_SELECTOR].kind = KIND_LOAD;
+    protection_items[PROT_SELECTOR].size = 2'd1;
+    protection_items[PROT_OFFSET] = protection(PROTECTION_OFFSET, TEMPORARY3_REGISTER, probed,
+                                               full_register(GDT_LIMIT));
+    protection_items[PROT_HIGH] = load_into(descriptor_access(KIND_LOAD, TEMPORARY3_REGISTER, 32'd4, 2'd2),
+                                            TEMPORARY2_REGISTER, 1'b0);
+    protection_items[PROT_LEVEL] = protection(PROTECTION_LEVEL, TEMPORARY_REGISTER, probed, CS_SELECTOR);
+    protection_items[PROT_REACH] = protection(PROTECTION_REACH, TEMPORARY_REGISTER, TEMPORARY_REGISTER,
+                                              TEMPORARY3_REGISTER);
+    protection_items[PROT_LOW] = load_into(descriptor_access(KIND_LOAD, TEMPORARY3_REGISTER, 32'd0, 2'd2),
+                                           TEMPORARY3_REGISTER, 1'b0);
+    protection_items[PROT_LIMIT] = protection(PROTECTION_LIMIT, TEMPORARY3_REGISTER, TEMPORARY3_REGISTER,
+                                              TEMPORARY2_REGISTER);
+    protection_items[PROT_PROBE] = protection(lar ? PROTECTION_LAR : lsl ? PROTECTION_LSL
+                                              : reg_field[0] ? PROTECTION_VERW : PROTECTION_VERR,
+                                              lar ? TEMPORARY2_REGISTER : NO_REGISTER, TEMPORARY2_REGISTER,
+                                              TEMPORARY_REGISTER);
+    protection_items[PROT_PROBE].reads_flags = 1'b1;   // (ZF alone written: the rest kept)
+    protection_items[PROT_PROBE].writes_flags = 1'b1;
+    // the register, with ZF set (JZ's condition)
+    protection_items[PROT_REGISTER] = move(gpr(reg_field), lar ? TEMPORARY2_REGISTER : TEMPORARY3_REGISTER, 32'd0,
+                                           size);
+    protection_items[PROT_REGISTER].kind = KIND_SELECT;
+    protection_items[PROT_REGISTER].function_code = 4'h4;
+    protection_items[PROT_REGISTER].source_a = gpr(reg_field);
+    protection_items[PROT_REGISTER].reads_flags = 1'b1;
+    protection_items[PROT_TASK_HIGH] = checked_high(probed, USE_TASK);
+    protection_items[PROT_TASK_OFFSET] = system(SYSTEM_DESCRIPTOR_OFFSET, TEMPORARY2_REGISTER, probed);
+    protection_items[PROT_TASK_LOCKED] = locked_high(TEMPORARY3_REGISTER, TEMPORARY2_REGISTER);
+    protection_items[PROT_BUSY] = staged(protection(PROTECTION_BUSY, TEMPORARY3_REGISTER, TEMPORARY3_REGISTER,
+                                                    NO_REGISTER), COMMIT_DESCRIPTOR_HIGH);
+    protection_items[PROT_TASK_ADDRESS] = descriptor_access(KIND_STORE_ADDRESS, TEMPORARY2_REGISTER, 32'd4, 2'd2);
+    protection_items[PROT_TASK_ADDRESS].function_code[STORE_UNLOCKS] = 1'b1;
+    protection_items[PROT_TASK_DATA] = data_of(descriptor_access(KIND_STORE_ADDRESS, TEMPORARY2_REGISTER, 32'd4,
+                                                                 2'd2), TEMPORARY3_REGISTER);
+    protection_items[PROT_TASK_LOW] = staged(load_into(descriptor_access(KIND_LOAD, TEMPORARY2_REGISTER, 32'd0, 2'd2),
+                                                       NO_REGISTER, 1'b0), COMMIT_DESCRIPTOR_LOW);
+    protection_items[PROT_TASK_REGISTER] = move(full_register(TASK_SELECTOR), probed, 32'd0, 2'd1);
+    protection_items[PROT_TASK_REGISTER].commit_action = '{kind: COMMIT_TASK, segment: SEGMENT_LINEAR};
   end
 
   // a long sequence's clock: from its 4 * step-th micro-op, how many, and whether more follow
@@ -819,7 +1030,7 @@ module routine
     popped = 3'(4 * int'(at_step[0]) + k + (at_step[0] || k == 3 ? 1 : 0));
   endfunction
   logic [31:0] below;                  // ENTER: the new frame's push, below ESP as it was
-  assign below = stack_bytes(32'(level) + 32'd1);
+  assign below = stack_bytes(32'(level) + 32'd1, operand16);
 
   // BT* m, r's micro-ops, all of them (two clocks)
   logic        writes;                 // BTS, BTR, BTC: the operand stored back
@@ -844,7 +1055,8 @@ module routine
     bit_uops[0].immediate = operand16 ? 32'd4 : 32'd5;
     bit_uops[1] = lea(TEMPORARY_REGISTER, modrm_address.source_a, modrm_address.source_b, modrm_address.scale,
                       modrm_address.immediate, 2'd2);
-    bit_uops[2] = lea(TEMPORARY2_REGISTER, TEMPORARY_REGISTER, TEMPORARY2_REGISTER, operand16 ? 2'd1 : 2'd2, 32'd0, 2'd2);
+    bit_uops[2] = lea(TEMPORARY2_REGISTER, TEMPORARY_REGISTER, TEMPORARY2_REGISTER, operand16 ? 2'd1 : 2'd2, 32'd0,
+                      2'd2);
     bit_uops[3] = load_into(at_bit, TEMPORARY_REGISTER, 1'b0);
     bit_uops[3].kind = KIND_LOAD;
     bit_uops[4] = operation;
@@ -868,7 +1080,8 @@ module routine
     more = 1'b0;
     if (pusha) begin                   // 8 stores, ESP's move: 4, 4, 4, 4, 1
       for (int k = 0; k < UOPS_PER_INSTRUCTION; k++)
-        uops[k] = push_part(k[0], -stack_bytes(32'(pushed(step, k)) + 32'd1), gpr(pushed(step, k)));
+        uops[k] = push_part(k[0], -stack_bytes(32'(pushed(step, k)) + 32'd1, operand16), gpr(pushed(step, k)),
+                            size);
       if (step == 5'd4) begin
         uops[0] = lea(ESP, ESP, NO_REGISTER, 2'd0, -(bytes << 3), 2'd2);
         count = 3'd1;
@@ -876,28 +1089,29 @@ module routine
       more = step != 5'd4;
     end else if (popa) begin           // 7 loads from ESP up into EDI ... EAX (ESP's slot skipped), ESP's move
       for (int k = 0; k < UOPS_PER_INSTRUCTION; k++)
-        uops[k] = load_into(stack_access(KIND_LOAD, ESP, stack_bytes(32'(popped(step, k)))), gpr(3'd7 - popped(step, k)),
-                            operand16);
+        uops[k] = load_into(stack_access(KIND_LOAD, ESP, stack_bytes(32'(popped(step, k)), operand16), size),
+                            gpr(3'd7 - popped(step, k)), operand16);
       if (step[0]) uops[3] = lea(ESP, ESP, NO_REGISTER, 2'd0, bytes << 3, 2'd2);
       more = !step[0];
     end else if (enter) begin          // EBP pushed; L - 1 frame pointers copied; the frame pushed, EBP, ESP
       if (step == 5'd0) begin          // (with a level, the frame and the copies' reads checked first)
         uops[0] = frame_checked(ESP, below, !operand16);
-        uops[1] = frame_checked(EBP, stack_bytes(32'(level) - 32'd1), !operand16);
-        uops[level >= 5'd2 ? 2 : level == 5'd1 ? 1 : 0] = push_part(1'b0, -bytes, NO_REGISTER);
-        uops[level >= 5'd2 ? 3 : level == 5'd1 ? 2 : 1] = push_part(1'b1, -bytes, gpr(3'd5));
+        uops[1] = frame_checked(EBP, stack_bytes(32'(level) - 32'd1, operand16), !operand16);
+        uops[level >= 5'd2 ? 2 : level == 5'd1 ? 1 : 0] = push_part(1'b0, -bytes, NO_REGISTER, size);
+        uops[level >= 5'd2 ? 3 : level == 5'd1 ? 2 : 1] = push_part(1'b1, -bytes, gpr(3'd5), size);
         count = level >= 5'd2 ? 3'd4 : level == 5'd1 ? 3'd3 : 3'd2;
       end else if (step != level) begin
-        uops[0] = load_into(stack_access(KIND_LOAD, EBP, -stack_bytes(32'(step))), TEMPORARY_REGISTER, 1'b0);
-        uops[1] = push_part(1'b0, -stack_bytes(32'(step) + 32'd1), NO_REGISTER);
-        uops[2] = push_part(1'b1, -stack_bytes(32'(step) + 32'd1), TEMPORARY_REGISTER);
+        uops[0] = load_into(stack_access(KIND_LOAD, EBP, -stack_bytes(32'(step), operand16), size), TEMPORARY_REGISTER,
+                            1'b0);
+        uops[1] = push_part(1'b0, -stack_bytes(32'(step) + 32'd1, operand16), NO_REGISTER, size);
+        uops[2] = push_part(1'b1, -stack_bytes(32'(step) + 32'd1, operand16), TEMPORARY_REGISTER, size);
         count = 3'd3;
       end
       if (step == level) begin         // (L = 0: after EBP's push, in the same clock)
         uops[level == 5'd0 ? 2 : 0] = lea(gpr(3'd5), ESP, NO_REGISTER, 2'd0, -bytes, size);
         if (level != 5'd0) begin
-          uops[1] = push_part(1'b0, -below, NO_REGISTER);
-          uops[2] = push_part(1'b1, -below, EBP);
+          uops[1] = push_part(1'b0, -below, NO_REGISTER, size);
+          uops[2] = push_part(1'b1, -below, EBP, size);
         end
         uops[3] = lea(ESP, ESP, NO_REGISTER, 2'd0, -(below + {16'd0, frame_size}), 2'd2);
         count = 3'd4;
@@ -924,17 +1138,19 @@ module routine
         uops[3] = data_of(base_at, table_base);
       end
     end else if (ring_form) begin
-      for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) uops[k] = ring_uops[4 * int'(step[3:0]) + k];
-      count = count_at(ring_count, step);
-      more = more_at(ring_count, step);
+      for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) uops[k] = ring_items[ring_listed.items[4 * int'(step[3:0]) + k]];
+      count = count_at(ring_listed.count, step);
+      more = more_at(ring_listed.count, step);
     end else if (loads_segment) begin
-      for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) uops[k] = segment_uops[4 * int'(step[2:0]) + k];
-      count = count_at(6'(segment_count), step);
-      more = more_at(6'(segment_count), step);
+      for (int k = 0; k < UOPS_PER_INSTRUCTION; k++)
+        uops[k] = segment_items[segment_listed.items[4 * int'(step[2:0]) + k]];
+      count = count_at(6'(segment_listed.count), step);
+      more = more_at(6'(segment_listed.count), step);
     end else if (probes || loads_task) begin
-      for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) uops[k] = protection_uops[4 * int'(step[1:0]) + k];
-      count = count_at(6'(protection_count), step);
-      more = more_at(6'(protection_count), step);
+      for (int k = 0; k < UOPS_PER_INSTRUCTION; k++)
+        uops[k] = protection_items[protection_listed.items[4 * int'(step[1:0]) + k]];
+      count = count_at(6'(protection_listed.count), step);
+      more = more_at(6'(protection_listed.count), step);
     end else begin                     // BT* m, r
       for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) uops[k] = bit_uops[4 * int'(step[0]) + k];
       count = step[0] ? 3'(1) + 3'(writes) * 3'd2 + 3'(operand16) : 3'd4;

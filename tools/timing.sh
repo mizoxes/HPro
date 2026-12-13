@@ -12,6 +12,8 @@
 #                      dch -f)
 #   TIMING_TARGET_FO4  the mapper's delay target (default 20: the bottom of
 #                      D10's 20-25 FO4 budget); it only steers ABC.
+#   TIMING_PARAMETERS  the top's parameters, as Yosys's hierarchy takes them
+#                      ("-chparam ENTRIES 16"; default the module's own)
 #   TIMING_MEMORY_GB   the most memory Yosys and ABC may take (default 8): a
 #                      run past it fails, where the whole M4 core once took
 #                      the 15 GB machine down (2026-12-12)
@@ -36,7 +38,7 @@ echo "strash; ${choices}map -D $target_ps -r; cleanup; buffer -p -N 4; upsize -D
 # their flops (fanout copies aren't merged back). proc -norom keeps a case
 # table as logic behind its registers, not a ROM whose address register
 # memory_dff would retime onto the data.
-yosys -q -l "$work/$top.timing.log" -p "read_verilog -sv -Irtl $*; hierarchy -top $top; proc -norom; \
+yosys -q -l "$work/$top.timing.log" -p "read_verilog -sv -Irtl $*; hierarchy -top $top ${TIMING_PARAMETERS:-}; proc -norom; \
   select -set kept_q w:* a:keep %i %ci1:+[Q]; setattr -set keep 1 @kept_q t:\$*dff* %i; \
   synth -flatten -top $top -noshare -run begin:fine; memory_map; opt; \
   techmap -map +/techmap.v -map +/choices/kogge-stone.v; opt -fast; opt_clean; \

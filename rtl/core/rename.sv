@@ -66,8 +66,9 @@ module rename
     third_is_register = reads_destination(u) || reads_control(u) || reads_gdt_limit(u);
   endfunction
   function automatic register_number_t third_register(input uop_t u);
+    automatic register_t merged = merged_register(u);   // (a local: Yosys selects no field of a call)
     third_register = reads_control(u) ? register_number_t'(CONTROL) : reads_gdt_limit(u) ? register_number_t'(GDT_LIMIT)
-                   : merged_register(u).number;
+                   : merged.number;
   endfunction
   // whether micro-op i writes what source k of micro-op j reads
   function automatic logic produces(input uop_t i, input uop_t j, input int k);

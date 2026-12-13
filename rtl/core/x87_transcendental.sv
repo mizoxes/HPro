@@ -123,6 +123,9 @@ module x87_transcendental
     logic        overflow_masked, underflow_masked;
   } started_t;
   started_t s;
+  x87_class_t x_class, y_class;
+  assign x_class = x87_class_of(x);
+  assign y_class = x87_class_of(y);
   always_ff @(posedge clk) begin
     if (reset || flush) running <= 1'b0;
     else if (start) begin
@@ -131,7 +134,7 @@ module x87_transcendental
       to_write <= chosen.special ? 6'(LEAST) : chosen.done + 6'd2;
       s <= '{operation, chosen.special, chosen.special_result, chosen.special_raised, chosen.done + 6'd1,
              operation != TRANSCENDENTAL_SINCOS_SINE,
-             x87_class_of(x).denormal || function_of(operation) inside {2'(ARCTANGENT), 2'(LOGARITHM)} && x87_class_of(y).denormal,
+             x_class.denormal || function_of(operation) inside {2'(ARCTANGENT), 2'(LOGARITHM)} && y_class.denormal,
              rounding, overflow_masked, underflow_masked};
     end else if (running) begin
       elapsed <= elapsed + 6'd1;

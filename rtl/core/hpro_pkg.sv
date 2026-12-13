@@ -680,8 +680,9 @@ package hpro_pkg;
   // the result of two operands, one a NaN at least (one operand's: given twice): the NaN of the larger
   // significand (on a tie the positive), quieted
   function automatic x87_value_t x87_nan_result(input x87_value_t a, input x87_value_t b);
-    x87_nan_result = !x87_class_of(b).nan
-                     || x87_class_of(a).nan && {a.significand[62:0], !a.sign} >= {b.significand[62:0], !b.sign} ? a : b;
+    automatic x87_class_t a_class = x87_class_of(a), b_class = x87_class_of(b);   // (Yosys selects no field of a call)
+    x87_nan_result = !b_class.nan
+                     || a_class.nan && {a.significand[62:0], !a.sign} >= {b.significand[62:0], !b.sign} ? a : b;
     x87_nan_result.significand[62] = 1'b1;
   endfunction
   // The stack in program order, as the decoders keep it: TOP, the value name each slot (physical register)
