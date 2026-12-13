@@ -26,6 +26,7 @@ module integer_unit
   input  flags_t       flags_in,
   input  logic [63:0]  tsc,              // the time-stamp counter (clocks since reset)
   input  logic [1:0]   cpl,              // the committed CS selector's RPL (PROTECTION_GATE's)
+  input  descriptor_t [SEGMENTS-1:0] descriptors,   // the committed hidden parts (a REP string's setup's)
   input  logic [31:0]  fetch_base,       // the frame of the linear addresses in flight (CS's base as of the last
                                          // flush)
   output logic [31:0]  value,            // the destination's whole register
@@ -105,13 +106,49 @@ module integer_unit
   // a REP string's setup or check: the batch, from ECX (the third source), ESI and EDI (a, b), for the
   // sequencer. A check whose batch isn't the one predicted redirects to the instruction itself, to run again,
   // ECX kept (one predicted without pairs is right: the sequencer then moves an element at a time); else ECX
-  // moves past the batch (when the batch moves it: string_setup_t)
+  // moves past the batch (when the batch moves it: string_setup_t). The batch ends before its first element
+  // whose segment check would fail (step4_plan.md M6c3a: a fault then comes only at a batch's first element,
+  // the registers moved for the batches before); when that is its first, it is that element alone, and ECX
+  // stays (the element raises the event)
   string_setup_t setup;
   logic          string_setup, string_mispredicted;
+  string_batch_t by_ecx;                 // the batch ECX makes
+  logic          source_faults, destination_faults, first_faults;
+  logic [32:0]   passing;                // the elements from the first whose checks pass, both pointers'
   assign setup = string_setup_t'(uop.immediate[$bits(string_setup_t)-1:0]);
-  assign string_batch = batch_of(c, a, b, setup);
-  assign string_setup = uop.kind == KIND_SYSTEM && (uop.function_code == 4'(SYSTEM_STRING_SETUP)
-                                                    || uop.function_code == 4'(SYSTEM_STRING_CHECK));
+  assign by_ecx = batch_of(c, a, b, setup);
+  segment_check u_source_check (.descriptor(descriptors[setup.source_segment]), .offset(a), .size(setup.size),
+                                .write(1'b0), .faults(source_faults));
+  segment_check u_destination_check (.descriptor(descriptors[SEGMENT_ES]), .offset(b), .size(setup.size),
+                                     .write(setup.destination_written), .faults(destination_faults));
+  assign first_faults = setup.sourced && source_faults || setup.destined && destination_faults;
+  // the elements from one at `offset` (its check passing) up to the segment's bound in the pointer's direction:
+  // up, to the limit or an expand-down segment's top (the bound less the offset, plus one, by the size); down,
+  // to 0 or past an expand-down segment's limit. (Up to 4 G's wrap only: past it the next setup counts on)
+  function automatic logic [32:0] elements_within(input descriptor_t d, input logic [31:0] offset);
+    logic        expand_down;
+    logic [31:0] limit, top;
+    expand_down = !d.high[11] && d.high[10];
+    limit = limit_of(d);
+    top = expand_down ? (d.high[22] ? 32'hFFFF_FFFF : 32'h0000_FFFF) : limit;
+    elements_within = !setup.direction ? ({1'b0, top} - {1'b0, offset} + 33'd1) >> setup.size
+                    : ({1'b0, expand_down ? offset - limit - 32'd1 : offset} >> setup.size) + 33'd1;
+  endfunction
+  always_comb begin
+    logic [32:0] source_passing, destination_passing;
+    source_passing = setup.sourced ? elements_within(descriptors[setup.source_segment], a) : '1;
+    destination_passing = setup.destined ? elements_within(descriptors[SEGMENT_ES], b) : '1;
+    passing = source_passing < destination_passing ? source_passing : destination_passing;
+    string_batch = by_ecx;
+    if (first_faults) begin
+      string_batch.count = 13'(by_ecx.count != 13'd0);
+      string_batch.more = 1'b0;
+    end else if (passing < 33'(by_ecx.count)) begin
+      string_batch.count = 13'(passing);
+      string_batch.more = 1'b1;
+    end
+  end
+  assign string_setup = sets_up_batch(uop);
   assign string_mispredicted = string_setup && uop.function_code == 4'(SYSTEM_STRING_CHECK)
                             && (string_batch.count != setup.predicted.count || string_batch.more != setup.predicted.more
                                 || setup.predicted.pairs && !string_batch.pairs);
@@ -262,7 +299,8 @@ module integer_unit
         endcase
       KIND_SETCC:   result = {31'd0, condition};
       KIND_SYSTEM:  result = !string_setup ? system_value(system_function_t'(uop.function_code), a, b, tsc)
-                           : string_mispredicted || !setup.moves_ecx ? c : c - 32'(string_batch.count);   // ECX
+                           : string_mispredicted || !setup.moves_ecx || first_faults ? c
+                           : c - 32'(string_batch.count);                                           // ECX
       KIND_SELECT:  result = condition ? b : a;
       KIND_PROTECTION: if (uop.function_code == 4'(PROTECTION_GATE)) result = gate_event;
                        else {flags[ZF], result} = protection(protection_function_t'(uop.function_code), a, b);

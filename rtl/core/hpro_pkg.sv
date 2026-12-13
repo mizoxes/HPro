@@ -537,6 +537,12 @@ package hpro_pkg;
                                          // move it an element at a time)
     logic          pairs_wanted;         // MOVS or STOS, DF clear
     logic          pairs_read;           // ... MOVS: ESI's alignment counts too
+    logic [1:0]    size;                 // the element's (the batch ends before its first that would fault:
+    logic          direction;            // step4_plan.md M6c3a), DF
+    logic          sourced;              // ESI addresses the source (MOVS, CMPS, LODS, OUTS) ...
+    segment_t      source_segment;       // ... in DS or an override's segment
+    logic          destined;             // EDI addresses the destination (MOVS, CMPS, STOS, SCAS, INS), in ES ...
+    logic          destination_written;  // ... and writes it (MOVS, STOS, INS)
     string_batch_t predicted;            // (the check's)
   } string_setup_t;
   function automatic string_batch_t batch_of(input logic [31:0] ecx, input logic [31:0] esi, input logic [31:0] edi,
@@ -830,10 +836,14 @@ package hpro_pkg;
                                                         number: register_number_t'(TEMPORARY), high_byte: 1'b0}
                                                       : uop.destination;
   endfunction
+  // a REP string's setup or check (string_sequencer.sv: it makes a batch)
+  function automatic logic sets_up_batch(input uop_t uop);
+    sets_up_batch = uop.kind == KIND_SYSTEM && (uop.function_code == 4'(SYSTEM_STRING_SETUP)
+                                                || uop.function_code == 4'(SYSTEM_STRING_CHECK));
+  endfunction
   function automatic logic reads_destination(input uop_t uop);
     reads_destination = uop.kind == KIND_LOAD && uop.function_code[LOAD_MERGES]
-                     || uop.kind == KIND_SYSTEM && (uop.function_code == 4'(SYSTEM_STRING_SETUP)
-                                                    || uop.function_code == 4'(SYSTEM_STRING_CHECK))
+                     || sets_up_batch(uop)
                      || uop.kind == KIND_MULTIPLY && uop.size != 2'd2
                      || uop.kind == KIND_DIVIDE && !uop.function_code[DIVIDE_REMAINDER]
                      || merges_into_third(uop);

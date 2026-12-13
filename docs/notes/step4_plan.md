@@ -926,6 +926,44 @@ programs in core_random, D21's rows, mutants.
       prefixes before an unknown opcode (one passed on), and the lower-limit far JMP predicted and after a
       DIV and two NOPs, so its selector's move retires first in a clock with its target last (without the
       stop after a CS load, the target was checked against the old limit).
+  - **M6c3's design (decided 2026-12-13).** In parts: **M6c3a** a fault inside a string; **M6c3b** D84's
+    instructions (their earlier stores kept) and the eight-byte stores; **M6c3c** the x87 images (FLDENV,
+    FRSTOR: none of the image applied).
+    - *A REP string's batch ends before its first element that would fault* (integer_unit.sv): the model
+      steps a REP string an element at a time, so at a fault ECX, ESI and EDI are the faulting element's and
+      the elements before it are done. A batch moves ECX at its setup and ESI and EDI after its last element,
+      and its elements' stores commit as they retire, so a fault inside a batch would leave its earlier
+      stores written with the registers as they were before it, and running the batch again is not the same
+      (MOVS over itself, INS, OUTS). So the setup (and a predicted batch's check) clips the batch to the
+      elements whose checks pass, against the committed hidden parts of the source's segment and of ES (the
+      bound in the direction of the pointers: the limit, an expand-down segment's top, 0 going down, or an
+      expand-down segment's limit; at 4 G's wrap it ends too, conservatively, the next setup counting on).
+      A batch then faults only at its first element, after the registers moved for the batch before; when
+      that first element's check fails, the batch is that one element and ECX stays (its own micro-op raises
+      the event, by the same check). A clipped predicted batch differs from its prediction, so its check
+      redirects and the setup runs (the prediction forgotten). The setup reads two segments' hidden parts,
+      so it waits at rename while any segment load is in flight (as a memory micro-op waits for its own).
+      Why: the batches keep their speed (D21's strings), and nothing is undone; the alternatives (an
+      element's own register moves, or undoing committed stores) cost every element or cannot be done.
+      SCAS and CMPS with REP move their registers in each element already; clipping them changes nothing.
+      For paging (M6e) a batch will end at a page boundary too.
+  - **M6c3a built (2026-12-13): a fault inside a string**, as designed. The setup's immediate (string_setup_t)
+    gains the element's size, DF, which pointers address what (the source's segment; whether the destination
+    is written), and the integer unit (given the committed hidden parts) checks the first element with two
+    segment_checks and counts the elements within each segment's bound; a string's setup or check waits at
+    rename while any segment load is in flight (`sets_up_batch`). Latency: every string row as before.
+    *Found on the way*, by stage C's random programs (now in core_random_system: M6c covers what they raise):
+    the delivery's EFLAGS image (FLAGS_PUSHF in routine.sv) did not read the flags (`reads_flags`), so INT n
+    pushed the committed flags, not those in flight (an M6c1 bug: events.asm's flags were committed by
+    then; it now has a slow flag writer just before INT 20h).
+    Checks: tb/core/string_faults.asm (core_system, 8 buses): REP STOSD across SMALL0's limit (and predicted,
+    after three runs that fit), REP MOVSB from FS, REP STOSB down DOWN0, REP MOVSD from SS (#SS), REP LODSD,
+    REPE CMPSB, REP MOVSD in pairs, a first element past the limit (ECX kept), ECX 0, ES loaded just before
+    its REP, a read-only destination, down past offset 0, up a 16-bit expand-down segment; stage C's 200
+    random programs. Mutants (build/m6/mutants_m6c3a.sh, mutants_pushf.sh): 11, all caught (no clipping,
+    ECX moved past a faulting first element, an element with ECX 0, expand-down going down, a 16-bit
+    expand-down top, the destination's write check, the source's bound and first element, the setup's wait,
+    the bound's direction; the delivery's EFLAGS without the flags in flight).
 - **M6d: external interrupts** (stage D): INTR (two INTA cycles) and NMI taken between instructions, the STI and
   MOV SS shadows, HLT woken; the testbench's injection told to the model at the same instruction.
 - **M6e: paging** (stage E, docs/notes/paging.md): CR0.PG, the TLB and the walker (HSoC's), #PF with CR2, A and

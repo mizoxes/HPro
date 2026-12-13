@@ -81,7 +81,11 @@ And M6b's segment loads:
   carries how many of its instruction's bytes the model has fetched by it,
   since the model fetches as it executes (an immediate after a memory
   read, a #UD before the ModRM), and the ROB compares their last one with
-  the committed limit, pausing a clock after a load of CS.
+  the committed limit, pausing a clock after a load of CS. A fault inside
+  a REP string (M6c3a) comes only at a batch's first element: the setup
+  ends each batch before the first element whose segment check would fail,
+  so the registers have moved for the batches before it, as the model's
+  element-by-element string leaves them.
 
 Still to come:
 - **The other events at retirement**: privilege changes, the double fault,

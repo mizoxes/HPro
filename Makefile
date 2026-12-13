@@ -192,8 +192,8 @@ core_random: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	  $(BUILD)/core_tb/Vcore $(BUILD)/core_random/p.bin $$s > /dev/null || { echo "core_random: $$m seed $$s failed"; exit 1; }; \
 	done; done; echo "core_random: $(CORE_SEEDS) programs passed in each mode ($(CORE_MODES))"
 # core_random_system: CORE_SEEDS of HSoC's random system programs (its tools/random_system.py, read, never
-# written) in each stage the milestones have reached (M6a: A; M6b: B), each run to its HLT
-CORE_SYSTEM_STAGES ?= A B
+# written) in each stage the milestones have reached (M6a: A; M6b: B; M6c: C), each run to its HLT
+CORE_SYSTEM_STAGES ?= A B C
 .PHONY: core_random_system
 core_random_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@mkdir -p $(BUILD)/core_random_system
@@ -207,8 +207,8 @@ core_random_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 # core_system: tb/core/cpuid.asm (every leaf), tb/core/rdtsc_wrap.asm with the counter started at each of
 # the 40 values below a wrap of its low half; tb/core/system_flags.asm, tb/core/system_registers.asm,
 # tb/core/write_back.asm (M6a), tb/core/segments.asm, tb/core/far_transfers.asm and tb/core/protection.asm
-# (M6b), tb/core/events.asm, tb/core/faults.asm, tb/core/descriptors.asm and tb/core/code_limit.asm (M6c,
-# through HSoC's testlib) on 8 buses
+# (M6b), tb/core/events.asm, tb/core/faults.asm, tb/core/descriptors.asm, tb/core/code_limit.asm and
+# tb/core/string_faults.asm (M6c, through HSoC's testlib) on 8 buses
 .PHONY: core_system
 core_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@mkdir -p $(BUILD)/core_system
@@ -219,12 +219,12 @@ core_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	  $(BUILD)/core_tb/Vcore $(BUILD)/core_system/rdtsc_wrap.bin 0 $$((0x100000000 - d)) > /dev/null || \
 	    { echo "core_system: RDTSC with the counter at 2^32 - $$d failed"; exit 1; }; \
 	done
-	@for p in system_flags system_registers write_back segments far_transfers protection events faults descriptors code_limit; do \
+	@for p in system_flags system_registers write_back segments far_transfers protection events faults descriptors code_limit string_faults; do \
 	  $(BUILD)/hasm tb/core/$$p.asm -I $(HSOC)/tests/programs -o $(BUILD)/core_system/$$p.bin && \
 	  for s in 0 1 2 3 4 5 6 7; do HPRO_VERDICT=1 $(BUILD)/core_tb/Vcore $(BUILD)/core_system/$$p.bin $$s > /dev/null || \
 	    { echo "core_system: $$p failed on bus seed $$s"; exit 1; }; \
 	done; done; echo "core_system: CPUID passed; RDTSC passed at the 40 counters below a wrap; system_flags, \
-	system_registers, write_back, segments, far_transfers, protection, events, faults, descriptors and code_limit on 8 buses"
+	system_registers, write_back, segments, far_transfers, protection, events, faults, descriptors, code_limit and string_faults on 8 buses"
 # core_lock: tb/core/lock.asm (the locked forms on lines held and not, crossing, uncached) on 16 buses
 .PHONY: core_lock
 core_lock: $(BUILD)/core_tb/Vcore $(BUILD)/hasm

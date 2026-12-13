@@ -370,6 +370,7 @@ module routine
       segment_uops[n].kind = KIND_FLAGS;
       segment_uops[n].function_code = 4'(FLAGS_PUSHF);
       segment_uops[n].size = 2'd2;
+      segment_uops[n].reads_flags = 1'b1;
       segment_uops[n].destination = TEMPORARY2_REGISTER;
       segment_uops[n++].immediate = flags_image | 32'(delivery.fault) << 16;
       segment_uops[n++] = frame_part(1'b0, 32'd4, NO_REGISTER, 32'd0);   // (each store's data right after its

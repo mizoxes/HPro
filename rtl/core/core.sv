@@ -366,9 +366,11 @@ module core
   tag_t [WIDTH-1:0][2:0]    source_tag;
   logic [SEGMENTS-1:0]      segment_loading;   // a segment load is in flight: its selector's move (COMMIT_SEGMENT,
   tag_t [SEGMENTS-1:0]      loading_tag;       // the youngest's) has not committed
-  // a memory micro-op whose segment a load in flight writes, or one older in its clock, waits (the P6's rule)
+  // a memory micro-op whose segment a load in flight writes, or one older in its clock, waits (the P6's rule);
+  // so does a REP string's setup or check while any does (it reads two segments' hidden parts: M6c3a)
   function automatic logic segment_waits(input uop_t u, input logic [SEGMENTS-1:0] loading);
-    segment_waits = is_memory(u.kind) && u.segment != SEGMENT_LINEAR && loading[u.segment];
+    segment_waits = is_memory(u.kind) && u.segment != SEGMENT_LINEAR && loading[u.segment]
+                 || sets_up_batch(u) && |loading;
   endfunction
   always_comb begin
     logic going;
@@ -551,7 +553,7 @@ module core
       .clk, .reset, .flush, .issue_valid(issue_valid[p]), .issue_uop(issue_uop[p]), .issue_tag(issue_tag[p]),
       .issue_in_rob(issue_in_rob[p]), .issue_source(issue_source[p]), .issue_speculative(issue_speculative[p]),
       .read_hit(read_hit[p * 3 +: 3]), .read_value(read_value[p * 3 +: 3]), .read_flags(read_flags[p * 3 + 2]), .tsc, .fetch_base,
-      .architectural, .architectural_flags,
+      .descriptors, .architectural, .architectural_flags,
       .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid),
       .all_w_tag(w_tag), .all_w_result(w_result), .all_w_flags(w_flags),
       .load_valid(load_w_valid), .load_tag(load_w_tag), .load_value(load_w_value), .load_failed(load_w_failed),

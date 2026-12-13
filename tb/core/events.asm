@@ -4,8 +4,9 @@
 ; LMSW, 67h; not LOCK where it may not be: ignored, the model's; nor 82h, 80h's alias), INT n of several
 ; vectors, INT 3, INTO with OF set and clear, IF set (an interrupt gate clears it, a trap gate keeps it, IRET
 ; restores it); a delivery's code descriptor with its accessed bit clear (its long form: INT n's, and a
-; fault's, whose pseudo instruction is put in again); IRET with 66h, and to the next instruction setting DF;
-; the frames each leaves below ESP compared in memory at the end (the pushed EFLAGS with a fault's RF).
+; fault's, whose pseudo instruction is put in again); the pushed EFLAGS from flags in flight; IRET with 66h,
+; and to the next instruction setting DF; the frames each leaves below ESP compared in memory at the end (the
+; pushed EFLAGS with a fault's RF).
     INCLUDE "testlib.inc"
 
 tests:
@@ -69,7 +70,11 @@ tests:
     DB 82h, 0C1h, 3                        ; ADD CL, 3 (82h: 80h's alias, the model's)
     cmp ecx, 8
     CHECK e, 23
-    TRY int0
+    mov al, 7Fh                            ; (OF, SF and AF, then SF and PF just before, from a load of a line
+    add al, 1                              ; not yet cached: the pushed EFLAGS reads the flags in flight, and
+    TRY int0                               ; IRET restores them, compared at its retirement)
+    mov edx, 80000000h
+    add edx, dword ptr ds:[2F000h]
     int 20h
     CATCH int0, 20h, -1, 11
     TRY int1
