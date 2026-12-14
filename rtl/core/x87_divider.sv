@@ -38,7 +38,8 @@
 //              for a special or a divisor of significand 1.0 (the dividend is
 //              the quotient); fewer than four wait to four (a remainder's:
 //              three);
-//   normalize  (x87_normalize.sv) and
+//   normalize  (the port's x87_normalize.sv, shared with the transcendental
+//              unit: the divider gives it its value each clock) and
 //   round      (x87_round.sv; a remainder is exact, at 64 bits), then the
 //              write: 36, 31 or 16 clocks from grant to a consumer by PC,
 //              else 8; a remainder's (N + 1) / 2 + 4 (FPREM1's adjustment
@@ -71,7 +72,9 @@ module x87_divider
   output logic        waking,              // ... three
   output logic        finishing,           // its result now (the write next clock)
   output x87_value_t  result,
-  output x87_raised_t raised
+  output x87_raised_t raised,
+  output x87_to_normalize_t to_normalize,  // its value for the port's normalize (x87_normalize.sv) ...
+  input  x87_normalized_t   normalized     // ... normalized, that clock
 );
   localparam int        R = 70;            // the residue's bits (a root's: below 2Q + 1, Q to 65 bits, by 16)
 
@@ -280,18 +283,16 @@ module x87_divider
   end
 
   // ---- normalize (the clock after the last digit), round (the next) ----
-  logic [127:0]       value, normalized, normalized_q;
-  logic signed [17:0] exponent, unbounded, exponent_q, unbounded_q;
+  logic [127:0]       value, normalized_q;
+  logic signed [17:0] exponent_q, unbounded_q;
   always_comb begin
     // the quotient or root's 1 + 2 × digits bits from bit 127, the residue's sticky bit below; a divisor of
     // significand 1.0: the dividend; a remainder: the residue's 65 bits
     value = u.remainder ? {residue[64:0], 63'd0}
           : u.short_path ? {u.x, 64'd0} : ({q, 63'd0} << (6'd32 - u.digits) * 2) | 128'(residue != '0);
   end
-  x87_normalize u_normalize (.value, .top_exponent,
-                             .bounded(u.underflow_masked),
-                             .normalized, .exponent, .unbounded);
-  always_ff @(posedge clk) {normalized_q, exponent_q, unbounded_q} <= {normalized, exponent, unbounded};
+  assign to_normalize = '{value: value, top_exponent: top_exponent, bounded: u.underflow_masked};
+  always_ff @(posedge clk) {normalized_q, exponent_q, unbounded_q} <= normalized;
   x87_value_t  rounded;
   x87_raised_t rounded_raised;
   x87_round u_round (.sign(u.sign ^ negated), .normalized(normalized_q), .exponent(exponent_q), .unbounded(unbounded_q),

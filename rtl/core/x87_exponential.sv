@@ -34,12 +34,16 @@ module x87_exponential
   input  logic               start,        // the operand now
   input  logic [5:0]         elapsed,      // the unit's clocks since the start
   input  x87_value_t         x,
+  input  x87_normal_t        x_normal,     // x's normal form (x87_normal_of), from clock 1 (the unit's)
+  output x87_shift_t         to_shift,     // a value for the unit's shifter, as it runs ...
+  output logic signed [17:0] shift_count,  // ... moved left by this (right, arithmetic, below 0)
+  input  x87_shift_t         shifted,      // ... in that clock
   output logic               special,      // at the start: a special operand, its result and flags
   output x87_value_t         special_result,
   output x87_raised_t        special_raised,
   output logic [5:0]         done,         // ... the clock its value is ready by
-  input  x87_fixed_t [5:0]   product,      // the bank's products, M clocks after its factors
-  output x87_fixed_t [5:0]   factor_a, factor_b,
+  input  x87_fixed_t [3:0]   product,      // the bank's products, M clocks after its factors
+  output x87_fixed_t [3:0]   factor_a, factor_b,
   output logic [83:0]        magnitude,    // from DONE on: 2^x - 1's, fixed point (its lsb 2^-82) ...
   output logic signed [17:0] scale,        // ... times 2^scale
   output logic               negative,
@@ -74,19 +78,20 @@ module x87_exponential
     else if (!x_class.zero) special = 1'b0;
   end
 
-  // ---- x's fixed point, k and t ----
+  // ---- x's fixed point (by the unit's shifter), k and t ----
   x87_value_t         x_q;
-  fixed_t             lead, x_fixed, t, half_power;
+  fixed_t             signed_lead, lead, x_fixed, t, half_power;
+  assign signed_lead = fixed_t'(x_normal.significand) <<< 19;   // (to 2^1)
+  assign to_shift = x_q.sign ? -x87_shift_t'(signed_lead) : x87_shift_t'(signed_lead);
+  assign shift_count = x_normal.exponent;
   logic signed [17:0] lead_exponent;
   logic signed [10:0] k;                                 // (-512 to 512)
   always_ff @(posedge clk) begin
     if (start) x_q <= x;
     if (elapsed == 6'(UNPACKED)) begin
-      automatic x87_normal_t n = x87_normal_of(x_q);
-      automatic fixed_t      signed_lead = fixed_t'(n.significand) <<< 19;   // (to 2^1)
       lead <= signed_lead;
-      lead_exponent <= n.exponent;
-      x_fixed <= (x_q.sign ? -signed_lead : signed_lead) >>> -n.exponent;   // (truncated: floor; |x| <= 1)
+      lead_exponent <= x_normal.exponent;
+      x_fixed <= fixed_t'(shifted);                    // (truncated: floor; |x| <= 1)
     end
     if (elapsed == 6'(POINTED)) begin
       automatic fixed_t rounded = (x_fixed + (fixed_t'(1) <<< 72)) >>> 73;

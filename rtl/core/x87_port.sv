@@ -253,6 +253,9 @@ module x87_port
   logic        e_evaluates, function_busy, function_claim, function_waking, evaluated_finishing;
   tag_t        iterative_tag;
   x87_value_t  quotient, converted, evaluated;
+  x87_to_normalize_t quotient_to_normalize, function_to_normalize;
+  x87_normalized_t   normalized;
+  logic              function_normalizing;
   x87_raised_t quotient_raised, converted_raised, evaluated_raised;
   assign e_divides = e_uop.function_code == 4'(X87_DIVIDER);
   assign e_converts = e_uop.function_code == 4'(X87_BCD);
@@ -262,7 +265,7 @@ module x87_port
                          .precision(control[9:8]), .rounding, .overflow_masked(control[3]),
                          .underflow_masked(control[4]), .busy(divider_busy), .claim(divider_claim),
                          .waking(divider_waking), .finishing(quotient_finishing), .result(quotient),
-                         .raised(quotient_raised));
+                         .raised(quotient_raised), .to_normalize(quotient_to_normalize), .normalized);
   x87_bcd u_bcd (.clk, .reset, .flush, .start(e_valid && e_iterative && e_converts), .a(operand[0]), .b(operand[1]),
                  .operation(x87_bcd_operation_t'(e_uop.immediate[0])), .rounding, .busy(bcd_busy), .claim(bcd_claim),
                  .waking(bcd_waking), .finishing(converted_finishing), .result(converted), .raised(converted_raised));
@@ -270,7 +273,14 @@ module x87_port
     .x(operand[1]), .y(operand[0]), .operation(x87_transcendental_operation_t'(e_uop.immediate[2:0])), .rounding,
     .overflow_masked(control[3]), .underflow_masked(control[4]),
     .busy(function_busy), .claim(function_claim), .waking(function_waking), .finishing(evaluated_finishing),
-    .result(evaluated), .raised(evaluated_raised));
+    .result(evaluated), .raised(evaluated_raised), .normalizing(function_normalizing),
+    .to_normalize(function_to_normalize), .normalized);
+  // the divider's and the transcendental unit's normalize (one runs at a time; the divider's taken each clock)
+  x87_to_normalize_t to_normalize;
+  assign to_normalize = function_normalizing ? function_to_normalize : quotient_to_normalize;
+  x87_normalize u_normalize (.value(to_normalize.value), .top_exponent(to_normalize.top_exponent),
+                             .bounded(to_normalize.bounded), .normalized(normalized.normalized),
+                             .exponent(normalized.exponent), .unbounded(normalized.unbounded));
   always_ff @(posedge clk) if (e_valid && e_iterative) iterative_tag <= e_tag;
   assign iterative_busy = issue_valid && x87_iterative(issue_uop) || e_valid && e_iterative || divider_busy || bcd_busy
                        || function_busy;

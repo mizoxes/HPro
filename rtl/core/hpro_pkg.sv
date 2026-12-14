@@ -647,6 +647,18 @@ package hpro_pkg;
     logic [63:0] significand;
   } x87_value_t;
   typedef logic signed [83:0] x87_fixed_t;   // the transcendental unit's fixed point: its lsb 2^-82 (to +-2^1)
+  typedef logic signed [130:0] x87_shift_t;
+  // a value for x87_normalize, and what it gives back: the divider and the transcendental unit share one (the x87
+  // port's), as one micro-op at a time runs in the two
+  typedef struct packed {
+    logic [127:0]       value;
+    logic signed [17:0] top_exponent;
+    logic               bounded;
+  } x87_to_normalize_t;
+  typedef struct packed {
+    logic [127:0]       normalized;
+    logic signed [17:0] exponent, unbounded;
+  } x87_normalized_t;  // ... its shifter's values (to a reduction's x, 2^65 at its lsb 2^-65)
   localparam x87_value_t X87_INDEFINITE = '{1'b1, 15'h7FFF, 64'hC000_0000_0000_0000};   // the QNaN an invalid operation gives
   localparam x87_value_t X87_ONE = '{1'b0, 15'h3FFF, 64'h8000_0000_0000_0000};
   // an x87 value's class (an operand's, for the specials)

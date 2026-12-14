@@ -45,12 +45,19 @@ module x87_arctangent
   input  logic               start,        // the operands now
   input  logic [5:0]         elapsed,      // the unit's clocks since the start
   input  x87_value_t         y, x,
+  input  x87_normal_t        y_normal, x_normal,   // their normal forms (x87_normal_of), from clock 1 (the unit's)
+  output x87_shift_t         to_shift,     // a value for the unit's shifter, as it runs ...
+  output logic signed [17:0] shift_count,  // ... moved left by this (right, arithmetic, below 0)
+  input  x87_shift_t         shifted,      // ... in that clock
   output logic               special,      // at the start: special operands, their result and flags
   output x87_value_t         special_result,
   output x87_raised_t        special_raised,
   output logic [5:0]         done,         // ... the clock its value is ready by
-  input  x87_fixed_t [5:0]   product,      // the bank's products, M clocks after its factors
-  output x87_fixed_t [5:0]   factor_a, factor_b,
+  input  x87_fixed_t [3:0]   product,      // the bank's products, M clocks after its factors
+  output logic [1:0][99:0]   to_normalize, // magnitudes for the unit's two normalizers, as it runs ...
+  input  x87_fixed_t [1:0]   normalized,   // ... each moved so its top bit is at bit 82 (2^0), in that clock
+  input  logic [1:0][6:0]    normalized_top,   // ... the bit its top was at
+  output x87_fixed_t [3:0]   factor_a, factor_b,
   output logic [83:0]        magnitude,    // from DONE on: atan(y / x)'s, fixed point (its lsb 2^-82) ...
   output logic signed [17:0] scale,        // ... times 2^scale
   output logic               negative
@@ -65,11 +72,6 @@ module x87_arctangent
   typedef logic signed [85:0] wide_t;            // ... to +-8 (den, the bases and the sum)
   localparam fixed_t ONE = fixed_t'(1) <<< 82;
 
-  // v's top bit (v > 0): 2^(top - 82)
-  function automatic logic [6:0] top_of(input wide_t v);
-    top_of = '0;
-    for (int i = 0; i < 86; i++) if (v[i]) top_of = 7'(i);
-  endfunction
 
   // ---- the start: the specials (the others take the general path: w 0, the octant's base alone) ----
   x87_class_t x_class, y_class;
@@ -103,7 +105,7 @@ module x87_arctangent
     if (start) {y_q, x_q} <= {y, x};
     if (elapsed == 6'(ORDERED)) begin
       automatic x87_class_t yc = x87_class_of(y_q), xc = x87_class_of(x_q);
-      automatic x87_normal_t ny = x87_normal_of(y_q), nx = x87_normal_of(x_q);
+      automatic x87_normal_t ny = y_normal, nx = x_normal;
       // |y| above |x| (an infinity above a finite value, a finite value above 0; two infinities equal: z 1);
       // z 0 (a zero, one infinity)
       automatic logic above = yc.infinity ? !xc.infinity
@@ -121,7 +123,7 @@ module x87_arctangent
     end
     if (elapsed == 6'(SEEDED)) begin
       q_seed <= RECIPROCAL_TABLE[q[81:69]];
-      scaled_p <= d >= -18'sd18 ? p >>> -d : '0;
+      scaled_p <= d >= -18'sd18 ? fixed_t'(shifted) : '0;
     end
     if (elapsed == 6'(POINTED)) k <= estimate[30:18] > 13'd4096 ? 13'd4096 : estimate[30:18];   // (z's estimate past 1)
   end
@@ -159,6 +161,22 @@ module x87_arctangent
   logic               at_one;            // ... but for k = 4096, A_k = atan 1 (the table's 4096 rows)
   logic               w_negative;
   logic signed [17:0] w_exponent;                        // w = N3 2^w_exponent
+  fixed_t             lead;                              // (DONE) w (1 + v P), in 2^w_exponent
+  assign lead = n3 + product[0];
+  // the unit's shifter: p 2^d (SEEDED), w^2 (G3+M, from N2 N2: 2^(2 w_exponent + 2)), w (1 + v P) in fixed point
+  // (DONE); a w_exponent from 0 up leaves the sign alone
+  always_comb begin
+    to_shift = w_negative ? -x87_shift_t'(lead) : x87_shift_t'(lead);
+    shift_count = w_exponent > 0 ? -18'sd131 : w_exponent;
+    if (elapsed == 6'(SEEDED)) {to_shift, shift_count} = {x87_shift_t'(p), d};
+    else if (elapsed == 6'(G3 + M))
+      {to_shift, shift_count} = {x87_shift_t'(product[1]), w_exponent >= 0 ? -18'sd131 : 18'sd2 * w_exponent + 18'sd2};
+  end
+  // the normalizers' (NORMED): num's magnitude, den
+  wide_t numerator_size;
+  assign numerator_size = split_numerator < 0 ? -split_numerator : split_numerator;
+  assign to_normalize[0] = 100'(numerator_size);
+  assign to_normalize[1] = 100'(split_denominator);
   always_ff @(posedge clk) begin
     if (elapsed == 6'(C1)) begin
       arctangent_entry <= ARCTANGENT_TABLE[{1'b0, k[11:0]}];
@@ -174,29 +192,26 @@ module x87_arctangent
       split_numerator <= k == '0 ? wide_t'(p) : wide_t'(scaled_p) - wide_t'(product[0]);
       split_denominator <= k == '0 ? wide_t'(q) : wide_t'(q) + wide_t'(product[1]);
     end
-    if (elapsed == 6'(NORMED)) begin
-      automatic wide_t n = split_numerator < 0 ? -split_numerator : split_numerator;
-      automatic logic [6:0] n_top = top_of(n), d_top = top_of(split_denominator);
-      numerator <= fixed_t'(n <<< (7'd82 - n_top));
-      denominator <= fixed_t'(d_top > 7'd82 ? split_denominator >>> 1 : split_denominator <<< (7'd82 - d_top));
+    if (elapsed == 6'(NORMED)) begin                     // (num's magnitude and den, by the normalizers)
+      numerator <= normalized[0];
+      denominator <= normalized[1];
       w_negative <= split_numerator < 0;
-      w_exponent <= 18'(n_top) - 18'(d_top) + (k == '0 ? d : '0);
+      w_exponent <= 18'(normalized_top[0]) - 18'(normalized_top[1]) + (k == '0 ? d : '0);
     end
     if (elapsed == 6'(DENOMINATOR_SEEDED)) denominator_seed_entry <= RECIPROCAL_TABLE[denominator[81:69]];
     if (elapsed == 6'(G0 + M) || elapsed == 6'(G1 + M) || elapsed == 6'(G2 + M)) {n_step, d_step} <= {product[0], product[1]};
     if (elapsed == 6'(G3 + M)) begin
       n3 <= product[0];
-      v <= -w_exponent > 18'sd41 ? '0 : product[1] >>> (-2 * w_exponent - 2);   // (w^2 below 2^-82: none)
+      v <= -w_exponent > 18'sd41 ? '0 : fixed_t'(shifted);   // (w^2 below 2^-82: none)
     end
     if (elapsed == 6'(L1 + M)) begin
       polynomial <= product[0] - fixed_t'(ONE_THIRD);
       wv <= product[1];
     end
     if (elapsed == 6'(DONE)) begin
-      automatic fixed_t lead = n3 + product[0];             // w (1 + v P), in 2^w_exponent
-      automatic wide_t  shifted = (w_negative ? -wide_t'(lead) : wide_t'(lead)) >>> -w_exponent;
+      automatic wide_t lead_fixed = wide_t'(shifted);
       if (k == '0 && !swapped && !x_negative) {magnitude, scale} <= {84'(lead), w_exponent};
-      else {magnitude, scale} <= {84'(swapped == x_negative ? base + shifted : base - shifted), 18'sd0};
+      else {magnitude, scale} <= {84'(swapped == x_negative ? base + lead_fixed : base - lead_fixed), 18'sd0};
     end
   end
 endmodule

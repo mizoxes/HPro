@@ -1287,6 +1287,31 @@ programs in core_random, D21's rows, mutants.
       each entry takes one bank's micro-op, and the ring is read at once (no read a clock ahead, no bypass of
       last clock's writes). Alone: 6,968 LUTs, against the old's 11,997. Checked against the old queue clock by clock (1,000,000 clocks
       of random writes, reads and flushes; a mutant found).
+    **Area (2026-12-14), by module, the hierarchy kept (synthesis alone, build/vivado/core_area): 148,943
+    LUTs.** The x87 port 39.0K (the transcendental unit 23.8K: its trigonometric 5.7K, logarithm 6.0K,
+    arctangent 4.8K, exponential 2.1K, its six multiplies 2.1K and their factors' choice, normalize 1.5K; the
+    divider 4.6K, the exponent unit 2.9K, the multiplier 2.5K, BCD 1.7K, the adder 1.5K), fetch 12.8K (each
+    byte's shape twice, 66h passed and not, kept for the ring's 64 bytes), the first decoder 10.4K (its
+    routine 3.1K and x87 image 2.4K), the core's own 9.3K, the ROB 9.1K, the memory queue 7.0K, the micro-op
+    queue 6.7K, the integer queue 5.9K, rename 5.4K. The XCK26 has 117,120 LUTs; a core routes at speed near
+    100K. **Decided by the user (2026-12-14): the cuts that cost no performance first (no instruction's
+    clocks past D21, no queue or decoder made smaller), then measure and decide again** (the other ways: cuts
+    that cost IPC, each brought as a choice; or a larger part).
+    **Decided (2026-12-14): logic shared where it never works in the same clock, first in the transcendental
+    unit** (one method runs at a time, each with its own leading-zero counts and shifters): the operands'
+    normal forms made once in the frame; two normalizers in the frame (a magnitude moved to its top bit at
+    2^0, and where it was) for the methods' normalizations (r's in the reduction, the tangent's and the
+    arctangent's N and D, the logarithm's argument, z and log); one funnel shifter (131 bits, a signed count)
+    for their variable shifts (the reduction's |x| and q, a's fixed point, F2XM1's x, the logarithm's |x| 2^e
+    and small z, the arctangent's p 2^d, w^2 and w (1 + v P); the logarithm's small z a clock later, its
+    other shift there); the sine and cosine's E2 split over two clocks (S u and C u the clock after: their
+    products come at E3 itself, the factors taken from the bank's outputs), so the bank is four multiplies,
+    not six; and the divider's and the unit's x87_normalize one, the port's (one micro-op at a time in the
+    iterative slot: the unit gives its value in the clock it normalizes, the divider each clock; the benches
+    run each with it through tb/core/*_bench.sv). Measured alone, synthesis only: 23,750 -> 21,502 (the
+    normalizers) -> 18,522 (the shifter: the trigonometric's own shifts were 1.6K of its 5.4K) -> 17,875 (the
+    bank) LUTs, the normalize a further 1,460 out. Each step bit for bit the same on the host bench (0 of a
+    million differ, 58,194 an ulp from the host's, 0 at the wrong clocks); the divider's bench 0 differ.
     **Found on the way: what Yosys can't read** (the FO4 flow, after sv2v): a field selected from a call's
     result (now a local), an untyped assignment pattern in a port connection (now typed), numbers of tens of
     thousands of digits (the x87's tables: tools/split_literals.py splits them), and a call with constant

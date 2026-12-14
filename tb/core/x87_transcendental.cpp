@@ -14,7 +14,7 @@
 // FNSTSW are the reference. A general result is checked against the truth too (x87_truth.h): it must be the
 // truth rounded by RC, and C1 whether that rounding raised the magnitude (where the truth's slack leaves it
 // one way).
-#include "Vx87_transcendental.h"
+#include "Vx87_transcendental_bench.h"
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -119,11 +119,11 @@ static uint64_t ulps(reg80 x, reg80 y) {
     if (d < 0) d = -d;
     return d >> 64 ? ~0ull : (uint64_t)d;              // (past 2^64 ulps: past any tolerance)
 }
-static Vx87_transcendental *c;
+static Vx87_transcendental_bench *c;
 static void tick() { c->clk = 0; c->eval(); c->clk = 1; c->eval(); }
 int main(int argc, char **argv) {
     long n = argc > 1 ? atol(argv[1]) : 1000000, bad = 0, slow = 0, off = 0;
-    c = new Vx87_transcendental;
+    c = new Vx87_transcendental_bench;
     srand(7);
     c->reset = 1; tick(); c->reset = 0; c->flush = 0;
     const char *names[8] = {"fsin", "fcos", "fsincos's sine", "fptan", "fpatan", "f2xm1", "fyl2x", "fyl2xp1"};

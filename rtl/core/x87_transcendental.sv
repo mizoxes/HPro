@@ -9,11 +9,12 @@
 //   logarithm                x87_logarithm.sv (FYL2X, FYL2XP1)
 // At the start the function says whether its operands are special (their
 // result and flags then, in LEAST clocks) and by which clock its value is
-// ready (its DONE). The bank is six 84-bit multiplies, pipelined
+// ready (its DONE). The bank is four 84-bit multiplies, pipelined
 // (MULTIPLY_STAGES registers after the product, for the DSPs), their
 // factors the running function's. A value, a magnitude in fixed point
 // times 2^scale and a sign, is normalized the clock after its DONE and
-// rounded the next (x87_normalize.sv, x87_round.sv) once at 64 bits by RC
+// rounded the next (the x87 port's x87_normalize.sv, shared with the
+// divider; x87_round.sv) once at 64 bits by RC
 // whatever PC, its bits below taken as never all 0 but where the function
 // says it is exact (PE all the same, the host's; a tiny result
 // denormal with UE, or with UE unmasked wrapped; a huge one, the
@@ -45,7 +46,10 @@ module x87_transcendental
   output logic                          waking,     // ... three
   output logic                          finishing,  // its result now (the write next clock)
   output x87_value_t                    result,
-  output x87_raised_t                   raised
+  output x87_raised_t                   raised,
+  output logic                          normalizing,  // its value for the port's normalize (x87_normalize.sv) now
+  output x87_to_normalize_t             to_normalize,
+  input  x87_normalized_t               normalized    // ... normalized, that clock
 );
   localparam int M = MULTIPLY_STAGES;
   localparam int LEAST = 7;                          // a special's clocks to finishing
@@ -56,7 +60,10 @@ module x87_transcendental
     x87_value_t         special_result;
     x87_raised_t        special_raised;
     logic [5:0]         done;
-    x87_fixed_t [5:0]   factor_a, factor_b;          // (as it runs)
+    x87_fixed_t [3:0]   factor_a, factor_b;          // (as it runs)
+    logic [1:0][99:0]   to_normalize;                // (as it runs)
+    x87_shift_t         to_shift;
+    logic signed [17:0] shift_count;
     logic [83:0]        magnitude;                   // (from its DONE on)
     logic signed [17:0] scale;
     logic               negative;
@@ -73,29 +80,47 @@ module x87_transcendental
   endfunction
   function_t [3:0]  functions;
   function_t        chosen, running_function;
-  x87_fixed_t [5:0] product;
+  x87_fixed_t [3:0] product;
   logic [5:0]       elapsed;                         // clocks since the start
+  // the operands' normal forms (x87_normal_of: a denormal's significand normalized), made once for the
+  // functions, from clock 1
+  x87_value_t       x_q, y_q;
+  x87_normal_t      x_normal, y_normal;
+  always_ff @(posedge clk) if (start) {x_q, y_q} <= {x, y};
+  assign x_normal = x87_normal_of(x_q);
+  assign y_normal = x87_normal_of(y_q);
+  x87_fixed_t [1:0] fixed_normalized;                // the shared normalizers' (below)
+  logic [1:0][6:0]  fixed_top;
+  x87_shift_t       shifted;                         // the shared shifter's (below)
   x87_trigonometric #(.MULTIPLY_STAGES(M)) u_trigonometric (.clk, .start, .elapsed, .x, .operation, .underflow_masked,
+    .to_normalize(functions[TRIGONOMETRIC].to_normalize), .normalized(fixed_normalized), .normalized_top(fixed_top),
+    .to_shift(functions[TRIGONOMETRIC].to_shift), .shift_count(functions[TRIGONOMETRIC].shift_count), .shifted,
     .special(functions[TRIGONOMETRIC].special), .special_result(functions[TRIGONOMETRIC].special_result),
     .special_raised(functions[TRIGONOMETRIC].special_raised), .done(functions[TRIGONOMETRIC].done), .product,
     .factor_a(functions[TRIGONOMETRIC].factor_a), .factor_b(functions[TRIGONOMETRIC].factor_b),
     .magnitude(functions[TRIGONOMETRIC].magnitude), .scale(functions[TRIGONOMETRIC].scale),
     .negative(functions[TRIGONOMETRIC].negative));
   assign functions[TRIGONOMETRIC].exact = 1'b0;
-  x87_arctangent #(.MULTIPLY_STAGES(M)) u_arctangent (.clk, .start, .elapsed, .y, .x,
+  x87_arctangent #(.MULTIPLY_STAGES(M)) u_arctangent (.clk, .start, .elapsed, .y, .x, .y_normal, .x_normal,
+    .to_normalize(functions[ARCTANGENT].to_normalize), .normalized(fixed_normalized), .normalized_top(fixed_top),
+    .to_shift(functions[ARCTANGENT].to_shift), .shift_count(functions[ARCTANGENT].shift_count), .shifted,
     .special(functions[ARCTANGENT].special), .special_result(functions[ARCTANGENT].special_result),
     .special_raised(functions[ARCTANGENT].special_raised), .done(functions[ARCTANGENT].done), .product,
     .factor_a(functions[ARCTANGENT].factor_a), .factor_b(functions[ARCTANGENT].factor_b),
     .magnitude(functions[ARCTANGENT].magnitude), .scale(functions[ARCTANGENT].scale),
     .negative(functions[ARCTANGENT].negative));
   assign functions[ARCTANGENT].exact = 1'b0;
-  x87_exponential #(.MULTIPLY_STAGES(M)) u_exponential (.clk, .start, .elapsed, .x,
+  x87_exponential #(.MULTIPLY_STAGES(M)) u_exponential (.clk, .start, .elapsed, .x, .x_normal,
+    .to_shift(functions[EXPONENTIAL].to_shift), .shift_count(functions[EXPONENTIAL].shift_count), .shifted,
     .special(functions[EXPONENTIAL].special), .special_result(functions[EXPONENTIAL].special_result),
     .special_raised(functions[EXPONENTIAL].special_raised), .done(functions[EXPONENTIAL].done), .product,
     .factor_a(functions[EXPONENTIAL].factor_a), .factor_b(functions[EXPONENTIAL].factor_b),
     .magnitude(functions[EXPONENTIAL].magnitude), .scale(functions[EXPONENTIAL].scale),
     .negative(functions[EXPONENTIAL].negative), .exact(functions[EXPONENTIAL].exact));
-  x87_logarithm #(.MULTIPLY_STAGES(M)) u_logarithm (.clk, .start, .elapsed, .y, .x,
+  assign functions[EXPONENTIAL].to_normalize = '0;
+  x87_logarithm #(.MULTIPLY_STAGES(M)) u_logarithm (.clk, .start, .elapsed, .y, .x, .y_normal, .x_normal,
+    .to_normalize(functions[LOGARITHM].to_normalize), .normalized(fixed_normalized), .normalized_top(fixed_top),
+    .to_shift(functions[LOGARITHM].to_shift), .shift_count(functions[LOGARITHM].shift_count), .shifted,
     .plus_one(operation == TRANSCENDENTAL_LOGARITHM_PLUS_ONE),
     .special(functions[LOGARITHM].special), .special_result(functions[LOGARITHM].special_result),
     .special_raised(functions[LOGARITHM].special_raised), .done(functions[LOGARITHM].done), .product,
@@ -144,33 +169,53 @@ module x87_transcendental
   end
   assign running_function = functions[function_of(s.operation)];
 
-  // ---- the bank: six multiplies, the running function's factors ----
-  for (genvar i = 0; i < 6; i++) begin : g_bank
+  // ---- the bank: four multiplies, the running function's factors ----
+  for (genvar i = 0; i < 4; i++) begin : g_bank
     logic signed [167:0] full;
     x87_fixed_multiply #(.A_BITS(84), .B_BITS(84), .STAGES(M), .SIGNED(1)) u_multiply (.clk,
       .a(running_function.factor_a[i]), .b(running_function.factor_b[i]), .product(full));
     assign product[i] = x87_fixed_t'(full >>> 82);
   end
 
-  // ---- normalized (x87_normalize.sv): the function's value, its bit 83 2^(1 + scale), the bits below it never
-  // all 0 but an exact value's ----
-  typedef struct packed {
-    logic               sign;
-    logic [127:0]       normalized;
-    logic signed [17:0] exponent, unbounded;
-  } normalized_t;
-  normalized_t normalized, normalized_q;
-  assign normalized.sign = running_function.negative;
-  x87_normalize u_normalize (.value({running_function.magnitude, 43'd0, !running_function.exact}),
-                             .top_exponent(18'sd16384 + running_function.scale), .bounded(s.underflow_masked),
-                             .normalized(normalized.normalized), .exponent(normalized.exponent),
-                             .unbounded(normalized.unbounded));
-  always_ff @(posedge clk) if (elapsed == s.normalized) normalized_q <= normalized;
+  // ---- two normalizers the running function shares (as the bank): each of its magnitudes moved so its top bit
+  // is at bit 82 (2^0), in the clock it gives them (its leading zeros counted once in the unit, not in each step
+  // that normalizes) ----
+  for (genvar i = 0; i < 2; i++) begin : g_normalizer
+    logic [99:0] value;
+    logic [6:0]  top;
+    assign value = running_function.to_normalize[i];
+    always_comb begin
+      top = '0;
+      for (int b = 0; b < 100; b++) if (value[b]) top = 7'(b);
+    end
+    assign fixed_top[i] = top;
+    assign fixed_normalized[i] = x87_fixed_t'(top > 7'd82 ? value >> (top - 7'd82) : value << (7'd82 - top));
+  end
+
+  // ---- a shifter the running function shares: its value moved left by its count (right, arithmetic, below
+  // 0), in the clock it gives them; one funnel, the value placed above as many zeros and shifted right ----
+  localparam int SHIFT_BITS = $bits(x87_shift_t);
+  always_comb begin
+    automatic logic signed [17:0] count = running_function.shift_count;
+    automatic logic [8:0] right = count > 18'(SHIFT_BITS) ? '0 : count < -18'(SHIFT_BITS) ? 9'(2 * SHIFT_BITS)
+                                : 9'(18'(SHIFT_BITS) - count);
+    automatic logic signed [2*SHIFT_BITS-1:0] placed = {running_function.to_shift, SHIFT_BITS'(0)};
+    shifted = x87_shift_t'(placed >>> right);
+  end
+
+  // ---- normalized (the port's x87_normalize.sv): the function's value, its bit 83 2^(1 + scale), the bits below
+  // it never all 0 but an exact value's ----
+  logic            sign_q;
+  x87_normalized_t normalized_q;
+  assign normalizing = running && elapsed == s.normalized;
+  assign to_normalize = '{value: {running_function.magnitude, 43'd0, !running_function.exact},
+                          top_exponent: 18'sd16384 + running_function.scale, bounded: s.underflow_masked};
+  always_ff @(posedge clk) if (normalizing) {sign_q, normalized_q} <= {running_function.negative, normalized};
 
   // ---- rounded at 64 bits by RC (x87_round.sv): a tiny result denormal with UE (UE unmasked: wrapped) ----
   x87_value_t  rounded;
   x87_raised_t rounded_raised;
-  x87_round u_round (.sign(normalized_q.sign), .normalized(normalized_q.normalized), .exponent(normalized_q.exponent),
+  x87_round u_round (.sign(sign_q), .normalized(normalized_q.normalized), .exponent(normalized_q.exponent),
                      .unbounded(normalized_q.unbounded), .precision(2'd3), .rounding(s.rounding),
                      .overflow_masked(s.overflow_masked), .underflow_masked(s.underflow_masked),
                      .result(rounded), .raised(rounded_raised));

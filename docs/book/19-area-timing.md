@@ -48,6 +48,16 @@ A copy per port pair still pays off where there are few ports. The
 micro-op queue had 24 copies (4 writes, 6 reads), so it went back to flops,
 banked so that each entry has one writer (chapter 8).
 
+Units that never work in the same clock can share their logic. In the
+transcendental unit only one method runs at a time, but each had its own
+leading-zero counts and shifters. Now two normalizers and one shifter in the
+frame serve all four methods. The sine and cosine's widest step became two
+clocks in a row (the bank takes new factors every clock, so nothing waits),
+so the bank needs four multipliers, not six. The divider and the
+transcendental unit, one micro-op at a time in the iterative slot, share
+the port's normalize. Together these took the transcendental unit from 23.8K
+LUTs to 16.4K, with the results bit for bit the same and no clock longer.
+
 ## 19.3 The board follows the design
 
 The DE10-Nano (41,910 ALMs) could not hold the core with the Pentium Pro's

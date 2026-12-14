@@ -9,7 +9,7 @@
 // a divisor of significand 1.0), a remainder's 6, with the claim six clocks before finishing and the wakeup two. The host must be
 // an x86 with an x87 (x86-64 has one): its FLD m80, FDIVP, FSQRT, FPREM, FPREM1 and FNSAVE are the reference
 // (FNSAVE: no wait, so no trap).
-#include "Vx87_divider.h"
+#include "Vx87_divider_bench.h"
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -58,11 +58,11 @@ static bool special(reg80 a, reg80 b, int op) {
 }
 // a finite value's exponent, normalized and unbiased
 static int exponent_of(reg80 v) { return ((v.se & 0x7FFF) ? (v.se & 0x7FFF) : 1) - 16383 - __builtin_clzll(v.m); }
-static Vx87_divider *c;
+static Vx87_divider_bench *c;
 static void tick() { c->clk = 0; c->eval(); c->clk = 1; c->eval(); }
 int main(int argc, char **argv) {
     long n = argc > 1 ? atol(argv[1]) : 1000000, bad = 0, slow = 0;
-    c = new Vx87_divider;
+    c = new Vx87_divider_bench;
     srand(7);
     c->reset = 1; tick(); c->reset = 0; c->flush = 0;
     static const int pcs[4] = {0, 2, 3, 1};

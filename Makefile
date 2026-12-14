@@ -296,12 +296,14 @@ core_x87_multiplier: rtl/core/x87_multiplier.sv $(X87_ROUNDING) rtl/core/hpro_pk
 	  sed 's/^/core_x87_multiplier: /' $(BUILD)/core_x87_multiplier.out; exit $$status
 # core_x87_divider: x87_divider.sv against the host's x87 on a million divides and roots (tb/core/x87_divider.cpp)
 .PHONY: core_x87_divider
-core_x87_divider: rtl/core/x87_divider.sv $(X87_ROUNDING) rtl/core/hpro_pkg.sv tb/core/x87_divider.cpp
+core_x87_divider: rtl/core/x87_divider.sv $(X87_ROUNDING) rtl/core/hpro_pkg.sv tb/core/x87_divider_bench.sv \
+                  tb/core/x87_divider.cpp
 	@verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
-	  --top-module x87_divider -Mdir $(BUILD)/core_x87_divider rtl/core/hpro_pkg.sv \
-	  rtl/core/x87_divider.sv $(X87_ROUNDING) tb/core/x87_divider.cpp > $(BUILD)/core_x87_divider.log 2>&1 \
+	  --top-module x87_divider_bench -Mdir $(BUILD)/core_x87_divider rtl/core/hpro_pkg.sv \
+	  rtl/core/x87_divider.sv $(X87_ROUNDING) tb/core/x87_divider_bench.sv tb/core/x87_divider.cpp \
+	  > $(BUILD)/core_x87_divider.log 2>&1 \
 	  || { cat $(BUILD)/core_x87_divider.log; exit 1; }
-	@$(BUILD)/core_x87_divider/Vx87_divider 1000000 > $(BUILD)/core_x87_divider.out; status=$$?; \
+	@$(BUILD)/core_x87_divider/Vx87_divider_bench 1000000 > $(BUILD)/core_x87_divider.out; status=$$?; \
 	  sed 's/^/core_x87_divider: /' $(BUILD)/core_x87_divider.out; exit $$status
 # core_x87_transcendental: x87_transcendental.sv against the host's x87 on a million transcendentals, within an
 # ulp, and against the truth (quadmath) rounded by RC (tb/core/x87_transcendental.cpp); its tables are what
@@ -315,13 +317,13 @@ x87_tables:
 X87_TRANSCENDENTAL := rtl/core/x87_transcendental.sv rtl/core/x87_trigonometric.sv rtl/core/x87_arctangent.sv \
                       rtl/core/x87_exponential.sv rtl/core/x87_logarithm.sv rtl/core/x87_fixed_multiply.sv \
                       $(X87_ROUNDING)
-core_x87_transcendental: x87_tables $(X87_TRANSCENDENTAL) rtl/core/hpro_pkg.sv tb/core/x87_transcendental.cpp \
-                         tb/core/x87_truth.h
+core_x87_transcendental: x87_tables $(X87_TRANSCENDENTAL) rtl/core/hpro_pkg.sv tb/core/x87_transcendental_bench.sv \
+                         tb/core/x87_transcendental.cpp tb/core/x87_truth.h
 	@verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Irtl/core \
-	  --top-module x87_transcendental -Mdir $(BUILD)/core_x87_transcendental rtl/core/hpro_pkg.sv \
-	  $(X87_TRANSCENDENTAL) tb/core/x87_transcendental.cpp -LDFLAGS -lquadmath \
+	  --top-module x87_transcendental_bench -Mdir $(BUILD)/core_x87_transcendental rtl/core/hpro_pkg.sv \
+	  $(X87_TRANSCENDENTAL) tb/core/x87_transcendental_bench.sv tb/core/x87_transcendental.cpp -LDFLAGS -lquadmath \
 	  > $(BUILD)/core_x87_transcendental.log 2>&1 || { cat $(BUILD)/core_x87_transcendental.log; exit 1; }
-	@$(BUILD)/core_x87_transcendental/Vx87_transcendental 1000000 > $(BUILD)/core_x87_transcendental.out; status=$$?; \
+	@$(BUILD)/core_x87_transcendental/Vx87_transcendental_bench 1000000 > $(BUILD)/core_x87_transcendental.out; status=$$?; \
 	  sed 's/^/core_x87_transcendental: /' $(BUILD)/core_x87_transcendental.out; exit $$status
 # core_x87_bcd: x87_bcd.sv against the host's x87 on a million FBLD and FBSTP (tb/core/x87_bcd.cpp)
 .PHONY: core_x87_bcd
