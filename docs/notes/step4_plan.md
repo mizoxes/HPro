@@ -1330,6 +1330,31 @@ programs in core_random, D21's rows, mutants.
     (46.3), store_data_port 44.3 (60.3: FST's conversion), rob 40.9, memory_queue 37.7, integer_queue 30.2,
     code_cache 30.0, data_memory 29.4, rename 25.2, store_queue 24.4, store_address_port 23.2, load_queue
     21.8, x87_queue 19.3; front_end and x87_port past Yosys's 8 GB again (to be counted by their parts).
+    **Measured (2026-12-14): the core at 5 ns on the ZU7EV** (build/vivado/core_zu7_200): 142,217 LUTs (62%),
+    157 DSPs, 72 BRAM36, **110.1 MHz** (worst 9.085 ns), 71,427 endpoints failing. By the block each ends in
+    (tools/vivado_blocks.tcl on the routed checkpoint, core.blocks: worst ns, failing, past 6/7/8 ns):
+    transcendental 9.09 11,630 (9,385/2,218/232); the x87 port's own 8.87 (its multiplier into w_result);
+    divider 8.73; store queue 8.65 3,115 (870 past 8: w_result's FST into store_data); front end 8.58 5,079
+    (gshare into the history and the return stack); integer queue 8.52 (the x87 port's e_uop into its young
+    bits); the ROB's x87 values 8.51 1,957 (store forwarding into FILD's conversion); data cache 8.50; the
+    integer ports 8.47 (w_result into w_result); load port 8.43; rename 8.41; memory queue 8.33 (its micro-ops
+    8.13, 3,525 past 7); the core's own 8.28 4,925; fetch 8.26 4,000; BTB 8.25 4,772; the ROB's results 8.18;
+    the micro-op queue 8.02 6,097; the integer queue's micro-ops 7.80 6,192; the code lines 7.43; the write
+    buffer 7.22; everything else under 7.1.
+    **Decided (2026-12-14): the way to 200 MHz.** (1) First the loops D21 allows no clock in, which decide
+    whether 200 MHz can be reached at the Pentium Pro's latencies at all: an ALU result bypassed into the next
+    ALU micro-op, the integer queue's wakeup and select, the load's three clocks, rename's chain within a
+    clock. Each is cut to what the loop itself needs; anything a loop carries that its next clock doesn't
+    need (a fault, a rare micro-op's result) goes beside it or a clock later. The integer port's worst (8.47
+    ns, 23 levels) is not the ALU: the bypassed operand goes through the REP string's batch and the segment
+    limit check (destination_faults) into the redirect, and that into the result's mux. (2) Then the units
+    with room in D21 (the transcendentals, the divider, BCD, the conversions, the front end within the
+    Pentium Pro's mispredict penalty) take more stages; a unit shared between methods takes registered
+    inputs, since a path through the shared shifter or normalizers from one method into another's register
+    (x_q through F2XM1's shift into the arctangent's sum, 38 levels) never carries data but is timed. (3)
+    Each change is checked as before (an equivalence bench or the host, make test, core_latency), and perf
+    measures clocks a frame wherever a clock moves. Fmax is taken as a band (placement noise, about 1 ns
+    run to run at 7 ns); a fix is judged by its paths' logic levels and delay.
     **Found on the way: what Yosys can't read** (the FO4 flow, after sv2v): a field selected from a call's
     result (now a local), an untyped assignment pattern in a port connection (now typed), numbers of tens of
     thousands of digits (the x87's tables: tools/split_literals.py splits them), and a call with constant
