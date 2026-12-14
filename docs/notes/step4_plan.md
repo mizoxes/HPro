@@ -1401,6 +1401,15 @@ programs in core_random, D21's rows, mutants.
     and flags) from the load's result registers as they are written: with the done a clock later, retirement
     waited a clock on every load, and "retf out; int in" (at its bound, 113 clocks) took 114. Built
     (2026-12-14): make test green, every latency row as before.
+    **Measured (2026-12-14): 134.6 MHz with the load in the bypass** (build/vivado/core_load_bypass, worst 7.43 ns;
+    52K endpoints past 6 ns). Then three changes that move no clock: the x87 port's operand bypass chosen at read
+    (a registered bit, as the integer ports', not a tag compare in the execute stage ahead of the adder's
+    alignment: 7.00 ns, a compare fanning out to 1,328 loads); the iterative units' claims from flops (`claimed`:
+    the count reaching 7 next clock), as the x87 select reads them; the address stage's adds of three, not four
+    (address_unit.sv: the segment's base added to the displacement as the operand is read), the dependent load's
+    bypass into the cache's address (7.15). Next: the aligner's second instruction (its window's 64:1 byte muxes
+    from `ends[first]`, a fanout of 915: 7.12), rename's commit into a dispatch's in_rob (7.17), the load's x87
+    conversions, the x87 units.
     **The work list (2026-12-14, tools/vivado_registers.tcl over the ten largest blocks; each worst path read
     cell by cell):**
     - *x87 select into every queue* (8.5 ns, 19 levels; the integer, memory and x87 queues' ready/spec/young and

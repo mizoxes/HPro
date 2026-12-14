@@ -226,7 +226,8 @@ module load_port
   segment_t         a_segment;
   logic [31:0]      a_base, a_index;
   logic [31:0]      a_address, a_next, a_previous;   // a retry's address as it was, and 4 after and before it
-  logic [31:0]      a_displacement_next, a_displacement_previous;
+  logic [31:0]      a_displacement;                // with the segment's base (address_unit.sv), and for the
+  logic [31:0]      a_displacement_next, a_displacement_previous;   // dwords after and before
   logic [1:0]       a_size;
   logic [2:0][PRODUCERS-1:0]     a_bypass;         // [source][from producer]
   register_t        a_merged;
@@ -239,6 +240,9 @@ module load_port
   logic             a_retry_outside;
   store_position_t  a_store;
   load_index_t      a_load;
+  logic [31:0]      read_segment_base;
+  assign read_segment_base = !is_port(load_function_t'(issue_uop.function_code[1:0])) ? segment_base[issue_uop.segment]
+                                                                                       : 32'd0;
   always_ff @(posedge clk) begin
     a_valid <= !reset && !flush && ((issue_valid && !(issue_speculative && w_blocked)) || r_retry);
     a_retry <= r_retry;
@@ -248,7 +252,7 @@ module load_port
     a_function <= r_retry ? r_retry_function : load_function_t'(issue_uop.function_code[1:0]);
     a_format <= r_retry ? r_retry_format : issue_uop.x87_format;
     a_data_pointer <= !r_retry && issue_uop.data_pointer;
-    a_segment_base <= !is_port(load_function_t'(issue_uop.function_code[1:0])) ? segment_base[issue_uop.segment] : 32'd0;
+    a_segment_base <= read_segment_base;
     a_checked <= !r_retry && !is_port(load_function_t'(issue_uop.function_code[1:0]))
               && issue_uop.segment != SEGMENT_LINEAR;
     a_segment <= issue_uop.segment;
@@ -256,8 +260,9 @@ module load_port
     a_address <= r_retry_address;
     a_next <= r_retry_address + 32'd4;
     a_previous <= r_retry_address - 32'd4;
-    a_displacement_next <= issue_uop.immediate + 32'd4;
-    a_displacement_previous <= issue_uop.immediate - 32'd4;
+    a_displacement <= read_segment_base + issue_uop.immediate;
+    a_displacement_next <= read_segment_base + issue_uop.immediate + 32'd4;
+    a_displacement_previous <= read_segment_base + issue_uop.immediate - 32'd4;
     a_store <= r_retry ? r_retry_store : issue_store;
     a_load <= r_retry ? r_retry_load : issue_load;
     a_base <= register_value(issue_uop.source_a, issue_in_rob[0], read_hit[0], read_value[0],
@@ -287,14 +292,12 @@ module load_port
   assign index_read = bypassed(a_index, a_bypass[1], 1'b0, all_w_result);
   assign null_selector = a_descriptor && index_read[15:2] == '0;
   assign index = a_descriptor ? index_read & 32'hFFF8 : index_read;
-  address_unit u_address (.segment_base(a_segment_base), .base, .index, .scale(a_uop.scale),
-                          .displacement(a_uop.immediate), .linear);
-  address_unit u_offset (.segment_base(32'd0), .base, .index, .scale(a_uop.scale),
-                         .displacement(a_uop.immediate), .linear(offset));
-  address_unit u_next (.segment_base(a_segment_base), .base, .index, .scale(a_uop.scale),
-                       .displacement(a_displacement_next), .linear(linear_next));
-  address_unit u_previous (.segment_base(a_segment_base), .base, .index, .scale(a_uop.scale),
-                           .displacement(a_displacement_previous), .linear(linear_previous));
+  address_unit u_address (.base, .index, .scale(a_uop.scale), .displacement(a_displacement), .address(linear));
+  address_unit u_offset (.base, .index, .scale(a_uop.scale), .displacement(a_uop.immediate), .address(offset));
+  address_unit u_next (.base, .index, .scale(a_uop.scale), .displacement(a_displacement_next),
+                       .address(linear_next));
+  address_unit u_previous (.base, .index, .scale(a_uop.scale), .displacement(a_displacement_previous),
+                           .address(linear_previous));
   assign address = a_retry ? a_address : linear;
   assign data_read_dword = address[31:2];
   assign data_read_next_dword = a_retry ? a_next[31:2] : linear_next[31:2];

@@ -133,7 +133,9 @@ module x87_transcendental
   logic       running;
   logic [5:0] to_write;                              // clocks to the write
   assign busy = running && to_write > 6'd2;          // (its grant two clocks before its start)
-  assign claim = running && to_write == 6'd7;
+  logic [5:0] started_to_write;                      // the count a start sets
+  logic       claimed;
+  assign claim = claimed;
   assign waking = running && to_write == 6'd3;
   assign finishing = running && to_write == 6'd1;
   typedef struct packed {
@@ -156,7 +158,7 @@ module x87_transcendental
     else if (start) begin
       running <= 1'b1;
       elapsed <= 6'd1;
-      to_write <= chosen.special ? 6'(LEAST) : chosen.done + 6'd2;
+      to_write <= started_to_write;
       s <= '{operation, chosen.special, chosen.special_result, chosen.special_raised, chosen.done + 6'd1,
              operation != TRANSCENDENTAL_SINCOS_SINE,
              x_class.denormal || function_of(operation) inside {2'(ARCTANGENT), 2'(LOGARITHM)} && y_class.denormal,
@@ -167,6 +169,10 @@ module x87_transcendental
       if (finishing) running <= 1'b0;
     end
   end
+  assign started_to_write = chosen.special ? 6'(LEAST) : chosen.done + 6'd2;
+  // the claim from a flop (the x87 queue's grant reads it early): to_write 7 from next clock
+  always_ff @(posedge clk)
+    claimed <= !(reset || flush) && (start ? started_to_write == 6'd7 : running && to_write == 6'd8);
   assign running_function = functions[function_of(s.operation)];
 
   // ---- the bank: four multiplies, the running function's factors ----

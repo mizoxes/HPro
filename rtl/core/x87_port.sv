@@ -50,13 +50,15 @@ module x87_port
   input  logic                           read_hit,
   input  logic [31:0]                    read_value,
   input  logic [REGISTERS-1:0][31:0]     architectural,
-  // the producers' finishing and write stages (the control word's), the load's failure in its write stage (a
-  // consumer granted on its early wakeup dropped) and its result (an x87 value's write stage)
+  // the producers' finishing and write stages (the control word's); the load's write stage (an x87 value's
+  // finishing stage, its failure dropping a consumer granted on its early wakeup) and its result (its write stage)
   input  logic [PRODUCERS-1:0]           all_finishing_valid,
   input  tag_t [PRODUCERS-1:0]           all_finishing_tag,
   input  logic [PRODUCERS-1:0]           all_w_valid,
   input  tag_t [PRODUCERS-1:0]           all_w_tag,
   input  logic [PRODUCERS-1:0][31:0]     all_w_result,
+  input  logic                           load_valid,
+  input  tag_t                           load_tag,
   input  logic                           load_failed,
   input  logic                           load_result_valid,
   input  tag_t                           load_result_tag,
@@ -87,8 +89,8 @@ module x87_port
   uop_t                     e_uop;
   tag_t                     e_tag;
   x87_value_t [1:0]         e_operand;
-  logic [1:0]               e_in_rob;
-  tag_t [1:0]               e_source;
+  logic [1:0]               e_from_w, e_from_load;   // [operand]: its producer finishing as it read: this port, or
+                                                     // the load (its value in the write stage, or the result, now)
   logic [31:0]              e_control;
   logic [PRODUCERS-1:0]     e_control_bypass;
   // the micro-op's class, decoded as it issues (the iterative units' claims and the long wake come from them
@@ -108,8 +110,10 @@ module x87_port
                                 issue_source[0]);
     e_operand[1] <= x87_operand(issue_uop.source_b, issue_in_rob[1], x87_read_hit[1], x87_read_value[1],
                                 issue_source[1]);
-    e_in_rob <= issue_in_rob[1:0];
-    e_source <= issue_source[1:0];
+    for (int k = 0; k < 2; k++) begin
+      e_from_w[k] <= issue_in_rob[k] && finishing_valid && finishing_tag == issue_source[k];
+      e_from_load[k] <= issue_in_rob[k] && load_valid && load_tag == issue_source[k];
+    end
     e_control <= register_value(full_register(CONTROL), issue_in_rob[2], read_hit,
                                 read_value, architectural[CONTROL],
                                 producer_in(issue_in_rob[2], issue_source[2], all_w_valid, all_w_tag), all_w_result);
@@ -117,15 +121,12 @@ module x87_port
   end
 
   // ---- execute ----
-  // (a producer granted the clock before its consumer writes as the consumer executes; a load in its write
-  // stage as the consumer read, in its result now)
+  // (a producer granted the clock before its consumer writes as the consumer executes)
   x87_value_t [1:0] operand;
   logic [31:0]      control;
   always_comb begin
     for (int k = 0; k < 2; k++)
-      operand[k] = e_in_rob[k] && w_valid && w_tag == e_source[k] ? w_result
-                 : e_in_rob[k] && load_result_valid && load_result_tag == e_source[k] ? load_result_x87_value
-                 : e_operand[k];
+      operand[k] = e_from_w[k] ? w_result : e_from_load[k] ? load_result_x87_value : e_operand[k];
     control = bypassed(e_control, e_control_bypass, 1'b0, all_w_result);
   end
 

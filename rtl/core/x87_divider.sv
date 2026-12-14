@@ -189,11 +189,17 @@ module x87_divider
   logic [127:0]       radicand;            // a root's radicand bits still to come, from the top
   logic signed [17:0] top_exponent;        // the result's, at the quotient's or root's first bit
   assign busy = running && to_write > 7'd2;   // (its grant two clocks before its start)
-  assign claim = running && to_write == 7'd7 || start && remainder;
+  logic [6:0] started_to_write;             // the count a start sets
+  logic       claimed;
+  assign claim = claimed || start && remainder;
   assign waking = running && to_write == 7'd3;
   assign finishing = running && to_write == 7'd1;
   logic [5:0] least;                       // the steps waited to: a remainder claimed at its start
   assign least = remainder ? 6'd3 : 6'd4;
+  assign started_to_write = (unpacked.steps < least ? 7'(least) : 7'(unpacked.steps)) + 7'd3;
+  // the claim from a flop (the x87 queue's grant reads it early): to_write 7 from next clock
+  always_ff @(posedge clk)
+    claimed <= !(reset || flush) && (start ? started_to_write == 7'd7 : running && to_write == 7'd8);
   logic stepping, adjusting;               // a digit or the adjustment, after the setup down to clock 3
   assign stepping = running && !setting_up && to_write >= 7'd3 && to_write <= 7'(u.steps) + 7'd2;
   assign adjusting = stepping && u.adjusts && to_write == 7'd3;
@@ -235,7 +241,7 @@ module x87_divider
     end else if (start) begin
       running <= 1'b1;
       setting_up <= 1'b1;
-      to_write <= (unpacked.steps < least ? 7'(least) : 7'(unpacked.steps)) + 7'd3;
+      to_write <= started_to_write;
       u <= unpacked;
     end else if (running) begin
       setting_up <= 1'b0;

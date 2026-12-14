@@ -54,11 +54,14 @@ module store_address_port
   uop_t             a_uop;
   logic [31:0]      a_base, a_index;
   logic [1:0][PRODUCERS-1:0]     a_bypass;         // [source][from producer]
+  logic [31:0]      a_displacement;                // with the segment's base (address_unit.sv)
   always_ff @(posedge clk) begin
     a_valid <= !reset && !flush && issue_valid && !(issue_speculative && load_failed);
     a_tag <= issue_tag;
     a_uop <= issue_uop;
     a_store <= issue_store;
+    a_segment_base <= segment_base[issue_uop.segment];
+    a_displacement <= segment_base[issue_uop.segment] + issue_uop.immediate;
     a_base <= register_value(issue_uop.source_a, issue_in_rob[0], read_hit[0], read_value[0],
                              architectural[issue_uop.source_a.number],
                              producer_in(issue_in_rob[0], issue_source[0], all_w_valid, all_w_tag), all_w_result);
@@ -70,14 +73,11 @@ module store_address_port
   assign a_size = a_uop.size;
   assign a_unlocks = a_uop.function_code[STORE_UNLOCKS];
   assign a_data_pointer = a_uop.data_pointer;
-  assign a_segment_base = segment_base[a_uop.segment];
   assign a_assists = a_uop.size == 2'd3 && address[1:0] != 2'd0;
   assign a_segment = a_uop.segment;
   logic [31:0] base, index;
   assign base = bypassed(a_base, a_bypass[0], 1'b0, all_w_result);
   assign index = bypassed(a_index, a_bypass[1], 1'b0, all_w_result);
-  address_unit u_address (.segment_base(a_segment_base), .base, .index, .scale(a_uop.scale),
-                          .displacement(a_uop.immediate), .linear(address));
-  address_unit u_offset (.segment_base(32'd0), .base, .index, .scale(a_uop.scale),
-                         .displacement(a_uop.immediate), .linear(a_offset));
+  address_unit u_address (.base, .index, .scale(a_uop.scale), .displacement(a_displacement), .address);
+  address_unit u_offset (.base, .index, .scale(a_uop.scale), .displacement(a_uop.immediate), .address(a_offset));
 endmodule

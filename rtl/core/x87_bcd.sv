@@ -77,7 +77,11 @@ module x87_bcd
   logic [71:0] digits;                     // FBLD's from the top; FBSTP's so far
   logic [63:0] binary;                     // FBLD's integer so far; FBSTP's bits from the top (its 60)
   assign busy = running && to_write > 7'd2;   // (its grant two clocks before its start)
-  assign claim = running && to_write == 7'd7;
+  logic       claimed;
+  assign claim = claimed;
+  // the claim from a flop (the x87 queue's grant reads it early): to_write 7 from next clock
+  // (a start's count is past 7)
+  always_ff @(posedge clk) claimed <= !(reset || flush) && !start && running && to_write == 7'd8;
   assign waking = running && to_write == 7'd3;
   assign finishing = running && to_write == 7'd1;
   logic stepping;
