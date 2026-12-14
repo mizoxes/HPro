@@ -1508,6 +1508,16 @@ programs in core_random, D21's rows, mutants.
   (Quake's DOS extender may page), (5) M6f and M6g; (6) M7: the system on the ZCU104 (DDR4 through the
   processing system's ports, video, keyboard, the SD card), Quake's demo1, and a screenshot read from the
   frame buffer by the ARM side; timing toward 200 MHz alongside throughout.
+- **Built (2026-12-15): first light, in simulation** (`make first_light`, part of `make test`). Decided: a test
+  board that serves the core as tb/core's bus slave does at seed 0, so the core needs no change and a program's
+  end on the board is the model's: rtl/bringup/test_board.sv (256 KB of block RAM, the 64 K ports with IN's
+  add-one, KEN# a control bit: off, every store reaches memory, which then compares exactly; on, lines fill),
+  its host side an AXI4 slave, which the FPGA gives to Vivado's JTAG-to-AXI master (rtl/bringup/first_light.sv,
+  zcu104.xdc; tools/first_light.sh builds the bitstream, tools/first_light.tcl drives it) and the simulation to
+  a C++ host doing what the JTAG does (tb/bringup/tb.cpp). Why JTAG and not the ARM: no software on the
+  processing system to write or boot for the first light, and the board's one USB cable does it. The ends come
+  from the model (tools/first_light/expect.c: a program's first `jmp $`), leaving out what can't compare (RDTSC,
+  the transcendentals' last ulp). The runs: reg, memory, io and full, each uncached and cached, as the model's.
 - **M6d: external interrupts** (stage D): INTR (two INTA cycles) and NMI taken between instructions, the STI and
   MOV SS shadows, HLT woken; the testbench's injection told to the model at the same instruction.
 - **M6e: paging** (stage E, docs/notes/paging.md): CR0.PG, the TLB and the walker (HSoC's), #PF with CR2, A and

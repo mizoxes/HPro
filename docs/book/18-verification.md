@@ -91,7 +91,20 @@ measured instead, and the reason it stays is recorded.
 slower than the Pentium Pro fails it, as does a trained branch run that
 flushes more than allowed.
 
-## 18.6 The method around it
+## 18.6 On the board
+
+The same programs run on the FPGA, far faster than in simulation. The core
+sits on a test board, `rtl/bringup/test_board.sv`, which serves it exactly as
+the testbench's bus slave does: block RAM for memory and the I/O ports, with
+KEN# switched by the host. Its other side is an AXI4 slave. On the ZCU104
+that slave is driven by Vivado's JTAG-to-AXI master (`tools/first_light.tcl`):
+the host loads a program, runs it to its `jmp $`, and reads memory, the ports,
+the registers and the flags back. `tools/first_light.py` then compares them
+with the model's end. In simulation a C++ host drives the same slave
+(`make first_light`), so the board's harness is itself tested before the
+board runs it.
+
+## 18.7 The method around it
 
 - Every block is built in a small step, green before the next (D7).
 - A bug found is reproduced as a test before it is fixed, then the fix is

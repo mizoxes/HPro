@@ -7,7 +7,7 @@ BUILD := build
 
 .PHONY: all test clean
 all: test
-test: host_check model_programs model_random_system hasm_check perf_test core_random core_random_system core_system core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_integer core_x87_load_integer core_x87_multiplier core_x87_divider core_x87_exponent core_x87_bcd core_x87_transcendental core_directed
+test: host_check model_programs model_random_system hasm_check perf_test core_random core_random_system core_system core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_integer core_x87_load_integer core_x87_multiplier core_x87_divider core_x87_exponent core_x87_bcd core_x87_transcendental core_directed first_light
 clean:
 	rm -rf $(BUILD)
 
@@ -191,6 +191,21 @@ core_random: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	  $(BUILD)/hasm $(BUILD)/core_random/p.asm -o $(BUILD)/core_random/p.bin && \
 	  $(BUILD)/core_tb/Vcore $(BUILD)/core_random/p.bin $$s > /dev/null || { echo "core_random: $$m seed $$s failed"; exit 1; }; \
 	done; done; echo "core_random: $(CORE_SEEDS) programs passed in each mode ($(CORE_MODES))"
+# first_light: the FPGA's test board in simulation (rtl/bringup, tb/bringup), its host side driven as the
+# board's JTAG drives it: FIRST_LIGHT_SEEDS programs a mode, each run uncached (memory compared too) and cached
+# against the model's end (tools/first_light.py; on the board: tools/first_light.sh and first_light.tcl)
+FIRST_LIGHT_SEEDS ?= 10
+BRINGUP_SOURCES := $(CORE_SOURCES) rtl/bringup/test_board.sv rtl/bringup/test_system.sv
+$(BUILD)/first_light/sim/Vtest_system: $(BRINGUP_SOURCES) rtl/core/predecode.svh rtl/core/x87_tables.svh tb/bringup/tb.cpp
+	verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
+	  -Irtl/core --top-module test_system -Mdir $(BUILD)/first_light/sim $(BRINGUP_SOURCES) tb/bringup/tb.cpp
+.PHONY: first_light
+first_light: $(BUILD)/first_light/sim/Vtest_system $(BUILD)/hasm
+	@python3 tools/first_light.py prepare $(BUILD)/first_light/runs $(FIRST_LIGHT_SEEDS) > /dev/null
+	@for d in $(BUILD)/first_light/runs/*/; do [ -f $$d/state.txt ] || continue; \
+	  $(BUILD)/first_light/sim/Vtest_system $$d/program.bin $$d > /dev/null && \
+	  $(BUILD)/first_light/sim/Vtest_system $$d/program.bin $$d cached > /dev/null || { echo "first_light: $$d"; exit 1; }; \
+	done; echo "first_light: the test board's runs end as the model's"
 # core_random_system: CORE_SEEDS of HSoC's random system programs (its tools/random_system.py, read, never
 # written) in each stage the milestones have reached (M6a: A; M6b: B; M6c: C), each run to its HLT
 CORE_SYSTEM_STAGES ?= A B C
