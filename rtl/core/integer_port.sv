@@ -12,12 +12,14 @@
 //   multiply three clocks: the multiplier's two (the product), then its
 //           half, merged, and the flags (a multiply's write stage is its
 //           grant's sixth clock: it wakes its consumers from the first);
+//   check   a check's three clocks (integer_check.sv: KIND_SYSTEM's and
+//           KIND_PROTECTION's micro-ops), with a multiply's timing;
 //   write   the result into its ROB entry (the core's ROB port), and
 //           meanwhile bypassed to consumers; a branch that went where fetch
 //           didn't gives where it went and the front end's state after it
 //           (fetch starts again from them: core.sv).
 // The finishing stage is whichever is in the write stage next clock: a
-// one-clock micro-op's execute, the multiply's last clock, the divider's
+// one-clock micro-op's execute, the multiply's or the check's last clock, the divider's
 // final one (the queue lets only one write a clock: its grants are blocked
 // by a long wakeup three clocks before, and by the divider's write six).
 module integer_port
@@ -119,7 +121,6 @@ module integer_port
   assign issue_image = issue_uop.kind == KIND_PROTECTION && issue_uop.function_code == 4'(PROTECTION_IMAGE);
   assign issue_setup = string_setup_t'(issue_uop.immediate[$bits(string_setup_t)-1:0]);
   logic [31:0]                   result, target;
-  string_batch_t                 string_batch;
   flags_t                        result_flags;
   logic                          redirect, fell_through, raises;
   always_ff @(posedge clk) begin
@@ -141,18 +142,16 @@ module integer_port
     for (int j = 0; j < 3; j++) x_bypass[j] <= producer_in(issue_in_rob[j], issue_source[j], all_finishing_valid, all_finishing_tag);
     w_valid <= !reset && !flush && finishing_valid;
     w_tag <= finishing_tag;
-    w_result <= m3_valid ? m3_value : divider_finishing ? (divider_overflows ? 32'd0 : quotient)
-              : taking_remainder ? remainder : result;
-    w_raises <= x_one_clock && raises || divider_finishing && divider_overflows;
-    w_flags <= m3_valid ? m3_flags : result_flags;
-    w_redirect <= x_one_clock && redirect;
-    w_string_setup <= !reset && !flush && x_one_clock && x_uop.kind == KIND_SYSTEM
-                   && x_uop.function_code == 4'(SYSTEM_STRING_SETUP);
-    w_string_miss <= !reset && !flush && x_one_clock && x_uop.kind == KIND_SYSTEM
-                  && x_uop.function_code == 4'(SYSTEM_STRING_CHECK) && redirect;
-    w_string_eip <= x_uop.eip;
-    w_string_batch <= string_batch;
-    w_target <= target;
+    w_result <= m3_valid ? m3_value : c3_valid ? check_value
+              : divider_finishing ? (divider_overflows ? 32'd0 : quotient) : taking_remainder ? remainder : result;
+    w_raises <= x_one_clock && raises || c3_valid && check_raises || divider_finishing && divider_overflows;
+    w_flags <= m3_valid ? m3_flags : c3_valid ? check_flags : result_flags;
+    w_redirect <= x_one_clock && redirect || c3_valid && check_redirect;
+    w_string_setup <= !reset && !flush && c3_valid && c3_setup;
+    w_string_miss <= !reset && !flush && c3_valid && c3_check && check_redirect;
+    w_string_eip <= check_target;
+    w_string_batch <= check_batch;
+    w_target <= c3_valid ? check_target : target;
     w_fell_through <= x_one_clock && fell_through;
     // (a far transfer's never resteers: the instructions after it may be in another frame, step4_plan.md M6b3)
     w_resteer <= !reset && !flush && x_one_clock && redirect && x_uop.branch != BRANCH_NONE
@@ -176,10 +175,30 @@ module integer_port
     taking_remainder = x_valid && x_uop.kind == KIND_DIVIDE && x_uop.function_code[DIVIDE_REMAINDER];
   end
   integer_unit #(.SHIFTER(SHIFTER)) u_unit (.uop(x_uop), .a, .b, .base, .c, .shift_amount(shifter_amount),
-    .shift_nothing(shifter_nothing), .flags_in(flags_operand), .tsc,
-    .cpl(architectural[SELECTOR + int'(SEGMENT_CS)][1:0]),
-    .source_part(x_source_part), .destination_part(x_destination_part), .task_part, .fetch_base, .value(result),
-    .flags(result_flags), .redirect, .target, .fell_through, .string_batch, .raises);
+    .shift_nothing(shifter_nothing), .flags_in(flags_operand), .cpl(architectural[SELECTOR + int'(SEGMENT_CS)][1:0]),
+    .fetch_base, .value(result), .flags(result_flags), .redirect, .target, .fell_through, .raises);
+
+  // check: its operands into integer_check, its outcome three clocks later (c3), as a multiply's
+  logic          c1_valid, c2_valid, c3_valid;
+  tag_t          c1_tag, c2_tag, c3_tag;
+  logic          c1_setup, c2_setup, c3_setup, c1_check, c2_check, c3_check;   // a string's setup; its check
+  logic [31:0]   check_value, check_target;
+  flags_t        check_flags;
+  logic          check_redirect, check_raises;
+  string_batch_t check_batch;
+  integer_check u_check (.clk, .uop(x_uop), .a, .b, .base, .c, .flags_in(flags_operand), .tsc,
+    .cpl(architectural[SELECTOR + int'(SEGMENT_CS)][1:0]), .source_part(x_source_part),
+    .destination_part(x_destination_part), .task_part, .value(check_value), .flags(check_flags),
+    .redirect(check_redirect), .target(check_target), .string_batch(check_batch), .raises(check_raises));
+  always_ff @(posedge clk) begin
+    c1_valid <= !reset && !flush && x_valid && checks_late(x_uop);
+    c2_valid <= !reset && !flush && c1_valid;
+    c3_valid <= !reset && !flush && c2_valid;
+    {c1_tag, c1_setup, c1_check} <= {x_tag, x_uop.kind == KIND_SYSTEM && x_uop.function_code == 4'(SYSTEM_STRING_SETUP),
+                                     x_uop.kind == KIND_SYSTEM && x_uop.function_code == 4'(SYSTEM_STRING_CHECK)};
+    {c2_tag, c2_setup, c2_check} <= {c1_tag, c1_setup, c1_check};
+    {c3_tag, c3_setup, c3_check} <= {c2_tag, c2_setup, c2_check};
+  end
 
   // a shift's count: as read (or the immediate), else from the write stage the bypass names, each decoded
   logic [INTEGER_PORTS:0][6:0] amounts;
@@ -282,8 +301,8 @@ module integer_port
     end
   endgenerate
 
-  assign finishing_valid = x_one_clock || m3_valid || divider_finishing;
-  assign finishing_tag = m3_valid ? m3_tag : divider_finishing ? divider_tag : x_tag;
-  assign long_wake = m1_valid || divider_wake;
-  assign long_tag = m1_valid ? m1_tag : divider_tag;
+  assign finishing_valid = x_one_clock || m3_valid || c3_valid || divider_finishing;
+  assign finishing_tag = m3_valid ? m3_tag : c3_valid ? c3_tag : divider_finishing ? divider_tag : x_tag;
+  assign long_wake = m1_valid || c1_valid || divider_wake;
+  assign long_tag = m1_valid ? m1_tag : c1_valid ? c1_tag : divider_tag;
 endmodule

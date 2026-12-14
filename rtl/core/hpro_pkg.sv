@@ -82,10 +82,12 @@ package hpro_pkg;
                     // to a plus b (JUMP_FAR), or to a (JUMP_ALWAYS); the immediate: the target predicted
     KIND_NOP,
     KIND_MULTIPLY,  // a multiplier's product of a and b at the size (MULTIPLY_SIGNED, MULTIPLY_HIGH), 4 clocks
-    KIND_PROTECTION,  // a protection instruction's piece (protection_function_t: LAR, LSL, VERR, VERW, ARPL, LTR)
+    KIND_PROTECTION,  // a protection instruction's piece (protection_function_t: LAR, LSL, VERR, VERW, ARPL, LTR),
+                      // 4 clocks (integer_check.sv)
     KIND_EVENT,     // an event raised (b's, the immediate's event_t; with EVENT_ON_OVERFLOW only when OF: INTO's),
                     // taken at retirement (rob.sv)
-    KIND_SYSTEM,    // a value of the processor's (system_function_t): CPUID's for the leaf in a, the time-stamp counter
+    KIND_SYSTEM,    // a value of the processor's (system_function_t), 4 clocks (integer_check.sv): CPUID's for the leaf in
+                    // a, the time-stamp counter
     KIND_DIVIDE,    // the divider's quotient of EDX:EAX (source a, the third source) by b, on port 1; or, with
                     // DIVIDE_REMAINDER, the remainder it holds (DIVIDE_SIGNED)
     KIND_LOAD,            // the destination from memory at the address, at the size: zero-extended, or, into a
@@ -950,13 +952,21 @@ package hpro_pkg;
   endfunction
   // a micro-op whose result takes more than a clock: a multiply's 4, a divide's 11 to 35 (its remainder is
   // one-clock: it takes what the divider holds)
+  // KIND_SYSTEM's and KIND_PROTECTION's micro-ops: an integer port's checks (integer_check.sv), long but rare
+  function automatic logic checks_late(input uop_t uop);
+    checks_late = uop.kind == KIND_SYSTEM || uop.kind == KIND_PROTECTION;
+  endfunction
+  // a multiply or a check: written in its grant's sixth clock (integer_port.sv)
+  function automatic logic writes_sixth(input uop_t uop);
+    writes_sixth = uop.kind == KIND_MULTIPLY || checks_late(uop);
+  endfunction
   function automatic logic long_latency(input uop_t uop);
-    long_latency = uop.kind == KIND_MULTIPLY || uop.kind == KIND_DIVIDE && !uop.function_code[DIVIDE_REMAINDER];
+    long_latency = writes_sixth(uop) || uop.kind == KIND_DIVIDE && !uop.function_code[DIVIDE_REMAINDER];
   endfunction
 
   // ---- wakeup: this clock's producers waking their consumers ----
   // An integer micro-op wakes its consumers as it is granted, three clocks before its write stage; a long one
-  // (a multiply, a divide) wakes them three clocks before its write stage too, from its port (a flop, never
+  // (a multiply, a check, a divide) wakes them three clocks before its write stage too, from its port (a flop, never
   // speculative: past its read stage, it can no longer be cancelled). A load wakes them early, from its address
   // stage, before its outcome: two clocks later it has its value, or it is blocked (a miss, or a store). So
   // a ready bit woken by a load, or by a micro-op granted on such a bit, is speculative: its age is the

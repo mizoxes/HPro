@@ -12,7 +12,7 @@
 // into the lowest free slots. A source is ready once its producer wakes it:
 // a one-clock integer micro-op as it is granted (its consumer is granted
 // the clock after it and executes the clock after it), a long one (multiply,
-// divide) from its port three clocks before its write stage, the same
+// check, divide) from its port three clocks before its write stage, the same
 // distance (hpro_pkg's wakeup), a load early, from its address
 // stage (hpro_pkg's wakeup): its consumer is granted two clocks before the
 // load has its value, and reads it from the load's write stage. Such a ready
@@ -23,7 +23,8 @@
 // waiting again. A bit takes a wakeup only while it is clear (a ROB tag is
 // reused: a stale tag's wakeup must not touch a confirmed bit). A port's write stage takes one result a clock: a long wakeup on a port
 // blocks its one-clock grants that clock (they would write with it), the
-// divider's write six clocks ahead blocks port 1's multiplies, and a divide
+// divider's write six clocks ahead blocks port 1's multiplies and checks (each written its grant's sixth
+// clock: hpro_pkg's writes_sixth), and a divide
 // waits for the divider (busy, or a divide granted in the two clocks before
 // it starts). Sources: a, b and the third (the flags, or the destination's
 // register: hpro_pkg's reads_destination). Age is a matrix: older[i][j] when
@@ -87,8 +88,8 @@ module integer_queue
   logic [ENTRIES-1:0]             held;           // granted last clock on a bit of age 1: its slot kept until its
                                                   // load's outcome (valid again if the load fails)
   logic [ENTRIES-1:0]             young;          // a source's bit has age 2 (from the ages: a flop for the select)
-  logic [ENTRIES-1:0]             one_clock, multiply, divide;   // the micro-op's latency class (the remainder is
-                                                                 // one-clock)
+  logic [ENTRIES-1:0]             one_clock, sixth, divide;   // the micro-op's latency class (the remainder is
+                                                             // one-clock)
   logic                           divide_granted, divide_starting;   // a divide granted last clock, the clock before
   tag_t                           source [ENTRIES][3];
   logic [ENTRIES-1:0][ENTRIES-1:0] older;
@@ -129,7 +130,7 @@ module integer_queue
       request[i] = valid[i] && &ready[i] && !(failed && young[i]);
       for (int p = 0; p < INTEGER_PORTS; p++)
         asks[p][i] = request[i] && (either[i] || port[i] == 1'(p))
-                  && !(one_clock[i] && long_wake[p] || multiply[i] && p == 1 && divider_writes_in_6
+                  && !(one_clock[i] && long_wake[p] || sixth[i] && p == 1 && divider_writes_in_6
                        || divide[i] && divider_taken);
       own[i] = asks[1][i] && !either[i];
     end
@@ -263,7 +264,7 @@ module integer_queue
                     && write_uop[k].kind != KIND_DIVIDE && !reads_counter(write_uop[k]);
           port[i] <= write_uop[k].kind == KIND_DIVIDE;
           one_clock[i] <= !long_latency(write_uop[k]);
-          multiply[i] <= write_uop[k].kind == KIND_MULTIPLY;
+          sixth[i] <= writes_sixth(write_uop[k]);
           divide[i] <= write_uop[k].kind == KIND_DIVIDE && !write_uop[k].function_code[DIVIDE_REMAINDER];
           tag[i] <= write_tag[k];
           in_rob[i] <= write_in_rob[k];
