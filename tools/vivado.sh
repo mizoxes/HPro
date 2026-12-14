@@ -1,6 +1,6 @@
 #!/bin/sh
-# vivado.sh: a design's area and Fmax on HPro's FPGA, the Kria KV260's XCK26
-# (step4_plan.md, 2026-12-12: Zynq UltraScale+, xck26-sfvc784-2LV-c). Vivado
+# vivado.sh: a design's area and Fmax on HPro's FPGA, a ZU7EV, the ZCU104's
+# (step4_plan.md, 2026-12-14: Zynq UltraScale+, xczu7ev-ffvc1156-2-e). Vivado
 # (the free edition) builds the design alone, out of context (no I/O buffers,
 # no pin limits), one clock at VIVADO_CLOCK_NS, in a non-project run. A block
 # measured this way should register its inputs and outputs, so its Fmax is its
@@ -9,9 +9,7 @@
 # an endpoint (the blocks they join: TOP.timing gives only the worst).
 #
 # usage: tools/vivado.sh WORK TOP SOURCES...
-#   VIVADO_PART            the device (default the XCK26; a larger UltraScale+
-#                          of its speed grade, as xczu7ev-ffvc1156-2LV-e,
-#                          times a design the XCK26 can't hold)
+#   VIVADO_PART            the device (default the ZU7EV of speed grade -2)
 #   VIVADO_CLOCK_NS        the clock constraint (default 5: tighter than
 #                          reachable, so placement and routing work for speed)
 #   VIVADO_THREADS         the threads placement and routing may use (default 4:
@@ -40,7 +38,7 @@ for source in "$@"; do sources="$sources $(realpath "$source")"; done
 cat > "$work/$top.tcl" <<EOF
 set_param general.maxThreads 1
 read_verilog -sv {$sources}
-synth_design -top $top -part ${VIVADO_PART:-xck26-sfvc784-2LV-c} -mode out_of_context -flatten_hierarchy ${VIVADO_FLATTEN:-rebuilt} -include_dirs {$(realpath rtl) $(realpath rtl/core)}
+synth_design -top $top -part ${VIVADO_PART:-xczu7ev-ffvc1156-2-e} -mode out_of_context -flatten_hierarchy ${VIVADO_FLATTEN:-rebuilt} -include_dirs {$(realpath rtl) $(realpath rtl/core)}
 if {[llength [get_ports -quiet clk]]} {
   create_clock -name clk -period $clock_ns [get_ports clk]
 } else {

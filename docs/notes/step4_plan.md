@@ -1355,6 +1355,69 @@ programs in core_random, D21's rows, mutants.
     Each change is checked as before (an equivalence bench or the host, make test, core_latency), and perf
     measures clocks a frame wherever a clock moves. Fmax is taken as a band (placement noise, about 1 ns
     run to run at 7 ns); a fix is judged by its paths' logic levels and delay.
+    **Done (2026-12-14): the integer port's checks in three stages of their own** (integer_check.sv). KIND_SYSTEM's
+    and KIND_PROTECTION's micro-ops (a REP string's setup and check, the protection checks, the probes, CPUID,
+    the counter, a control register's or descriptor's piece) take a multiply's timing (hpro_pkg's writes_sixth:
+    written the grant's sixth clock, woken from the first stage, so the queue's rules hold unchanged: a long
+    wake blocks the port's one-clock grants, the divider's write blocks port 1's): the operands registered
+    (c1), every check, room and value beside the others (c2), the batch chosen and the result merged (c3).
+    D21 holds: REPE CMPSD 8 22.67 (29; 22 before), REP MOVSD 1 3 (3), every other string row as before; CPUID
+    and RDTSC 4 (23-48, 31). make test green. FO4: integer_port 57.2 -> 40.9; its one-clock execute now about
+    5 ns in osu035 (w_flags 5.07, w_result 4.97), the checks' c2 7.7 (an image's two adds into the segment
+    check: to rebalance with c3 if Vivado ranks it).
+    **Found (2026-12-14): the transcendental unit at 5 ns** (tools/vivado_registers.tcl: a block's failing
+    registers, each with its worst path's levels and start). Its worst run through the shared units from one
+    method into another's register (x_q through the operands' normal forms, F2XM1's shift input, the function
+    mux and the shifter into the arctangent's sum, 38 levels; the arctangent's split numerator through the
+    shared normalizer into the logarithm's lead, 36), and the bank's multiplies fail inside at 7.4-7.7 ns
+    (the step's factor mux, decoded from `elapsed`, into the DSPs). The way: the operands' normal forms made
+    at the start, the shared units' and the bank's inputs registered, the multiply given more stages. Every
+    method has room for the clocks this adds but FPATAN (12 + 7M: seven dependent multiplies; 36 against 44),
+    which needs an evaluation with fewer dependent multiplies first.
+    **Decided (2026-12-14): the part is xczu7ev-ffvc1156-2-e**, the ZCU104's (the common ZU7EV board), at 0.85 V;
+    the runs before used -2LV-e (0.72 V, slower). tools/vivado.sh defaults to it.
+    **Measured (2026-12-14): the one-clock loops make 5 ns** (each block alone on the -2 part, its ports timed as
+    registers, VIVADO_COMBINATIONAL): integer_queue 230.7 MHz (wakeup and select, 9 levels, 5,568 LUTs),
+    integer_port 240.8 MHz (the bypass into the ALU into w_result, 11 levels; after the checks moved out). So the
+    work is the paths between blocks and the units with room, not the loops D21 fixes.
+    **Measured (2026-12-14): the core at 130.7 MHz on the -2 part** (build/vivado/core_zu7_2e: the checks in their
+    own stages, the x87 e stage's classes from flops; 141,646 LUTs), worst 7.65 ns, none past 8. Its slowest now:
+    FST's and FIST's conversions into the store queue (7.65, 22 levels); the load's write stage, where a forwarded
+    store's data is chosen (`w_forward_store`), aligned, merged, converted for FLD, and taken into every
+    consumer's read registers (the integer ports' operands 7.27, the x87 port's 7.45, the store data's 7.41, the
+    ROB's x87 values 7.03); the transcendental unit (7.55); the front end's given micro-ops (7.41, 19 levels from
+    the aligner's count); the load's failure (7.36, 13); the integer queue's young bits (7.13).
+    **Decided (2026-12-14): the load joins the bypass as an integer port does.** A load's value was made in its
+    write stage and taken, in the same clock, into each consumer's read registers (the integer and store ports'
+    operands, the x87 port's, the store data's, the ROB's x87 values): the forwarded store's choice, its
+    alignment, the merge, FLD's conversion and every consumer's read mux in one clock, across the blocks (7.0 to
+    7.45 ns). Now its write stage is its finishing stage, and the value is registered in the load port (its write
+    stage a clock later, as an integer port's): a consumer reading in the finishing stage takes the value from
+    that register in its execute stage (hpro_pkg's producer_in and bypassed, the load one more producer), one
+    reading a clock later takes it as it reads, as an integer port's write stage. No clock moves for a consumer
+    (load to use stays 3); the load's ROB write and completion move a clock later, which only retirement sees.
+    Every path between the blocks then starts at a register.
+    **The work list (2026-12-14, tools/vivado_registers.tcl over the ten largest blocks; each worst path read
+    cell by cell):**
+    - *x87 select into every queue* (8.5 ns, 19 levels; the integer, memory and x87 queues' ready/spec/young and
+      rename's woken bits): the iterative units' claims, decoded from the x87 port's e_uop (6 levels), into the
+      x87 queue's select, its wake, and a written entry's ready. Free: the e stage's classes decoded as the
+      micro-op issues (done), the claims from flops.
+    - *Store data* (8.6 ns, 22 levels, 1,975 bits): FST's and FIST's conversions after the x87 bypass mux, in the
+      data stage. Not free: FSTP; FLD is at its bound (2 an instruction), so a clock more there is a D21 miss; the
+      conversion needs two halves with the second still in the data stage, or the bypass given up for one more
+      clock after an x87 producer where no D21 row sees it.
+    - *History and returns* (8.6 ns, 19): the gshare's read through the BTB's eight ways' hits into the history
+      shift (the front end's loop: the next fetch's index).
+    - *Load failure* (8.4 ns, 13): the cache's index through the store queue's search (16 entries) into the
+      load's block and failure (the load's own loop: its 3 clocks).
+    - *ROB assists* (8.4 ns, 13): a done load's segment check (two carry chains) into its assist.
+    - *Front end's given micro-ops* (8.3, 21): the aligner's count into the micro-ops' fields.
+    - *Store queue's room, wrap, tail* (8.0, 15) and the queues' writes (7.7): from the micro-op queue's head
+      (its commit_action decoded in the write).
+    - *Data cache's words* (8.5, 9): an integer result's write into the line (the store's data into the RAM).
+    - *Rename's woken and spec bits* (8.4, 16): the same x87 wake as the queues.
+    - *Transcendental unit* (9.1): as above.
     **Found on the way: what Yosys can't read** (the FO4 flow, after sv2v): a field selected from a call's
     result (now a local), an untyped assignment pattern in a port connection (now typed), numbers of tens of
     thousands of digits (the x87's tables: tools/split_literals.py splits them), and a call with constant

@@ -18,28 +18,28 @@ module x87_store_integer
   assign unsupported = value.exponent != '0 && !value.significand[63];
   assign special = value.exponent == 15'h7FFF;
 
-  // the integer part and the fraction below it: the significand shifted right by 63 less the exponent
-  // (unbiased); an exponent of 64 or more is beyond every format, one below -1 leaves every bit a fraction's
-  // (a denormal's among them, its exponent taken as it is)
-  logic signed [16:0] exponent;
-  logic [63:0] whole, fraction;          // the fraction's bits from the top
-  logic        beyond;
-  assign exponent = 17'(value.exponent) - 17'sd16383;
-  assign beyond = exponent > 17'sd63;
-  always_comb begin
-    if (beyond) {whole, fraction} = '0;
-    else if (exponent < -17'sd1) {whole, fraction} = {64'd0, 1'b0, value.significand[63:1] | 63'(value.significand[0])};
-    else {whole, fraction} = {value.significand, 64'd0} >> (17'sd63 - exponent);
-  end
+  // the integer part: the significand shifted right by 63 less the exponent (unbiased), 0 to 64 for an exponent
+  // from -1 to 63 (the biased exponent's low bits make it: 63 - (e - 16383) is 62 - e modulo 128); 64 or more
+  // is beyond every format, one below -1 leaves every bit a fraction's (a denormal's among them, its exponent
+  // taken as it is). The half below its last bit and the rest, by a mask of the shift (beside it, not after)
+  logic        beyond, below;
+  logic [6:0]  shift;
+  logic [63:0] whole, lost;              // lost: the bits the shift loses
+  logic        half, more;
+  assign beyond = value.exponent > 15'd16446;
+  assign below = value.exponent < 15'd16382;
+  assign shift = 7'd62 - value.exponent[6:0];
+  assign whole = beyond || below || shift[6] ? 64'd0 : value.significand >> shift[5:0];
+  assign lost = shift[6] ? '1 : ~(64'hFFFFFFFFFFFFFFFF << shift[5:0]);
+  assign half = !beyond && !below && (value.significand & lost & ~(lost >> 1)) != '0;
+  assign more = !beyond && (below ? value.significand != '0 : (value.significand & (lost >> 1)) != '0);
 
   // rounded, then checked against the format's range: up to 2^(bits-1) - 1, or 2^(bits-1) below zero. Every
   // value it may take is made beside the round-up, and chosen by it: the integer part or one more, negated
   // (-(w + 1) is ~w), and the range's check each way
-  logic        half, more, up;
+  logic        up;
   logic [63:0] limit;
   logic        overflow;
-  assign half = fraction[63];
-  assign more = fraction[62:0] != '0;
   assign up = x87_round_up(rounding, value.sign, whole[0], half, more);
   assign limit = (size == 2'd1 ? 64'h8000 : size == 2'd2 ? 64'h80000000 : 64'h8000000000000000) - 64'(!value.sign);
   assign overflow = beyond || (up ? whole >= limit : whole > limit);

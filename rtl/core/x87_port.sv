@@ -91,9 +91,18 @@ module x87_port
   tag_t [1:0]               e_source;
   logic [31:0]              e_control;
   logic [INTEGER_PORTS-1:0] e_control_bypass;
+  // the micro-op's class, decoded as it issues (the iterative units' claims and the long wake come from them
+  // early in the clock: the x87 queue's grant reads the claims)
+  logic                     e_long, e_multiplies, e_iterative, e_divides, e_converts, e_evaluates;
   always_ff @(posedge clk) begin
     e_valid <= !reset && !flush && issue_valid && !(issue_speculative && load_failed);
     e_uop <= issue_uop;
+    e_long <= x87_long(issue_uop);
+    e_multiplies <= issue_uop.function_code == 4'(X87_MULTIPLY);
+    e_iterative <= x87_iterative(issue_uop);
+    e_divides <= issue_uop.function_code == 4'(X87_DIVIDER);
+    e_converts <= issue_uop.function_code == 4'(X87_BCD);
+    e_evaluates <= issue_uop.function_code == 4'(X87_TRANSCENDENTAL);
     e_tag <= issue_tag;
     e_operand[0] <= x87_operand(issue_uop.source_a, issue_in_rob[0], x87_read_hit[0], x87_read_value[0],
                                 issue_source[0]);
@@ -218,14 +227,10 @@ module x87_port
 
   // the adder, the exponent unit and the multiplier: their operands now, their results two, two and four
   // clocks later; a long micro-op's later stages (e2 to e5), the adder's and the exponent unit's leaving after e3
-  logic        e_long, e_multiplies, e_iterative;
   logic [5:2]  stage_valid, stage_multiplies, stage_exponent;
   tag_t [5:2]  stage_tag;
   x87_value_t  sum, product, adjusted;
   x87_raised_t sum_raised, product_raised, adjusted_raised;
-  assign e_long = x87_long(e_uop);
-  assign e_multiplies = e_uop.function_code == 4'(X87_MULTIPLY);
-  assign e_iterative = x87_iterative(e_uop);
   x87_adder u_adder (.clk, .a(operand[0]), .b(operand[1]), .denormal_operand,
                      .subtract(e_uop.function_code == 4'(X87_SUBTRACT)),
                      .precision(control[9:8]), .rounding, .overflow_masked(control[3]), .underflow_masked(control[4]),
@@ -248,18 +253,15 @@ module x87_port
   end
   // the iterative units, the divider, the BCD unit and the transcendental unit: one micro-op at a time in the
   // three, its tag kept from its start
-  logic        e_divides, divider_busy, divider_claim, divider_waking, quotient_finishing;
-  logic        e_converts, bcd_busy, bcd_claim, bcd_waking, converted_finishing;
-  logic        e_evaluates, function_busy, function_claim, function_waking, evaluated_finishing;
+  logic        divider_busy, divider_claim, divider_waking, quotient_finishing;
+  logic        bcd_busy, bcd_claim, bcd_waking, converted_finishing;
+  logic        function_busy, function_claim, function_waking, evaluated_finishing;
   tag_t        iterative_tag;
   x87_value_t  quotient, converted, evaluated;
   x87_to_normalize_t quotient_to_normalize, function_to_normalize;
   x87_normalized_t   normalized;
   logic              function_normalizing;
   x87_raised_t quotient_raised, converted_raised, evaluated_raised;
-  assign e_divides = e_uop.function_code == 4'(X87_DIVIDER);
-  assign e_converts = e_uop.function_code == 4'(X87_BCD);
-  assign e_evaluates = e_uop.function_code == 4'(X87_TRANSCENDENTAL);
   x87_divider u_divider (.clk, .reset, .flush, .start(e_valid && e_iterative && e_divides), .a(operand[0]),
                          .b(operand[1]), .operation(x87_divider_operation_t'(e_uop.immediate[1:0])), .denormal_operand,
                          .precision(control[9:8]), .rounding, .overflow_masked(control[3]),
