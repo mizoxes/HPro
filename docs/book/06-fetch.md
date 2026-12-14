@@ -84,7 +84,9 @@ what an instruction *starting there* would be:
 These come from HSoC's predecode and length logic (D20), which work on the
 bytes alone. Each is kept twice: once as the byte stands, and once with a 66h
 prefix passed on from a prefix alone before it, since 66h changes an
-immediate's size and some shapes.
+immediate's size and some shapes. Only three forms depend on 66h (a 16-bit
+MOVZX from memory, POP SP, and POP SP's r/m form, which merge their
+value), so one decode of each byte gives both forms.
 
 A length needs up to four bytes after its start. So the last five bytes of
 the newest block get their lengths when the next block arrives, and until

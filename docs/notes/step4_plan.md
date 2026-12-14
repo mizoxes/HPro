@@ -1312,6 +1312,11 @@ programs in core_random, D21's rows, mutants.
     normalizers) -> 18,522 (the shifter: the trigonometric's own shifts were 1.6K of its 5.4K) -> 17,875 (the
     bank) LUTs, the normalize a further 1,460 out. Each step bit for bit the same on the host bench (0 of a
     million differ, 58,194 an ulp from the host's, 0 at the wrong clocks); the divider's bench 0 differ.
+    The core with the hierarchy kept: 148,943 -> 141,762 LUTs (the unit 16,344 in place).
+    **Decided (2026-12-14): one opcode_form a byte and map gives both forms, without 66h and with** (66h
+    changes three: a 16-bit MOVZX from memory, POP SP, POP SP's r/m form; the fetch queue had a whole
+    opcode_form for each size, 3.4K LUTs for the 34 kept). Exhaustively the same as the old pair
+    (build/form_equivalence: 0 of 131,072 opcode, ModRM and map differ; a mutant 192).
     **Found on the way: what Yosys can't read** (the FO4 flow, after sv2v): a field selected from a call's
     result (now a local), an untyped assignment pattern in a port connection (now typed), numbers of tens of
     thousands of digits (the x87's tables: tools/split_literals.py splits them), and a call with constant

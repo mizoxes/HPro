@@ -197,22 +197,22 @@ module fetch_queue (
     end
   end
   endgenerate
-  // each byte read as an opcode (the byte after it its ModRM) in both maps, with and without 66h: a position
-  // then chooses among them by its prefix and 0Fh, the choice after the decode
+  // each byte read as an opcode (the byte after it its ModRM) in both maps, its forms without and with 66h: a
+  // position then chooses among them by its prefix and 0Fh, the choice after the decode
   localparam int OPCODES = 18;                // (a position's opcode is at most two bytes after it)
   hpro_pkg::opcode_shape_t [OPCODES-1:0][1:0][1:0] opcode_shape;   // [byte][two-byte map][66h]
   genvar m, w;
   generate
   for (i = 0; i < OPCODES; i++) begin : g_opcode
     for (m = 0; m < 2; m++) begin : g_map
+      hpro_pkg::form_t [1:0] form;                  // [66h]
+      logic                  known, known_opcode;
+      opcode_form u_form (.opcode(span_bytes[i]), .modrm(span_bytes[i + 1]), .two_byte(1'(m)), .form(form[0]),
+                          .form16(form[1]), .known, .known_opcode);
       for (w = 0; w < 2; w++) begin : g_size
-        hpro_pkg::form_t     form;
-        logic                known, known_opcode;
         hpro_pkg::sequence_t roles;
-        opcode_form u_form (.opcode(span_bytes[i]), .modrm(span_bytes[i + 1]), .two_byte(1'(m)),
-                            .operand16(1'(w)), .form, .known, .known_opcode);
-        assign roles = hpro_pkg::form_sequence(form);
-        assign opcode_shape[i][m][w] = '{known: known, known_opcode: known_opcode, form: form, count: roles.count};
+        assign roles = hpro_pkg::form_sequence(form[w]);
+        assign opcode_shape[i][m][w] = '{known: known, known_opcode: known_opcode, form: form[w], count: roles.count};
       end
     end
   end

@@ -1,8 +1,9 @@
 // opcode_form: an instruction's form (hpro_pkg's form_t: its micro-ops'
-// roles, in order) from its opcode and ModRM byte, given its map and
-// whether a 66h prefix comes first, and whether it is in the decoders' set
-// (M3d, step4_plan.md). The fetch queue works out every byte's form as its
-// block arrives, at each byte for both maps and both operand sizes, and
+// roles, in order) from its opcode and ModRM byte, given its map, without
+// a 66h prefix and with one (three forms differ: a 16-bit MOVZX from memory,
+// POP SP and POP SP's r/m form merge their value), and whether it is in the
+// decoders' set (M3d, step4_plan.md). The fetch queue works out every
+// byte's forms as its block arrives, at each byte for both maps, and
 // chooses by the prefix and 0Fh last (the choice off the decode's path);
 // the decoder builds the micro-ops from it, so the count and the micro-ops
 // agree. An instruction outside the set is FORM_OPERATION (one micro-op,
@@ -13,8 +14,8 @@ module opcode_form
   input  logic [7:0] opcode,
   input  logic [7:0] modrm,              // the byte after the opcode
   input  logic       two_byte,           // the two-byte map's (0Fh before the opcode)
-  input  logic       operand16,          // 66h before
-  output form_t      form,
+  output form_t      form,               // without 66h
+  output form_t      form16,             // with 66h before
   output logic       known,              // in the set
   output logic       known_opcode        // the opcode in it, for some ModRM (else the model's #UD comes before
 );                                       // its ModRM)
@@ -33,7 +34,7 @@ module opcode_form
         8'b1000????: ;                                                 // Jcc rel32
         8'b1001????: if (memory) form = FORM_OPERATION_STORE;          // SETcc
         8'hB6, 8'hB7, 8'hBE, 8'hBF:                                    // MOVZX, MOVSX (a 32-bit MOVZX loads straight in)
-          if (memory) form = !opcode[3] && !operand16 ? FORM_LOAD : FORM_LOAD_OPERATION;
+          if (memory) form = !opcode[3] ? FORM_LOAD : FORM_LOAD_OPERATION;
         8'b11001???: ;                                                 // BSWAP (66h: the low word cleared, the model's)
         8'hAF: if (memory) form = FORM_LOAD_OPERATION;                 // IMUL r, r/m
         8'hA3, 8'hAB, 8'hB3, 8'hBB: if (memory) form = FORM_ROUTINE;   // BT, BTS, BTR, BTC r/m, r
@@ -75,7 +76,7 @@ module opcode_form
         8'b0100????, 8'b0111????, 8'b1011????: ;                       // INC/DEC r; Jcc rel8; MOV r, imm
         8'b01010???, 8'h68, 8'h6A: form = FORM_PUSH;                   // PUSH r, imm
         8'b01011???:                                                   // POP r (ESP: loaded straight in; SP
-          form = opcode != 8'h5C ? FORM_POP : operand16 ? FORM_POP_OPERATION : FORM_LOAD;   // merges into ESP moved)
+          form = opcode != 8'h5C ? FORM_POP : FORM_LOAD;            // merges into ESP moved)
         8'h69, 8'h6B: if (memory) form = FORM_LOAD_OPERATION;          // IMUL r, r/m, imm
         8'h80, 8'h81, 8'h82, 8'h83:                                    // the ALU group, r/m, imm (82h: 80h's alias)
           if (memory) form = reg_field == 3'd7 ? FORM_LOAD_OPERATION : FORM_READ_MODIFY_WRITE;
@@ -91,7 +92,7 @@ module opcode_form
         8'h8A, 8'h8B: if (memory) form = FORM_LOAD;                    // MOV r, r/m (a narrow load merges)
         8'h8D: known = memory;                                         // LEA
         8'h8F:                                                         // POP r/m (any reg field: the model's)
-          form = memory ? FORM_POP_STORE : modrm[2:0] != 3'd4 ? FORM_POP : operand16 ? FORM_POP_OPERATION : FORM_LOAD;
+          form = memory ? FORM_POP_STORE : modrm[2:0] != 3'd4 ? FORM_POP : FORM_LOAD;
         8'h90, 8'h98, 8'h99, 8'h9B, 8'h9E, 8'h9F, 8'hA8, 8'hA9: ;     // NOP, CBW.., WAIT, SAHF, LAHF, TEST eAX, imm
         8'h91, 8'h92, 8'h93, 8'h94, 8'h95, 8'h96, 8'h97: form = FORM_PRE_OPERATION_POST;   // XCHG eAX, r
         8'h9C: form = FORM_OPERATION_PUSH;                             // PUSHF
@@ -159,5 +160,12 @@ module opcode_form
         default: {known, known_opcode} = 2'b00;
       endcase
     if (!known) form = FORM_OPERATION;
+  end
+  // with 66h: the loads above that merge
+  always_comb begin
+    form16 = form;
+    if (two_byte ? (opcode == 8'hB6 || opcode == 8'hB7) && memory
+                 : opcode == 8'h5C || opcode == 8'h8F && !memory && modrm[2:0] == 3'd4)
+      form16 = two_byte ? FORM_LOAD_OPERATION : FORM_POP_OPERATION;
   end
 endmodule
