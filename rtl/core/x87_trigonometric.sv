@@ -195,8 +195,8 @@ module x87_trigonometric
       t <= a_fixed - (fixed_t'(k) <<< 73);
       lead <= k == '0 ? a_lead : a_fixed - (fixed_t'(k) <<< 73);
       lead_scale <= k == '0 ? a_exponent : '0;
-      table_sine <= k == '0 ? '0 : fixed_t'(SINE_TABLE[k]);
-      table_cosine <= k == '0 ? ONE : fixed_t'(COSINE_TABLE[k]);
+      table_sine <= fixed_t'(SINE_TABLE[k]);       // (sin 0 and cos 0 at k = 0)
+      table_cosine <= fixed_t'(COSINE_TABLE[k]);
     end
 
   // ---- the series: the bank's six multiplies, their inputs by the step ----
@@ -263,6 +263,8 @@ module x87_trigonometric
   // ---- the tangent: N and D normalized to [1, 2) (the quotient's exponent their difference), 1/D seeded, then
   // N and D times F = 2 - D: D goes to 1, N to N / D ----
   fixed_t             numerator, denominator, seed, n_step, d_step, quotient;
+  logic [13:0]        seed_entry;            // (a block RAM's word: read alone, as a block RAM reads)
+  assign seed = fixed_t'(seed_entry) <<< 68;
   logic signed [17:0] quotient_scale;
   always_ff @(posedge clk) begin
     if (elapsed == 6'(NORMALIZED)) begin
@@ -271,7 +273,7 @@ module x87_trigonometric
       denominator <= tangent_denominator <<< (7'd82 - d_top);
       quotient_scale <= 18'(n_top) - 18'(d_top) + (quadrant[0] ? -lead_scale : lead_scale);   // (the sine's lead_scale)
     end
-    if (elapsed == 6'(SEEDED)) seed <= fixed_t'(RECIPROCAL_TABLE[denominator[81:69]]) <<< 68;
+    if (elapsed == 6'(SEEDED)) seed_entry <= RECIPROCAL_TABLE[denominator[81:69]];
     if (elapsed == 6'(G0 + M) || elapsed == 6'(G1 + M) || elapsed == 6'(G2 + M)) {n_step, d_step} <= {product[0], product[1]};
     if (elapsed == 6'(G3 + M)) quotient <= product[0];
   end

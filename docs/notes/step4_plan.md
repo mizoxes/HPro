@@ -1232,6 +1232,32 @@ programs in core_random, D21's rows, mutants.
       Checked against the host (1,000,000).
     - Left for now: the bus interface's 128 code_bytes enables (HSoC's unit, 8.7 ns of route on the large
       ZU7EV: placement), and the x87 port's write claims into the queues' wakeups (a scheduler change: next).
+    - Measured with FIST, the second BCD setup clock, the known values' last dword, the string candidates and
+      the descriptor flag: **118.8 MHz** routed on the ZU7EV (from 97.5), 162,056 LUTs. The worst left: the
+      known values again (8.4 ns: the decoders' destination into them), the x87 loads' conversion (8.4: store
+      forwarding's data, then FILD's negate, then its leading zeros, then the shift), FST's conversion (8.3),
+      the gshare into fetch (8.2), the integer port's ALU loop (8.2), the x87 port's claims into the integer
+      queue (8.2).
+    - *The known ECX, ESI, EDI, again* (front_end.sv): taken from D2's registered instructions as D2 drains,
+      and given to the sequencer with D2's applied (`known_now`), so a MOV just before a REP still counts and
+      no decoder is in the path.
+    - *FILD's conversion* (now x87_load_integer.sv, out of load_port.sv): the leading zeros counted beside the
+      negate, from the complement of a negative integer (as many as its magnitude's, but for -2^j: its
+      significand then 2^63, one zero fewer, a constant chosen). Checked against the host (1,000,000; a mutant
+      at that exponent found), a test of its own (`core_x87_load_integer`).
+    - *FST's conversion, again*: the exponent no longer remapped (a register denormal's 0 is tiny as its 1 was,
+      every bit shifted out by either); a tiny value's bits below the half from a mask of the shift, beside
+      the shift; the normal and tiny values each made with its increment beside its round-up, and chosen at
+      the end. Checked against the host (1,000,000) and the first form (5,000,000).
+    - *Area: the transcendental unit's tables in block RAM* (they were LUTs: the arctangent's 11.7K): each table
+      read alone into a register (a block RAM's read), its use after it: sin 0 and cos 0 from the table's row 0
+      (no mux before the register), the seeds' shifts after it, atan 1 (row 4096) a constant so the table is
+      4096 rows (8192 with it: 24 RAMB36). Values and clocks unchanged (1,000,000 against the host).
+    - Measured with these four: **120.5 MHz** routed on the ZU7EV, 154,670 LUTs (7.4K fewer: the tables), 72
+      BRAM36. The worst paths are now a flat band at 8.1 to 8.3 ns over many blocks: a REP batch's rooms from
+      the descriptors chosen in execute (the integer port), D1's direct target into the micro-ops' immediates,
+      the divider's normalize, store forwarding into the ROB's x87 values, the x87 result into the store
+      queue.
     **Found on the way: what Yosys can't read** (the FO4 flow, after sv2v): a field selected from a call's
     result (now a local), an untyped assignment pattern in a port connection (now typed), numbers of tens of
     thousands of digits (the x87's tables: tools/split_literals.py splits them), and a call with constant

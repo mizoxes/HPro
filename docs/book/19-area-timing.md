@@ -70,6 +70,19 @@ The next figures are Vivado's, for the KV260. z86, an open out-of-order x86,
 reaches 105 to 115 MHz worst case on UltraScale+, which shows what the
 fabric allows.
 
+On the ZU7EV (the XCK26's fabric, large enough for the whole core while it
+is too big), Vivado lists the thousand worst endpoints after routing, and
+they are grouped by the blocks they join. From 53.8 MHz (2026-12-13) the
+core went to 120.5 MHz (2026-12-14) with the same clocks for every
+instruction. The fixes share one pattern: steps that ran in a row are made
+side by side, and one is chosen at the end. Examples are FST's rounding
+(each way rounded, the increment made beside the round-up), FILD's leading
+zeros (counted beside the negate), a REP batch (four candidates, chosen by
+the rooms' compares) and the routine and x87 image's order tables. Each was
+checked against the module it replaced, or against the host's x87, on
+millions of values. The worst paths left are about 8.3 ns, spread over many
+blocks.
+
 ## 19.5 The FO4 flow
 
 Yosys reads the whole core again (since 2026-12-12), after `sv2v`. Its block RAMs

@@ -21,8 +21,8 @@ module x87_store_convert
   output logic [63:0]  stored,           // (a single in its low half)
   output x87_raised_t  raised
 );
-  // the format, by the register's exponents (biased, a register denormal's 1): its smallest normal's, its
-  // largest's, and what turns one into the format's field (the field's width: a normal's alone fits)
+  // the format, by the register's exponents (biased): its smallest normal's, its largest's, and what turns
+  // one into the format's field (the field's width: a normal's alone fits)
   logic [14:0] smallest, largest, rebias;
   assign smallest = m64 ? 15'd15361 : 15'd16257;
   assign largest = m64 ? 15'd17406 : 15'd16510;
@@ -37,44 +37,52 @@ module x87_store_convert
   assign quiet = value.significand[62];
   assign zero = value.significand == '0;
 
-  logic [14:0] exponent;                 // biased, a register denormal's the smallest (its bits all below a double's)
-  logic        tiny;                     // below the format's smallest normal
-  assign exponent = value.exponent == '0 ? 15'd1 : value.exponent;
+  logic [14:0] exponent;                 // biased (a register denormal's 0: tiny, as its exponent 1, every bit
+  logic        tiny;                     // shifted out by either); tiny: below the format's smallest normal
+  assign exponent = value.exponent;
   assign tiny = exponent < smallest;
-
-  // tiny: shifted right to the smallest normal's exponent, its lost bits kept as a sticky bit
-  logic [6:0]  shift;                    // (64 or more: every bit lost)
-  logic [63:0] aligned;
-  logic        sticky;
-  always_comb begin
-    logic [14:0] below;
-    below = smallest - exponent;
-    shift = below > 15'd64 ? 7'd64 : 7'(below);
-    aligned = shift >= 7'd64 ? 64'd0 : value.significand >> shift;
-    sticky = shift >= 7'd64 ? !zero : (value.significand & ~(64'hFFFFFFFFFFFFFFFF << shift)) != '0;
-  end
 
   // the format's bits before rounding, packed as stored, the exponent's field above the fraction's (a tiny
   // one's 0, its integer bit the field's lowest), so rounding up carries from one into the other: past a
   // normal's largest fraction to the next exponent, past a tiny one's to the smallest normal; then the half
-  // below its last bit and the rest
-  logic [62:0] packed_bits, rounded;
-  logic        half, more, inexact, up;
+  // below its last bit and the rest. Normal and tiny alike, each with its increment beside its rounding
+  // decision, and chosen at the end
+  typedef struct packed {
+    logic [62:0] packed_bits;
+    logic        half, more;
+  } unrounded_t;
+  unrounded_t as_normal, as_tiny;
+  // normal: the field and the fraction as they are
   always_comb begin
     logic [10:0] field;
     field = 11'(exponent - rebias);
-    if (m64) begin
-      packed_bits = tiny ? {10'd0, aligned[63:11]} : {field[10:0], value.significand[62:11]};
-      half = tiny ? aligned[10] : value.significand[10];
-      more = tiny ? aligned[9:0] != '0 || sticky : value.significand[9:0] != '0;
-    end else begin
-      packed_bits = tiny ? {39'd0, aligned[63:40]} : {32'd0, field[7:0], value.significand[62:40]};
-      half = tiny ? aligned[39] : value.significand[39];
-      more = tiny ? aligned[38:0] != '0 || sticky : value.significand[38:0] != '0;
-    end
+    if (m64) as_normal = '{{field[10:0], value.significand[62:11]}, value.significand[10],
+                           value.significand[9:0] != '0};
+    else     as_normal = '{{32'd0, field[7:0], value.significand[62:40]}, value.significand[39],
+                           value.significand[38:0] != '0};
+  end
+  // tiny: shifted right to the smallest normal's exponent; the bits below the half, by a mask of the shift
+  // (beside the shift, not after it)
+  always_comb begin
+    logic [6:0]  shift;                  // (64 or more: every bit lost)
+    logic [63:0] aligned, lost;          // lost: the bits the shift loses
+    shift = exponent < smallest - 15'd64 ? 7'd64 : 7'(smallest[6:0] - exponent[6:0]);
+    aligned = shift[6] ? 64'd0 : value.significand >> shift[5:0];
+    lost = shift[6] ? '1 : ~(64'hFFFFFFFFFFFFFFFF << shift[5:0]);
+    if (m64) as_tiny = '{{10'd0, aligned[63:11]}, aligned[10], (value.significand & {lost[53:0], 10'h3FF}) != '0};
+    else     as_tiny = '{{39'd0, aligned[63:40]}, aligned[39],
+                         (value.significand & {lost[24:0], 39'h7FFFFFFFFF}) != '0};
+  end
+  logic [62:0] rounded;
+  logic        half, more, inexact, up;
+  always_comb begin
+    logic up_normal, up_tiny;
+    up_normal = x87_round_up(rounding, sign, as_normal.packed_bits[0], as_normal.half, as_normal.more);
+    up_tiny = x87_round_up(rounding, sign, as_tiny.packed_bits[0], as_tiny.half, as_tiny.more);
+    {half, more, up} = tiny ? {as_tiny.half, as_tiny.more, up_tiny} : {as_normal.half, as_normal.more, up_normal};
     inexact = half || more;
-    up = x87_round_up(rounding, sign, packed_bits[0], half, more);
-    rounded = packed_bits + 63'(up);
+    rounded = tiny ? (up_tiny ? as_tiny.packed_bits + 63'd1 : as_tiny.packed_bits)
+                   : (up_normal ? as_normal.packed_bits + 63'd1 : as_normal.packed_bits);
   end
 
   // the significand's format bits all ones, and rounding up there, its exponent unbounded: carries to the

@@ -122,6 +122,10 @@ module x87_logarithm
   wide_t              argument;
   logic signed [17:0] argument_exponent, e, y_exponent, small_scale;
   fixed_t             y_lead, small_z, small_lead, m, reciprocal, table_log;
+  logic [13:0]        reciprocal_entry;   // (block RAMs' words: each read alone, as a block RAM reads)
+  logic [83:0]        log_entry;
+  assign reciprocal = fixed_t'(reciprocal_entry) <<< 69;
+  assign table_log = fixed_t'(log_entry) - ONE;
   logic signed [9:0]  k;                                 // (-128 to 256)
   always_ff @(posedge clk) begin
     if (start) {y_q, x_q, plus_one_q} <= {y, x, plus_one};
@@ -151,8 +155,8 @@ module x87_logarithm
     end
     if (elapsed == 6'(POINTED)) k <= 10'((m - ONE + (fixed_t'(1) <<< 72)) >>> 73);
     if (elapsed == 6'(LOOKED_UP)) begin
-      reciprocal <= fixed_t'(LOG_RECIPROCAL_TABLE[9'(k + 10'sd128)]) <<< 69;
-      table_log <= fixed_t'(LOG_TABLE[9'(k + 10'sd128)]) - ONE;
+      reciprocal_entry <= LOG_RECIPROCAL_TABLE[9'(k + 10'sd128)];
+      log_entry <= LOG_TABLE[9'(k + 10'sd128)];
     end
   end
 

@@ -128,6 +128,8 @@ module x87_arctangent
 
   // ---- the multiplies: two of the bank's, their inputs by the step ----
   fixed_t       numerator, denominator, denominator_seed, n_step, d_step, n3, v, polynomial, wv;
+  logic [13:0]  denominator_seed_entry;   // (a block RAM's word: read alone, as a block RAM reads)
+  assign denominator_seed = fixed_t'(denominator_seed_entry) <<< 68;
   always_comb begin
     factor_a = '0;
     factor_b = '0;
@@ -153,11 +155,18 @@ module x87_arctangent
 
   // ---- the base; num and den; w (1 + v P); the sum ----
   wide_t              base, split_numerator, split_denominator;
+  logic [83:0]        arctangent_entry;  // A_k, read the clock before (alone, as a block RAM reads) ...
+  logic               at_one;            // ... but for k = 4096, A_k = atan 1 (the table's 4096 rows)
   logic               w_negative;
   logic signed [17:0] w_exponent;                        // w = N3 2^w_exponent
   always_ff @(posedge clk) begin
+    if (elapsed == 6'(C1)) begin
+      arctangent_entry <= ARCTANGENT_TABLE[{1'b0, k[11:0]}];
+      at_one <= k[12];
+    end
     if (elapsed == 6'(BASED)) begin
-      automatic wide_t a = wide_t'(ARCTANGENT_TABLE[k]), half_pi = wide_t'(HALF_PI_FIXED);
+      automatic wide_t a = at_one ? wide_t'(ARCTANGENT_TABLE[4096]) : wide_t'(arctangent_entry);
+      automatic wide_t half_pi = wide_t'(HALF_PI_FIXED);
       base <= !swapped && !x_negative ? a : swapped && !x_negative ? half_pi - a
             : !swapped ? half_pi + half_pi - a : half_pi + a;
     end
@@ -173,7 +182,7 @@ module x87_arctangent
       w_negative <= split_numerator < 0;
       w_exponent <= 18'(n_top) - 18'(d_top) + (k == '0 ? d : '0);
     end
-    if (elapsed == 6'(DENOMINATOR_SEEDED)) denominator_seed <= fixed_t'(RECIPROCAL_TABLE[denominator[81:69]]) <<< 68;
+    if (elapsed == 6'(DENOMINATOR_SEEDED)) denominator_seed_entry <= RECIPROCAL_TABLE[denominator[81:69]];
     if (elapsed == 6'(G0 + M) || elapsed == 6'(G1 + M) || elapsed == 6'(G2 + M)) {n_step, d_step} <= {product[0], product[1]};
     if (elapsed == 6'(G3 + M)) begin
       n3 <= product[0];

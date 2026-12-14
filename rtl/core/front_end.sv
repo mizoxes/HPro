@@ -393,27 +393,33 @@ module front_end
   // ECX, ESI and EDI as the instructions decoded leave them, while the last to write each is MOV r, imm32 (a
   // REP's batch is predicted from them: the sequencer's check catches a wrong one, as on a path a restart or a
   // decode redirect discards). The value is the instruction's last dword, as the decoder finds it (not its
-  // micro-op's immediate, which the branch targets' adders feed)
+  // micro-op's immediate, which the branch targets' adders feed). The registers take D2's instructions as D2
+  // drains, and the sequencer has them with D2's applied (`known_now`: from flops, so a MOV just before a REP
+  // counts, and no decode is in the path)
   localparam register_number_t [2:0] KNOWN = {register_number_t'(7), register_number_t'(6),
                                               register_number_t'(1)};   // (string_sequencer's order)
-  logic [2:0]       known;
-  logic [2:0][31:0] known_value;
+  logic [2:0]       known, known_now;
+  logic [2:0][31:0] known_value, known_value_now;
   logic [1:0]       decode_giving;          // each decoder gives its micro-ops this clock (the second in the
                                             // first's last; none in a decode redirect's clock)
+  always_comb begin
+    known_now = known;
+    known_value_now = known_value;
+    for (int i = 0; i < 2; i++)
+      for (int k = 0; k < SLOTS; k++)
+        for (int r = 0; r < 3; r++)
+          if (given[i].valid && 3'(k) < given[i].count && given[i].uops[k].destination.valid
+              && given[i].uops[k].destination.number == KNOWN[r]) begin
+            known_now[r] = given[i].immediate_move;
+            known_value_now[r] = given[i].immediate32;
+          end
+  end
   always_ff @(posedge clk)
     if (reset || restart) known <= '0;
-    else if (advance)
-      for (int i = 0; i < 2; i++)
-        for (int k = 0; k < SLOTS; k++)
-          for (int r = 0; r < 3; r++)
-            if (decode_giving[i] && 3'(k) < count[i] && decoding[i][k].destination.valid
-                && decoding[i][k].destination.number == KNOWN[r]) begin
-              known[r] <= immediate_move[i] && !(i == 0 && string_first.valid);
-              known_value[r] <= immediate32[i];
-            end
+    else if (drains) {known, known_value} <= {known_now, known_value_now};
   string_sequencer u_strings (.clk, .reset, .flush(refetch), .instruction(string_first), .advance, .setup(string_setup),
-                              .batch(string_batch), .miss(string_miss), .miss_eip(string_miss_eip), .known,
-                              .known_value, .followed(aligned[1]),
+                              .batch(string_batch), .miss(string_miss), .miss_eip(string_miss_eip), .known(known_now),
+                              .known_value(known_value_now), .followed(aligned[1]),
                               .uops(string_uops), .count(string_count), .more(string_more));
   always_comb begin
     decoding = decoder_uops;
@@ -446,6 +452,8 @@ module front_end
     x87_stack_t       stack_before, stack_after;
     logic             stack_known;          // ... decoded while the stack was known (not stale: below)
     logic             stack_unknown;        // FLDENV's or FRSTOR's first clock
+    logic             immediate_move;       // MOV r32, imm32 ...
+    logic [31:0]      immediate32;          // ... of this (the known registers': below)
   } given_t;
   given_t [1:0] given;
   always_ff @(posedge clk)
@@ -483,6 +491,8 @@ module front_end
         given[i].stack_after <= x87_stack_after[i];
         given[i].stack_known <= stack_known;
         given[i].stack_unknown <= stack_unknown[i] && (i == 1 || step == 5'd0);
+        given[i].immediate_move <= immediate_move[i] && !(i == 0 && string_first.valid);
+        given[i].immediate32 <= immediate32[i];
       end
     end
 
