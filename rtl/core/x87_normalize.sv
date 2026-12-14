@@ -8,7 +8,9 @@
 // multiplier's product, the divider's quotient and root. Combinational. The
 // shift as far as exponent 1 allows is counted, not compared: the leading
 // zeros of the value with a 1 put at exponent 1's bit (no compare after the
-// count, before the shift).
+// count, before the shift). For depth, the floor's bit and the right shift
+// come from the exponent with no subtract ahead of their compares, and the
+// sticky bit is the value's bits below the shift, masked, not shifted out.
 module x87_normalize
   import hpro_pkg::*;
 (
@@ -20,20 +22,23 @@ module x87_normalize
   output logic signed [17:0] unbounded     // the exponent normalized with no lower bound
 );
   always_comb begin
-    logic signed [17:0] room;              // how far the top bit may move up to stay at exponent 1 or above
-    logic [127:0]       floor_bit;         // (bounded) a 1 at exponent 1's bit, when that is in the value
-    logic [6:0]         zeros, limited;    // the value's leading zeros; ... with the floor's bit
-    logic [255:0]       shifted;           // the value shifted right, and the bits shifted out below it
-    room = top_exponent - 18'sd1;
-    floor_bit = bounded && room >= 0 && room < 18'sd128 ? 128'd1 << (7'd127 - room[6:0]) : '0;
+    logic         below;               // the top bit below exponent 1 (bounded: shifted right)
+    logic [127:0] floor_bit;           // (bounded) a 1 at exponent 1's bit (128 - top_exponent), when in the value
+    logic [7:0]   right;               // ... how far right (1 - top_exponent; 128: every bit below)
+    logic [127:0] lost;                // the bits shifted out below
+    logic [6:0]   zeros, limited;      // the value's leading zeros; ... with the floor's bit
+    below = bounded && top_exponent < 18'sd1;
+    floor_bit = bounded && top_exponent >= 18'sd1 && top_exponent <= 18'sd128
+              ? 128'd1 << 7'(18'sd128 - top_exponent) : '0;
+    right = top_exponent < -18'sd126 ? 8'd128 : 8'(18'sd1 - top_exponent);
+    for (int i = 0; i < 128; i++) lost[i] = 8'(i) < right;
     zeros = 7'd127;
     for (int i = 0; i < 128; i++) if (value[i]) zeros = 7'(127 - i);
     limited = 7'd127;
     for (int i = 0; i < 128; i++) if (value[i] || floor_bit[i]) limited = 7'(127 - i);
-    shifted = {value, 128'd0} >> (-room > 18'sd128 ? 9'd128 : 9'(-room));   // (128: every bit below, sticky)
     unbounded = top_exponent - 18'(zeros);
-    if (bounded && room < 0) begin
-      normalized = shifted[255:128] | 128'(shifted[127:0] != '0);
+    if (below) begin
+      normalized = (right[7] ? '0 : value >> right[6:0]) | 128'((value & lost) != '0);
       exponent = 18'sd1;
     end else begin
       normalized = value << limited;

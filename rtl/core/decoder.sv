@@ -276,9 +276,14 @@ module decoder
   assign relative_target = operand16 ? fetch_base + {16'd0, 16'(target - fetch_base)} : target;
   // EIP's: the return address a call pushes; and a far JMP or CALL's target (EA, 9A), predicted in this frame
   // (its offset: the dword, or word with 66h, before the selector: step4_plan.md M6b3)
-  logic [31:0] return_eip, far_offset;
+  // (eip + length - fetch_base as the target is: one carry-save step, the subtract's ~fetch_base + 1 with
+  // its 1 in the carry's free bit 0)
+  logic [31:0] return_eip, return_sum, return_carry, far_offset;
   logic        far_direct;
-  assign return_eip = next_eip - fetch_base;
+  assign return_sum = eip ^ 32'(length) ^ ~fetch_base;
+  assign return_carry = {(eip[30:0] & 31'(length)) | (eip[30:0] & ~fetch_base[30:0])
+                         | (31'(length) & ~fetch_base[30:0]), 1'b1};
+  assign return_eip = return_sum + return_carry;
   assign far_direct = !two_byte && (opcode == 8'hEA || opcode == 8'h9A);
   assign far_offset = operand16 ? word_at(window, length - 4'd4) : dword_at(window, length - 4'd6);
   assign direct_target = far_direct ? fetch_base + far_offset : relative_target;

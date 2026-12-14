@@ -1434,6 +1434,13 @@ programs in core_random, D21's rows, mutants.
     (17); then the shallow ones by placement (the queues' spec and young from commit_destination and the
     divider's count, 13-15; the ROB's results from the store queue, 13). FADD (3) and FMUL (5) are at the
     Pentium Pro's clocks, so the x87 paths are cut by their logic, never by a clock more.
+    **Built (2026-12-15): the x87's rounding and normalize, and the return address, cut by their logic** (no
+    clock moves). x87_round.sv: each precision's last, guard and rest bits found beside the others and chosen by
+    PC; the overflow, tininess and wrapped exponents made for the exponent and the exponent + 1, the
+    significand's carry choosing (no add, compare and wrap after the carry). x87_normalize.sv: the floor's bit
+    and the right shift from the exponent with no subtract before their compares, the sticky bit the value's
+    low bits masked (not a 256-bit shift then a 128-bit OR). decoder.sv: the return address one carry-save add
+    (eip + length - fetch_base), as the branch target's. The x87 units 0 of 1M differ each; make test green.
     **The work list (2026-12-14, tools/vivado_registers.tcl over the ten largest blocks; each worst path read
     cell by cell):**
     - *x87 select into every queue* (8.5 ns, 19 levels; the integer, memory and x87 queues' ready/spec/young and
@@ -1494,6 +1501,13 @@ programs in core_random, D21's rows, mutants.
     flops); a memory for each way, each distributed RAM.
     **Found: block_ram.sv was flops in Vivado** (8,224 registers, no BRAM: Vivado infers no RAM from a packed
     array's bytes); its words are now flat vectors written by byte slices: one RAMB18.
+- **The order from here (the user, 2026-12-15: continue, then run Quake's demo on the board and take a
+  screenshot).** The ZCU104 is bought (arrives about 2026-12-16). Decided: (1) the timing cuts in test,
+  committed; (2) first light: the core in the fabric at a clock that closes, running the test programs on the
+  board against their expected results (a hardware test loop, far faster than simulation); (3) M6d, (4) M6e
+  (Quake's DOS extender may page), (5) M6f and M6g; (6) M7: the system on the ZCU104 (DDR4 through the
+  processing system's ports, video, keyboard, the SD card), Quake's demo1, and a screenshot read from the
+  frame buffer by the ARM side; timing toward 200 MHz alongside throughout.
 - **M6d: external interrupts** (stage D): INTR (two INTA cycles) and NMI taken between instructions, the STI and
   MOV SS shadows, HLT woken; the testbench's injection told to the model at the same instruction.
 - **M6e: paging** (stage E, docs/notes/paging.md): CR0.PG, the TLB and the walker (HSoC's), #PF with CR2, A and
