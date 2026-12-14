@@ -1317,6 +1317,19 @@ programs in core_random, D21's rows, mutants.
     changes three: a 16-bit MOVZX from memory, POP SP, POP SP's r/m form; the fetch queue had a whole
     opcode_form for each size, 3.4K LUTs for the 34 kept). Exhaustively the same as the old pair
     (build/form_equivalence: 0 of 131,072 opcode, ModRM and map differ; a mutant 192).
+    The core with the hierarchy kept: 138,874 LUTs (fetch 12.8K -> 10.4K).
+    **Decided by the user (2026-12-14), asked at 138.9K with the free cuts left about 3-5K: keep the KV260 and
+    cut IPC** (over a larger part, a ZU7EV board, or more free cuts first); then, the same day, before any cut
+    was made: **undone. The target is a larger FPGA, and the goal 200 MHz with clocks per instruction the same
+    as or fewer than the Pentium Pro's, FO4 counted.** The cuts' sweep had measured two before it was stopped
+    (the whole core, hierarchy kept: rename and retire two wide 129,316 LUTs, -9.6K, +5.1% clocks; the store
+    queue 8 136,207, -2.7K, +0.5%); none is taken. Timing stays on the xczu7ev-ffvc1156-2LV-e (the ZCU104's
+    and ZCU106's part: 230K LUTs), now at 5 ns.
+    **Measured (2026-12-14): FO4 block by block at the new goal's start** (`make blocks_fo4`, osu035, 157 ps an
+    FO4, a block's inputs at 0): integer_port 57.2 (56.9 with the divider; 64.9 on 12-13), load_port 44.3
+    (46.3), store_data_port 44.3 (60.3: FST's conversion), rob 40.9, memory_queue 37.7, integer_queue 30.2,
+    code_cache 30.0, data_memory 29.4, rename 25.2, store_queue 24.4, store_address_port 23.2, load_queue
+    21.8, x87_queue 19.3; front_end and x87_port past Yosys's 8 GB again (to be counted by their parts).
     **Found on the way: what Yosys can't read** (the FO4 flow, after sv2v): a field selected from a call's
     result (now a local), an untyped assignment pattern in a port connection (now typed), numbers of tens of
     thousands of digits (the x87's tables: tools/split_literals.py splits them), and a call with constant

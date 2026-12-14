@@ -45,11 +45,17 @@ The target has moved as the design's size became known:
 - **a Cyclone V A9** (113,560 ALMs), once the core alone was found to need
   about 44,000 ALMs with the Pentium Pro's widths kept;
 - **the Kria KV260** (Xilinx XCK26, a Zynq UltraScale+ MPSoC, built with
-  Vivado), the user's decision on 2026-12-12.
+  Vivado), the user's decision on 2026-12-12;
+- **a larger Zynq UltraScale+**, the ZU7EV's class (230K LUTs, as on the
+  ZCU104 and ZCU106), the user's decision on 2026-12-14. The core came to
+  138.9K LUTs once the cuts that cost no clocks were made, past the XCK26's
+  117K. The user chose the larger part over making the core slower to fit.
 
-The KV260 has room for the core with margin, a faster fabric, and an ARM
-processing system that can serve the disk image and the keyboard. Chapter 19
-follows the area story.
+With it the clock goal became explicit: **200 MHz, with clocks per
+instruction the same as or fewer than the Pentium Pro's**, the paths
+counted in FO4 block by block. The UltraScale+ parts also have an ARM
+processing system that can serve the disk image and the keyboard. Chapter
+19 follows the area and timing story.
 
 ## 1.3 Why out of order
 

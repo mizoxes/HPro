@@ -68,7 +68,13 @@ widths. The user's decisions:
   the first fit took 44,497 ALMs (39%) at 34.9 MHz;
 - 2026-12-12: the Kria KV260 (XCK26: about 117K LUTs, 144 BRAM36, 64
   UltraRAMs, 1,248 DSPs, four Cortex-A53s with 4 GB of DDR4), cheaper than
-  any A9 board, and 16 nm.
+  any A9 board, and 16 nm;
+- 2026-12-14: at 138.9K LUTs, with the cuts that cost no clocks done, the
+  user first chose to cut IPC to fit the XCK26, then, before any cut was
+  made, a larger part instead (the ZU7EV's class) and a clock of 200 MHz
+  with the Pentium Pro's clocks per instruction or fewer. A sweep had
+  priced two cuts: rename and retire two wide saved 9.6K LUTs for 5.1% more
+  clocks a frame, and a store queue of 8 saved 2.7K for 0.5%.
 
 ## 19.4 What sets the clock
 
