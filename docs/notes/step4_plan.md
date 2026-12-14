@@ -1426,6 +1426,14 @@ programs in core_random, D21's rows, mutants.
     clock), else a clock more: the sine and cosine 24 (from 23), the tangent 42, the arctangent 37, the
     exponential 25, the logarithms 34. D21's rows: FSIN 25 (82), FPTAN 44 (82), FPATAN 38 (44), F2XM1 26 (66),
     FYL2X 35 (103); Quake's frame barely uses them. core_x87_transcendental 0 of 1M differ; make test green.
+    **Measured (2026-12-14): 164.9 MHz** (build/vivado/core_shared, VIVADO_EXPLORE, worst 6.07 ns; 173 endpoints
+    past 6 ns, 25.7K past 5). The worst paths are now a wall at 6.0-6.07 ns in every block, so each group must
+    be cut to reach 5 ns, by its logic where it is deep (levels): the x87's rounding into w_result after the
+    multiplier (26) and the shared normalize (25), the exponent unit's shift (23), the predictor's history and
+    return stack from the gshare block RAM (16-18), the decode into `given` (14-18), the load's x87 conversion
+    (17); then the shallow ones by placement (the queues' spec and young from commit_destination and the
+    divider's count, 13-15; the ROB's results from the store queue, 13). FADD (3) and FMUL (5) are at the
+    Pentium Pro's clocks, so the x87 paths are cut by their logic, never by a clock more.
     **The work list (2026-12-14, tools/vivado_registers.tcl over the ten largest blocks; each worst path read
     cell by cell):**
     - *x87 select into every queue* (8.5 ns, 19 levels; the integer, memory and x87 queues' ready/spec/young and
