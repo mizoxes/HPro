@@ -42,6 +42,12 @@ and the word written at that edge is passed from the writes kept a clock
 (chapters 8, 10). The core went from 54,447 ALMs to 43,762. Half of it is
 now the front end.
 
+On the XCK26 the measure is different: LUTs are scarce, flops are
+plentiful (234K), and a 32-deep LUT RAM holds 14 bits of a word in 8 LUTs.
+A copy per port pair still pays off where there are few ports. The
+micro-op queue had 24 copies (4 writes, 6 reads), so it went back to flops,
+banked so that each entry has one writer (chapter 8).
+
 ## 19.3 The board follows the design
 
 The DE10-Nano (41,910 ALMs) could not hold the core with the Pentium Pro's

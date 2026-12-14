@@ -111,12 +111,16 @@ Twelve entries, a ring in program order, between decode and rename. It takes
 up to four micro-ops a clock and gives up to three. `room` means four more
 fit, whatever leaves this clock.
 
-The ring is block RAM, but rename must start on the head's three entries at
-once. So those are also kept in flops: **the window**. Next clock's window is
-chosen late, by this clock's read count, among:
+Rename must start on the head's three entries at once, so those are also
+kept in flops: **the window**. Next clock's window is chosen late, by this
+clock's read count, among:
 - the window's own entries;
-- the ring's next entries, read a clock ahead (six of them, so whatever the
-  count, the ones needed are there);
+- the ring's next three entries;
 - this clock's writes.
 
-A read count, known late, never addresses the RAM.
+The ring is flops in four banks: entry e is in bank e mod 4. A clock's four
+writes go to consecutive entries, so each lands in a different bank, and
+each entry takes its micro-op from one bank's write. Until 2026-12-14 the
+ring was a multiport RAM, read a clock ahead. It had 4 writes and 6 reads,
+so 24 copies of a 254-bit micro-op. Synthesized alone for the XCK26's
+fabric, the RAM version took 12.0K LUTs and the flops take 7.0K.

@@ -1285,7 +1285,7 @@ programs in core_random, D21's rows, mutants.
       its ring was a multiport RAM of 4 writes and 6 reads, 24 copies of a 254-bit micro-op; now flops in four
       banks (entry e in bank e mod 4), so a clock's four writes, at consecutive entries, are one to a bank and
       each entry takes one bank's micro-op, and the ring is read at once (no read a clock ahead, no bypass of
-      last clock's writes). Alone: 6,968 LUTs. Checked against the old queue clock by clock (1,000,000 clocks
+      last clock's writes). Alone: 6,968 LUTs, against the old's 11,997. Checked against the old queue clock by clock (1,000,000 clocks
       of random writes, reads and flushes; a mutant found).
     **Found on the way: what Yosys can't read** (the FO4 flow, after sv2v): a field selected from a call's
     result (now a local), an untyped assignment pattern in a port connection (now typed), numbers of tens of

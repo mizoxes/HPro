@@ -1152,10 +1152,20 @@ module decoder
   assign more = known && !stack_faults && !refused && (routine ? routine_more : beyond_four && !step[0]);
 
   // placed: each position takes its role's micro-op (an AND-OR, not a chain of overrides), with the
-  // instruction's address (its first prefix's); a locked instruction's load and store address marked; a
-  // branch's kind (a routine's, its own: a far transfer's) and its instruction's length
+  // instruction's address (its first prefix's); a locked instruction's load and store address marked; its
+  // instruction's length
   function automatic uop_t when(input logic chosen, input uop_t uop);
     when = chosen ? uop : '0;
+  endfunction
+  // a micro-op with its branch's kind (the operation's and the closing jump's: the micro-ops that branch), made
+  // before placement, so placing carries it (a routine's micro-ops come with their own)
+  function automatic uop_t with_branch(input uop_t uop, input logic pushes, input logic returns, input logic call);
+    with_branch = uop;
+    if (uop.kind == KIND_BRANCH || uop.kind == KIND_LOOP || uop.kind == KIND_JUMP)
+      with_branch.branch = uop.kind == KIND_JUMP ? (pushes ? BRANCH_INDIRECT_CALL
+                                                   : returns ? BRANCH_RETURN : BRANCH_INDIRECT)
+                         : uop.kind == KIND_LOOP || uop.conditional ? BRANCH_CONDITIONAL
+                         : call ? BRANCH_CALL : BRANCH_JUMP;
   endfunction
   uop_t [UOPS_PER_INSTRUCTION-1:0] placed;
   logic ordinary;                        // known, its form's roles
@@ -1184,24 +1194,20 @@ module decoder
                 | when(known && routine && !refused, routine_uops[k])
                 | when(ordinary && clock_roles[k] == ROLE_LOAD, load_uop)
                 | when(ordinary && clock_roles[k] == ROLE_PRE, pre_uop)
-                | when(ordinary && clock_roles[k] == ROLE_OPERATION, operation)
+                | when(ordinary && clock_roles[k] == ROLE_OPERATION,
+                       with_branch(operation, calls, form == FORM_RETURN, opcode == 8'hE8))
                 | when(ordinary && clock_roles[k] == ROLE_POST, post_uop)
                 | when(ordinary && clock_roles[k] == ROLE_STORE_ADDRESS, store_address_uop)
                 | when(ordinary && clock_roles[k] == ROLE_STORE_DATA, store_data_uop)
                 | when(ordinary && clock_roles[k] == ROLE_ADJUST, adjust_uop)
-                | when(ordinary && clock_roles[k] == ROLE_BRANCH, branch_uop);
+                | when(ordinary && clock_roles[k] == ROLE_BRANCH,
+                       with_branch(branch_uop, calls, form == FORM_RETURN, opcode == 8'hE8));
       placed[k].eip = own.eip;
       placed[k].length = whole;
       placed[k].fetched = delivers || step != 5'd0 ? 4'd0
                         : k == 0 ? head : k == 1 && reads_before_immediate ? whole : 4'd0;
       placed[k].last = !more && 3'(k) == count - 3'd1;
       if (x87 && placed[k].last) placed[k].x87 = x87_effect;
-      if (!routine && (placed[k].kind == KIND_BRANCH || placed[k].kind == KIND_LOOP || placed[k].kind == KIND_JUMP)) begin
-        placed[k].branch = placed[k].kind == KIND_JUMP ? (calls ? BRANCH_INDIRECT_CALL
-                                                          : form == FORM_RETURN ? BRANCH_RETURN : BRANCH_INDIRECT)
-                         : placed[k].kind == KIND_LOOP || placed[k].conditional ? BRANCH_CONDITIONAL
-                         : opcode == 8'hE8 ? BRANCH_CALL : BRANCH_JUMP;
-      end
       if (locked && placed[k].kind == KIND_LOAD) placed[k].function_code[1:0] = 2'(LOAD_LOCKED);
       if (locked && placed[k].kind == KIND_STORE_ADDRESS) placed[k].function_code[STORE_UNLOCKS] = 1'b1;
     end

@@ -7,15 +7,14 @@
 // starts on them at once: next clock's window is chosen late, by this
 // clock's read count, among the entries from the head on: the window's own
 // for the first READS, then the ring's, with this clock's writes after the
-// last. The ring is block RAM (multiport_ram), read a clock ahead: the
-// AHEAD entries from the head's READS-th on, of which the window then takes
-// those its read count reaches (a read count known late, so it never
-// addresses the RAM), an entry written at that edge from the writes kept a
-// clock.
+// last. The ring is flops in WRITES banks (entry e in bank e mod WRITES), so
+// a clock's writes, at consecutive entries, are one to a bank: each entry
+// takes one write's micro-op, the bank's, not a choice of all (a multiport
+// RAM of WRITES × reads copies was four times the LUTs).
 module uop_queue
   import hpro_pkg::*;
 #(
-  parameter int ENTRIES = 12,
+  parameter int ENTRIES = 12,                // (a multiple of WRITES)
   parameter int WRITES  = 2,
   parameter int READS   = 3
 ) (
@@ -46,37 +45,27 @@ module uop_queue
     for (int k = 0; k < WRITES; k++) written = written + COUNT'(write[k]);
   end
 
-  // the entries written this clock
-  logic [WRITES-1:0][INDEX-1:0] writing;
-  always_comb for (int k = 0; k < WRITES; k++) writing[k] = after(tail, k);
-
-  // the ring, read at the entries next clock's window may take from it (READS on, from each head it may have)
-  logic [AHEAD-1:0][INDEX-1:0]  ring_address;
-  uop_t [AHEAD-1:0]             ring_read;
-  always_comb for (int i = 0; i < AHEAD; i++) ring_address[i] = after(head, READS + i);
-  multiport_ram #(.WORDS(ENTRIES), .WIDTH($bits(uop_t)), .WRITES(WRITES), .READS(AHEAD)) u_ring (
-    .clk, .write(write & {WRITES{!(reset || flush)}}), .write_address(writing), .write_data(write_uop),
-    .read_address(ring_address), .read_data(ring_read));
-  logic [$clog2(READS + 1)-1:0] moved;          // last clock's read count: the head's move past the entries read
-  logic [WRITES-1:0]            passed;         // last clock's writes
-  logic [WRITES-1:0][INDEX-1:0] passed_entry;
-  uop_t [WRITES-1:0]            passed_uop;
-  always_ff @(posedge clk) begin
-    moved <= read_count;
-    passed <= reset || flush ? '0 : write;
-    passed_entry <= writing;
-    passed_uop <= write_uop;
-  end
+  // the ring: each bank's write this clock (the one at its entry from the tail on), into that entry
+  uop_t [ENTRIES-1:0]           ring;
+  logic [WRITES-1:0]            bank_write;
+  logic [WRITES-1:0][INDEX-1:0] bank_entry;
+  uop_t [WRITES-1:0]            bank_uop;
+  always_comb
+    for (int b = 0; b < WRITES; b++) begin
+      automatic int k = (b - int'(tail) % WRITES + WRITES) % WRITES;   // the write that falls in bank b
+      bank_write[b] = write[k] && !(reset || flush);
+      bank_entry[b] = after(tail, k);
+      bank_uop[b] = write_uop[k];
+    end
+  always_ff @(posedge clk)
+    for (int e = 0; e < ENTRIES; e++)
+      if (bank_write[e % WRITES] && bank_entry[e % WRITES] == INDEX'(e)) ring[e] <= bank_uop[e % WRITES];
 
   // the entries from the head on, with this clock's writes after the last
   uop_t [AHEAD-1:0] ahead;
   always_comb
     for (int j = 0; j < AHEAD; j++) begin
-      if (j < READS) ahead[j] = head_uop[j % READS];
-      else begin
-        ahead[j] = ring_read[int'(moved) + j - READS];
-        for (int k = 0; k < WRITES; k++) if (passed[k] && passed_entry[k] == after(head, j)) ahead[j] = passed_uop[k];
-      end
+      ahead[j] = j < READS ? head_uop[j % READS] : ring[after(head, j)];
       for (int k = 0; k < WRITES; k++) if (j == int'(count) + k) ahead[j] = write_uop[k];
     end
 

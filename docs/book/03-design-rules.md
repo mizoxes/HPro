@@ -21,7 +21,8 @@ out-of-order core needs (spec §3).
 3. **One user per port per clock, decided a clock ahead.** Where two users
    need an array in the same clock, the array gets another port; there is no
    arbitration on the fly. The register-like arrays (the ROB, the queues'
-   micro-ops, the micro-op queue) are block RAMs with a copy per read port.
+   micro-ops) are RAMs with a copy per write and read port pair. The
+   micro-op queue, whose ports are many, is flops in banks (chapter 8).
 
 ## 3.2 Correctness
 
