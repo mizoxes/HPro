@@ -10,7 +10,9 @@
 // return stack's top; another indirect jump's target is its fall-through
 // (none predicted). A turn the decoder predicts (or a stale one) redirects
 // fetch: `turns`, in the instruction's last clock (its branch's), to
-// `turn_target` (a decode redirect). Combinational.
+// `turn_target` (a decode redirect). A direct branch's micro-op (Jcc, JMP
+// and CALL rel, LOOP, JECXZ) is given its target here (the decoder leaves
+// it out); an indirect one's, its prediction. Combinational.
 module decode_prediction
   import hpro_pkg::*;
 (
@@ -46,5 +48,6 @@ module decode_prediction
       end
       if (uops[k].kind == KIND_JUMP)               // (its prediction: an indirect one's where fetch goes on)
         predicted[k].immediate = trusted ? fetched.target : turn_target;
+      else if (uops[k].branch != BRANCH_NONE) predicted[k].immediate = direct_target;
     end
 endmodule

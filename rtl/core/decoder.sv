@@ -49,7 +49,9 @@
 // instruction's earlier ones leave (FORM_PREFIX: no micro-op), with the
 // first one's address, the instruction's.
 // A branch's kind and a direct one's target (and whether it goes back) are
-// given for its prediction, the next clock's (decode_prediction.sv).
+// given for its prediction, the next clock's (decode_prediction.sv), which
+// also puts the target in a direct branch's micro-op (the adder's path kept
+// off the immediates').
 // Combinational.
 module decoder
   import hpro_pkg::*;
@@ -330,7 +332,6 @@ module decoder
           operation.kind = KIND_BRANCH;
           operation.conditional = 1'b1;
           operation.function_code = opcode[3:0];
-          operation.immediate = relative_target;
         end
         8'b1001????: begin                // SETcc r/m8 (memory: into the temporary, then stored)
           operation.kind = KIND_SETCC;
@@ -534,7 +535,6 @@ module decoder
           operation.kind = KIND_BRANCH;
           operation.conditional = opcode[7:4] == 4'h7;
           operation.function_code = opcode[3:0];
-          operation.immediate = relative_target;
         end
         8'h80, 8'h81, 8'h82, 8'h83: begin // the ALU group, r/m, immediate (83h's byte widens with its sign;
           operation.kind = KIND_ALU;      // 82h: 80h's alias, the model's)
@@ -691,7 +691,6 @@ module decoder
           operation.function_code = 4'(LOOP_JECXZ);
           operation.size = 2'd2;
           operation.source_a = ECX;
-          operation.immediate = relative_target;
         end
         8'hF5, 8'hF8, 8'hF9: begin        // CMC, CLC, STC
           operation.kind = KIND_FLAGS;
@@ -1035,7 +1034,6 @@ module decoder
     // m's, CALL m's and CALL ESP's to the temporary
     branch_uop = '0;
     branch_uop.size = full_size;               // (a jump to a register or the temporary: 66h takes its low word)
-    branch_uop.immediate = relative_target;
     if (form == FORM_LOOP) begin
       branch_uop.kind = KIND_LOOP;
       branch_uop.function_code = {2'd0, opcode[1:0]};

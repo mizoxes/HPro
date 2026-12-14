@@ -113,6 +113,11 @@ module integer_port
   logic [4:0]                    x_count;               // a shift's count
   flags_t                        x_flags;
   logic [2:0][INTEGER_PORTS-1:0] x_bypass;              // [source][from port]
+  descriptor_t                   x_source_part, x_destination_part;   // (integer_unit.sv's)
+  logic                          issue_image;           // an x87 image's check (PROTECTION_IMAGE)
+  string_setup_t                 issue_setup;           // a REP string's setup (its immediate)
+  assign issue_image = issue_uop.kind == KIND_PROTECTION && issue_uop.function_code == 4'(PROTECTION_IMAGE);
+  assign issue_setup = string_setup_t'(issue_uop.immediate[$bits(string_setup_t)-1:0]);
   logic [31:0]                   result, target;
   string_batch_t                 string_batch;
   flags_t                        result_flags;
@@ -128,6 +133,10 @@ module integer_port
          : issue_uop.source_b.high_byte ? {24'd0, b_register[15:8]} : b_register;
     x_count <= issue_uop.use_immediate ? issue_uop.immediate[4:0] : b_register[4:0];
     x_flags <= flags_in;
+    // the hidden parts chosen a clock ahead of the checks: none changes while the micro-op is in flight (it
+    // waits at dispatch for a segment load: core.sv's segment_waits)
+    x_source_part <= descriptors[issue_image ? issue_uop.segment : issue_setup.source_segment];
+    x_destination_part <= descriptors[issue_image ? issue_uop.segment : SEGMENT_ES];
     // (a producer executing now: its result is in the write stage when this micro-op executes)
     for (int j = 0; j < 3; j++) x_bypass[j] <= producer_in(issue_in_rob[j], issue_source[j], all_finishing_valid, all_finishing_tag);
     w_valid <= !reset && !flush && finishing_valid;
@@ -166,10 +175,11 @@ module integer_port
     x_one_clock = x_valid && !long_latency(x_uop);
     taking_remainder = x_valid && x_uop.kind == KIND_DIVIDE && x_uop.function_code[DIVIDE_REMAINDER];
   end
-  integer_unit #(.SHIFTER(SHIFTER)) u_unit (.uop(x_uop), .a, .b, .base, .c, .shift_amount(shifter_amount), .shift_nothing(shifter_nothing),
-                                           .flags_in(flags_operand), .tsc,
-                                           .cpl(architectural[SELECTOR + int'(SEGMENT_CS)][1:0]), .descriptors, .task_part, .fetch_base, .value(result), .flags(result_flags), .redirect,
-                                           .target, .fell_through, .string_batch, .raises);
+  integer_unit #(.SHIFTER(SHIFTER)) u_unit (.uop(x_uop), .a, .b, .base, .c, .shift_amount(shifter_amount),
+    .shift_nothing(shifter_nothing), .flags_in(flags_operand), .tsc,
+    .cpl(architectural[SELECTOR + int'(SEGMENT_CS)][1:0]),
+    .source_part(x_source_part), .destination_part(x_destination_part), .task_part, .fetch_base, .value(result),
+    .flags(result_flags), .redirect, .target, .fell_through, .string_batch, .raises);
 
   // a shift's count: as read (or the immediate), else from the write stage the bypass names, each decoded
   logic [INTEGER_PORTS:0][6:0] amounts;

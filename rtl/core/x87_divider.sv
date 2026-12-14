@@ -259,6 +259,7 @@ module x87_divider
         d3 <= 67'(u.y) + 67'({u.y, 1'b0});
         top_exponent <= u.x_exponent - u.y_exponent + 18'sd16383 - 18'(prescaled);
       end
+      if (u.short_path) top_exponent <= u.x_exponent - u.y_exponent + 18'sd16383;   // (the dividend as it is)
     end else if (adjusting) begin
       if (above_half) begin
         residue <= R'(d) - residue;
@@ -287,7 +288,7 @@ module x87_divider
     value = u.remainder ? {residue[64:0], 63'd0}
           : u.short_path ? {u.x, 64'd0} : ({q, 63'd0} << (6'd32 - u.digits) * 2) | 128'(residue != '0);
   end
-  x87_normalize u_normalize (.value, .top_exponent(u.short_path ? u.x_exponent - u.y_exponent + 18'sd16383 : top_exponent),
+  x87_normalize u_normalize (.value, .top_exponent,
                              .bounded(u.underflow_masked),
                              .normalized, .exponent, .unbounded);
   always_ff @(posedge clk) {normalized_q, exponent_q, unbounded_q} <= {normalized, exponent, unbounded};

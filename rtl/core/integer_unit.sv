@@ -26,7 +26,8 @@ module integer_unit
   input  flags_t       flags_in,
   input  logic [63:0]  tsc,              // the time-stamp counter (clocks since reset)
   input  logic [1:0]   cpl,              // the committed CS selector's RPL (PROTECTION_GATE's)
-  input  descriptor_t [SEGMENTS-1:0] descriptors,   // the committed hidden parts (a REP string's setup's)
+  input  descriptor_t  source_part,      // the committed hidden parts the checks read (a REP string's source
+  input  descriptor_t  destination_part, // segment's and ES's, an image's segment's: integer_port.sv)
   input  descriptor_t  task_part,        // ... TR's (PROTECTION_TASK_STACK's)
   input  logic [31:0]  fetch_base,       // the frame of the linear addresses in flight (CS's base as of the last
                                          // flush)
@@ -132,11 +133,11 @@ module integer_unit
   assign unit_size = image_check.dwords ? 2'd2 : 2'd1;
   assign first_unit = a - 32'(image_check.below);
   assign last_unit = first_unit + 32'(image_check.extent) - (image_check.dwords ? 32'd3 : 32'd1);
-  segment_check u_source_check (.descriptor(descriptors[image ? uop.segment : setup.source_segment]),
+  segment_check u_source_check (.descriptor(source_part),
                                 .offset(image ? first_unit : a),
                                 .size(image ? unit_size : setup.size), .write(1'b0), .faults(source_faults),
                                 .second_faults(source_second_faults));
-  segment_check u_destination_check (.descriptor(descriptors[image ? uop.segment : SEGMENT_ES]),
+  segment_check u_destination_check (.descriptor(destination_part),
                                      .offset(image ? last_unit : b), .size(image ? unit_size : setup.size),
                                      .write(!image && setup.destination_written), .faults(destination_faults),
                                      .second_faults(destination_second_faults));
@@ -172,8 +173,8 @@ module integer_unit
   logic          source_least, room_limits;   // the source's room is the lesser; ... the lesser is below ECX's
   batch_choice_t chosen;
   always_comb begin
-    source_room = setup.sourced ? elements_within(descriptors[setup.source_segment], a) : '1;
-    destination_room = setup.destined ? elements_within(descriptors[SEGMENT_ES], b) : '1;
+    source_room = setup.sourced ? elements_within(source_part, a) : '1;
+    destination_room = setup.destined ? elements_within(destination_part, b) : '1;
     source_least = source_room < destination_room;
     room_limits = source_least ? source_room < 33'(by_ecx.count) : destination_room < 33'(by_ecx.count);
     chosen = first_faults ? choice(13'(by_ecx.count != 13'd0), 1'b0)

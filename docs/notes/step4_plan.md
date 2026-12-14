@@ -1258,6 +1258,35 @@ programs in core_random, D21's rows, mutants.
       the descriptors chosen in execute (the integer port), D1's direct target into the micro-ops' immediates,
       the divider's normalize, store forwarding into the ROB's x87 values, the x87 result into the store
       queue.
+    - *A REP batch's segments* (integer_port.sv, integer_unit.sv): the two descriptors its checks and rooms read
+      (a string's source segment's and ES's, an image's segment's) chosen at read and registered, not chosen
+      from the six in execute. None changes while the micro-op is in flight: it waits at dispatch while a
+      segment load is (core.sv's segment_waits). Checked against the old unit (2,000,000 micro-ops).
+    - *A direct branch's target* (decoder.sv, decode_prediction.sv): put in its micro-op in D2, from the target
+      D1 registers for the prediction, as a jump's prediction already was; the decoder leaves it out, so D1's
+      target adder no longer feeds the immediates' muxes.
+    - *x87_normalize's limit* (the divider's 8.3 ns, the multiplier's and the transcendental unit's too): the
+      shift as far as exponent 1 allows counted, not compared: the leading zeros of the value with a 1 put at
+      exponent 1's bit, so no compare sits between the count and the shift. The divider's short path (a divisor
+      of 1.0) has its exponent made at setup, no adder before the normalize. Checked against the old module
+      (3,000,000, the exponent near the floor; a mutant at it found) and the host (multiplier, divider).
+    - Measured with these: 109.0 MHz, 154,290 LUTs. The three groups fixed are gone from the 1000 worst (the
+      integer port's, the divider's, D1's target), but the rest are slower by placement alone: store
+      forwarding into FILD's conversion is the same 15 levels and 2.3 ns of logic as in the run before, with
+      6.8 ns of route against 5.7. **Decided: a fix is judged by its paths' logic (levels, logic delay), which
+      placement leaves alone; Fmax is taken as the band the runs give** (on the ZU7EV, four times the core's
+      size, Vivado's default placement spreads it, and the route varies by a nanosecond from run to run).
+    - *An instruction's branch kind* (decoder.sv, D1's worst after the target fix: the placed micro-ops' kinds
+      mapped to the branch's kind after the placement's AND-OR, then searched): the kind is put in the
+      operation and the closing jump (the micro-ops that branch) before placement, so placing carries it.
+      Checked against the old decoder on 1,000,000 random inputs, 176,000 of them decoding a branch (a
+      mutant at CALL's kind found).
+    - *Area: the micro-op queue in banked flops* (uop_queue.sv, 14.3K LUTs, the core's third largest block):
+      its ring was a multiport RAM of 4 writes and 6 reads, 24 copies of a 254-bit micro-op; now flops in four
+      banks (entry e in bank e mod 4), so a clock's four writes, at consecutive entries, are one to a bank and
+      each entry takes one bank's micro-op, and the ring is read at once (no read a clock ahead, no bypass of
+      last clock's writes). Alone: 6,968 LUTs. Checked against the old queue clock by clock (1,000,000 clocks
+      of random writes, reads and flushes; a mutant found).
     **Found on the way: what Yosys can't read** (the FO4 flow, after sv2v): a field selected from a call's
     result (now a local), an untyped assignment pattern in a port connection (now typed), numbers of tens of
     thousands of digits (the x87's tables: tools/split_literals.py splits them), and a call with constant
