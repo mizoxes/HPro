@@ -1410,6 +1410,22 @@ programs in core_random, D21's rows, mutants.
     bypass into the cache's address (7.15). Next: the aligner's second instruction (its window's 64:1 byte muxes
     from `ends[first]`, a fanout of 915: 7.12), rename's commit into a dispatch's in_rob (7.17), the load's x87
     conversions, the x87 units.
+    **Measured (2026-12-14): 150.7 MHz** (build/vivado/core_batch2, worst 6.64 ns: the transcendental unit alone,
+    then a pack at 6.35-6.44; 2,299 endpoints past 6 ns, from 52K). In that pack the integer port's own loop (the
+    bypass into the ALU into w_result, 13 levels) takes 6.35 ns, against 4.13 alone: the whole core's placement
+    spreads it, so the loops D21 fixes will want a region of their own (a Pblock) once the logic is done.
+    **Measured (2026-12-14): 160.6 MHz with Vivado's strongest directives** (build/vivado/core_explore, the same
+    RTL as 150.7: Explore, ExtraTimingOpt, AggressiveExplore, and a physical optimization after routing:
+    tools/vivado.sh's VIVADO_EXPLORE, about twice the time). Decision: milestones measure with it (the board's
+    build would use it), the default flow kept for quick comparisons. No retiming: the FO4 counts are the RTL's.
+    **Decided and built (2026-12-14): the transcendental unit's shared shifter and normalizers take registered
+    inputs** (a value given in a clock back the next), and the operands' normal forms are made as the operands
+    arrive. Its worst paths (7.43, then 6.64 ns) ran a function's step, the shared shift or normalize and the
+    next step's add in one clock. Each function gives a value the clock it makes it where it can (p as it is
+    ordered, num and den as they are split, the sine's r and the tangent's N and D as they are summed: no
+    clock), else a clock more: the sine and cosine 24 (from 23), the tangent 42, the arctangent 37, the
+    exponential 25, the logarithms 34. D21's rows: FSIN 25 (82), FPTAN 44 (82), FPATAN 38 (44), F2XM1 26 (66),
+    FYL2X 35 (103); Quake's frame barely uses them. core_x87_transcendental 0 of 1M differ; make test green.
     **The work list (2026-12-14, tools/vivado_registers.tcl over the ten largest blocks; each worst path read
     cell by cell):**
     - *x87 select into every queue* (8.5 ns, 19 levels; the integer, memory and x87 queues' ready/spec/young and

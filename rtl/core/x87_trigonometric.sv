@@ -27,21 +27,26 @@
 // alone), its cosine 1 with PE; below 2^-68 (the host's) the sine and
 // tangent are x itself, the cosine 1, with PE; |x| at or past 2^63 is
 // `unchanged` with C2 (the instruction keeps its registers). Its steps, by
-// the unit's clock count since the start (`elapsed`):
+// the unit's clock count since the start (`elapsed`; the unit's shifter
+// and normalizers give back the next clock what they are given):
 //   0         unpack; x times 1/P begun
-//   1         |x| in fixed point
-//   M         q, x times 1/P truncated                    (M from 2)
-//   M+1       q P begun
-//   2M+1      r = x - q P, corrected; the quadrant; |x|'s fixed point at a's
-//   2M+2      a's fixed point and its significand
-//   2M+3      k, t, S, C
-//   E1        u = t t, X = C lead, Y = S lead              (E1 = 2M+4)
+//   1         |x| to the shifter
+//   2         |x| in fixed point
+//   M         x times 1/P to the shifter                  (M from 2)
+//   M+1       q, x times 1/P truncated
+//   M+2       q P begun
+//   2M+2      r = x - q P, corrected, |r| to the normalizer; the quadrant;
+//             |x|'s fixed point at a's
+//   2M+3      a's fixed point and its significand
+//   2M+4      k, t, S, C
+//   E1        u = t t, X = C lead, Y = S lead              (E1 = 2M+5)
 //   E2        X u, Y u, u/120, u/24                       (E2 = E1+M+1)
 //   E2+1      S u, C u (the bank's four: the next clock's)
 //   E2+M      q_s, q_c
 //   E3        X u q_s, Y u q_s, S u q_c, C u q_c          (E3 = E2+M+1:
 //             S u and C u its products)
-//   E3+M      the sums: sin a, cos a (the sine's and cosine's DONE)
+//   E3+M      the sums: sin a, cos a (the sine's and cosine's DONE); the
+//             tangent's N and D to the normalizers
 //   E3+M+1    the tangent's N and D normalized
 //   E3+M+2    its 1/D seeded
 //   G0        N R, D R                                    (G0 = E3+M+3)
@@ -65,9 +70,9 @@ module x87_trigonometric
   input  x87_fixed_t [3:0]              product,           // the bank's products, M clocks after its factors
   output x87_shift_t                    to_shift,          // a value for the unit's shifter, as it runs ...
   output logic signed [17:0]            shift_count,       // ... moved left by this (right, arithmetic, below 0)
-  input  x87_shift_t                    shifted,           // ... in that clock
+  input  x87_shift_t                    shifted,           // ... the next clock
   output logic [1:0][99:0]              to_normalize,      // magnitudes for the unit's two normalizers ...
-  input  x87_fixed_t [1:0]              normalized,        // ... each moved so its top bit is at bit 82, that clock
+  input  x87_fixed_t [1:0]              normalized,        // ... each moved so its top bit is at bit 82, the next
   input  logic [1:0][6:0]               normalized_top,    // ... the bit its top was at
   output x87_fixed_t [3:0]              factor_a, factor_b,
   output logic [83:0]                   magnitude,         // from DONE on: the value, fixed point (its lsb 2^-82) ...
@@ -76,8 +81,8 @@ module x87_trigonometric
 );
   `include "x87_tables.svh"
   localparam int M = MULTIPLY_STAGES;
-  localparam int REDUCED = 2 * M + 1, ALIGNED = 2 * M + 2, POINTED = 2 * M + 3;
-  localparam int E1 = 2 * M + 4, E2 = E1 + M + 1, E3 = E2 + M + 1;
+  localparam int FIXED = 2, TRUNCATED = M + 1, REDUCED = 2 * M + 2, ALIGNED = 2 * M + 3, POINTED = 2 * M + 4;
+  localparam int E1 = 2 * M + 5, E2 = E1 + M + 1, E3 = E2 + M + 1;
   localparam int SUMMED = E3 + M, NORMALIZED = SUMMED + 1;
   localparam int SEEDED = NORMALIZED + 1, G0 = SEEDED + 1, G1 = G0 + M + 1, G2 = G1 + M + 1, G3 = G2 + M + 1;
   typedef x87_fixed_t fixed_t;
@@ -134,8 +139,9 @@ module x87_trigonometric
   started_t s;
   always_ff @(posedge clk) if (start) s <= '{sine, tangent, x.sign, x.significand, exponent};
 
-  // ---- the unit's shifter: |x| in the reduction's fixed point (1: m 2^(e-63), its lsb 2^-65; e from -1), q
-  // (M: x times 1/P's bits from 2^72, by 2^(e-63)), |x| in a's (REDUCED) ----
+  // ---- the unit's shifter: |x| in the reduction's fixed point (from 1: m 2^(e-63), its lsb 2^-65; e from -1),
+  // q (from M: x times 1/P's bits from 2^72, by 2^(e-63)), |x| in a's (given every other clock: from REDUCED-1)
+  // ----
   always_comb begin
     to_shift = x87_shift_t'(s.significand);
     shift_count = s.exponent + 18'sd19;
@@ -155,12 +161,12 @@ module x87_trigonometric
   assign q_estimate = s.exponent < -18'sd1 ? '0 : 64'(shifted);
   logic [63:0]  q;
   logic [129:0] q_by_half_pi;
-  always_ff @(posedge clk) if (elapsed == 6'(M)) q <= q_estimate;
+  always_ff @(posedge clk) if (elapsed == 6'(TRUNCATED)) q <= q_estimate;
   x87_fixed_multiply #(.A_BITS(64), .B_BITS(66), .STAGES(M)) u_product (.clk, .a(q), .b(HALF_PI),
     .product(q_by_half_pi));
   localparam logic signed [130:0] P = 131'(HALF_PI);
   logic signed [130:0] x_fixed, remainder, corrected;
-  always_ff @(posedge clk) if (elapsed == 6'd1) x_fixed <= shifted;
+  always_ff @(posedge clk) if (elapsed == 6'(FIXED)) x_fixed <= shifted;
   logic [1:0]          corrected_quadrant, quadrant;   // q's low bits, corrected; kept
   logic                reduced;                      // q not 0: a is r (else |x| itself)
   always_comb begin
@@ -173,14 +179,15 @@ module x87_trigonometric
     end
   end
   logic        r_negative;
-  logic [65:0] r_magnitude;                          // |r|, its lsb 2^-65
+  logic [65:0] r_size, r_magnitude;                  // |r|, its lsb 2^-65 (REDUCED: to the normalizer)
+  assign r_size = 66'(corrected < 0 ? -corrected : corrected);
   fixed_t      x_at_a;                               // |x| in a's fixed point (truncated)
   always_ff @(posedge clk)
     if (elapsed == 6'(REDUCED)) begin
       x_at_a <= fixed_t'(shifted);
       reduced <= s.exponent >= -18'sd1 && (q != '0 || corrected != remainder);
       r_negative <= corrected < 0;
-      r_magnitude <= 66'(corrected < 0 ? -corrected : corrected);
+      r_magnitude <= r_size;
       quadrant <= s.exponent >= -18'sd1 ? corrected_quadrant : 2'd0;
     end
 
@@ -244,6 +251,9 @@ module x87_trigonometric
       {factor_a[1], factor_b[1]} = {d_step, ONE - d_step + ONE};
     end
   end
+  fixed_t       sine_sum, cosine_sum;                // (SUMMED: the tangent's to the normalizers)
+  assign sine_sum = table_sine + x_lead + product[0] + product[2];
+  assign cosine_sum = table_cosine + product[3] - y_lead - product[1];
   always_ff @(posedge clk) begin
     if (elapsed == 6'(E1 + M)) {u, x_lead, y_lead} <= {product[0], product[1], product[2]};
     if (elapsed == 6'(E2 + M)) begin
@@ -251,28 +261,23 @@ module x87_trigonometric
       q_sine <= product[2] - fixed_t'(ONE_SIXTH);
       q_cosine <= product[3] - fixed_t'(ONE_HALF);
     end
-    if (elapsed == 6'(SUMMED)) begin
-      sine_value <= table_sine + x_lead + product[0] + product[2];
-      cosine_value <= table_cosine + product[3] - y_lead - product[1];
-    end
+    if (elapsed == 6'(SUMMED)) {sine_value, cosine_value} <= {sine_sum, cosine_sum};
   end
 
   // ---- the function by the quadrant (|x|'s; r's sign): sine's quadrants 0 to 3 are sin r, cos r, -sin r,
   // -cos r, cosine's cos r, -sin r, -cos r, sin r, the tangent's tan r, -cot r; sin(-x) = -sin x, tan(-x) = -tan x
   logic               uses_cosine;
-  fixed_t             function_value, tangent_numerator, tangent_denominator;   // in (0, 2)
+  fixed_t             function_value;                  // in (0, 2)
   logic signed [17:0] function_scale;
   assign uses_cosine = s.sine ? quadrant[0] : !quadrant[0];
   assign function_value = uses_cosine ? cosine_value : sine_value;
   assign function_scale = uses_cosine ? '0 : lead_scale;
-  assign {tangent_numerator, tangent_denominator} = quadrant[0] ? {cosine_value, sine_value}
-                                                                : {sine_value, cosine_value};
   assign negative = s.tangent ? s.sign ^ quadrant[0] ^ r_negative
                   : s.sine ? s.sign ^ quadrant[1] ^ (!quadrant[0] && r_negative)
                   : quadrant[1] ^ quadrant[0] ^ (quadrant[0] && r_negative);
-  // the normalizers': r's magnitude (ALIGNED), the tangent's N and D (NORMALIZED)
-  assign to_normalize[0] = elapsed == 6'(ALIGNED) ? 100'(r_magnitude) : 100'(tangent_numerator);
-  assign to_normalize[1] = 100'(tangent_denominator);
+  // the normalizers': r's magnitude (from REDUCED), the tangent's N and D (from SUMMED: tan r, -cot r)
+  assign to_normalize[0] = elapsed == 6'(REDUCED) ? 100'(r_size) : 100'(quadrant[0] ? cosine_sum : sine_sum);
+  assign to_normalize[1] = 100'(quadrant[0] ? sine_sum : cosine_sum);
 
   // ---- the tangent: N and D normalized to [1, 2) (the quotient's exponent their difference), 1/D seeded, then
   // N and D times F = 2 - D: D goes to 1, N to N / D ----

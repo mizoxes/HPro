@@ -11,7 +11,10 @@
 // result and flags then, in LEAST clocks) and by which clock its value is
 // ready (its DONE). The bank is four 84-bit multiplies, pipelined
 // (MULTIPLY_STAGES registers after the product, for the DSPs), their
-// factors the running function's. A value, a magnitude in fixed point
+// factors the running function's; two normalizers and a shifter are shared
+// too, a value given them in a clock back the next (their inputs
+// registered: a function's step ahead of them and its step after, each a
+// clock of its own). A value, a magnitude in fixed point
 // times 2^scale and a sign, is normalized the clock after its DONE and
 // rounded the next (the x87 port's x87_normalize.sv, shared with the
 // divider; x87_round.sv) once at 64 bits by RC
@@ -22,9 +25,9 @@
 // round-up, but for FSINCOS's sine: the host's C1 is its cosine's; DE
 // beside a denormal operand). One micro-op at a time, as the divider (the x87 port's
 // iterative slot): started in the port's first execute stage, the result
-// after a fixed count of clocks by the function (the sine and cosine 23,
-// the tangent 41, the arctangent 35, the exponential 24, the logarithms
-// 32, a special 7), its write claimed seven
+// after a fixed count of clocks by the function (the sine and cosine 24,
+// the tangent 42, the arctangent 37, the exponential 25, the logarithms
+// 34, a special 7), its write claimed seven
 // clocks ahead (`claim`), its consumers woken three ahead (`waking`).
 module x87_transcendental
   import hpro_pkg::*;
@@ -83,12 +86,9 @@ module x87_transcendental
   x87_fixed_t [3:0] product;
   logic [5:0]       elapsed;                         // clocks since the start
   // the operands' normal forms (x87_normal_of: a denormal's significand normalized), made once for the
-  // functions, from clock 1
-  x87_value_t       x_q, y_q;
+  // functions, as they start (from clock 1)
   x87_normal_t      x_normal, y_normal;
-  always_ff @(posedge clk) if (start) {x_q, y_q} <= {x, y};
-  assign x_normal = x87_normal_of(x_q);
-  assign y_normal = x87_normal_of(y_q);
+  always_ff @(posedge clk) if (start) {x_normal, y_normal} <= {x87_normal_of(x), x87_normal_of(y)};
   x87_fixed_t [1:0] fixed_normalized;                // the shared normalizers' (below)
   logic [1:0][6:0]  fixed_top;
   x87_shift_t       shifted;                         // the shared shifter's (below)
@@ -184,12 +184,12 @@ module x87_transcendental
   end
 
   // ---- two normalizers the running function shares (as the bank): each of its magnitudes moved so its top bit
-  // is at bit 82 (2^0), in the clock it gives them (its leading zeros counted once in the unit, not in each step
-  // that normalizes) ----
+  // is at bit 82 (2^0), the clock after it gives them (its leading zeros counted once in the unit, not in each
+  // step that normalizes) ----
   for (genvar i = 0; i < 2; i++) begin : g_normalizer
     logic [99:0] value;
     logic [6:0]  top;
-    assign value = running_function.to_normalize[i];
+    always_ff @(posedge clk) value <= running_function.to_normalize[i];
     always_comb begin
       top = '0;
       for (int b = 0; b < 100; b++) if (value[b]) top = 7'(b);
@@ -199,13 +199,15 @@ module x87_transcendental
   end
 
   // ---- a shifter the running function shares: its value moved left by its count (right, arithmetic, below
-  // 0), in the clock it gives them; one funnel, the value placed above as many zeros and shifted right ----
+  // 0), the clock after it gives them; one funnel, the value placed above as many zeros and shifted right ----
   localparam int SHIFT_BITS = $bits(x87_shift_t);
+  x87_shift_t         to_shift;
+  logic signed [17:0] count;
+  always_ff @(posedge clk) {to_shift, count} <= {running_function.to_shift, running_function.shift_count};
   always_comb begin
-    automatic logic signed [17:0] count = running_function.shift_count;
     automatic logic [8:0] right = count > 18'(SHIFT_BITS) ? '0 : count < -18'(SHIFT_BITS) ? 9'(2 * SHIFT_BITS)
                                 : 9'(18'(SHIFT_BITS) - count);
-    automatic logic signed [2*SHIFT_BITS-1:0] placed = {running_function.to_shift, SHIFT_BITS'(0)};
+    automatic logic signed [2*SHIFT_BITS-1:0] placed = {to_shift, SHIFT_BITS'(0)};
     shifted = x87_shift_t'(placed >>> right);
   end
 

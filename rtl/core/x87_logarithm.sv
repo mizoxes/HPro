@@ -26,22 +26,26 @@
 // down is x itself with PE (y 0 or infinite: 0 or infinity); a log 0 or
 // infinite, or y 0 or infinite, is their product (DE beside a denormal).
 // Its steps, by the unit's clock count since the start (`elapsed`; the
-// operands taken at the start):
-//   1         a (or FYL2XP1's small x: z and its lead); y's significand
-//   2         a normalized: m in [1, 2), E
-//   3         m' (halved from 1.5)
-//   4         k
-//   5         R_k, T_k
-//   6         m' R_k                                       (Z0 = 6)
+// operands taken at the start; the unit's shifter and normalizer give back
+// the next clock what they are given):
+//   1         |x| to the shifter; FYL2XP1's small x's lead; y's significand
+//   2         a (1 + x from |x| shifted), to the normalizer; x to the shifter
+//   3         a normalized: m in [1, 2), E; the small x's z
+//   4         m' (halved from 1.5)
+//   5         k
+//   6         R_k, T_k
+//   7         m' R_k                                       (Z0 = 7)
 //   Z0+M      z
-//   L1        z^2, c2 z, c4 z, c6 z; the lead              (L1 = Z0+M+1)
+//   L1        z^2, c2 z, c4 z, c6 z; |z| to the normalizer (L1 = Z0+M+1)
+//   L1+1      the lead
 //   L2        z^3, z^4, A = z (c1 - c2 z)                  (L2 = L1+M+1)
 //   L3        z^3 (c3 - c4 z), z^5, z^7                    (L3 = L2+M+1)
 //   L4        z^5 (c5 - c6 z), c7 z^7                      (L4 = L3+M+1)
 //   L4+M      the log: E + T_k + the series
-//   L4+M+1    the log normalized
-//   P0        y times the log                              (P0 = L4+M+2)
-//   P0+M      DONE (12 + 6M)
+//   L4+M+1    its magnitude to the normalizer
+//   L4+M+2    the log normalized
+//   P0        y times the log                              (P0 = L4+M+3)
+//   P0+M      DONE (14 + 6M)
 module x87_logarithm
   import hpro_pkg::*;
 #(
@@ -54,11 +58,11 @@ module x87_logarithm
   input  x87_normal_t        y_normal, x_normal,   // their normal forms (x87_normal_of), from clock 1 (the unit's)
   input  logic               plus_one,     // FYL2XP1's: log2(1 + x)
   output logic [1:0][99:0]   to_normalize, // magnitudes for the unit's two normalizers, as it runs ...
-  input  x87_fixed_t [1:0]   normalized,   // ... each moved so its top bit is at bit 82 (2^0), in that clock
+  input  x87_fixed_t [1:0]   normalized,   // ... each moved so its top bit is at bit 82 (2^0), the next clock
   input  logic [1:0][6:0]    normalized_top,   // ... the bit its top was at (one of the two used here)
   output x87_shift_t         to_shift,     // a value for the unit's shifter, as it runs ...
   output logic signed [17:0] shift_count,  // ... moved left by this (right, arithmetic, below 0)
-  input  x87_shift_t         shifted,      // ... in that clock
+  input  x87_shift_t         shifted,      // ... the next clock
   output logic               special,      // at the start: special operands, their result and flags
   output x87_value_t         special_result,
   output x87_raised_t        special_raised,
@@ -72,9 +76,9 @@ module x87_logarithm
 );
   `include "x87_tables.svh"
   localparam int M = MULTIPLY_STAGES;
-  localparam int UNPACKED = 1, NORMED = 2, HALVED = 3, POINTED = 4, LOOKED_UP = 5, Z0 = 6;
-  localparam int L1 = Z0 + M + 1, L2 = L1 + M + 1, L3 = L2 + M + 1, L4 = L3 + M + 1, SERIES = L4 + M;
-  localparam int LOG_NORMED = SERIES + 1, P0 = LOG_NORMED + 1, DONE = P0 + M;
+  localparam int UNPACKED = 1, ARGUED = 2, NORMED = 3, HALVED = 4, POINTED = 5, LOOKED_UP = 6, Z0 = 7;
+  localparam int L1 = Z0 + M + 1, LEAD = L1 + 1, L2 = L1 + M + 1, L3 = L2 + M + 1, L4 = L3 + M + 1;
+  localparam int SERIES = L4 + M, LOG_SIZED = SERIES + 1, LOG_NORMED = LOG_SIZED + 1, P0 = LOG_NORMED + 1, DONE = P0 + M;
   typedef x87_fixed_t fixed_t;                   // a fixed-point value, its lsb 2^-82 (to +-2: the products')
   typedef logic signed [85:0] wide_t;            // ... to +-8 (a)
   typedef logic signed [99:0] log_t;             // ... to +-2^17 (the log: E to +-16446)
@@ -122,34 +126,38 @@ module x87_logarithm
   // ---- a, normalized; k ----
   x87_value_t         y_q, x_q;
   logic               plus_one_q, small_x;
-  wide_t              argument;
-  logic signed [17:0] argument_exponent, e, y_exponent, small_scale;
+  wide_t              argument;                         // (ARGUED: to the normalizer)
+  logic signed [17:0] argument_exponent, argument_exponent_next, e, y_exponent, small_scale;
   fixed_t             y_lead, small_z, small_lead, m, reciprocal, table_log;
   logic [13:0]        reciprocal_entry;   // (block RAMs' words: each read alone, as a block RAM reads)
   logic [83:0]        log_entry;
   assign reciprocal = fixed_t'(reciprocal_entry) <<< 69;
   assign table_log = fixed_t'(log_entry) - ONE;
   logic signed [9:0]  k;                                 // (-128 to 256)
-  // the unit's shifter: |x| 2^e (UNPACKED), x 2^e (NORMED: truncated)
+  // the unit's shifter: |x| 2^e (from UNPACKED), x 2^e (from ARGUED: truncated)
   wide_t x_lead;
   assign x_lead = wide_t'(x_normal.significand) <<< 19;               // (in [1, 2))
   assign to_shift = elapsed == 6'(UNPACKED) || !x_q.sign ? x87_shift_t'(x_lead) : -x87_shift_t'(x_lead);
   assign shift_count = x_normal.exponent;
+  // a (ARGUED: to the normalizer), its exponent
+  always_comb begin
+    automatic wide_t x_shifted = wide_t'(shifted);                           // (|x| below 1)
+    if (!plus_one_q) {argument, argument_exponent_next} = {x_lead, x_normal.exponent};
+    else if (x_normal.exponent >= 0)                       // (from 2^64 on: x)
+      {argument, argument_exponent_next} = {x_lead + (x_normal.exponent < 18'sd64 ? wide_t'(ONE) >>> x_normal.exponent
+                                                                                  : '0), x_normal.exponent};
+    else {argument, argument_exponent_next} = {x_q.sign ? wide_t'(ONE) - x_shifted : wide_t'(ONE) + x_shifted, 18'sd0};
+  end
   always_ff @(posedge clk) begin
     if (start) {y_q, x_q, plus_one_q} <= {y, x, plus_one};
     if (elapsed == 6'(UNPACKED)) begin
-      automatic x87_normal_t nx = x_normal, ny = y_normal;
-      automatic wide_t       x_shifted = wide_t'(shifted);                    // (|x| below 1)
-      y_lead <= fixed_t'(ny.significand) <<< 19;
-      y_exponent <= ny.exponent;
-      small_x <= plus_one_q && nx.exponent < -18'sd10;
+      y_lead <= fixed_t'(y_normal.significand) <<< 19;
+      y_exponent <= y_normal.exponent;
+      small_x <= plus_one_q && x_normal.exponent < -18'sd10;
       small_lead <= fixed_t'(x_q.sign ? -(x_lead >>> 1) : x_lead >>> 1);   // (in [0.5, 1))
-      small_scale <= nx.exponent + 18'sd1;
-      if (!plus_one_q) {argument, argument_exponent} <= {x_lead, nx.exponent};
-      else if (nx.exponent >= 0)                         // (from 2^64 on: x)
-        {argument, argument_exponent} <= {x_lead + (nx.exponent < 18'sd64 ? wide_t'(ONE) >>> nx.exponent : '0), nx.exponent};
-      else {argument, argument_exponent} <= {x_q.sign ? wide_t'(ONE) - x_shifted : wide_t'(ONE) + x_shifted, 18'sd0};
+      small_scale <= x_normal.exponent + 18'sd1;
     end
+    if (elapsed == 6'(ARGUED)) argument_exponent <= argument_exponent_next;
     if (elapsed == 6'(NORMED)) small_z <= fixed_t'(shifted);                 // (truncated: floor)
     if (elapsed == 6'(NORMED)) begin
       m <= normalized[0];
@@ -171,12 +179,13 @@ module x87_logarithm
   logic signed [17:0] lead_scale;
   logic               lead_kept;                         // (the lead in z's place: E and k 0, or the small_x x)
   log_t               log_value;
-  // the normalizer's: the argument (NORMED), |z| (L1), the log's magnitude (LOG_NORMED; the second unused)
+  // the normalizer's: the argument (from ARGUED), |z| (from L1), the log's magnitude (from LOG_SIZED; the second
+  // unused)
   fixed_t z_size;
   log_t   log_size;
   assign z_size = z < 0 ? -z : z;
   assign log_size = log_value < 0 ? -log_value : log_value;
-  assign to_normalize[0] = elapsed == 6'(NORMED) ? 100'(argument) : elapsed == 6'(L1) ? 100'(z_size) : log_size;
+  assign to_normalize[0] = elapsed == 6'(ARGUED) ? 100'(argument) : elapsed == 6'(L1) ? 100'(z_size) : log_size;
   assign to_normalize[1] = '0;
   logic signed [17:0] log_scale;
   fixed_t             log_lead;
@@ -209,7 +218,7 @@ module x87_logarithm
   // ---- z, the lead, the series, the log ----
   always_ff @(posedge clk) begin
     if (elapsed == 6'(Z0 + M)) z <= small_x ? small_z : product[0] - ONE;
-    if (elapsed == 6'(L1)) begin
+    if (elapsed == 6'(LEAD)) begin
       lead_kept <= small_x || k == '0 && e == '0;
       if (small_x) {lead, lead_scale} <= {small_lead, small_scale};
       else if (k == '0 && e == '0) begin                 // (|z| below 2^-10: its significand to [0.5, 1))

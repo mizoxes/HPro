@@ -16,15 +16,16 @@
 // result; a zero or +infinity is itself, -infinity is -1; |x| past 1 is x
 // with PE, as the host's. Its steps, by the unit's clock count since the
 // start (`elapsed`; x taken at the start):
-//   1         x's fixed point; its significand normalized (the lead)
-//   2         k, t
-//   3         u = t ln 2, the lead times ln 2; H               (U0 = 3)
+//   1         x to the shifter; its significand normalized (the lead)
+//   2         x's fixed point
+//   3         k, t
+//   4         u = t ln 2, the lead times ln 2; H               (U0 = 4)
 //   L1        u u, u/6, u/120, G = H 2u                        (L1 = U0+M+1)
 //   L2        u^3, u^2/720, A = u (1/2 + u/6)                  (L2 = L1+M+1)
 //   L3        B = u^3 (1/24 + u/120 + u^2/720)                 (L3 = L2+M+1)
 //   L3+M      V = 1 + A + B
 //   L4        G V                                              (L4 = L3+M+1)
-//   L4+M      2H - 1 + G V: DONE (7 + 5M)
+//   L4+M      2H - 1 + G V: DONE (8 + 5M)
 module x87_exponential
   import hpro_pkg::*;
 #(
@@ -37,7 +38,7 @@ module x87_exponential
   input  x87_normal_t        x_normal,     // x's normal form (x87_normal_of), from clock 1 (the unit's)
   output x87_shift_t         to_shift,     // a value for the unit's shifter, as it runs ...
   output logic signed [17:0] shift_count,  // ... moved left by this (right, arithmetic, below 0)
-  input  x87_shift_t         shifted,      // ... in that clock
+  input  x87_shift_t         shifted,      // ... the next clock
   output logic               special,      // at the start: a special operand, its result and flags
   output x87_value_t         special_result,
   output x87_raised_t        special_raised,
@@ -51,7 +52,7 @@ module x87_exponential
 );
   `include "x87_tables.svh"
   localparam int M = MULTIPLY_STAGES;
-  localparam int UNPACKED = 1, POINTED = 2, U0 = 3;
+  localparam int UNPACKED = 1, FIXED = 2, POINTED = 3, U0 = 4;
   localparam int L1 = U0 + M + 1, L2 = L1 + M + 1, L3 = L2 + M + 1, L4 = L3 + M + 1, DONE = L4 + M;
   typedef x87_fixed_t fixed_t;                   // a fixed-point value, its lsb 2^-82 (to +-2: the products')
   typedef logic signed [85:0] wide_t;            // ... to +-8 (2H)
@@ -91,8 +92,8 @@ module x87_exponential
     if (elapsed == 6'(UNPACKED)) begin
       lead <= signed_lead;
       lead_exponent <= x_normal.exponent;
-      x_fixed <= fixed_t'(shifted);                    // (truncated: floor; |x| <= 1)
     end
+    if (elapsed == 6'(FIXED)) x_fixed <= fixed_t'(shifted);   // (truncated: floor; |x| <= 1)
     if (elapsed == 6'(POINTED)) begin
       automatic fixed_t rounded = (x_fixed + (fixed_t'(1) <<< 72)) >>> 73;
       k <= 11'(rounded);

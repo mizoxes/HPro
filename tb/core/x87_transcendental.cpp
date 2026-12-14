@@ -8,8 +8,8 @@
 // and UM now and then unmasked (a huge or tiny result wrapped). The result within an ulp of the host's (D78; a
 // special's exact), the flags and C2 exact (C1 aside: it follows each one's rounding; UE too where the two
 // results differ about the smallest normal: the host takes a small argument as its own result, rounding it
-// alone), out of range `unchanged`; and its clocks: from the start to finishing 23, a tangent's 41, an
-// arctangent's 35, an exponential's 24, a logarithm's 32, a special's 7, with the claim six clocks before
+// alone), out of range `unchanged`; and its clocks: from the start to finishing 24, a tangent's 42, an
+// arctangent's 37, an exponential's 25, a logarithm's 34, a special's 7, with the claim six clocks before
 // finishing and the wakeup two. The host must be an x86 with an x87 (x86-64 has one): its instructions and
 // FNSTSW are the reference. A general result is checked against the truth too (x87_truth.h): it must be the
 // truth rounded by RC, and C1 whether that rounding raised the magnitude (where the truth's slack leaves it
@@ -174,8 +174,8 @@ int main(int argc, char **argv) {
                        names[op], rc, overflow_masked, underflow_masked, y.se, (unsigned long long)y.m, x.se, (unsigned long long)x.m,
                        hr.se, (unsigned long long)hr.m, sw & 0x3F, out, cr.se, (unsigned long long)cr.m, flags, c2,
                        unchanged ? " unchanged" : "");
-        } else if (clocks != (special ? 7 : op == TANGENT ? 41 : op == ARCTANGENT ? 35 : op == EXPONENTIAL ? 24
-                                    : logarithm ? 32 : 23) || claimed != clocks - 6
+        } else if (clocks != (special ? 7 : op == TANGENT ? 42 : op == ARCTANGENT ? 37 : op == EXPONENTIAL ? 25
+                                    : logarithm ? 34 : 24) || claimed != clocks - 6
                    || woken != clocks - 2) {
             if (slow++ < 12)
                 printf("%s %04X:%016llX: finishing after %d clocks, claimed at %d, woken at %d\n", names[op], x.se,

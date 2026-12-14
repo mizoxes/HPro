@@ -29,6 +29,10 @@
 #   VIVADO_FLATTEN         synth_design's -flatten_hierarchy (default rebuilt;
 #                          none keeps the blocks apart: less memory, no
 #                          optimization across them)
+#   VIVADO_EXPLORE         set: implementation at its strongest directives
+#                          (Explore, ExtraTimingOpt, AggressiveExplore, and a
+#                          physical optimization after routing too: about twice
+#                          the time); unset, Vivado's defaults
 work=$1; top=$2; shift 2
 vivado=${VIVADO_BIN:-$HOME/Xilinx/2026.1/Vivado/bin/vivado}
 clock_ns=${VIVADO_CLOCK_NS:-5}
@@ -53,10 +57,18 @@ report_timing -max_paths 20 -nworst 1 -unique_pins -input_pins -file $top.synth.
 write_checkpoint -force $top.synth.dcp
 if {"${VIVADO_SYNTHESIS_ONLY:-}" ne ""} { exit }
 set_param general.maxThreads ${VIVADO_THREADS:-4}
-opt_design
-place_design
-phys_opt_design
-route_design
+if {"${VIVADO_EXPLORE:-}" ne ""} {
+  opt_design -directive Explore
+  place_design -directive ExtraTimingOpt
+  phys_opt_design -directive AggressiveExplore
+  route_design -directive AggressiveExplore
+  phys_opt_design -directive AggressiveExplore
+} else {
+  opt_design
+  place_design
+  phys_opt_design
+  route_design
+}
 report_utilization -file $top.util
 report_timing_summary -file $top.timing
 report_timing -max_paths 1000 -nworst 1 -unique_pins -file $top.paths
