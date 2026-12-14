@@ -10,6 +10,8 @@ package hpro_pkg;
   typedef logic [$clog2(CODE_LINES):0] code_position_t;   // a place in that list, with its wrap bit
   localparam int ROB_INDEX   = $clog2(ROB_ENTRIES);
   localparam int INTEGER_PORTS = 2;      // the integer units: port 0 with the shifter
+  localparam int PRODUCERS = INTEGER_PORTS + 1;   // the bypass's: the integer ports, then the load port (its
+                                                  // result a clock after its write stage, as theirs)
   localparam int INTEGER_ENTRIES = 12;   // the integer queue (8 let a load's consumers fill it: 8 SCAS 10.7
                                          // clocks, the P6's 9)
   localparam int MEMORY_ENTRIES = 16;    // the memory queue (a load waits there for older stores' addresses: 8
@@ -1027,33 +1029,28 @@ package hpro_pkg;
   endfunction
 
   // ---- operand reads (every port's read stage) and bypasses (its execute or address stage) ----
-  // A register operand at read: an integer write stage, or the load's, when its producer is there, else the
-  // ROB when it is still there, else the architectural file.
+  // A producer's result is made in its finishing stage and registered as its write stage (the load's: its result,
+  // a clock after the load's write stage). A register operand at read: a write stage's, when its producer is
+  // there, else the ROB when it is still there, else the architectural file; one whose producer is finishing as
+  // it reads takes it from the write stage the clock after (its execute or address stage: `bypassed`).
   function automatic logic [31:0] register_value(input register_t r, input logic from_rob, input logic hit,
                                                  input logic [31:0] rob_value, input logic [31:0] file_value,
-                                                 input logic [INTEGER_PORTS-1:0] writing,
-                                                 input logic [INTEGER_PORTS-1:0][31:0] results,
-                                                 input logic load_writing, input logic [31:0] load_value);
+                                                 input logic [PRODUCERS-1:0] writing,
+                                                 input logic [PRODUCERS-1:0][31:0] results);
     register_value = !r.valid ? 32'd0 : from_rob && hit ? rob_value : file_value;
-    for (int f = 0; f < INTEGER_PORTS; f++) if (writing[f]) register_value = results[f];
-    if (load_writing) register_value = load_value;
+    for (int f = 0; f < PRODUCERS; f++) if (writing[f]) register_value = results[f];
   endfunction
-  // whether a source's producer is the load in its write stage
-  function automatic logic load_producer(input logic from_rob, input tag_t source, input logic load_valid,
-                                         input tag_t load_tag);
-    load_producer = from_rob && load_valid && load_tag == source;
+  // which producer's stage (write or finishing) holds a source's producer
+  function automatic logic [PRODUCERS-1:0] producer_in(input logic from_rob, input tag_t source,
+                                                       input logic [PRODUCERS-1:0] stage_valid,
+                                                       input tag_t [PRODUCERS-1:0] stage_tag);
+    for (int f = 0; f < PRODUCERS; f++) producer_in[f] = from_rob && stage_valid[f] && stage_tag[f] == source;
   endfunction
-  // which integer port's stage (write or execute) holds a source's producer
-  function automatic logic [INTEGER_PORTS-1:0] producer_in(input logic from_rob, input tag_t source,
-                                                           input logic [INTEGER_PORTS-1:0] stage_valid,
-                                                           input tag_t [INTEGER_PORTS-1:0] stage_tag);
-    for (int f = 0; f < INTEGER_PORTS; f++) producer_in[f] = from_rob && stage_valid[f] && stage_tag[f] == source;
-  endfunction
-  // an operand after read: the integer write stage's result when the bypass names it (a high byte moved down)
-  function automatic logic [31:0] bypassed(input logic [31:0] value, input logic [INTEGER_PORTS-1:0] bypass,
-                                           input logic high_byte, input logic [INTEGER_PORTS-1:0][31:0] results);
+  // an operand after read: the write stage's result when the bypass names it (a high byte moved down)
+  function automatic logic [31:0] bypassed(input logic [31:0] value, input logic [PRODUCERS-1:0] bypass,
+                                           input logic high_byte, input logic [PRODUCERS-1:0][31:0] results);
     bypassed = value;
-    for (int f = 0; f < INTEGER_PORTS; f++) if (bypass[f]) bypassed = high_byte ? {24'd0, results[f][15:8]} : results[f];
+    for (int f = 0; f < PRODUCERS; f++) if (bypass[f]) bypassed = high_byte ? {24'd0, results[f][15:8]} : results[f];
   endfunction
 
 endpackage

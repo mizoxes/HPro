@@ -5,10 +5,11 @@
 //           byte moved down, or the immediate; an x87 store's (its x87
 //           format), the x87 value, source a, as the x87 port reads it, and
 //           the control word, its register;
-//   data    a register whose producer was in an integer port's finishing
-//           stage at read takes its result from the write stage, an x87
-//           value whose producer was in the x87 port's finishing stage takes
-//           it from that port's write stage; FST's value converted
+//   data    a register whose producer was in its finishing stage at read
+//           takes its result from its write stage, an x87 value whose
+//           producer was in the x87 port's finishing stage or the load's
+//           write stage takes it from that port's write stage or the load's
+//           result; FST's value converted
 //           (x87_store_convert.sv) or FIST's (x87_store_integer.sv) with
 //           the flags it raises, or FSTP m80's piece of it as it is
 //           (raising none), or a dword of any (an assist's long form);
@@ -27,21 +28,23 @@ module store_data_port
   input  tag_t [1:0]                     issue_source,
   input  store_position_t                issue_store,      // its store queue entry
   input  logic                           issue_speculative, // granted on a ready bit of age 1
-  // the ROB's answer for its source, the architectural file, the integer finishing and write stages
+  // the ROB's answer for its source, the architectural file, the producers' finishing and write stages
   input  logic                           read_hit,
   input  logic [31:0]                    read_value,
   input  logic [REGISTERS-1:0][31:0]     architectural,
-  input  logic [INTEGER_PORTS-1:0]       all_finishing_valid,
-  input  tag_t [INTEGER_PORTS-1:0]       all_finishing_tag,
-  input  logic [INTEGER_PORTS-1:0]       all_w_valid,
-  input  tag_t [INTEGER_PORTS-1:0]       all_w_tag,
-  input  logic [INTEGER_PORTS-1:0][31:0] all_w_result,
-  // the load's write stage: its value (read by a consumer granted on its early wakeup), or its failure
+  input  logic [PRODUCERS-1:0]           all_finishing_valid,
+  input  tag_t [PRODUCERS-1:0]           all_finishing_tag,
+  input  logic [PRODUCERS-1:0]           all_w_valid,
+  input  tag_t [PRODUCERS-1:0]           all_w_tag,
+  input  logic [PRODUCERS-1:0][31:0]     all_w_result,
+  // the load's write stage (its finishing stage: its failure drops a consumer granted on its early wakeup), and
+  // its result (an x87 value's write stage)
   input  logic                           load_valid,
   input  tag_t                           load_tag,
-  input  logic [31:0]                         load_value,
-  input  x87_value_t                     load_x87_value,
   input  logic                           load_failed,
+  input  logic                           load_result_valid,
+  input  tag_t                           load_result_tag,
+  input  x87_value_t                     load_result_x87_value,
   // FST's value: the ROB's answer for a, the x87 file, the x87 port's execute and write stages
   input  logic                           x87_read_hit,
   input  x87_value_t                     x87_read_value,
@@ -66,22 +69,20 @@ module store_data_port
   assign d_wide = d_size == 2'd3;
   logic [1:0]               d_element;           // ... of elements of this size
   x87_format_t              d_format;
-  logic [INTEGER_PORTS-1:0] d_bypass;
+  logic [PRODUCERS-1:0]     d_bypass;
   assign register_read = register_value(issue_uop.source_b, issue_in_rob[1], read_hit, read_value,
                                         architectural[issue_uop.source_b.number],
                                         producer_in(issue_in_rob[1], issue_source[1], all_w_valid, all_w_tag),
-                                        all_w_result,
-                                        load_producer(issue_in_rob[1], issue_source[1], load_valid, load_tag),
-                                        load_value);
+                                        all_w_result);
   // FST's value as read (x87_port.sv's operand read), and whether its producer is in the x87 port's finishing
-  // stage (the one that writes next clock)
+  // stage or the load's (the one whose result is written next clock)
   x87_value_t x87_read, d_x87;
-  logic       d_x87_bypass;
+  logic       d_x87_bypass, d_load_bypass;
   always_comb begin
     x87_read = issue_in_rob[0] && x87_read_hit ? x87_read_value
              : x87_file[4'(issue_uop.source_a.number - register_number_t'(X87_NAME))];
     if (issue_in_rob[0] && x87_w_valid && x87_w_tag == issue_source[0]) x87_read = x87_w_result;
-    if (issue_in_rob[0] && load_valid && load_tag == issue_source[0]) x87_read = load_x87_value;
+    if (issue_in_rob[0] && load_result_valid && load_result_tag == issue_source[0]) x87_read = load_result_x87_value;
   end
   always_ff @(posedge clk) begin
     d_valid <= !reset && !flush && issue_valid && !(issue_speculative && load_failed);
@@ -96,6 +97,7 @@ module store_data_port
     d_format <= issue_uop.x87_format;
     d_x87 <= x87_read;
     d_x87_bypass <= issue_in_rob[0] && x87_finishing_valid && x87_finishing_tag == issue_source[0];
+    d_load_bypass <= issue_in_rob[0] && load_valid && load_tag == issue_source[0];
   end
   logic [31:0] value, repeated;
   assign value = bypassed(d_data, d_bypass, d_high_byte, all_w_result);
@@ -104,7 +106,7 @@ module store_data_port
   x87_value_t  x87_value;
   logic [63:0] converted;
   x87_raised_t converted_raised;
-  assign x87_value = d_x87_bypass ? x87_w_result : d_x87;
+  assign x87_value = d_x87_bypass ? x87_w_result : d_load_bypass ? load_result_x87_value : d_x87;
   logic        double, converts;
   assign double = d_format == X87_FORMAT_DOUBLE || d_format == X87_FORMAT_DOUBLE_LOW
                || d_format == X87_FORMAT_DOUBLE_HIGH;

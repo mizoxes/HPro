@@ -15,7 +15,8 @@
 // check, divide) from its port three clocks before its write stage, the same
 // distance (hpro_pkg's wakeup), a load early, from its address
 // stage (hpro_pkg's wakeup): its consumer is granted two clocks before the
-// load has its value, and reads it from the load's write stage. Such a ready
+// load has its value, and takes it as it executes, from the load's result
+// (the load port's write stage its finishing stage: hpro_pkg's PRODUCERS). Such a ready
 // bit is speculative until the load's outcome is known, two clocks after its
 // wakeup: a failure clears it, and a micro-op granted on it the clock before
 // is cancelled in its read stage. So a micro-op granted on a bit of age 1

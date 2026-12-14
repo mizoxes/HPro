@@ -1396,7 +1396,11 @@ programs in core_random, D21's rows, mutants.
     that register in its execute stage (hpro_pkg's producer_in and bypassed, the load one more producer), one
     reading a clock later takes it as it reads, as an integer port's write stage. No clock moves for a consumer
     (load to use stays 3); the load's ROB write and completion move a clock later, which only retirement sees.
-    Every path between the blocks then starts at a register.
+    Every path between the blocks then starts at a register. The ROB's done bit for a load stays at its write
+    stage (a flop), and a load retiring the next clock takes its outcome (value, assist, fault, event, x87 value
+    and flags) from the load's result registers as they are written: with the done a clock later, retirement
+    waited a clock on every load, and "retf out; int in" (at its bound, 113 clocks) took 114. Built
+    (2026-12-14): make test green, every latency row as before.
     **The work list (2026-12-14, tools/vivado_registers.tcl over the ten largest blocks; each worst path read
     cell by cell):**
     - *x87 select into every queue* (8.5 ns, 19 levels; the integer, memory and x87 queues' ready/spec/young and

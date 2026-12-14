@@ -575,10 +575,10 @@ module core
     else code_bound <= &limit_of(committed_descriptors[SEGMENT_CS]) ? '1
                      : {1'b0, limit_of(committed_descriptors[SEGMENT_CS])};
 
-  // the load port's write stage (declared here: every port reads a load's value from it)
-  tag_t             load_w_tag;
-  logic [31:0]      load_w_value;
-  logic             load_w_valid, load_w_blocked, load_w_failed;
+  // the load port's write stage and its result (declared here: the load is a producer every port reads)
+  tag_t             load_w_tag, load_result_tag;
+  logic             load_w_valid, load_w_blocked, load_w_failed, load_result_valid;
+  logic [31:0]      load_result_value;
 
   // the time-stamp counter: clocks since reset (RDTSC's halves, read by the integer ports)
   logic [63:0] tsc /* verilator public_flat_rw */;   // (the testbench may set it after reset)
@@ -595,6 +595,16 @@ module core
   logic                     divider_busy, divider_writes_in_6;
   logic [PORTS-1:0][31:0]   w_result, w_target;
   flags_t [PORTS-1:0]       w_flags;
+  // the producers' (hpro_pkg's PRODUCERS: the integer ports, then the load port, its write stage its finishing
+  // stage and its result its write stage), each port's bypass
+  logic [PRODUCERS-1:0]       producer_finishing_valid, producer_w_valid;
+  tag_t [PRODUCERS-1:0]       producer_finishing_tag, producer_w_tag;
+  logic [PRODUCERS-1:0][31:0] producer_w_result;
+  assign producer_finishing_valid = {load_w_valid, finishing_valid};
+  assign producer_finishing_tag = {load_w_tag, finishing_tag};
+  assign producer_w_valid = {load_result_valid, w_valid};
+  assign producer_w_tag = {load_result_tag, w_tag};
+  assign producer_w_result = {load_result_value, w_result};
   genvar p, s;
   generate
   for (p = 0; p < PORTS; p++) begin : g_integer
@@ -606,9 +616,9 @@ module core
       .issue_in_rob(issue_in_rob[p]), .issue_source(issue_source[p]), .issue_speculative(issue_speculative[p]),
       .read_hit(read_hit[p * 3 +: 3]), .read_value(read_value[p * 3 +: 3]), .read_flags(read_flags[p * 3 + 2]), .tsc, .fetch_base,
       .descriptors, .task_part(task_descriptor), .architectural, .architectural_flags,
-      .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid),
-      .all_w_tag(w_tag), .all_w_result(w_result), .all_w_flags(w_flags),
-      .load_valid(load_w_valid), .load_tag(load_w_tag), .load_value(load_w_value), .load_failed(load_w_failed),
+      .all_finishing_valid(producer_finishing_valid), .all_finishing_tag(producer_finishing_tag), .all_w_valid(producer_w_valid),
+      .all_w_tag(producer_w_tag), .all_w_result(producer_w_result), .all_w_flags(w_flags),
+      .load_failed(load_w_failed),
       .long_wake(port_long_wake[p]), .long_tag(port_long_tag[p]), .divider_busy(divider_busy_of[p]),
       .divider_writes_in_6(writes_in_6_of[p]), .finishing_valid(finishing_valid[p]),
       .finishing_tag(finishing_tag[p]), .w_valid(w_valid[p]), .w_tag(w_tag[p]), .w_result(w_result[p]),
@@ -643,10 +653,10 @@ module core
   logic [63:0]      load_w_bytes;
   x87_format_t      retry_format, load_w_format;
   logic             load_w_offset_write;
-  x87_value_t       load_w_x87_value;
-  x87_raised_t      load_w_raised;
-  logic             load_w_assists;
-  logic             load_w_faults, load_w_raises;
+  logic             load_result_x87;
+  x87_value_t       load_result_x87_value;
+  x87_raised_t      load_result_raised;
+  logic             load_result_assists, load_result_faults, load_result_raises;
   descriptor_use_t  retry_purpose, load_w_purpose;
   logic [15:0]      retry_selector, load_w_selector;
   logic             retry_outside, load_w_outside;
@@ -669,23 +679,25 @@ module core
     .retry_function, .retry_format, .retry_merged, .retry_merged_in_rob, .retry_merged_source, .retry_purpose,
     .retry_selector, .retry_outside,
     .read_hit(read_hit[LOAD_READ +: 3]), .read_value(read_value[LOAD_READ +: 3]), .architectural,
-    .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid), .all_w_tag(w_tag),
-    .all_w_result(w_result),
+    .all_finishing_valid(producer_finishing_valid), .all_finishing_tag(producer_finishing_tag), .all_w_valid(producer_w_valid), .all_w_tag(producer_w_tag),
+    .all_w_result(producer_w_result),
     .segment_base, .descriptors, .a_valid(load_a_valid), .a_tag(load_a_tag),
     .data_read_dword, .data_read_next_dword, .data_read_at_head, .data_read_bytes, .data_read_hit, .data_read_held,
     .m_valid, .m_tag, .m_address, .m_next_dword, .m_previous_dword, .m_size, .m_format, .m_store, .m_load, .forward, .forward_store, .forward_shift, .w_forward_store(forwarding_store),
     .w_forward_shift(forwarding_shift),
     .forward_data, .blocked, .blocked_on, .blocked_until_written,
-    .w_valid(load_w_valid), .w_tag(load_w_tag), .w_value(load_w_value), .w_bytes(load_w_bytes),
-    .w_format(load_w_format), .w_x87_value(load_w_x87_value), .w_raised(load_w_raised), .w_assists(load_w_assists),
-    .w_faults(load_w_faults), .w_raises(load_w_raises), .w_purpose(load_w_purpose), .w_selector(load_w_selector),
+    .w_valid(load_w_valid), .w_tag(load_w_tag), .w_bytes(load_w_bytes),
+    .w_format(load_w_format), .w_purpose(load_w_purpose), .w_selector(load_w_selector),
     .w_outside(load_w_outside),
     .w_offset_write(load_w_offset_write), .w_offset(load_w_offset), .w_blocked(load_w_blocked),
     .w_failed(load_w_failed),
     .w_address(load_w_address), .w_size(load_w_size), .w_store(load_w_store), .w_load(load_w_load),
     .w_blocked_on(load_w_blocked_on), .w_until_written(load_w_until_written), .w_missed(load_w_missed),
     .w_missed_dword(load_w_missed_dword), .w_at_head(load_w_at_head), .w_function(load_w_function),
-    .w_merged(load_w_merged), .w_merged_in_rob(load_w_merged_in_rob), .w_merged_source(load_w_merged_source));
+    .w_merged(load_w_merged), .w_merged_in_rob(load_w_merged_in_rob), .w_merged_source(load_w_merged_source),
+    .result_valid(load_result_valid), .result_tag(load_result_tag), .result_value(load_result_value),
+    .result_x87(load_result_x87), .result_x87_value(load_result_x87_value), .result_raised(load_result_raised),
+    .result_assists(load_result_assists), .result_faults(load_result_faults), .result_raises(load_result_raises));
   // (the integer queue's speculative grants that a failure cancels wake nobody: its request masks them)
   assign wakeup = '{granted: integer_granted, speculative: integer_granted_speculative, entry_tag: integer_entry_tag,
                     entry_one_clock: integer_entry_one_clock,
@@ -713,9 +725,9 @@ module core
     .issue_source(memory_issue_source[1][1:0]),
     .issue_store(memory_issue_store[1]), .issue_speculative(memory_issue_speculative[1]),
     .read_hit(read_hit[ADDRESS_READ +: 2]), .read_value(read_value[ADDRESS_READ +: 2]), .architectural,
-    .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid), .all_w_tag(w_tag),
-    .all_w_result(w_result),
-    .load_valid(load_w_valid), .load_tag(load_w_tag), .load_value(load_w_value), .load_failed(load_w_failed),
+    .all_finishing_valid(producer_finishing_valid), .all_finishing_tag(producer_finishing_tag), .all_w_valid(producer_w_valid), .all_w_tag(producer_w_tag),
+    .all_w_result(producer_w_result),
+    .load_failed(load_w_failed),
     .segment_base, .a_valid(address_valid), .a_tag(address_tag), .a_store(address_store), .address(store_address),
     .a_size(store_size), .a_unlocks(store_unlocks), .a_data_pointer(address_data_pointer),
     .a_segment_base(address_segment_base), .a_assists(address_assists), .a_offset(address_offset),
@@ -785,10 +797,10 @@ module core
     .issue_source(memory_issue_source[2][1:0]), .issue_store(memory_issue_store[2]),
     .issue_speculative(memory_issue_speculative[2]),
     .read_hit(read_hit[DATA_READ]), .read_value(read_value[DATA_READ]), .architectural,
-    .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid), .all_w_tag(w_tag),
-    .all_w_result(w_result),
-    .load_valid(load_w_valid), .load_tag(load_w_tag), .load_value(load_w_value), .load_x87_value(load_w_x87_value),
-    .load_failed(load_w_failed), .x87_read_hit(x87_read_hit[2]), .x87_read_value(x87_read_value[2]),
+    .all_finishing_valid(producer_finishing_valid), .all_finishing_tag(producer_finishing_tag), .all_w_valid(producer_w_valid), .all_w_tag(producer_w_tag),
+    .all_w_result(producer_w_result),
+    .load_valid(load_w_valid), .load_tag(load_w_tag), .load_failed(load_w_failed),
+    .load_result_valid, .load_result_tag, .load_result_x87_value, .x87_read_hit(x87_read_hit[2]), .x87_read_value(x87_read_value[2]),
     .x87_file(architectural_x87), .x87_finishing_valid, .x87_finishing_tag, .x87_w_valid, .x87_w_tag, .x87_w_result,
     .d_valid(data_valid), .d_tag(data_tag), .d_store(data_store), .data(store_data), .d_x87_store(data_x87_store),
     .d_raised(data_raised));
@@ -808,9 +820,9 @@ module core
     .issue_in_rob(x87_issue_in_rob), .issue_source(x87_issue_source), .issue_speculative(x87_issue_speculative),
     .x87_read_hit(x87_read_hit[1:0]), .x87_read_value(x87_read_value[1:0]),
     .x87_file(architectural_x87), .read_hit(read_hit[CONTROL_READ]), .read_value(read_value[CONTROL_READ]),
-    .architectural, .all_finishing_valid(finishing_valid), .all_finishing_tag(finishing_tag), .all_w_valid(w_valid),
-    .all_w_tag(w_tag), .all_w_result(w_result), .load_valid(load_w_valid), .load_tag(load_w_tag),
-    .load_value(load_w_value), .load_x87_value(load_w_x87_value), .load_failed(load_w_failed),
+    .architectural, .all_finishing_valid(producer_finishing_valid), .all_finishing_tag(producer_finishing_tag), .all_w_valid(producer_w_valid),
+    .all_w_tag(producer_w_tag), .all_w_result(producer_w_result), .load_failed(load_w_failed),
+    .load_result_valid, .load_result_tag, .load_result_x87_value,
     .iterative_busy(x87_iterative_busy), .iterative_claim(x87_iterative_claim),
     .long_wake(x87_long_wake), .long_wake_tag(x87_long_wake_tag), .finishing_valid(x87_finishing_valid),
     .finishing_tag(x87_finishing_tag), .w_valid(x87_w_valid), .w_tag(x87_w_tag), .w_result(x87_w_result),
@@ -981,16 +993,17 @@ module core
     .room(rob_room),
     .complete(w_valid), .complete_tag(w_tag), .complete_value(w_result), .complete_flags(w_flags),
     .complete_redirect(w_redirect), .complete_target(w_target), .complete_raises(w_raises), .complete_fell_through(w_fell_through),
-    .load_complete(load_w_valid), .load_complete_tag(load_w_tag), .load_complete_value(load_w_value),
-    .load_complete_assists(load_w_assists), .load_complete_faults(load_w_faults),
-    .load_complete_raises(load_w_raises),
+    .load_done(load_w_valid), .load_done_tag(load_w_tag),
+    .load_complete(load_result_valid), .load_complete_tag(load_result_tag), .load_complete_value(load_result_value),
+    .load_complete_assists(load_result_assists), .load_complete_faults(load_result_faults),
+    .load_complete_raises(load_result_raises),
     .done_complete({data_valid, address_done}), .done_complete_tag({data_tag, address_done_tag}),
     .done_writes_code({1'b0, store_writes_code}), .done_assists({1'b0, done_assists}),
     .done_faults({1'b0, done_faults}),
-    .x87_complete({load_w_valid && load_w_format != X87_FORMAT_NONE, x87_w_valid}), .x87_complete_tag({load_w_tag, x87_w_tag}),
-    .x87_complete_value({load_w_x87_value, x87_w_result}),
-    .raise({data_valid && data_x87_store, load_w_valid && load_w_format != X87_FORMAT_NONE, x87_w_valid}),
-    .raise_tag({data_tag, load_w_tag, x87_w_tag}), .raised({data_raised, load_w_raised, x87_w_raised}),
+    .x87_complete({load_result_valid && load_result_x87, x87_w_valid}),
+    .x87_complete_tag({load_result_tag, x87_w_tag}), .x87_complete_value({load_result_x87_value, x87_w_result}),
+    .raise({data_valid && data_x87_store, load_result_valid && load_result_x87, x87_w_valid}),
+    .raise_tag({data_tag, load_result_tag, x87_w_tag}), .raised({data_raised, load_result_raised, x87_w_raised}),
     .offset_write({done_data_pointer, load_w_offset_write}), .offset_tag({address_done_tag, load_w_tag}),
     .offset({done_address - done_segment_base, load_w_offset}),
     .read_tag, .read_hit, .read_value, .read_flags,

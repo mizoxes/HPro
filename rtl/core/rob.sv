@@ -126,6 +126,8 @@ module rob
   input  logic [PORTS-1:0]             complete_raises,         // ... an event (its value the event_t)
   input  logic [PORTS-1:0]             complete_fell_through,   // ... a relative branch not taken: the target its
                                                                 // taken one
+  input  logic                         load_done,              // a load in its write stage: done now, its
+  input  tag_t                         load_done_tag,          // outcome written a clock later (load_complete)
   input  logic                         load_complete,
   input  tag_t                         load_complete_tag,
   input  logic [31:0]                  load_complete_value,
@@ -377,6 +379,19 @@ module rob
     suppresses = unmasked[X87_IE] || unmasked[X87_OE] || unmasked[X87_UE];
   endfunction
   always_ff @(posedge clk) code_settling <= !reset && code_settling_next;
+  // a load's outcome is written a clock after its done (load_complete: the load's result), so a load retiring
+  // the clock after its done takes it as it is written: each retiring slot's entry, that write over it (the
+  // load's x87 value and raised flags: x87_complete's and raise's [1])
+  logic [RETIRES-1:0]        slot_loading, slot_assists, slot_faults, slot_events;
+  x87_raised_t [RETIRES-1:0] slot_raised;
+  always_comb
+    for (int k = 0; k < RETIRES; k++) begin
+      slot_loading[k] = load_complete && loading == entry(head + tag_t'(k));
+      slot_assists[k] = slot_loading[k] ? load_complete_assists : assists[entry(head + tag_t'(k))];
+      slot_faults[k] = slot_loading[k] ? load_complete_faults : faults[entry(head + tag_t'(k))];
+      slot_events[k] = slot_loading[k] ? load_complete_raises : events[entry(head + tag_t'(k))];
+      slot_raised[k] = slot_loading[k] && raise[1] ? raised[1] : raised_read[k];
+    end
   always_comb begin
     logic       going, written, keeps;
     logic       ended;                               // an instruction ended before, this clock
@@ -404,7 +419,7 @@ module rob
       automatic logic converts, suppressed, faulting, deferred;
       retire_tag[k] = head + tag_t'(k);
       oldest[k] = entry(retire_tag[k]);
-      result = result_of(result_read[READS + k], oldest[k]);
+      result = slot_loading[k] ? result_written[PORTS] : result_of(result_read[READS + k], oldest[k]);
       past_limit = allocated_read[k].fetched_last > code_bound && !newborn(oldest[k]);
       loads_code = allocated_read[k].commit_action.kind == COMMIT_SEGMENT
                 && allocated_read[k].commit_action.segment == SEGMENT_CS;
@@ -413,17 +428,17 @@ module rob
       // suppresses), as one earlier in the instruction does (`keeps`); the fault waits for that data, seen done
       // in the next slot (the last slot's: a clock later)
       converts = k + 1 < RETIRES && allocated_read[n].store && allocated_read[n].raises;
-      suppressed = keeps || converts && valid[oldest[n]] && done[oldest[n]] && suppresses(raised_read[n], masks);
-      faulting = faults[oldest[k]] && !suppressed;
+      suppressed = keeps || converts && valid[oldest[n]] && done[oldest[n]] && suppresses(slot_raised[n], masks);
+      faulting = slot_faults[k] && !suppressed;
       deferred = faulting && !allocated_read[k].last
               && (k + 1 == RETIRES || converts && !(valid[oldest[n]] && done[oldest[n]]));
-      if (going && valid[oldest[k]] && done[oldest[k]] && assists[oldest[k]] && !faults[oldest[k]]
-          && !events[oldest[k]] && !past_limit) begin
+      if (going && valid[oldest[k]] && done[oldest[k]] && slot_assists[k] && !slot_faults[k]
+          && !slot_events[k] && !past_limit) begin
         assist = 1'b1;
         assist_eip = allocated_read[k].eip;
         if (allocated_read[k].load) assist_form = transfer_form_t'(result.value);
       end
-      if (going && valid[oldest[k]] && (past_limit || done[oldest[k]] && (events[oldest[k]] || faulting && !deferred)))
+      if (going && valid[oldest[k]] && (past_limit || done[oldest[k]] && (slot_events[k] || faulting && !deferred)))
       begin
         event_raised = 1'b1;
         event_value = past_limit || faulting
@@ -434,14 +449,14 @@ module rob
         event_eip = allocated_read[k].eip;
         event_length = allocated_read[k].length;
       end
-      going = going && valid[oldest[k]] && done[oldest[k]] && !(assists[oldest[k]] && !faults[oldest[k]])
-           && !events[oldest[k]] && !faulting && !past_limit
+      going = going && valid[oldest[k]] && done[oldest[k]] && !(slot_assists[k] && !slot_faults[k])
+           && !slot_events[k] && !faulting && !past_limit
            && !((ended || k > 1) && allocated_read[k].state_made);
       ended = ended || allocated_read[k].last;
       retire[k] = going;
       retire_last[k] = allocated_read[k].last || redirect[oldest[k]] && allocated_read[k].exits;
       written = written || writes_code[oldest[k]];
-      retire_raised[k] = allocated_read[k].raises ? raised_read[k] : '0;
+      retire_raised[k] = allocated_read[k].raises ? slot_raised[k] : '0;
       unmasked = retire_raised[k].exceptions & ~masks;
       before_result = !allocated_read[k].store && !allocated_read[k].load
                    && (unmasked[X87_IE] || unmasked[X87_DE] || unmasked[X87_ZE]);
@@ -477,7 +492,7 @@ module rob
       retire_length[k] = allocated_read[k].length;
       retire_btb[k] = allocated_read[k].btb;
       retire_code_tail[k] = allocated_read[k].code_tail;
-      retire_x87_value[k] = x87_read[X87_READS + k];
+      retire_x87_value[k] = slot_loading[k] && x87_complete[1] ? x87_complete_value[1] : x87_read[X87_READS + k];
       retire_x87[k] = allocated_read[k].x87;
       retire_data_pointer[k] = allocated_read[k].data_pointer;
       retire_segment[k] = allocated_read[k].segment;
@@ -495,12 +510,13 @@ module rob
   // the entries written this clock
   logic [PORTS-1:0][ROB_INDEX-1:0] completing;
   logic [DONES-1:0][ROB_INDEX-1:0] finishing;
-  logic [ROB_INDEX-1:0]            loading;
+  logic [ROB_INDEX-1:0]            loading, load_finishing;   // the load's result's entry, its write stage's
   logic [WIDTH-1:0][ROB_INDEX-1:0] allocating;
   always_comb begin
     for (int p = 0; p < PORTS; p++) completing[p] = entry(complete_tag[p]);
     for (int p = 0; p < DONES; p++) finishing[p] = entry(done_complete_tag[p]);
     loading = entry(load_complete_tag);
+    load_finishing = entry(load_done_tag);
     for (int k = 0; k < WIDTH; k++) allocating[k] = entry(new_tag[k]);
   end
 
@@ -539,13 +555,13 @@ module rob
           fell_through[completing[p]] <= complete_fell_through[p];
         end
       end
+      if (load_done) done[load_finishing] <= 1'b1;
       if (load_complete) begin
-        done[loading] <= 1'b1;
         assists[loading] <= load_complete_assists;
         faults[loading] <= load_complete_faults;
         events[loading] <= load_complete_raises;
       end
-      if (x87_complete[0]) done[x87_completing[0]] <= 1'b1;   // (a load's: load_complete)
+      if (x87_complete[0]) done[x87_completing[0]] <= 1'b1;   // (a load's: load_done)
       for (int k = 0; k < WIDTH; k++) if (born_done[k]) done[born_entry[k]] <= 1'b1;
       for (int p = 0; p < DONES; p++)
         if (done_complete[p]) begin

@@ -2,9 +2,8 @@
 // clock each:
 //   read    the address's base and index (as an integer port reads; and,
 //           as there, cancelled when granted speculatively by a failure);
-//   address the linear address (a source whose producer was in an integer
-//           port's finishing stage at read takes its result from the write
-//           stage),
+//   address the linear address (a source whose producer was in its
+//           finishing stage at read takes its result from its write stage),
 //           written with the size (and whether it is a locked
 //           instruction's, the unlocking write) into the store's queue
 //           entry; the micro-op is done. An x87 store's (data_pointer)
@@ -27,19 +26,16 @@ module store_address_port
   input  tag_t [1:0]                     issue_source,
   input  store_position_t                issue_store,      // its store queue entry
   input  logic                           issue_speculative, // granted on a ready bit of age 1
-  // the ROB's answers for its sources, the architectural file, the integer finishing and write stages
+  // the ROB's answers for its sources, the architectural file, the producers' finishing and write stages
   input  logic [1:0]                     read_hit,
   input  logic [1:0][31:0]               read_value,
   input  logic [REGISTERS-1:0][31:0]     architectural,
-  input  logic [INTEGER_PORTS-1:0]       all_finishing_valid,
-  input  tag_t [INTEGER_PORTS-1:0]       all_finishing_tag,
-  input  logic [INTEGER_PORTS-1:0]       all_w_valid,
-  input  tag_t [INTEGER_PORTS-1:0]       all_w_tag,
-  input  logic [INTEGER_PORTS-1:0][31:0] all_w_result,
-  // the load's write stage: its value (read by a consumer granted on its early wakeup), or its failure
-  input  logic                           load_valid,
-  input  tag_t                           load_tag,
-  input  logic [31:0]                         load_value,
+  input  logic [PRODUCERS-1:0]           all_finishing_valid,
+  input  tag_t [PRODUCERS-1:0]           all_finishing_tag,
+  input  logic [PRODUCERS-1:0]           all_w_valid,
+  input  tag_t [PRODUCERS-1:0]           all_w_tag,
+  input  logic [PRODUCERS-1:0][31:0]     all_w_result,
+  // the load's failure in its write stage (a consumer granted on its early wakeup is dropped)
   input  logic                           load_failed,
   input  logic [SEGMENTS:0][31:0]        segment_base,   // (SEGMENT_LINEAR's 0)
   // the address stage: the store queue's write, and the ROB's completion
@@ -57,7 +53,7 @@ module store_address_port
 );
   uop_t             a_uop;
   logic [31:0]      a_base, a_index;
-  logic [1:0][INTEGER_PORTS-1:0] a_bypass;         // [source][from port]
+  logic [1:0][PRODUCERS-1:0]     a_bypass;         // [source][from producer]
   always_ff @(posedge clk) begin
     a_valid <= !reset && !flush && issue_valid && !(issue_speculative && load_failed);
     a_tag <= issue_tag;
@@ -65,12 +61,10 @@ module store_address_port
     a_store <= issue_store;
     a_base <= register_value(issue_uop.source_a, issue_in_rob[0], read_hit[0], read_value[0],
                              architectural[issue_uop.source_a.number],
-                             producer_in(issue_in_rob[0], issue_source[0], all_w_valid, all_w_tag), all_w_result,
-                             load_producer(issue_in_rob[0], issue_source[0], load_valid, load_tag), load_value);
+                             producer_in(issue_in_rob[0], issue_source[0], all_w_valid, all_w_tag), all_w_result);
     a_index <= register_value(issue_uop.source_b, issue_in_rob[1], read_hit[1], read_value[1],
                               architectural[issue_uop.source_b.number],
-                              producer_in(issue_in_rob[1], issue_source[1], all_w_valid, all_w_tag), all_w_result,
-                              load_producer(issue_in_rob[1], issue_source[1], load_valid, load_tag), load_value);
+                              producer_in(issue_in_rob[1], issue_source[1], all_w_valid, all_w_tag), all_w_result);
     for (int j = 0; j < 2; j++) a_bypass[j] <= producer_in(issue_in_rob[j], issue_source[j], all_finishing_valid, all_finishing_tag);
   end
   assign a_size = a_uop.size;

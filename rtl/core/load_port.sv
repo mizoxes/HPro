@@ -1,16 +1,17 @@
 // load_port: the load port after its grant (spec §4), a clock each:
 //   read    the address's base and index, and a narrow load's destination
 //           register (hpro_pkg's reads_destination), as an integer port
-//           reads (its own write stage among the bypasses; and, as there,
+//           reads (its own result among the producers; and, as there,
 //           cancelled when granted speculatively by a failure: its own
 //           write stage's);
-//   address the linear address (a source whose producer was in an integer
-//           port's finishing stage at read takes its result from the write
-//           stage), and beside it, by adders of their own, the dwords before
+//   address the linear address (a source whose producer was in its
+//           finishing stage at read takes its result from its write stage),
+//           and beside it, by adders of their own, the dwords before
 //           and after it (the store queue's search compares all three); the data
 //           cache is asked for its dword and the next. The load wakes its
 //           consumers here, early (hpro_pkg's wakeup): they are granted to
-//           read its value from the write stage, or to be cancelled there;
+//           read as it writes, and take its value as they execute (its
+//           result), or to be cancelled as they read;
 //   memory  the store queue is searched: the load takes a store's bytes when
 //           one older than it covers it, else the cache's; or it is blocked:
 //           by a store, or by a miss (the line of the first dword it needs
@@ -18,8 +19,9 @@
 //   write   the value, at the size (a store's bytes read now), zero-extended
 //           or merged into the destination's old value, or in the x87's
 //           format (hpro_pkg's x87_format_t; an assist's long form's high
-//           dword with the temporary's low), into its ROB entry, and to its
-//           consumers' read stages; or, blocked (a failure
+//           dword with the temporary's low), registered as its result (its
+//           write into the ROB and the producers' bypass a clock later, as
+//           an integer port's write stage); or, blocked (a failure
 //           for its consumers), the load is written into its load queue entry
 //           to wait (and a miss asks for its line).
 // A retry from the load queue (chosen a clock ahead, so the memory queue
@@ -91,15 +93,15 @@ module load_port
   input  logic [15:0]                    retry_selector,   // that is outside the GDT
   input  logic                           retry_outside,
   // the ROB's answers for its sources (c's tag: the grant's, or the retry's: core.sv reads the ROB with them
-  // a clock ahead), the architectural file, the integer finishing and write stages
+  // a clock ahead), the architectural file, the producers' finishing and write stages
   input  logic [2:0]                     read_hit,
   input  logic [2:0][31:0]               read_value,
   input  logic [REGISTERS-1:0][31:0]     architectural,
-  input  logic [INTEGER_PORTS-1:0]       all_finishing_valid,
-  input  tag_t [INTEGER_PORTS-1:0]       all_finishing_tag,
-  input  logic [INTEGER_PORTS-1:0]       all_w_valid,
-  input  tag_t [INTEGER_PORTS-1:0]       all_w_tag,
-  input  logic [INTEGER_PORTS-1:0][31:0] all_w_result,
+  input  logic [PRODUCERS-1:0]           all_finishing_valid,
+  input  tag_t [PRODUCERS-1:0]           all_finishing_tag,
+  input  logic [PRODUCERS-1:0]           all_w_valid,
+  input  tag_t [PRODUCERS-1:0]           all_w_tag,
+  input  logic [PRODUCERS-1:0][31:0]     all_w_result,
   input  logic [SEGMENTS:0][31:0]        segment_base,   // (SEGMENT_LINEAR's 0)
   input  descriptor_t [SEGMENTS-1:0]     descriptors,    // the hidden parts, as committed (the checks')
   // the address stage: the early wakeup
@@ -132,17 +134,11 @@ module load_port
   input  logic                           blocked,
   input  store_position_t                blocked_on,       // the store it waits for
   input  logic                           blocked_until_written,   // ... to be written (else for its data)
-  // the write stage: a load with its value (into the ROB, its consumers woken), or one blocked
+  // the write stage: a load with its value (its finishing stage, for the producers' bypass), or one blocked
   output logic                           w_valid,
   output tag_t                           w_tag,
-  output logic [31:0]                    w_value,
   output logic [63:0]                    w_bytes,          // a copy load's (hpro_pkg's copies), for its store
-  output x87_format_t                    w_format,         // the x87's load:
-  output x87_value_t                     w_x87_value,      // ... an x87 value (FLDCW's: in w_value)
-  output x87_raised_t                    w_raised,         // ... and the flags it raises
-  output logic                           w_assists,        // eight bytes not 4-aligned: the assist
-  output logic                           w_faults,         // its segment's check failed (done at once)
-  output logic                           w_raises,         // its descriptor's check failed (w_value: the event_t)
+  output x87_format_t                    w_format,
   output logic                           w_offset_write,   // an x87 memory micro-op's first pass (blocked or
   output logic [31:0]                    w_offset,         // not): its operand's offset, for FDP
   output logic                           w_blocked,
@@ -163,7 +159,17 @@ module load_port
   output tag_t                           w_merged_source,
   output descriptor_use_t                w_purpose,            // (a descriptor's, for a retry)
   output logic [15:0]                    w_selector,
-  output logic                           w_outside
+  output logic                           w_outside,
+  // its result, the write stage's outcome registered: into the ROB, and the producers' write stage (PRODUCERS)
+  output logic                           result_valid,
+  output tag_t                           result_tag,
+  output logic [31:0]                    result_value,
+  output logic                           result_x87,       // the x87's load (its format not none):
+  output x87_value_t                     result_x87_value, // ... an x87 value (FLDCW's: in result_value)
+  output x87_raised_t                    result_raised,    // ... and the flags it raises
+  output logic                           result_assists,   // eight bytes not 4-aligned: the assist
+  output logic                           result_faults,    // its segment's check failed (done at once)
+  output logic                           result_raises     // its descriptor's check failed (its value the event_t)
 );
   // the retry, as the read stage holds it
   logic             r_retry;
@@ -222,7 +228,7 @@ module load_port
   logic [31:0]      a_address, a_next, a_previous;   // a retry's address as it was, and 4 after and before it
   logic [31:0]      a_displacement_next, a_displacement_previous;
   logic [1:0]       a_size;
-  logic [2:0][INTEGER_PORTS-1:0] a_bypass;         // [source][from port]
+  logic [2:0][PRODUCERS-1:0]     a_bypass;         // [source][from producer]
   register_t        a_merged;
   logic             a_merged_in_rob;
   tag_t             a_merged_source;
@@ -256,20 +262,17 @@ module load_port
     a_load <= r_retry ? r_retry_load : issue_load;
     a_base <= register_value(issue_uop.source_a, issue_in_rob[0], read_hit[0], read_value[0],
                              architectural[issue_uop.source_a.number],
-                             producer_in(issue_in_rob[0], issue_source[0], all_w_valid, all_w_tag), all_w_result,
-                             load_producer(issue_in_rob[0], issue_source[0], w_valid, w_tag), w_value);
+                             producer_in(issue_in_rob[0], issue_source[0], all_w_valid, all_w_tag), all_w_result);
     a_index <= register_value(issue_uop.source_b, issue_in_rob[1], read_hit[1], read_value[1],
                               architectural[issue_uop.source_b.number],
-                              producer_in(issue_in_rob[1], issue_source[1], all_w_valid, all_w_tag), all_w_result,
-                              load_producer(issue_in_rob[1], issue_source[1], w_valid, w_tag), w_value);
+                              producer_in(issue_in_rob[1], issue_source[1], all_w_valid, all_w_tag), all_w_result);
     for (int j = 0; j < 2; j++) a_bypass[j] <= producer_in(issue_in_rob[j], issue_source[j], all_finishing_valid, all_finishing_tag);
     a_bypass[2] <= producer_in(merged_in_rob, merged_source, all_finishing_valid, all_finishing_tag);
     a_merged <= merged;
     a_merged_in_rob <= merged_in_rob;
     a_merged_source <= merged_source;
     a_merge_base <= register_value(third, merged_in_rob, read_hit[2], read_value[2], architectural[third.number],
-                                   producer_in(merged_in_rob, merged_source, all_w_valid, all_w_tag), all_w_result,
-                                   load_producer(merged_in_rob, merged_source, w_valid, w_tag), w_value);
+                                   producer_in(merged_in_rob, merged_source, all_w_valid, all_w_tag), all_w_result);
     a_purpose <= r_retry ? r_retry_purpose : issue_uop.descriptor_use;
     a_descriptor <= !r_retry && (issue_uop.x87_format == X87_FORMAT_DESCRIPTOR || issue_uop.descriptor_use != USE_NONE);
     a_retry_selector <= r_retry_selector;
@@ -350,6 +353,7 @@ module load_port
                             : m_function != LOAD_MEMORY || !forward && !(data_read_hit[0] && (data_read_hit[1] || !needs_next));
   assign stopped = (blocked || missed) && !faults;
   // ... into the write stage
+  logic        w_faults;
   logic        w_forward;
   logic [63:0] w_memory;                         // the cache's two dwords
   logic [31:0] w_merge_base;
@@ -393,6 +397,11 @@ module load_port
   // write: the value, merged into the old value of the register it goes into (none: zero-extended); a byte
   // into AH-BH at bits 15:8; FLDCW's control word, its defined bits kept (the host's x87 keeps these)
   assign w_bytes = w_memory;
+  logic [31:0] w_value;
+  x87_value_t  w_x87_value;              // an x87 load's (FLDCW's: in w_value)
+  x87_raised_t w_raised;                 // ... and the flags it raises
+  logic        w_assists;                // eight bytes not 4-aligned: the assist
+  logic        w_raises;                 // its descriptor's check failed (w_value: the event_t)
   logic [63:0] loaded;
   assign loaded = w_forward ? forward_data : w_memory >> {w_address[1:0], 3'd0};
   // a CS descriptor (the short form's eight bytes, or a long form's high dword) for another level: a far
@@ -499,5 +508,18 @@ module load_port
     endcase
     if (operand) w_raised.exceptions[X87_DE] = 1'b0;     // (the operation's to raise)
     else if (w_format != X87_FORMAT_SINGLE && w_format != X87_FORMAT_DOUBLE) w_raised = '0;
+  end
+
+  // the result: the write stage's outcome, a clock later
+  always_ff @(posedge clk) begin
+    result_valid <= !reset && !flush && w_valid;
+    result_tag <= w_tag;
+    result_value <= w_value;
+    result_x87 <= w_format != X87_FORMAT_NONE;
+    result_x87_value <= w_x87_value;
+    result_raised <= w_raised;
+    result_assists <= w_assists;
+    result_faults <= w_faults;
+    result_raises <= w_raises;
   end
 endmodule

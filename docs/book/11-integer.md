@@ -34,7 +34,7 @@ port at rename left one port idle while the other had two ready: 8 SCAS took
 
 ## 11.2 Long operations
 
-A multiply takes 4 clocks, a divide 10 to 34. A long micro-op wakes its
+A multiply takes 4 clocks, a divide 10 to 34, a check 4. A long micro-op wakes its
 consumers from its port, three clocks before its write stage, the same
 distance as a one-clock micro-op's grant is from its write. A port's write
 stage takes one result a clock, so:
@@ -48,8 +48,12 @@ stage takes one result a clock, so:
 A load's value is known only after the cache and the store queue have
 answered. To give load-to-use in three clocks (D21), a load wakes its
 consumers early, from its **address stage**, two clocks before it knows
-whether it has its value. A consumer granted then reads the value from the
-load's write stage, through the bypass every port's read stage has.
+whether it has its value. A consumer granted then reads as the load writes,
+and takes the value as it executes, from the load's **result**: the load's
+write stage is a finishing stage and its result register a write stage, as
+an integer port's (`hpro_pkg`'s `PRODUCERS`: the integer ports, then the
+load). So no path from one block to another starts in the load's write
+stage's logic (step4_plan.md, 2026-12-14: those paths reached 7.45 ns).
 
 When the load is **blocked** (a miss, or an older store it can't take bytes
 from), the wakeup must be undone. Each ready bit a load set, or a micro-op
@@ -67,14 +71,14 @@ stale tag's wakeup followed by a failure must not clear a confirmed bit.
 ## 11.4 An integer port
 
 After its grant, a clock each (`integer_port.sv`):
-- **read**: the operands. Each comes from an integer port's or the load's
-  write stage if its producer is there, else from the ROB by tag, else from
+- **read**: the operands. Each comes from a producer's write stage (an
+  integer port's, or the load's result) if its producer is there, else from the ROB by tag, else from
   the architectural file. A high byte (AH) is moved down, the immediate goes
   into b, and the third source is read (chapter 5). A micro-op granted on a
   speculative bit is cancelled here by its load's failure.
 - **execute**: the integer unit (`integer_unit.sv`), with HSoC's ALU, shifter
-  and bit unit. A source whose producer was in an integer port's finishing
-  stage at read takes it from that write stage now. This is the second
+  and bit unit. A source whose producer was in its finishing stage at read
+  (the load's: its write stage) takes it from that write stage now. This is the second
   bypass level, and gives back to back. A multiply goes to the port's
   multiplier, a divide to port 1's divider.
 - **multiply**: three more clocks (the DSP multiplier's two, then the half
@@ -87,6 +91,12 @@ its prediction (chapter 8). When it went the other way, its write stage gives
 where it went and the front end's state after it, for a resteer (chapter 15).
 It also marks its ROB entry to redirect at retirement.
 
-**The setup** of a REP string (chapter 9), CPUID and RDTSC are SYSTEM
-micro-ops here. CPUID's values are HSoC's. RDTSC's two halves read the
-counter so that the pair is consistent across a wrap of the low half.
+**The checks** (`integer_check.sv`): a REP string's setup and check (chapter
+9), the protection checks, the probes, CPUID, RDTSC, a control register's or
+a descriptor's piece (the SYSTEM and PROTECTION micro-ops) take a multiply's
+timing, 4 clocks: their operands registered, then every check, room and
+value beside the others, then the batch chosen and the result merged. They
+are rare and long, and inside the one-clock execute stage they made its
+bypass's paths 57 FO4 (41 after). CPUID's values are HSoC's. RDTSC's two
+halves read the counter so that the pair is consistent across a wrap of the
+low half.

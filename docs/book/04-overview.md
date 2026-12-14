@@ -64,8 +64,9 @@ Take `add [ebx+8], eax`, a read-modify-write.
 4. **The load** waits until its address's base is ready and every older
    store's address is known (chapter 12). It is granted, computes its
    address, and wakes the add *speculatively*, two clocks before it has its
-   value. The add is granted the clock after, reads the load's value from the
-   load's write stage, and executes. That is load-to-use in three clocks, the
+   value. The add is granted the clock after, reads as the load writes, and
+   takes the load's value as it executes, from the load's result register
+   (the load is a producer in the bypass, as an integer port is). That is load-to-use in three clocks, the
    Pentium Pro's. If the load misses, the add is cancelled and waits again
    (chapter 11).
 5. **The store address** and **store data** go through their own ports into

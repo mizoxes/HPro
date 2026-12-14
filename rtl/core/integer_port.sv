@@ -1,12 +1,13 @@
 // integer_port: one integer port after its grant (spec §4), a clock each:
-//   read    the operands: a register from an integer write stage or the
-//           load's when its producer is there, else the ROB (by tag), else
-//           the architectural file; a high byte moved down, the immediate in
+//   read    the operands: a register from a producer's write stage (an
+//           integer port's, or the load's result: hpro_pkg's PRODUCERS)
+//           when its producer is there, else the ROB (by tag), else the
+//           architectural file; a high byte moved down, the immediate in
 //           b, the third source's register (hpro_pkg's reads_destination). A micro-op granted on a speculative ready
 //           bit is cancelled here by its load's failure;
-//   execute the integer unit; a source whose producer was in an integer
-//           port's finishing stage at read takes that result from its write
-//           stage now (a shift's count too: the shifter's amount decoded from
+//   execute the integer unit; a source whose producer was in its
+//           finishing stage at read (the load's: its write stage) takes that
+//           result from its write stage now (a shift's count too: the shifter's amount decoded from
 //           each place it may come from, the bypass choosing). A multiply's operands go to the multiplier, a
 //           divide's to the divider (port 1's);
 //   multiply three clocks: the multiplier's two (the product), then its
@@ -48,17 +49,15 @@ module integer_port
   input  descriptor_t                         task_part,        // ... TR's
   input  logic [REGISTERS-1:0][31:0]          architectural,
   input  flags_t                              architectural_flags,
-  // every integer port's finishing and write stages (this one's among them)
-  input  logic [INTEGER_PORTS-1:0]            all_finishing_valid,
-  input  tag_t [INTEGER_PORTS-1:0]            all_finishing_tag,
-  input  logic [INTEGER_PORTS-1:0]            all_w_valid,
-  input  tag_t [INTEGER_PORTS-1:0]            all_w_tag,
-  input  logic [INTEGER_PORTS-1:0][31:0]      all_w_result,
+  // every producer's finishing and write stages (hpro_pkg's PRODUCERS: the integer ports', this one's among
+  // them, then the load's), and the integer ports' flags (a load writes none)
+  input  logic [PRODUCERS-1:0]                all_finishing_valid,
+  input  tag_t [PRODUCERS-1:0]                all_finishing_tag,
+  input  logic [PRODUCERS-1:0]                all_w_valid,
+  input  tag_t [PRODUCERS-1:0]                all_w_tag,
+  input  logic [PRODUCERS-1:0][31:0]          all_w_result,
   input  flags_t [INTEGER_PORTS-1:0]          all_w_flags,
-  // the load's write stage: its value (read by a consumer granted on its early wakeup), or its failure
-  input  logic                                load_valid,
-  input  tag_t                                load_tag,
-  input  logic [31:0]                         load_value,
+  // the load's failure in its write stage (a consumer granted on its early wakeup is dropped)
   input  logic                                load_failed,
   // this port's long micro-op three clocks from its write stage; the divider's state, for the queue
   output logic                                long_wake,
@@ -86,22 +85,17 @@ module integer_port
   output logic [31:0]                         w_string_eip      // ... the instruction's
 );
   // read
-  logic [2:0][INTEGER_PORTS-1:0] writing;      // [source][port]: the producer is in that port's write stage
-  logic [2:0]                    loaded;       // [source]: the producer is the load in its write stage
+  logic [2:0][PRODUCERS-1:0]     writing;      // [source][producer]: the producer is in its write stage
   logic [31:0]                   a_register, b_register, c_register;
   flags_t                        flags_in;
   always_comb begin
     for (int j = 0; j < 3; j++) writing[j] = producer_in(issue_in_rob[j], issue_source[j], all_w_valid, all_w_tag);
-    for (int j = 0; j < 3; j++) loaded[j] = load_producer(issue_in_rob[j], issue_source[j], load_valid, load_tag);
     a_register = register_value(issue_uop.source_a, issue_in_rob[0], read_hit[0], read_value[0],
-                                architectural[issue_uop.source_a.number], writing[0], all_w_result,
-                                loaded[0], load_value);
+                                architectural[issue_uop.source_a.number], writing[0], all_w_result);
     b_register = register_value(issue_uop.source_b, issue_in_rob[1], read_hit[1], read_value[1],
-                                architectural[issue_uop.source_b.number], writing[1], all_w_result,
-                                loaded[1], load_value);
+                                architectural[issue_uop.source_b.number], writing[1], all_w_result);
     c_register = register_value(issue_uop.destination, issue_in_rob[2], read_hit[2], read_value[2],
-                                architectural[issue_uop.destination.number], writing[2], all_w_result,
-                                loaded[2], load_value);
+                                architectural[issue_uop.destination.number], writing[2], all_w_result);
     flags_in = issue_in_rob[2] && read_hit[2] ? read_flags : architectural_flags;
     for (int f = 0; f < INTEGER_PORTS; f++) if (writing[2][f]) flags_in = all_w_flags[f];
   end
@@ -114,7 +108,7 @@ module integer_port
   logic [31:0]                   x_c;                   // the third source's register
   logic [4:0]                    x_count;               // a shift's count
   flags_t                        x_flags;
-  logic [2:0][INTEGER_PORTS-1:0] x_bypass;              // [source][from port]
+  logic [2:0][PRODUCERS-1:0]     x_bypass;              // [source][from producer]
   descriptor_t                   x_source_part, x_destination_part;   // (integer_unit.sv's)
   logic                          issue_image;           // an x87 image's check (PROTECTION_IMAGE)
   string_setup_t                 issue_setup;           // a REP string's setup (its immediate)
@@ -201,8 +195,8 @@ module integer_port
   end
 
   // a shift's count: as read (or the immediate), else from the write stage the bypass names, each decoded
-  logic [INTEGER_PORTS:0][6:0] amounts;
-  logic [INTEGER_PORTS:0]      nothings;
+  logic [PRODUCERS:0][6:0]     amounts;
+  logic [PRODUCERS:0]          nothings;
   logic [6:0]                  shifter_amount;
   logic                        shifter_nothing;
   genvar                       from;             // (Quartus Lite: genvars declared apart)
@@ -210,7 +204,7 @@ module integer_port
     if (SHIFTER) begin : g_count
       shift_amount u_read (.count(x_count), .op(x_uop.function_code), .size(x_uop.size), .amount(amounts[0]),
                            .nothing(nothings[0]));
-      for (from = 0; from < INTEGER_PORTS; from++) begin : g_bypassed
+      for (from = 0; from < PRODUCERS; from++) begin : g_bypassed
         shift_amount u_bypassed (.count(all_w_result[from][4:0]), .op(x_uop.function_code), .size(x_uop.size),
                                  .amount(amounts[from + 1]), .nothing(nothings[from + 1]));
       end
@@ -221,7 +215,7 @@ module integer_port
   always_comb begin
     shifter_amount = amounts[0];
     shifter_nothing = nothings[0];
-    for (int f = 0; f < INTEGER_PORTS; f++)
+    for (int f = 0; f < PRODUCERS; f++)
       if (!x_uop.use_immediate && x_bypass[1][f]) begin
         shifter_amount = amounts[f + 1];
         shifter_nothing = nothings[f + 1];
