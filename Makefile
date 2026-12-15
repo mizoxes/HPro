@@ -154,19 +154,6 @@ $(BUILD)/quake_asm/quake.bin: $(QUAKE_ASM_OBJS) $(QUAKE_PORT) tests/quake/quake.
 	objcopy -O binary $(BUILD)/quake_asm/quake.elf $@
 	objdump -d $(BUILD)/quake_asm/quake.elf > $(BUILD)/quake_asm/quake.lst
 
-# ---- Quake on the core (tb/quake, M7a): from reset to frame QUAKE_FRAMES, beside the model, each frame's
-# screen written as build/quake_core/screen_NNN.ppm. Not in `test` (hours: about 10,000 clocks a second).
-QUAKE_FRAMES ?= 16
-$(BUILD)/quake_core/Vcore: $(CORE_SOURCES) rtl/core/predecode.svh rtl/core/x87_tables.svh tb/quake/tb.cpp \
-                           tb/core/bus_slave.h $(BUILD)/model/libmodel.a
-	verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
-	  -Irtl/core --top-module core -Mdir $(BUILD)/quake_core $(CORE_SOURCES) tb/quake/tb.cpp \
-	  $(abspath $(BUILD)/model/libmodel.a) -LDFLAGS -lquadmath
-.PHONY: quake_core
-quake_core: $(BUILD)/quake_core/Vcore quake_files
-	$(BUILD)/quake_core/Vcore $(BUILD)/quake/quake.bin $(BUILD)/quake/id1/pak0.pak $(BUILD)/quake/args.txt \
-	  $(QUAKE_FRAMES) $(BUILD)/quake_core/screen
-
 # ---- Quake's instruction trace (tools/trace: the model alone, for the performance model) ----
 # build/quake/trace.bin (about 15 bytes an instruction) and build/quake/trace.log (the console, then each
 # frame's instruction count)
@@ -220,6 +207,34 @@ first_light: $(BUILD)/first_light/sim/Vtest_system $(BUILD)/hasm
 	  $(BUILD)/first_light/sim/Vtest_system $$d/program.bin $$d > /dev/null && \
 	  $(BUILD)/first_light/sim/Vtest_system $$d/program.bin $$d cached > /dev/null || { echo "first_light: $$d"; exit 1; }; \
 	done; echo "first_light: the test board's runs end as the model's"
+# ---- Quake on the core (tb/quake, M7a): from reset to frame QUAKE_CORE_FRAMES, beside the model, each frame's
+# screen written as build/quake_core/screen_NNN.ppm. Not in `test` (hours: about 40,000 clocks a second).
+QUAKE_CORE_FRAMES ?= 80
+$(BUILD)/quake_core/Vcore: $(CORE_SOURCES) rtl/core/predecode.svh rtl/core/x87_tables.svh tb/quake/tb.cpp \
+                           tb/core/bus_slave.h $(BUILD)/model/libmodel.a
+	verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
+	  -Irtl/core --top-module core -Mdir $(BUILD)/quake_core $(CORE_SOURCES) tb/quake/tb.cpp \
+	  $(abspath $(BUILD)/model/libmodel.a) -LDFLAGS -lquadmath
+.PHONY: quake_core
+quake_core: $(BUILD)/quake_core/Vcore quake_files
+	$(BUILD)/quake_core/Vcore $(BUILD)/quake/quake.bin $(BUILD)/quake/id1/pak0.pak $(BUILD)/quake/args.txt \
+	  $(QUAKE_CORE_FRAMES) $(BUILD)/quake_core/screen
+
+# ---- the Quake board in simulation (tb/quake_board, M7b): the core on rtl/bringup/quake_board.sv, a C++ DDR4
+# answering QUAKE_DDR_LATENCY clocks after each address, stopped at QUAKE_BOARD_FRAME and its screen read through
+# the host port, against tb/quake's (make quake_core first, to that frame or past it). Not in `test` (hours).
+QUAKE_BOARD_FRAME ?= 2
+QUAKE_DDR_LATENCY ?= 30
+QUAKE_BOARD_SOURCES := $(CORE_SOURCES) rtl/bringup/quake_board.sv rtl/bringup/quake_system.sv
+$(BUILD)/quake_board/Vquake_system: $(QUAKE_BOARD_SOURCES) rtl/core/predecode.svh rtl/core/x87_tables.svh \
+                                    tb/quake_board/tb.cpp
+	verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
+	  -Irtl/core --top-module quake_system -Mdir $(BUILD)/quake_board $(QUAKE_BOARD_SOURCES) tb/quake_board/tb.cpp
+.PHONY: quake_board_sim
+quake_board_sim: $(BUILD)/quake_board/Vquake_system quake_files
+	$(BUILD)/quake_board/Vquake_system $(BUILD)/quake/quake.bin $(BUILD)/quake/id1/pak0.pak $(BUILD)/quake/args.txt \
+	  $(QUAKE_BOARD_FRAME) $(QUAKE_DDR_LATENCY) $(BUILD)/quake_board/screen $(BUILD)/quake_core/screen
+
 # core_random_system: CORE_SEEDS of HSoC's random system programs (its tools/random_system.py, read, never
 # written) in each stage the milestones have reached (M6a: A; M6b: B; M6c: C; M6d: D, with HLTs and the random
 # events of HPRO_IRQ), each run to its end

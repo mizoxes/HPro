@@ -1,0 +1,294 @@
+// quake_board: the board Quake's port (tests/quake) runs on in the FPGA (step4_plan.md M7b), on the core's i486
+// bus, as tb/quake serves it in simulation:
+//   memory   from 0, in the processing system's DDR4 from DDR_BASE, through an AXI4 master of 128 bits (its
+//            S_AXI_HP0_FPD): a read asks for its line (one beat) and serves its transfers from it in the i486
+//            burst order with BRDY# (KEN# on: the core fills the line; one transfer otherwise); a write is one
+//            beat with its dword's strobes, ready (RDY#) once its address and data are taken: up to
+//            POSTED writes await their responses (one ID: in order), and as AXI orders no read after a
+//            write, a read waits while one of them is to its line;
+//   VRAM     E0000000h-E000FFFFh, the display controller's, in block RAM, uncached (KEN# off);
+//   ports    OUT B0h a console character (bits 7:0) into a ring of 4096; OUT B4h the frame count; OUT 144h the
+//            palette's index, OUT 148h an entry (00RRGGBBh), the index then one more; the display
+//            controller's other registers taken and dropped; an IN all ones;
+//   special  cycles (HLT's, a shutdown's) answered.
+// A host (xsdb through the processing system's M_AXI_HPM0_FPD: tools/quake_board.tcl) loads Quake into DDR4
+// while the core is held in reset, then sets `run`. It may name a frame to stop at: the OUT of that frame's
+// count is held unanswered (`paused`), the core waiting on it, until the host clears the pause, so the screen
+// it reads meanwhile is that frame's. Its side is an AXI4 slave, one transaction at a time, INCR bursts, its
+// IDs returned, at the byte addresses:
+//   00000-0FFFF  VRAM (read while paused or held)      10000-103FF  the palette (00RRGGBBh)
+//   14000-17FFF  the console's ring, a character a word
+//   18000  control: bit 0 run (set: the core starts at its reset, the counts cleared; clear: held in reset),
+//          bit 1 paused (writing it 0 goes on)
+//   18004  the frame to stop at (0: none)   18008  the frame count      1800C  clocks
+//   18010  instructions retired             18014  the console's characters so far
+//   18018  bit 0 the core halted           1801C  the clocks as the last frame ended
+module quake_board #(
+  parameter logic [31:0] DDR_BASE = 32'h1000_0000,  // the core's address 0 in DDR4
+  parameter int          POSTED = 8                 // writes awaiting their responses, at most
+) (
+  input  logic             clk,
+  input  logic             reset,
+  // the core
+  output logic             core_reset,
+  input  logic [29:0]      bus_a,
+  input  logic [3:0]       bus_be_n,
+  input  logic             bus_ads_n, bus_m_io, bus_d_c, bus_w_r, bus_blast_n,
+  input  logic [31:0]      bus_d_out,
+  output logic             bus_rdy_n, bus_brdy_n, bus_ken_n, bus_boff_n,
+  output logic [31:0]      bus_d_in,
+  input  logic [2:0]       retired, retired_last,
+  input  logic             halted,
+  // the memory: an AXI4 master (one beat of 16 bytes a transaction, one at a time)
+  output logic [31:0]      m_axi_araddr,
+  output logic             m_axi_arvalid,
+  input  logic             m_axi_arready,
+  input  logic [127:0]     m_axi_rdata,
+  input  logic             m_axi_rvalid,
+  output logic             m_axi_rready,
+  output logic [31:0]      m_axi_awaddr,
+  output logic             m_axi_awvalid,
+  input  logic             m_axi_awready,
+  output logic [127:0]     m_axi_wdata,
+  output logic [15:0]      m_axi_wstrb,
+  output logic             m_axi_wvalid,
+  input  logic             m_axi_wready,
+  input  logic             m_axi_bvalid,
+  output logic             m_axi_bready,
+  // the host: an AXI4 slave
+  input  logic [15:0]      s_axi_awid,
+  input  logic [17:0]      s_axi_awaddr,
+  input  logic [7:0]       s_axi_awlen,
+  input  logic             s_axi_awvalid,
+  output logic             s_axi_awready,
+  input  logic [31:0]      s_axi_wdata,
+  input  logic             s_axi_wvalid,
+  output logic             s_axi_wready,
+  output logic [15:0]      s_axi_bid,
+  output logic             s_axi_bvalid,
+  input  logic             s_axi_bready,
+  input  logic [15:0]      s_axi_arid,
+  input  logic [17:0]      s_axi_araddr,
+  input  logic [7:0]       s_axi_arlen,
+  input  logic             s_axi_arvalid,
+  output logic             s_axi_arready,
+  output logic [15:0]      s_axi_rid,
+  output logic [31:0]      s_axi_rdata,
+  output logic             s_axi_rlast,
+  output logic             s_axi_rvalid,
+  input  logic             s_axi_rready
+);
+  localparam logic [15:0] VRAM_PAGE = 16'hE000;     // the VRAM's address bits 31:16
+  localparam logic [13:0] CONSOLE_PORT = 14'h002C, FRAME_PORT = 14'h002D;   // (dword numbers: B0h, B4h,
+  localparam logic [13:0] PALETTE_INDEX = 14'h0051, PALETTE_DATA = 14'h0052; // 144h, 148h)
+
+  logic        running, paused, released;           // (released: the pause ended, its OUT not yet answered)
+  logic [31:0] stop_frame, frame, clocks, instructions, console_count, frame_clocks;
+  assign core_reset = reset || !running;
+
+  // ---- the core's bus: a cycle starts at ADS#; its kind decides how its transfers are answered ----
+  typedef enum logic [2:0] {IDLE, LOCAL, LINE_ASK, LINE_WAIT, LINE_SERVE, WRITE_ASK} cycle_t;
+  cycle_t      cycle;
+  logic        writing, io, special, vram, ken_cycle;
+  logic [29:0] dword, first, next_dword;
+  logic [127:0] line;
+  logic        aw_done, w_done;                     // the write's address and data taken
+  always_comb begin
+    automatic logic [1:0] d = dword[1:0], f = first[1:0];
+    next_dword = {dword[29:2], d == f ? f ^ 2'd1 : d == (f ^ 2'd1) ? f ^ 2'd2 : f ^ 2'd3};
+  end
+  logic starting, starts_vram, ken, local_transfer, line_transfer, frame_out, at_stop, held;
+  assign starting = running && cycle == IDLE && !bus_ads_n;
+  assign starts_vram = bus_a[29:14] == VRAM_PAGE;
+  assign ken = bus_m_io && !bus_w_r && !starts_vram;
+  // (the stop frame's OUT waits, unanswered, until the host ends the pause: the core stays on it)
+  assign frame_out = io && writing && dword[13:0] == FRAME_PORT;
+  assign at_stop = cycle == LOCAL && frame_out && stop_frame != '0 && bus_d_out == stop_frame && !released;
+  assign held = cycle == LOCAL && paused || at_stop;
+  assign local_transfer = cycle == LOCAL && !held;
+  assign line_transfer = cycle == LINE_SERVE;
+  assign bus_ken_n = !(starting ? ken : ken_cycle && cycle != IDLE);
+  assign bus_brdy_n = !(line_transfer || local_transfer && !writing && !io && !special);
+  assign bus_rdy_n = !(local_transfer && (writing || io || special) || write_taken);
+  assign bus_boff_n = 1'b1;
+  always_ff @(posedge clk)
+    if (core_reset) cycle <= IDLE;
+    else case (cycle)
+      IDLE: if (starting) begin
+        {dword, first} <= {bus_a, bus_a};
+        writing <= bus_w_r;
+        io <= !bus_m_io && bus_d_c;
+        special <= !bus_m_io && !bus_d_c;
+        vram <= starts_vram;
+        ken_cycle <= ken;
+        {aw_done, w_done} <= '0;
+        cycle <= !bus_m_io || starts_vram ? LOCAL : bus_w_r ? WRITE_ASK : LINE_ASK;
+      end
+      LOCAL: if (local_transfer) begin
+        if (!bus_blast_n || writing || io || special) cycle <= IDLE;
+        dword <= next_dword;
+      end
+      LINE_ASK: if (m_axi_arvalid && m_axi_arready) cycle <= LINE_WAIT;
+      LINE_WAIT: if (m_axi_rvalid) begin line <= m_axi_rdata; cycle <= LINE_SERVE; end
+      LINE_SERVE: begin
+        if (!bus_blast_n) cycle <= IDLE;
+        dword <= next_dword;
+      end
+      WRITE_ASK: begin
+        if (m_axi_awvalid && m_axi_awready) aw_done <= 1'b1;
+        if (m_axi_wvalid && m_axi_wready) w_done <= 1'b1;
+        if (write_taken) cycle <= IDLE;
+      end
+      default: cycle <= IDLE;
+    endcase
+
+  // ---- the memory's AXI side: the cycle's line, or its dword's lane ----
+  logic [21:0] line_number;                         // the core's address bits 25:4 (64 MB)
+  logic [31:0] line_address;
+  assign line_number = dword[23:2];
+  assign line_address = DDR_BASE + {6'd0, line_number, 4'b0000};
+  // the posted writes' lines, oldest first (a ring); a response ends the oldest
+  logic [POSTED-1:0][21:0]     posted_line;
+  localparam int POSTED_BITS = $clog2(POSTED);
+  logic [POSTED_BITS-1:0]      posted_oldest;
+  logic [POSTED_BITS:0]        posted_count;
+  logic                        posted_full, line_posted, write_taken;
+  always_comb begin
+    line_posted = 1'b0;
+    for (int k = 0; k < POSTED; k++)
+      if (k < posted_count && posted_line[POSTED_BITS'(posted_oldest + k)] == line_number) line_posted = 1'b1;
+  end
+  assign posted_full = posted_count == (POSTED_BITS + 1)'(POSTED);
+  assign write_taken = cycle == WRITE_ASK && (aw_done || m_axi_awvalid && m_axi_awready)
+                                          && (w_done || m_axi_wvalid && m_axi_wready);
+  always_ff @(posedge clk)
+    if (reset) {posted_oldest, posted_count} <= '0;
+    else begin
+      if (write_taken) posted_line[POSTED_BITS'(posted_oldest + posted_count)] <= line_number;
+      if (m_axi_bvalid) posted_oldest <= posted_oldest + 1'd1;
+      posted_count <= posted_count + (POSTED_BITS + 1)'(write_taken) - (POSTED_BITS + 1)'(m_axi_bvalid);
+    end
+  assign m_axi_araddr = line_address;
+  assign m_axi_arvalid = cycle == LINE_ASK && !line_posted;
+  assign m_axi_rready = cycle == LINE_WAIT;
+  assign m_axi_awaddr = line_address;
+  assign m_axi_awvalid = cycle == WRITE_ASK && !aw_done && !posted_full;
+  assign m_axi_wdata = {4{bus_d_out}};
+  logic [3:0] write_lanes;                          // (4 bits: inverted at 16, the strobe would cover the
+  assign write_lanes = ~bus_be_n;                   // line's higher dwords too)
+  assign m_axi_wstrb = {12'd0, write_lanes} << (4 * dword[1:0]);
+  assign m_axi_wvalid = cycle == WRITE_ASK && !w_done && !posted_full;
+  assign m_axi_bready = 1'b1;
+
+  // ---- the host's side: one transaction at a time; a word a beat, read the clock after its address ----
+  logic        host_writing, host_reading, host_presenting, host_responding;
+  logic [17:0] host_address;
+  logic [7:0]  host_left;                           // beats after this one
+  logic [15:0] host_id;
+  logic        host_write_beat;
+  assign s_axi_awready = !host_writing && !host_reading && !host_responding;
+  assign s_axi_arready = !host_writing && !host_reading && !host_responding && !s_axi_awvalid;
+  assign s_axi_wready = host_writing;
+  assign s_axi_bvalid = host_responding;
+  assign s_axi_bid = host_id;
+  assign s_axi_rvalid = host_presenting;
+  assign s_axi_rid = host_id;
+  assign s_axi_rlast = host_presenting && host_left == '0;
+  assign host_write_beat = host_writing && s_axi_wvalid;
+  always_ff @(posedge clk)
+    if (reset) {host_writing, host_reading, host_presenting, host_responding} <= '0;
+    else begin
+      if (s_axi_awvalid && s_axi_awready)
+        {host_writing, host_address, host_left, host_id} <= {1'b1, s_axi_awaddr, s_axi_awlen, s_axi_awid};
+      else if (s_axi_arvalid && s_axi_arready)
+        {host_reading, host_address, host_left, host_id} <= {1'b1, s_axi_araddr, s_axi_arlen, s_axi_arid};
+      else if (host_write_beat) begin
+        host_address <= host_address + 18'd4;
+        host_left <= host_left - 8'd1;
+        if (host_left == '0) {host_writing, host_responding} <= 2'b01;
+      end else if (host_reading && !host_presenting) host_presenting <= 1'b1;   // (the word read: next clock)
+      else if (host_presenting && s_axi_rready) begin
+        host_presenting <= 1'b0;
+        host_address <= host_address + 18'd4;
+        host_left <= host_left - 8'd1;
+        if (host_left == '0) host_reading <= 1'b0;
+      end
+      if (host_responding && s_axi_bready) host_responding <= 1'b0;
+    end
+
+  // ---- the VRAM (the core's, or the host's while the core waits or is held), the palette, the console ----
+  logic        core_writes_vram, core_writes_port;
+  logic [31:0] vram_word, palette_word, console_word;
+  logic [7:0]  palette_index;
+  assign core_writes_vram = local_transfer && writing && vram;
+  assign core_writes_port = local_transfer && io && writing;
+  block_ram #(.WORDS(16384)) u_vram (.clk,
+    .read_address(running && !paused ? (starting ? bus_a[13:0] : next_dword[13:0]) : host_address[15:2]),
+    .read_data(vram_word), .write(core_writes_vram), .write_address(dword[13:0]), .write_bytes(~bus_be_n),
+    .write_data(bus_d_out));
+  block_ram #(.WORDS(256)) u_palette (.clk, .read_address(host_address[9:2]), .read_data(palette_word),
+    .write(core_writes_port && dword[13:0] == PALETTE_DATA), .write_address(palette_index), .write_bytes(4'b0111),
+    .write_data(bus_d_out));
+  block_ram #(.WORDS(4096)) u_console (.clk, .read_address(host_address[13:2]), .read_data(console_word),
+    .write(core_writes_port && dword[13:0] == CONSOLE_PORT), .write_address(console_count[11:0]),
+    .write_bytes(4'b0001), .write_data(bus_d_out));
+  always_comb begin
+    bus_d_in = vram_word;
+    if (line_transfer) bus_d_in = line[32 * dword[1:0] +: 32];
+    if (io) bus_d_in = '1;
+  end
+
+  // ---- the control block's word (read the clock after its address, as the RAMs') ----
+  logic [31:0] control_word;
+  always_ff @(posedge clk)
+    case (host_address[4:2])
+      3'd0: control_word <= {30'd0, paused, running};
+      3'd1: control_word <= stop_frame;
+      3'd2: control_word <= frame;
+      3'd3: control_word <= clocks;
+      3'd4: control_word <= instructions;
+      3'd5: control_word <= console_count;
+      3'd6: control_word <= {31'd0, halted};
+      default: control_word <= frame_clocks;
+    endcase
+  always_comb
+    case (host_address[17:14])
+      4'h0, 4'h1, 4'h2, 4'h3: s_axi_rdata = vram_word;
+      4'h4:    s_axi_rdata = palette_word;
+      4'h5:    s_axi_rdata = console_word;
+      default: s_axi_rdata = control_word;
+    endcase
+
+  // ---- a run, its counts, the ports' effects ----
+  logic [1:0] counted;                              // instructions retiring this clock
+  always_comb begin
+    counted = '0;
+    for (int k = 0; k < 3; k++) counted += 2'(retired[k] && retired_last[k]);
+  end
+  logic host_control;                               // the host writes the control block's word
+  assign host_control = host_write_beat && host_address[17:14] == 4'h6;
+  always_ff @(posedge clk)
+    if (reset) {running, paused, released, stop_frame} <= '0;
+    else begin
+      if (running && !paused) begin
+        clocks <= clocks + 32'd1;
+        instructions <= instructions + 32'(counted);
+      end
+      if (core_writes_port && dword[13:0] == CONSOLE_PORT) console_count <= console_count + 32'd1;
+      if (core_writes_port && dword[13:0] == PALETTE_INDEX) palette_index <= bus_d_out[7:0];
+      if (core_writes_port && dword[13:0] == PALETTE_DATA) palette_index <= palette_index + 8'd1;
+      if (core_writes_port && frame_out) begin
+        frame <= bus_d_out;
+        frame_clocks <= clocks;
+      end
+      if (at_stop) paused <= 1'b1;
+      if (local_transfer) released <= 1'b0;
+      if (host_control && host_address[4:2] == 3'd0) begin
+        running <= s_axi_wdata[0];
+        if (paused && !s_axi_wdata[1]) {paused, released} <= 2'b01;
+        if (s_axi_wdata[0] && !running)
+          {clocks, instructions, frame, frame_clocks, console_count, palette_index} <= '0;
+      end
+      if (host_control && host_address[4:2] == 3'd1) stop_frame <= s_axi_wdata;
+    end
+endmodule

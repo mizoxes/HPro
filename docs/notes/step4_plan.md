@@ -1529,6 +1529,38 @@ programs in core_random, D21's rows, mutants.
   simplifications against the RTL's stalls) before trusting perf's sweeps again. The first screens:
   build/quake_core/screen_NNN.ppm (tools/ppm_to_png.py). Next for fps: the bus given DDR4's latency through
   the processing system (the board's memory), and the 13% found.
+  **Decided (2026-12-15): M7b, Quake on the ZCU104, before M6e**, as Quake needs nothing of M6e-g, and the board
+  arrives now. No ARM software: xsdb (installed with Vivado) programs the bitstream, runs the processing system's
+  psu_init (its DDR4 controller up), and loads Quake, its pak and its argument line straight into DDR4 over the
+  board's JTAG; it then starts the core and reads the screen back.
+  - *rtl/bringup/quake_board.sv*, the board as Quake's port sees it, on the core's i486 bus: memory reads and
+    writes as an AXI4 master of 128 bits into the processing system's S_AXI_HP0_FPD (DDR4 from DDR_BASE: a line
+    is one beat, each read the line's 16 bytes, served in the burst order with BRDY#; a write one beat with its
+    lane's strobes, ready when its response comes, so no read passes it); the VRAM (E0000000h, 64 KB, uncached)
+    in block RAM; the ports: the console (B0h) into a ring, the frame count (B4h), the palette (144h, 148h),
+    the display controller's other registers accepted, an IN all ones; special cycles answered.
+  - *The host's side*, an AXI4 slave on M_AXI_HPM0_FPD: control (run: the core out of reset), the clocks, the
+    instructions, the frame count, the console's ring and its count, the palette and the VRAM, for xsdb's reads.
+  - *One clock*: the core's (the MMCM from the board's 300 MHz, 150 MHz first, as first light), driving both AXI
+    ports too; the processing system alone in a block design, its two ports made external.
+  - *Checked in simulation first* (tb/quake_board): the same RTL with a C++ DDR4 behind the AXI master at a
+    chosen latency, Quake's frames against tb/quake's screens, which also gives demo1's clocks a frame with
+    DDR4's latency: the board's fps before the board.
+  - **Built (2026-12-15): M7b in simulation** (`make quake_board_sim`, tb/quake_board: rtl/bringup/quake_board.sv
+    and quake_system.sv with a C++ DDR4 answering QUAKE_DDR_LATENCY clocks after each address, its host port
+    driven as xsdb will drive it). Frame 5's screen, read through the host port at the pause, is tb/quake's to
+    the byte. *Found:* `16'(~bus_be_n)` inverts after widening, so every write's strobe covered the rest of
+    its line (Quake's hunk corrupt: the write streams of the two benches, compared, showed it at the BSS
+    clear's fifth write). *Decided: posted writes.* With a write ready only at its response, each dirty
+    dword the write-back cache sends out cost the latency again, with the store pipeline parked behind the
+    victim (0.06 instructions a clock through Quake's start); now a write is ready once its address and data
+    are taken, up to 8 await their responses (one ID: in order), and a read waits only while one of them is to
+    its line, as AXI orders no read after a write (start 2.25 times faster). *Measured* at 30 clocks (200 ns
+    at 150 MHz, about the processing system's DDR4 through HP0): frames 2-5 take 7.8M clocks against 5.9M
+    with no waits (+32%), about 27 fps at 150 MHz when scaled to frames 5-80's average; an L2 in UltraRAM is
+    the next lever (decided after the board's own figure). tb/quake also takes HPRO_BUS_SEED (waits, RDY#,
+    BOFF#): Quake ran on seeds 2 and 3 beside the model past 58M clocks, which put the hunk's corruption on
+    the board's side.
 - **Built (2026-12-15): first light, in simulation** (`make first_light`, part of `make test`). Decided: a test
   board that serves the core as tb/core's bus slave does at seed 0, so the core needs no change and a program's
   end on the board is the model's: rtl/bringup/test_board.sv (256 KB of block RAM, the 64 K ports with IN's

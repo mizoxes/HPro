@@ -153,12 +153,22 @@ their age. The model gives about 1.6% of a frame for it.
 - **The flow is Vivado's** (chapter 19), the core placed and routed on the
   board's XCZU7EV; first light runs the test programs on the board
   (chapter 18).
-- **The board**: the ARM processing system takes the roles of HSoC's
-  board-side helpers: booting, the disk image, the keyboard. Memory is the
-  processing system's DDR4 behind its AXI ports. A miss costs more there than
-  in the performance model, and an L2 in UltraRAM is the answer to measure.
 - **Quake in simulation** (M7a, built: `make quake_core`, tb/quake). Demo1's
   80 frames run on the core beside the model, every screen the model's to the
   pixel: 4.14M clocks a frame over frames 5-80 with memory at its best (no
   waits), 13% more than the performance model's figure, which is to be
-  explained. Then on the board, `timedemo demo1`.
+  explained.
+- **The Quake board** (M7b, rtl/bringup/quake_board.sv). No software runs on
+  the ARM side: over the board's JTAG, xsdb programs the FPGA, starts the
+  processing system's DDR4, loads Quake, its pak and its argument line into
+  DDR4, and starts the core (tools/quake_board.tcl). The board serves the
+  core's i486 bus: a line read is one 16-byte beat on the processing system's
+  HP0 port, and a write is one beat with its dword's strobes. The core goes on
+  as soon as a write is handed over, with up to 8 in flight. AXI keeps no
+  read behind a write, so a read waits only while one of them is to its own
+  line. The VRAM and Quake's ports are in the FPGA; a host side reads them,
+  holding the core at a chosen frame for the screenshot. In simulation
+  (`make quake_board_sim`, a C++ DDR4 answering 30 clocks after each address)
+  the screens are tb/quake's to the byte, and frames 2-5 take 7.8M clocks
+  each against 5.9M with no waits: DDR4's latency costs about a third, which
+  an L2 in UltraRAM is to win back.

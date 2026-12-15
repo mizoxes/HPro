@@ -2,7 +2,7 @@
 // written as a picture. The memory is the board's as Quake's port sees it (tools/trace/qtrace.c's): 64 MB of
 // RAM from 0, holding the program at 0, its argument line at 013FF000h and its pak at 01400000h, and the display
 // controller's VRAM at E0000000h, which the bus serves from 64 MB on, uncached. The bus slave answers as tb/core's
-// at seed 0 (no waits, every read a burst). The port's debug window: OUT B0h a console character
+// at seed 0 (no waits, every read a burst), or at HPRO_BUS_SEED's (waits, RDY#, BOFF#). The port's debug window: OUT B0h a console character
 // ((sequence << 8) | character), printed; OUT B4h the frame count after each frame. The palette is the display
 // controller's (OUT 144h its index, OUT 148h an entry's 00RRGGBBh, the index then one more).
 //
@@ -86,7 +86,7 @@ int main(int argc, char **argv) {
     model_reset(&m, 0);
 
     BusSlave bus;
-    bus.choose(0);
+    bus.choose(getenv("HPRO_BUS_SEED") ? (unsigned)strtoul(getenv("HPRO_BUS_SEED"), nullptr, 0) : 0);
     bus.high_from = VRAM;
     bus.high_to = VRAM_PLACE;
     bus.uncached_from = VRAM_PLACE;
