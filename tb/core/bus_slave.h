@@ -58,6 +58,7 @@ struct BusSlave {
     std::vector<uint32_t> lock_read, lock_written;
     int boff_left = 0, boff_length = 0;
     unsigned long cycles = 0, boffs = 0, lines = 0, uncached = 0, ios = 0;   // (uncached: memory reads with PCD)
+    unsigned long memory_writes = 0;
     unsigned long locks = 0, inta_pairs = 0, halts = 0, shutdowns = 0;
 
     // the bus's behaviour from a seed: 0 the fastest (no waits, every transfer a burst, no BOFF#)
@@ -185,7 +186,7 @@ struct BusSlave {
                         written.push_back(place(dword * 4 + k, mask));
                     }
                 }
-            if (io) { io_wrote = true; io_dword = dword; io_value = core.bus_d_out; }
+            if (io) { io_wrote = true; io_dword = dword; io_value = core.bus_d_out; } else memory_writes++;
             core.bus_rdy_n = 0;
             active = false;
             lock_last_write = in_lock;

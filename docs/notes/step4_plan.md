@@ -1529,6 +1529,19 @@ programs in core_random, D21's rows, mutants.
   simplifications against the RTL's stalls) before trusting perf's sweeps again. The first screens:
   build/quake_core/screen_NNN.ppm (tools/ppm_to_png.py). Next for fps: the bus given DDR4's latency through
   the processing system (the board's memory), and the 13% found.
+  **The 13%, first findings (2026-12-15).** tb/quake now prints each frame's model steps (a REP's each element,
+  as perf's trace counts them), micro-ops, line fills and dword writes. Perf given the RTL's sizes and its bus
+  (dcache 32K write-back, the queues 12/16/16/16, BTB 512 in 8 ways, 16 bits of history, memory 2-2-1;
+  build/perf/gap) still gives fewer clocks: frames 13-14 (the 3D view) 2.826M against the RTL's 3.087M, frames
+  5-12 (the console) 5.122M against 5.737M. Not the work: the RTL retires 1.25 micro-ops a step against perf's
+  1.33, and fills and writes are within 9% of perf's. Partly perf's recovery: the RTL resteers fetch at the
+  branch and renames again only after it retires (perf's recovery=2, not 0), and its front end is deeper than
+  perf's default; with recovery=2, a penalty of 5 and a depth of 3, perf gives 2.879M, still 7% short. A profile
+  of the RTL (build/gap_profile, a scratch copy of tb/quake reading the ROB's and load queue's state) over frames
+  13-14, in retirement slots lost a step (of 3 a clock): the ROB empty 0.11, done but held 0.03, the oldest not
+  done 1.92: a load that missed 0.55 (about 11 clocks a fill at the head, on a bus with no waits), a load in
+  flight 0.09, blocked by a store 0.002, any other micro-op 1.30. Next: that other's units (x87, the divider,
+  the multiplier, chains of ALU), and the miss's clocks from the load to its retry, each against perf's.
   **Decided (2026-12-15): M7b, Quake on the ZCU104, before M6e**, as Quake needs nothing of M6e-g, and the board
   arrives now. No ARM software: xsdb (installed with Vivado) programs the bitstream, runs the processing system's
   psu_init (its DDR4 controller up), and loads Quake, its pak and its argument line straight into DDR4 over the

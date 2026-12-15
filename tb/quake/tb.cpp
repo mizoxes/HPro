@@ -101,6 +101,8 @@ int main(int argc, char **argv) {
     uint32_t palette[256] = {};
     unsigned palette_index = 0, frame = 0;
     unsigned long clocks = 0, instructions = 0, frame_clocks = 0, frame_instructions = 0, since_retirement = 0;
+    // (for perf's figures: the model's steps, a REP's each element as its trace's; the micro-ops retired)
+    unsigned long steps = 0, micro_ops = 0, frame_steps = 0, frame_micro_ops = 0, frame_lines = 0, frame_writes = 0;
     while (frame < frames) {
         core.clk = 0;
         core.eval();
@@ -123,14 +125,24 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "frame %u: %lu instructions, %lu clocks (%.2f a clock); %lu pixels not the "
                         "model's\n", frame, instructions - frame_instructions, clocks - frame_clocks,
                         (double)(instructions - frame_instructions) / (double)(clocks - frame_clocks), differing);
+                double frame_step_count = (double)(steps - frame_steps);
+                fprintf(stderr, "  %lu steps, %.3f clocks and %.3f micro-ops a step; %lu lines filled, %lu dword "
+                        "writes\n", steps - frame_steps, (double)(clocks - frame_clocks) / frame_step_count,
+                        (double)(micro_ops - frame_micro_ops) / frame_step_count, bus.lines - frame_lines,
+                        bus.memory_writes - frame_writes);
                 frame_instructions = instructions;
                 frame_clocks = clocks;
+                frame_steps = steps;
+                frame_micro_ops = micro_ops;
+                frame_lines = bus.lines;
+                frame_writes = bus.memory_writes;
                 if (!write_screen(argv[5], frame, palette)) return 2;
             }
         }
         // each instruction the core retires, the model's next (a REP string an element a step; its batches retire
         // micro-ops, not the instruction, until its last)
         if (core.retired) since_retirement = 0;
+        micro_ops += (unsigned long)__builtin_popcount(core.retired);
         for (int k = 0; k < 3 && (core.retired >> k & 1); k++) {
             if (!(core.retired_last >> k & 1)) continue;
             uint32_t eip = core.retired_eip[k], model_eip = m.seg[CS].base + m.eip;
@@ -140,7 +152,7 @@ int main(int argc, char **argv) {
                 return 1;
             }
             step_t step;
-            do step = model_step(&m);
+            do { step = model_step(&m); steps++; }
             while (step == STEP_OK && m.seg[CS].base + m.eip == eip);
             if (step != STEP_OK) {
                 fprintf(stderr, "quake: the model stopped at %08X\n", eip);
