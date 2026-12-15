@@ -3,8 +3,11 @@
 // (address bit 4), so an access reads its line and the next at once: a load
 // or a store across a line's end takes one access. In each bank a way's 256
 // lines are four block RAMs of dwords, and its tags one more; a tag is
-// address bits 31:13 with a valid bit and a dirty bit for each dword
-// (stored to since the line came in: written back when it leaves).
+// the physical address bits 31:12 with a valid bit and a dirty bit for each
+// dword (stored to since the line came in: written back when it leaves).
+// The set's bits 12:5 are the linear address's (step4_plan.md M6e: bit 12 is
+// above the page, so a line's set may differ from its physical bit 12, which
+// the tag keeps; without paging they are the same).
 // The load port's lookup, a clock each:
 //   address the sets of the lines of the load's dword and of the next dword
 //           go into the arrays;
@@ -101,9 +104,9 @@ module data_cache (
 );
   localparam int WAYS = 4, SETS = 256;
   typedef logic [7:0]  set_t;                    // address bits 12:5
-  typedef logic [18:0] line_tag_t;               // address bits 31:13
+  typedef logic [19:0] line_tag_t;               // physical address bits 31:12
   typedef struct packed {
-    logic [7:0]  spare;
+    logic [6:0]  spare;
     logic [3:0]  dirty;                          // each dword's: stored to since the line came in
     logic        valid;
     line_tag_t   tag;
@@ -113,7 +116,7 @@ module data_cache (
     set_of = line[12:5];
   endfunction
   function automatic line_tag_t tag_of(input logic [31:4] line);
-    tag_of = line[31:13];
+    tag_of = line[31:12];
   endfunction
   // of an access's two lines (its dword's and the next dword's), the one in bank b
   function automatic logic [31:4] in_bank(input logic b, input logic [31:4] line0, input logic [31:4] line1);
@@ -411,7 +414,7 @@ module data_cache (
     if (leaving == LEAVING_READ)
       for (int v = 0; v < WAYS; v++)
         if (leaving_way[v]) begin
-          leaving_line <= {leaving_tags[v].tag, leaving_set, leaving_bank};
+          leaving_line <= {leaving_tags[v].tag, leaving_set[6:0], leaving_bank};
           leaving_dirty <= leaving_tags[v].dirty;
         end
     if (leaving == LEAVING_CAPTURE)
@@ -451,7 +454,7 @@ module data_cache (
   logic        evicted /* verilator public_flat_rd */;
   logic [31:4] evicted_line /* verilator public_flat_rd */;
   assign evicted = (installing || dropping) && victim_tag.valid;
-  assign evicted_line = {victim_tag.tag, write_set[op_bank], op_bank};
+  assign evicted_line = {victim_tag.tag, write_set[op_bank][6:0], op_bank};
 
   // S2 (a store that parked is not released; an install or a flush that waits for its leaving line has not ended)
   logic s2_parked, s2_waits;

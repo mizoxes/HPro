@@ -1712,6 +1712,16 @@ programs in core_random, D21's rows, mutants.
       tags physical (31:12, the frame from the lookup), the fill buffer, write buffer and bus at physical
       addresses, the alias set flushed before an install; (6) INVLPG and CR3 writes drop and refetch. Checked
       by HSoC's paging, paging_data programs on the core, then stage E's random programs.
+      *Step 2's details (decided 2026-12-15).* Each bank of the load's lookup has its own line, so each looks up
+      its own page (an access crossing a page needs both: either missing stops it, and the refetch walks the
+      other); a bank's hit is any cache way whose tag equals the frame of a TLB way that hits its page (the
+      16 compares), without PG its linear 31:12. The privilege is the committed CPL's (user at 3), but
+      supervisor for a descriptor table's load (and the walker's own reads): a micro-op that survives to use a
+      hit has no older instruction in flight that changes CPL (those redirect), so the check is exact where it
+      matters. A load needs U when user; a store needs W when user or WP, and D set (else the walker sets it).
+      Stores take their frames (of their two lines' pages) from the store address port's lookup into the store
+      queue, for the cache's S1 compare and the write buffer's physical address. The fill buffer carries a
+      miss's physical line for the bus and its linear bit 12 for the install's set.
 - **M6f: debug**: TF's single step, DR0 to DR7, #DB, RF, the instruction and data breakpoints, the test
   registers.
 - **M6g: the x87's events and the cache's system side**: #MF, #NM (CR0's EM, MP, TS, WAIT), the snoop of a dirty
