@@ -1700,6 +1700,18 @@ programs in core_random, D21's rows, mutants.
     - *Order of the work*: the walker and #PF with the main TLB on the data side first (stage E's loads and
       stores, aliases included), then fetch translated, then the SMC compares physical; mutants and stage E
       throughout.
+    - *M6e1's steps (2026-12-15)*: HSoC's tlb.sv and walker.sv are in rtl/core, unchanged (the TLB gives its
+      storage out, so the store address port's lookup reads it beside the load port's). Then: (1) the committed
+      PG, WP, CR3 at the data side (an access waits while an older CR0 or CR3 write is in flight); (2) the load
+      port's and the store address port's lookups in their memory stages, a miss (or a write to an entry with D
+      clear, or rights the entry refuses) done with `page_miss`, never blocked; (3) the ROB stops before such a
+      micro-op as for an assist, giving its linear address, write and user; (4) data_memory runs the walker as
+      a head access (its reads on the bus unit's dread path, uncached, locked for A and D, its table's PCD
+      and PWT; its writes as unlocking entries of the write buffer), then fills the TLB and the instruction is
+      fetched again, or the event is #PF (CR2 the linear address, the error code {U, W, P}); (5) the cache's
+      tags physical (31:12, the frame from the lookup), the fill buffer, write buffer and bus at physical
+      addresses, the alias set flushed before an install; (6) INVLPG and CR3 writes drop and refetch. Checked
+      by HSoC's paging, paging_data programs on the core, then stage E's random programs.
 - **M6f: debug**: TF's single step, DR0 to DR7, #DB, RF, the instruction and data breakpoints, the test
   registers.
 - **M6g: the x87's events and the cache's system side**: #MF, #NM (CR0's EM, MP, TS, WAIT), the snoop of a dirty
