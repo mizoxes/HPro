@@ -58,6 +58,7 @@ module load_queue
   input  descriptor_use_t                block_purpose,       // a descriptor's (load_port.sv)
   input  logic [15:0]                    block_selector,
   input  logic                           block_outside,
+  input  logic                           block_supervisor, // a system table's or an inner stack's: supervisor (M6e)
   // this clock's store events: a store's data micro-op granted, read, or arrived; the oldest store written
   input  logic                           data_coming,
   input  store_position_t                coming_store,
@@ -90,7 +91,8 @@ module load_queue
   output tag_t                           retry_merged_source,
   output descriptor_use_t                retry_purpose,
   output logic [15:0]                    retry_selector,
-  output logic                           retry_outside
+  output logic                           retry_outside,
+  output logic                           retry_supervisor
 );
   localparam int COUNT = $clog2(LOAD_ENTRIES + 1);
   // last clock's events (the clock the blocked load searched the store queue)
@@ -117,7 +119,7 @@ module load_queue
   tag_t                    merged_source [LOAD_ENTRIES];
   descriptor_use_t         purpose [LOAD_ENTRIES];
   logic [15:0]             selector [LOAD_ENTRIES];
-  logic [LOAD_ENTRIES-1:0] outside;
+  logic [LOAD_ENTRIES-1:0] outside, supervisor;
   load_index_t             head, tail;
   logic [COUNT-1:0]        count;
 
@@ -154,6 +156,7 @@ module load_queue
   assign retry_purpose = purpose[chosen];
   assign retry_selector = selector[chosen];
   assign retry_outside = outside[chosen];
+  assign retry_supervisor = supervisor[chosen];
 
   // each waiting load's event: a fill's end (a miss: else, if the line came uncached, it goes to wait for the
   // head), the store's (a store), or being the oldest with every older store written
@@ -225,6 +228,7 @@ module load_queue
         purpose[block_load] <= block_purpose;
         selector[block_load] <= block_selector;
         outside[block_load] <= block_outside;
+        supervisor[block_load] <= block_supervisor;
         waits_for_head[block_load] <= block_to_head;
       end
       head <= after(head, int'(commit_count));

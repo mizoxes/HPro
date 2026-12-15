@@ -112,5 +112,5 @@ locked accesses all wait for retirement (chapter 3).
 | memory queue | 16 entries, 3 ports (load, store address, store data) |
 | x87 queue | 6 entries, 1 port |
 | load queue, store queue | 16 each |
-| data cache | 32 KB, 4 ways, 16-byte lines, write-back, two banks |
+| data cache | 16 KB, 4 ways of 4 KB, 16-byte lines, write-back, two banks |
 | write buffer | 8 dwords |

@@ -35,6 +35,7 @@ module fill_buffer
   // its first byte's offset in that dword, its size and (OUT) EAX
   input  logic         miss,
   input  logic [31:2]  miss_dword,
+  input  logic [31:2]  miss_next_dword,      // ... and the dword after it (physical: maybe the next page's)
   input  logic         miss_at_head,
   input  load_function_t miss_function,
   input  logic [1:0]   miss_offset,
@@ -88,6 +89,7 @@ module fill_buffer
   typedef enum logic [2:0] {IDLE, ASKING, READING, INSTALLING, WAITING, HOLDING} state_t;
   state_t           state;
   logic [31:2]      dword;                   // the load's
+  logic [31:2]      next_dword;              // ... and the next (a head access crossing into it)
   logic [3:0][31:0] line;
   logic             cacheable, spoiled;
   logic             for_store;               // a store's line
@@ -104,7 +106,7 @@ module fill_buffer
   assign needs_next = lanes[7:4] != 4'd0;
   assign done = port ? io_done : read_done;
   assign read_request = state == ASKING && !port;
-  assign read_dword = second ? dword + 30'd1 : dword;
+  assign read_dword = second ? next_dword : dword;
   assign read_uncached = at_head;
   assign read_lock = locked;
   assign read_be = !locked ? 4'hF : second ? lanes[7:4] : lanes[3:0];
@@ -141,6 +143,7 @@ module fill_buffer
           if (miss) begin
             state <= ASKING;
             dword <= miss_dword;
+            next_dword <= miss_next_dword;
             cacheable <= 1'b0;
             spoiled <= 1'b0;
             for_store <= miss_store;

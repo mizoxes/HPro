@@ -30,13 +30,15 @@ found. This is a floor under every design choice: a structure may not be made
 cheaper by making an instruction slower than the P6. `make core_latency`
 checks it on every change (chapter 2).
 
-**Quake at high frame rates (D2).** The measure is Quake 1's
+**Quake at high frame rates (D2, D24).** The measure is Quake 1's
 `timedemo demo1`: clocks a frame (frames 5 to 80) times the clock rate the
 FPGA reaches. It runs Quake built with id's x86 assembly (D12, D19), which runs
 a third fewer instructions a frame than the C-only build. The C-only build is
 a second check. HSoC, in order, takes 8.79 M clocks a frame (11.4 fps at
 100 MHz). The performance model puts HPro's machine at about 2.6 M on the
-assembly build.
+assembly build. The core as built, measured on the C-only build with a
+memory that answers at once, takes 4.14 M (36 fps at 150 MHz); on the
+ZCU104's DDR4 about a third more, until the L2 (chapter 19.6).
 
 ## 1.2 The board
 

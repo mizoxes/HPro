@@ -133,6 +133,8 @@ module core
   transfer_form_t         commit_assist_form;
   logic                   commit_event;      // ... an event's: the front end delivers it (its pseudo instruction
   logic [31:0]            commit_event_eip;  // at its instruction's address: step4_plan.md M6c1)
+  logic                   commit_page_walk;  // ... a page walk's: its instruction fetched again (it waits for the
+                                             // walk, rename held: step4_plan.md M6e)
   delivery_t              commit_delivery;
   // ... and the decoders start again from the decoded flags the committing micro-ops leave, and with the
   // return stack as committed calls and returns leave it
@@ -274,6 +276,7 @@ module core
     flush_target = commit_target[0];
     for (int k = 1; k < WIDTH; k++) if (commit_redirect[k] || commit_refetch[k]) flush_target = commit_target[k];
     if (commit_assist) flush_target = commit_assist_eip;   // (an assist's: past every retirement in its clock)
+    if (commit_page_walk) flush_target = walk_eip;         // (a page walk's: the same)
     if (commit_event || commit_shutdown) flush_target = commit_event_eip;   // (an event's: the same)
     // (RF with them; else RF clears as an instruction ends)
     {committed_decoded_flags, committed_decoded_written} = {architectural_decoded_flags, decoded_written};
@@ -425,7 +428,7 @@ module core
     logic going;
     logic [SEGMENTS:0] loading;
     going = rob_room && integer_room && memory_room && x87_room && load_room && store_room && !flush && !steering
-         && !shutdown && !halting;
+         && !shutdown && !halting && !walking;
     loading = segment_loading;
     dispatched = '0;
     for (int k = 0; k < WIDTH; k++) begin
@@ -666,7 +669,7 @@ module core
   tag_t             retry_merged_source, load_w_merged_source;
   logic [63:0]      data_read_bytes;
   logic [1:0]       data_read_hit, data_read_mapped;
-  logic             data_read_table;
+  logic             data_read_supervisor, load_w_supervisor, retry_supervisor, load_result_supervisor;
   logic [31:0]      load_w_address;
   logic [1:0]       load_w_size;
   logic [63:0]      load_w_bytes;
@@ -675,7 +678,7 @@ module core
   logic             load_result_x87;
   x87_value_t       load_result_x87_value;
   x87_raised_t      load_result_raised;
-  logic             load_result_assists, load_result_faults, load_result_raises;
+  logic             load_result_assists, load_result_faults, load_result_raises, load_result_page_misses;
   descriptor_use_t  retry_purpose, load_w_purpose;
   logic [15:0]      retry_selector, load_w_selector;
   logic             retry_outside, load_w_outside;
@@ -696,12 +699,12 @@ module core
     .issue_speculative(memory_issue_speculative[0]),
     .retry(retry_next), .retry_load, .retry_tag, .retry_address, .retry_size, .retry_store, .retry_at_head,
     .retry_function, .retry_format, .retry_merged, .retry_merged_in_rob, .retry_merged_source, .retry_purpose,
-    .retry_selector, .retry_outside,
+    .retry_selector, .retry_outside, .retry_supervisor, .w_supervisor(load_w_supervisor),
     .read_hit(read_hit[LOAD_READ +: 3]), .read_value(read_value[LOAD_READ +: 3]), .architectural,
     .all_finishing_valid(producer_finishing_valid), .all_finishing_tag(producer_finishing_tag), .all_w_valid(producer_w_valid), .all_w_tag(producer_w_tag),
     .all_w_result(producer_w_result),
     .segment_base, .descriptors, .a_valid(load_a_valid), .a_tag(load_a_tag),
-    .data_read_dword, .data_read_table, .data_read_next_dword, .data_read_at_head, .data_read_bytes, .data_read_hit, .data_read_held,
+    .data_read_dword, .data_read_supervisor, .data_read_next_dword, .data_read_at_head, .data_read_bytes, .data_read_hit, .data_read_held,
     .m_valid, .m_tag, .m_address, .m_next_dword, .m_previous_dword, .m_size, .m_format, .m_store, .m_load, .forward, .forward_store, .forward_shift, .w_forward_store(forwarding_store),
     .w_forward_shift(forwarding_shift),
     .forward_data, .blocked, .blocked_on, .blocked_until_written,
@@ -716,7 +719,8 @@ module core
     .w_merged(load_w_merged), .w_merged_in_rob(load_w_merged_in_rob), .w_merged_source(load_w_merged_source),
     .result_valid(load_result_valid), .result_tag(load_result_tag), .result_value(load_result_value),
     .result_x87(load_result_x87), .result_x87_value(load_result_x87_value), .result_raised(load_result_raised),
-    .result_assists(load_result_assists), .result_faults(load_result_faults), .result_raises(load_result_raises));
+    .result_assists(load_result_assists), .result_faults(load_result_faults), .result_raises(load_result_raises),
+    .result_page_misses(load_result_page_misses), .result_supervisor(load_result_supervisor), .data_read_mapped);
   // (the integer queue's speculative grants that a failure cancels wake nobody: its request masks them)
   assign wakeup = '{granted: integer_granted, speculative: integer_granted_speculative, entry_tag: integer_entry_tag,
                     entry_one_clock: integer_entry_one_clock,
@@ -871,13 +875,14 @@ module core
     .block_until_written(load_w_until_written), .block_missed(load_w_missed), .block_at_head(load_w_at_head),
     .block_function(load_w_function), .block_format(load_w_format), .block_merged(load_w_merged), .block_merged_in_rob(load_w_merged_in_rob),
     .block_merged_source(load_w_merged_source), .block_purpose(load_w_purpose), .block_selector(load_w_selector),
-    .block_outside(load_w_outside),
+    .block_outside(load_w_outside), .block_supervisor(load_w_supervisor),
     .data_coming(data_granted), .coming_store(data_granted_store), .data_reading(memory_issue_valid[2]),
     .reading_store(memory_issue_store[2]), .data_arrived(data_valid),
     .data_store, .store_written(store_released), .written_store(store_head),
     .fill_ended, .fill_uncached, .oldest_tag(retire_tag[0]), .stores_quiet(data_quiet), .heads_held,
     .retry_next, .retry_load, .retry_tag, .retry_address, .retry_size, .retry_store, .retry_at_head, .retry_function, .retry_format,
-    .retry_merged, .retry_merged_in_rob, .retry_merged_source, .retry_purpose, .retry_selector, .retry_outside);
+    .retry_merged, .retry_merged_in_rob, .retry_merged_source, .retry_purpose, .retry_selector, .retry_outside,
+    .retry_supervisor);
 
   // ---- the data cache, the write buffer and the bus ----
   logic        store_write, store_write_unlocks, store_accepted, store_released, fill_ended, fill_uncached, data_quiet;
@@ -896,12 +901,20 @@ module core
     write_back = 1'b0;
     for (int k = 0; k < WIDTH; k++) write_back |= committing[k] && commit_action[k].kind == COMMIT_WRITE_BACK;
   end
+  logic [WIDTH-1:0] cr3_written;           // a write of CR3 commits: the TLB empties
+  always_comb
+    for (int k = 0; k < WIDTH; k++)
+      cr3_written[k] = !commit_kept[k] && commit_destination[k].valid
+                    && commit_destination[k].number == register_number_t'(CR3);
   data_memory u_data_memory (
     .clk, .reset, .read_dword(data_read_dword), .read_next_dword(data_read_next_dword),
     .read_at_head(data_read_at_head),
-    .read_user(architectural[SELECTOR + int'(SEGMENT_CS)][1:0] == 2'd3 && !data_read_table),
+    .read_user(architectural[SELECTOR + int'(SEGMENT_CS)][1:0] == 2'd3 && !data_read_supervisor),
     .read_bytes(data_read_bytes), .read_hit(data_read_hit), .read_mapped(data_read_mapped), .read_held(data_read_held),
-    .paging(architectural[CR0][31]),
+    .paging(architectural[CR0][31]), .write_protect(architectural[CR0][16]), .page_directory(architectural[CR3]),
+    .tlb_flush(|(committing & cr3_written)), .walk(walking && stores_written), .walk_linear,
+    .walk_write(1'b0), .walk_user(architectural[SELECTOR + int'(SEGMENT_CS)][1:0] == 2'd3 && !walk_supervisor),
+    .walk_done, .walk_faults, .walk_fault_code,
     .miss(load_w_blocked && load_w_missed), .miss_dword(load_w_missed_dword), .miss_at_head(load_w_at_head),
     .miss_function(load_w_function), .miss_offset(load_w_address[1:0]), .miss_size(load_w_size),
     .miss_data(architectural[TEMPORARY]), .fill_ended, .fill_uncached,   // (OUT's data: its move committed)
@@ -992,10 +1005,13 @@ module core
     .head_access(head_started || retry_next && retry_at_head), .passed, .shadowing, .returned,
     .inta_request, .inta_accepted, .inta_done, .inta_vector, .heads_held, .holding(retirement_held),
     .taken(external_taken), .vector(external_vector));
-  assign event_raised = rob_event_raised || external_taken;
-  assign event_value = external_taken ? '{vector_number: external_vector, external: 1'b1, default: '0}
+  assign event_raised = rob_event_raised || external_taken || walk_done && walk_faults;
+  assign event_value = walk_done && walk_faults ? '{vector_number: VECTOR_PF, has_code: 1'b1,
+                                                   code: 16'(walk_fault_code), default: '0}
+                     : external_taken ? '{vector_number: external_vector, external: 1'b1, default: '0}
                                       : rob_event_value;
-  assign event_eip = !external_taken ? rob_event_eip : halted || shutdown ? resting_eip : retire_eip[0];
+  assign event_eip = walk_done && walk_faults ? walk_eip
+                   : !external_taken ? rob_event_eip : halted || shutdown ? resting_eip : retire_eip[0];
   // the core at rest: from an HLT's commit (its special cycle, halt's, asked for then) or a shutdown (its own),
   // to the event that ends it
   always_ff @(posedge clk) begin
@@ -1062,6 +1078,7 @@ module core
     .load_complete(load_result_valid), .load_complete_tag(load_result_tag), .load_complete_value(load_result_value),
     .load_complete_assists(load_result_assists), .load_complete_faults(load_result_faults),
     .load_complete_raises(load_result_raises),
+    .load_complete_page_misses(load_result_page_misses), .load_complete_supervisor(load_result_supervisor),
     .done_complete({data_valid, address_done}), .done_complete_tag({data_tag, address_done_tag}),
     .done_writes_code({1'b0, store_writes_code}), .done_assists({1'b0, done_assists}),
     .done_faults({1'b0, done_faults}),
@@ -1080,7 +1097,22 @@ module core
     .retire_length, .retire_btb, .retire_code_tail, .retire_x87_value, .retire_x87, .retire_raised,
     .retire_data_pointer, .retire_segment, .retire_offset, .retire_state_made, .retire_x87_state, .retire_after,
     .boundary, .assist, .assist_eip, .assist_form, .event_raised(rob_event_raised), .event_value(rob_event_value),
-    .event_eip(rob_event_eip), .event_length);
+    .event_eip(rob_event_eip), .event_length,
+    .page_walk, .page_walk_linear, .page_walk_supervisor, .page_walk_eip);
+
+  // ---- a page walk (step4_plan.md M6e): from a load that missed its page at the ROB's head (flushed behind
+  // it, its instruction fetched again, rename held), once the committed stores are written; it fills the TLB
+  // and rename goes on, or it faults: #PF raised for that instruction, CR2 the linear address ----
+  logic        page_walk, page_walk_supervisor, walking, walk_done, walk_faults;
+  logic [31:0] page_walk_linear, page_walk_eip, walk_linear, walk_eip;
+  logic        walk_supervisor;
+  logic [2:0]  walk_fault_code;
+  always_ff @(posedge clk) begin
+    if (reset) walking <= 1'b0;
+    else if (page_walk) walking <= 1'b1;
+    else if (walk_done) walking <= 1'b0;
+    if (page_walk) {walk_linear, walk_supervisor, walk_eip} <= {page_walk_linear, page_walk_supervisor, page_walk_eip};
+  end
 
   logic [1:0] loads_retiring, stores_retiring;
   always_comb begin
@@ -1120,9 +1152,10 @@ module core
   always_ff @(posedge clk) begin
     committing <= reset ? '0 : retire;           // (none while a flush holds retirement)
     commit_tag <= retire_tag;
-    flush <= !reset && (|(retire & (retire_redirect | retire_refetch)) || assist || event_raised);
+    flush <= !reset && (|(retire & (retire_redirect | retire_refetch)) || assist || event_raised || page_walk);
     flush_fetch <= !reset && (|(retire & (retire_redirect & ~steered_retiring | retire_refetch)) || assist
-                              || event_raised);
+                              || event_raised || page_walk);
+    commit_page_walk <= page_walk;
     commit_assist <= assist;
     commit_assist_eip <= assist_eip;
     commit_assist_form <= assist_form;
@@ -1195,6 +1228,7 @@ module core
         if (committing[k] && commit_writes_flags[k]) architectural_flags <= commit_flags[k];
       end
       for (int n = 0; n < SEGMENTS; n++) if (nulled[n]) architectural[SELECTOR + n] <= '0;
+      if (walk_done && walk_faults) architectural[CR2] <= walk_linear;
       {architectural_decoded_flags, decoded_written} <= {committed_decoded_flags, committed_decoded_written};
       {architectural_returns, architectural_return_top} <= {committed_returns, committed_return_top};
       architectural_history <= committed_history;

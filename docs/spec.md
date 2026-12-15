@@ -149,7 +149,7 @@ processing system's AXI ports (D23, over D5's MiSTer SDRAM board through
 HSoC's MC). KEN# marks what may be cached; an uncached access or I/O goes out
 only from the oldest instruction.
 
-- **Data cache:** 32 KB, 4-way, 16-byte lines, write-back with a dirty bit
+- **Data cache:** 16 KB, 4-way (a way a page), 16-byte lines, write-back with a dirty bit
   a dword, allocating on a store miss (the store waits for its line), one
   store a clock (D22, over D17's write-through). HSoC's 8-entry write
   buffer takes the dirty dwords of a line leaving, and the stores to the

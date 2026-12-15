@@ -11,17 +11,26 @@ It also serves the code cache's misses (chapter 6).
 
 ## 13.1 The data cache
 
-32 KB, 4 ways of 512 sets, 16-byte lines, **write-back** (D22). Write-through
+16 KB, 4 ways of 256 sets, 16-byte lines, **write-back** (D22). Write-through
 was the first plan. But an i486 write cycle takes two clocks and the bus has
 no write bursts, so stores ran one per two clocks, and PUSHAD took 16 clocks
 against the P6's 8. Write-back lets stores retire and be written one a clock.
 
 **Two banks**, the even and the odd lines (address bit 4). An access reads its
 line and the next at once, so a load or store crossing a line's end is one
-access, not two. In each bank, each way's 256 lines are four block RAMs of
-dwords, and its tags are one more. A tag is the address's bits 31:13, a
-valid bit, and **a dirty bit for each dword**: a line leaving writes back
-only the dwords stored to.
+access, not two. In each bank, each way's 128 lines are four block RAMs of
+dwords, and its tags are one more. A tag is the physical address's bits
+31:12, a valid bit, and **a dirty bit for each dword**: a line leaving
+writes back only the dwords stored to.
+
+**A way is a page.** The set is address bits 11:5, inside the page, so it is
+the same in the linear and the physical address: the set is read while the
+TLB translates, and a line has one place under paging (the Pentium Pro's
+data cache, 8 KB in 2 ways, is built the same way). 32 KB in 4 ways would
+make a way 8 KB, and one physical line could then sit in two sets, which
+every store, fill and flush would have to handle. The price, from perf: 5.5%
+more clocks a frame at DDR4's latency (0.5% with a fast memory), which the
+L2 is to take back (M6e).
 
 **The load's lookup**, a clock each:
 - **address**: the sets of the load's dword's line and the next dword's line
@@ -54,9 +63,9 @@ filled line to install, or a flush.
   - **A flush** runs as an install whose way is the one holding its line: a
     dirty line leaves as a victim does, and the tag is written invalid. The
     code cache's misses use it (so the bus has every stored byte before a
-    code read). So do WBINVD and INVD: their walk (`data_memory.sv`) flushes
+    code read). So do WBINVD and INVD: their sweep (`data_memory.sv`) flushes
     each way of each line in turn, a flush that names its way, and takes the
-    flush only while nothing waits for the bus. While the walk holds the
+    flush only while nothing waits for the bus. While the sweep holds the
     flush, no data read starts: the flushed line has left the cache before
     its dirty bytes are written, and a locked read that reached the bus
     then would read the old bytes (found by back-to-back LTRs after a

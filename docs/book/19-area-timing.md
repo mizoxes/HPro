@@ -117,7 +117,10 @@ path asks for one; the device figures are Vivado's.
 
 ## 19.6 Fps
 
-Clocks a frame stay close to the Pentium Pro's whatever the room: 3.3 to
-3.7 M on the C build in the model's studies, and about 2.6 M on the assembly
-build. So the frame rate is the clock rate's: at 100 MHz about 38 fps on the
-assembly build. A Pentium Pro 200 gives 42 to 45 fps on demo1.
+The perf model's studies gave 3.3 to 3.7 M clocks a frame on the C build
+and about 2.6 M on the assembly build. The core itself, measured on the C
+build over demo1's frames 5 to 80 with a memory that answers at once
+(tb/quake, 2026-12-15), takes 4.14 M: 36 fps at 150 MHz, 48 at 200. On the
+ZCU104's DDR4 it takes about a third more (tb/quake_board's first frames),
+until the L2 (M7c) takes that back. A Pentium Pro 200 gives 42 to 45 fps on
+demo1, about 4.5 M clocks a frame.

@@ -1,13 +1,13 @@
-// data_cache: the data cache (spec §5): 32 KB, 4 ways of 512 sets of
+// data_cache: the data cache (spec §5): 16 KB, 4 ways of 256 sets of
 // 16-byte lines, write-back (D22). Two banks, the even and the odd lines
 // (address bit 4), so an access reads its line and the next at once: a load
-// or a store across a line's end takes one access. In each bank a way's 256
+// or a store across a line's end takes one access. In each bank a way's 128
 // lines are four block RAMs of dwords, and its tags one more; a tag is
 // the physical address bits 31:12 with a valid bit and a dirty bit for each
 // dword (stored to since the line came in: written back when it leaves).
-// The set's bits 12:5 are the linear address's (step4_plan.md M6e: bit 12 is
-// above the page, so a line's set may differ from its physical bit 12, which
-// the tag keeps; without paging they are the same).
+// A way is a page (4 KB, the set address bits 11:5), so a line's set is the
+// same in its linear and its physical address: under paging a line has one
+// place, and the set is read while the TLB is (step4_plan.md M6e).
 // The load port's lookup, a clock each:
 //   address the sets of the lines of the load's dword and of the next dword
 //           go into the arrays;
@@ -44,7 +44,7 @@
 // A flush (M4d1: a code read's line, so the bus has every byte stored into
 // it; M6's snoops) runs as an install whose way is the one holding its line,
 // if any: a dirty line leaves as an install's victim does, and the way's tag
-// is written invalid. A flush of a way (WBINVD's and INVD's walk,
+// is written invalid. A flush of a way (WBINVD's and INVD's sweep,
 // data_memory.sv) takes the way it names in its line's set, whatever line
 // that holds. (Its caller asks only while no head
 // access is held: the leaving line's read takes the load's port.)
@@ -106,8 +106,8 @@ module data_cache (
   output logic              flush_ended,         // it leaves S2 (its line gone, or never here)
   output logic              busy                 // an operation in S1 or S2
 );
-  localparam int WAYS = 4, SETS = 256;
-  typedef logic [7:0]  set_t;                    // address bits 12:5
+  localparam int WAYS = 4, SETS = 128;
+  typedef logic [6:0]  set_t;                    // address bits 11:5
   typedef logic [19:0] line_tag_t;               // physical address bits 31:12
   typedef struct packed {
     logic [6:0]  spare;
@@ -117,7 +117,7 @@ module data_cache (
   } tag_word_t;                                  // (a dword)
 
   function automatic set_t set_of(input logic [31:4] line);
-    set_of = line[12:5];
+    set_of = line[11:5];
   endfunction
   function automatic line_tag_t tag_of(input logic [31:4] line);
     tag_of = line[31:12];
@@ -417,7 +417,7 @@ module data_cache (
     if (leaving == LEAVING_READ)
       for (int v = 0; v < WAYS; v++)
         if (leaving_way[v]) begin
-          leaving_line <= {leaving_tags[v].tag, leaving_set[6:0], leaving_bank};
+          leaving_line <= {leaving_tags[v].tag, leaving_set, leaving_bank};
           leaving_dirty <= leaving_tags[v].dirty;
         end
     if (leaving == LEAVING_CAPTURE)
@@ -457,7 +457,7 @@ module data_cache (
   logic        evicted /* verilator public_flat_rd */;
   logic [31:4] evicted_line /* verilator public_flat_rd */;
   assign evicted = (installing || dropping) && victim_tag.valid;
-  assign evicted_line = {victim_tag.tag, write_set[op_bank][6:0], op_bank};
+  assign evicted_line = {victim_tag.tag, write_set[op_bank], op_bank};
 
   // S2 (a store that parked is not released; an install or a flush that waits for its leaving line has not ended)
   logic s2_parked, s2_waits;

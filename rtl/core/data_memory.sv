@@ -19,19 +19,24 @@
 // A store written (the cache's S1) invalidates its lines in the code cache
 // and in the bus interface's code read under way or its last code line
 // (`store_go`: neither delivered nor installed; M4d2).
-// WBINVD and INVD (step4_plan.md M6a: INVD writes back too) start a walk
+// WBINVD and INVD (step4_plan.md M6a: INVD writes back too) start a sweep
 // as they commit, which flushes every way of every line of the data cache
 // in turn behind the instructions after them (the program sees memory as
-// before; a walk under way when another commits starts over). The walk
-// and a code miss share the cache's flush, one flush at a time; the walk
+// before; a sweep under way when another commits starts over). The sweep
+// and a code miss share the cache's flush, one flush at a time; the sweep
 // takes it only while nothing waits for the bus (no code miss, the fill
 // buffer free, no store asking for its line, no load missing): its
 // write-backs would keep the write buffer from emptying, which a line read
-// waits for. No data read starts while the walk owns the flush: its line
+// waits for. No data read starts while the sweep owns the flush: its line
 // leaves the cache before its dirty bytes reach the write buffer, and a
 // read of it then (a locked head access, LTR's) would pass their write.
 // The core's own cycles (M6d): a special cycle (HLT's halt, a shutdown's) and INTR's INTA pair, passed to the
 // bus interface. Not yet: the flush and write-back special cycles, HOLD, AHOLD and EADS# (M6g).
+// Paging (step4_plan.md M6e, the load side so far): the main TLB (tlb.sv) gives the load's lookup each
+// bank's candidate frames, which the cache's tags are compared with, and whether each dword is mapped for
+// the load; a miss's dwords go to the fill buffer physical. A page walk (walker.sv) runs for the oldest
+// instruction with the core quiet behind it: each table read is the code miss's way (the entry's line
+// flushed from the cache, then read as a head access), its locked write the write buffer's unlocking entry.
 module data_memory (
   input  logic         clk,
   input  logic         reset,
@@ -41,12 +46,24 @@ module data_memory (
   input  logic [31:2]  read_dword,
   input  logic [31:2]  read_next_dword,
   input  logic         read_at_head,
-  input  logic         read_user,          // ... its privilege (user: CPL 3, not a descriptor table's)
+  input  logic         read_user,          // ... its privilege (user: CPL 3, and not a linear access's)
   output logic [63:0]  read_bytes,
   output logic [1:0]   read_hit,
   output logic [1:0]   read_mapped,        // ... and whether each dword's page is mapped for it (M6e)
-  // paging (M6e): CR0.PG committed (a write of CR0 refetches what follows it)
+  // paging (M6e): CR0.PG and WP, CR3 as committed (a write of either refetches what follows it; one of CR3
+  // empties the TLB); a page walk for the oldest instruction (held until done: the core quiet behind it, its
+  // committed stores written), and its end, with #PF's error code {U, W, P} when it faults
   input  logic         paging,
+  input  logic         write_protect,
+  input  logic [31:0]  page_directory,
+  input  logic         tlb_flush,
+  input  logic         walk,
+  input  logic [31:0]  walk_linear,
+  input  logic         walk_write,
+  input  logic         walk_user,
+  output logic         walk_done,
+  output logic         walk_faults,
+  output logic [2:0]   walk_fault_code,
   output logic         read_held,
   // a load's miss (taken when the fill buffer is idle): a line, or the oldest load's head access (its first
   // dword, function, first byte's offset, size, and OUT's EAX); an access's end (loads waiting for one
@@ -71,7 +88,7 @@ module data_memory (
   output logic         quiet,                // no store in the write pipeline or the write buffer
   // the code cache's misses: a line fetch wants (asked again while fetch wants it); the bus interface's last
   // code line (until its next code read starts), and a line it read to install
-  input  logic         write_back,           // a WBINVD or an INVD commits: the walk (starts over)
+  input  logic         write_back,           // a WBINVD or an INVD commits: the sweep (starts over)
   input  logic         code_miss,
   input  logic [31:4]  code_miss_line,
   output logic         code_last_valid,
@@ -136,9 +153,9 @@ module data_memory (
   code_state_t  code_state;
   logic [31:4]  code_wanted;
   logic         flush_accepted, flush_ended, wanted_stored;
-  logic         code_flushes, walk_flushes;     // each asks for the cache's flush now (one under way at most)
+  logic         code_flushes, sweep_flushes;    // each asks for the cache's flush now (one under way at most)
   logic         fill_free;                      // the fill buffer takes a miss
-  logic         walk_owns;                      // the flush asked for or under way is the walk's (its line and way
+  logic         sweep_owns;                     // the flush asked for or under way is the sweep's (its line and way
                                                 // held until it ends, as a dirty line's leaving runs it again)
   assign wanted_stored = code_store && (code_store_lines[0] == code_wanted || code_store_lines[1] == code_wanted);
   always_ff @(posedge clk)
@@ -154,25 +171,26 @@ module data_memory (
         CODE_FLUSHING: if (flush_ended) code_state <= CODE_READ;
         default: if (code_last_valid && code_last_line == code_wanted) code_state <= CODE_IDLE;   // CODE_READ
       endcase
-  // the walk: each way of each line (address bits 12:4) in turn, a flush of that way; started over at the first
+  // the sweep: each way of each line (address bits 11:4) in turn, a flush of that way; started over at the first
   // when another WBINVD or INVD commits, once a flush of its own under way has ended
-  logic        walking, walk_flushing, walk_restart;
-  logic [10:0] walk_position;                   // {the line's bits 12:4, the way}
-  assign code_flushes = code_state == CODE_FLUSH && !held && !walk_flushing;
-  assign walk_flushes = walking && !walk_restart && !walk_flushing && !held && code_state == CODE_IDLE && fill_free
+  logic        sweeping, sweep_flushing, sweep_restart;
+  logic [9:0]  sweep_position;                  // {the line's bits 11:4, the way}
+  assign code_flushes = code_state == CODE_FLUSH && !held && !sweep_flushing && table_state != TABLE_FLUSHING;
+  assign sweep_flushes = sweeping && !sweep_restart && !sweep_flushing && !held && code_state == CODE_IDLE && fill_free
+                      && table_state == TABLE_IDLE
                      && !asking && !miss;
-  assign walk_owns = walk_flushes || walk_flushing;
+  assign sweep_owns = sweep_flushes || sweep_flushing;
   always_ff @(posedge clk)
-    if (reset) {walking, walk_flushing, walk_restart} <= '0;
+    if (reset) {sweeping, sweep_flushing, sweep_restart} <= '0;
     else begin
-      if (walk_flushes && flush_accepted) walk_flushing <= 1'b1;
-      else if (walk_flushing && flush_ended) walk_flushing <= 1'b0;
-      if (write_back) {walking, walk_restart} <= 2'b11;
-      else if (walk_restart) begin
-        if (!walk_flushing) {walk_position, walk_restart} <= '0;
-      end else if (walk_flushing && flush_ended) begin
-        walk_position <= walk_position + 11'd1;
-        walking <= walk_position != '1;
+      if (sweep_flushes && flush_accepted) sweep_flushing <= 1'b1;
+      else if (sweep_flushing && flush_ended) sweep_flushing <= 1'b0;
+      if (write_back) {sweeping, sweep_restart} <= 2'b11;
+      else if (sweep_restart) begin
+        if (!sweep_flushing) {sweep_position, sweep_restart} <= '0;
+      end else if (sweep_flushing && flush_ended) begin
+        sweep_position <= sweep_position + 10'd1;
+        sweeping <= sweep_position != '1;
       end
     end
 
@@ -189,11 +207,15 @@ module data_memory (
   logic              store_page_hit, store_u, store_w, store_d, store_pcd, store_pwt;
   logic [1:0]        store_hit_way;
   assign store_page = '0;
+  // the walk (walker.sv): its result fills the TLB
+  logic [31:12]      walk_frame;
+  logic              walk_u, walk_w, walk_d, walk_pcd, walk_pwt;
   tlb u_tlb (.clk, .rst(reset), .page(store_page), .hit(store_page_hit), .hit_way(store_hit_way),
     .frame(store_frame), .u(store_u), .w(store_w), .d(store_d), .pcd(store_pcd), .pwt(store_pwt),
-    .touch(1'b0), .touch_set(3'd0), .touch_way(2'd0), .fill(1'b0), .fill_page(20'd0), .fill_frame(20'd0),
-    .fill_u(1'b0), .fill_w(1'b0), .fill_d(1'b0), .fill_pcd(1'b0), .fill_pwt(1'b0), .drop(1'b0), .drop_page(20'd0),
-    .flush(1'b0), .e_valid(tlb_valid), .e_tag(tlb_tag), .e_frame(tlb_frame), .e_u(tlb_u), .e_w(tlb_w),
+    .touch(1'b0), .touch_set(3'd0), .touch_way(2'd0), .fill(walk_done && !walk_faults),
+    .fill_page(walk_linear[31:12]), .fill_frame(walk_frame), .fill_u(walk_u), .fill_w(walk_w), .fill_d(walk_d),
+    .fill_pcd(walk_pcd), .fill_pwt(walk_pwt), .drop(1'b0), .drop_page(20'd0),
+    .flush(tlb_flush), .e_valid(tlb_valid), .e_tag(tlb_tag), .e_frame(tlb_frame), .e_u(tlb_u), .e_w(tlb_w),
     .e_d(tlb_d), .e_pcd(tlb_pcd), .e_pwt(tlb_pwt));
   logic [31:4]          m_read_line0, m_read_line1;
   logic                 m_read_user;
@@ -205,27 +227,81 @@ module data_memory (
   logic [1:0][3:0][19:0] read_frames;
   logic [1:0][3:0]       read_frame_valid;
   logic [1:0]            bank_mapped;
+  logic [1:0][31:12]     bank_frame, w_bank_frame;   // each bank's page's frame (where mapped), for its miss
   always_comb
     for (int k = 0; k < 2; k++) begin
       automatic logic [31:12] page = m_read_line0[4] == 1'(k) ? m_read_line0[31:12] : m_read_line1[31:12];
       bank_mapped[k] = !paging;
+      bank_frame[k] = paging ? '0 : page;
       for (int j = 0; j < 4; j++) begin
         automatic logic [4:0] entry = {page[14:12], 2'(j)};
         automatic logic hits = tlb_valid[entry] && tlb_tag[entry] == page[31:15];
         read_frames[k][j] = paging ? tlb_frame[entry] : page;
         read_frame_valid[k][j] = paging ? hits : j == 0;
         if (paging && hits && (!m_read_user || tlb_u[entry])) bank_mapped[k] = 1'b1;
+        if (paging && hits) bank_frame[k] = bank_frame[k] | tlb_frame[entry];   // (a page hits one way at most)
       end
     end
   assign read_mapped = {bank_mapped[m_read_line1[4]], bank_mapped[m_read_line0[4]]};
+  // a load's miss comes from its write stage, a clock after this lookup (a retry's too: it looks up again), and
+  // its dword is made physical with the frame of its line's bank; the next dword's too (a head access that
+  // crosses into it: maybe the next page's). I/O isn't paged
+  always_ff @(posedge clk) w_bank_frame <= bank_frame;
+  logic [31:2] miss_physical, miss_next_physical, miss_next;
+  logic        miss_port;
+  assign miss_next = miss_dword + 30'd1;
+  assign miss_port = miss_at_head && hpro_pkg::is_port(miss_function);
+  assign miss_physical = miss_port ? miss_dword : {w_bank_frame[miss_dword[4]], miss_dword[11:2]};
+  assign miss_next_physical = miss_port ? miss_next : {w_bank_frame[miss_next[4]], miss_next[11:2]};
+
+  // ---- the page walk (walker.sv, HSoC's): each of its table reads as a code miss's line, as the cache is
+  // write-back and may hold the entry dirty: the entry's line flushed from the cache (written back, dropped),
+  // then read by the fill buffer as a head access (uncached; LOCK# for a locked read), its dword taken from
+  // the held buffer; its locked write to the write buffer, the unlocking entry. The tables' PCD and PWT
+  // go with the reads and the write
+  typedef enum logic [2:0] {TABLE_IDLE, TABLE_FLUSH, TABLE_FLUSHING, TABLE_READ, TABLE_WAIT} table_state_t;
+  table_state_t table_state;
+  logic         table_read, table_locked, table_taken, table_flushes, table_owns, table_miss, table_push;
+  logic [31:2]  table_read_dword, table_dword, table_write_dword;
+  logic [31:0]  table_write_data;
+  logic         table_write, table_pcd, table_pwt;
+  walker u_walker (.clk, .rst(reset), .start(walk), .linear(walk_linear), .write(walk_write), .user(walk_user),
+    .wp(write_protect), .cr3_base(page_directory[31:12]), .cr3_pcd(page_directory[4]), .cr3_pwt(page_directory[3]),
+    .done(walk_done), .fault(walk_faults), .fault_code(walk_fault_code), .frame(walk_frame), .u(walk_u),
+    .w(walk_w), .d(walk_d), .pcd(walk_pcd), .pwt(walk_pwt),
+    .rd_req(table_read), .rd_addr(table_read_dword), .rd_lock(table_locked), .rd_accept(table_state == TABLE_IDLE),
+    .rd_done(table_taken), .rd_abandon(1'b0), .rd_data(held_bytes[31:0]),
+    .wr_req(table_write), .wr_addr(table_write_dword), .wr_data(table_write_data), .wr_done(table_push),
+    .table_pcd, .table_pwt);
+  logic         locked_read;                    // ... the read under way is locked
+  always_ff @(posedge clk)
+    if (reset) table_state <= TABLE_IDLE;
+    else
+      case (table_state)
+        TABLE_IDLE: if (table_read) begin
+          {table_dword, locked_read} <= {table_read_dword, table_locked};
+          table_state <= TABLE_FLUSH;
+        end
+        TABLE_FLUSH: if (table_flushes && flush_accepted) table_state <= TABLE_FLUSHING;
+        TABLE_FLUSHING: if (flush_ended) table_state <= TABLE_READ;
+        TABLE_READ: if (table_miss) table_state <= TABLE_WAIT;
+        default: if (table_taken) table_state <= TABLE_IDLE;   // TABLE_WAIT
+      endcase
+  assign table_flushes = table_state == TABLE_FLUSH && !held && !sweep_flushing
+                      && code_state != CODE_FLUSH && code_state != CODE_FLUSHING;
+  assign table_owns = table_flushes || table_state == TABLE_FLUSHING;
+  assign table_miss = table_state == TABLE_READ && fill_free && !miss && !store_miss;
+  assign table_taken = table_state == TABLE_WAIT && held;
+  assign table_push = table_write && !push && !tight;
 
   data_cache u_cache (
     .clk, .reset, .read_dword, .read_next_dword, .read_frames, .read_frame_valid, .read_bytes(cache_bytes), .read_hit,
     .store, .store_dword, .store_lanes, .store_data, .store_unlocks, .write_buffer_tight(tight), .store_accepted, .store_released,
     .store_writing(code_store), .store_writing_lines(code_store_lines), .push, .push_dword, .push_lanes, .push_data, .push_unlock, .asking, .asked_line, .asked_taken(store_miss), .uncacheable,
     .install, .install_line, .install_bytes, .install_cancelled, .install_accepted, .install_ended,
-    .flush(code_flushes || walk_flushes), .flush_line(walk_owns ? {19'd0, walk_position[10:2]} : code_wanted),
-    .flush_named(walk_owns), .flush_way(walk_position[1:0]), .flush_accepted, .flush_ended,
+    .flush(code_flushes || sweep_flushes || table_flushes),
+    .flush_line(sweep_owns ? {20'd0, sweep_position[9:2]} : table_owns ? table_dword[31:4] : code_wanted),
+    .flush_named(sweep_owns), .flush_way(sweep_position[1:0]), .flush_accepted, .flush_ended,
     .busy(cache_busy));
 
   // the parked store's line, taken by the fill buffer when it is idle and no load misses
@@ -239,8 +315,10 @@ module data_memory (
   logic [3:0]  head_be, second_be, wbuf_count;
   logic [31:0] head_data, second_data;
   write_buffer u_write_buffer (
-    .clk, .rst(reset), .push, .push_dword, .push_lanes, .push_data, .push_unlock, .push_pcd(1'b0),
-    .push_pwt(1'b0), .push_release(1'b0),
+    .clk, .rst(reset), .push(push || table_push), .push_dword(push ? push_dword : table_write_dword),
+    .push_lanes(push ? push_lanes : 8'h0F), .push_data(push ? push_data : {32'd0, table_write_data}),
+    .push_unlock(push ? push_unlock : 1'b1), .push_pcd(!push && table_pcd), .push_pwt(!push && table_pwt),
+    .push_release(1'b0),
     .valid(head_valid), .head_dword, .head_be, .head_data, .head_unlock, .head_pcd, .head_pwt,
     .second_valid, .second_dword, .second_be, .second_data, .second_unlock, .second_pcd, .second_pwt,
     .pop, .count(wbuf_count), .tight, .empty);
@@ -256,16 +334,21 @@ module data_memory (
   logic [29:0] transfer_dword;
   logic [31:0] transfer_data;
   fill_buffer u_fill (
-    .clk, .reset, .miss(miss || store_miss), .miss_dword(miss ? miss_dword : {asked_line, 2'd0}),
-    .miss_at_head(miss && miss_at_head), .miss_function(miss ? miss_function : hpro_pkg::LOAD_MEMORY), .miss_offset,
-    .miss_size, .miss_data, .miss_store(!miss),
+    .clk, .reset, .miss(miss || store_miss || table_miss),
+    .miss_dword(table_miss ? table_dword : miss ? miss_physical : {asked_line, 2'd0}),
+    .miss_next_dword(table_miss ? table_dword + 30'd1 : miss ? miss_next_physical : {asked_line, 2'd1}),
+    .miss_at_head(table_miss || miss && miss_at_head),
+    .miss_function(table_miss ? (locked_read ? hpro_pkg::LOAD_LOCKED : hpro_pkg::LOAD_MEMORY)
+                              : miss ? miss_function : hpro_pkg::LOAD_MEMORY),
+    .miss_offset(table_miss ? 2'd0 : miss_offset), .miss_size(table_miss ? 2'd2 : miss_size), .miss_data,
+    .miss_store(!miss && !table_miss),
     .read_request, .read_dword(read_request_dword), .read_uncached, .read_lock, .read_be, .read_accepted, .read_done,
     .io_request, .io_write, .io_lanes, .io_data, .io_accepted, .io_done,
     .read_abandoned, .transfer, .transfer_dword, .transfer_data, .line_last, .line_cacheable,
     .idle(fill_idle), .free(fill_free),
     .push, .push_dword, .push_lanes,
     .install, .install_line, .install_bytes, .install_cancelled, .install_accepted, .install_ended,
-    .held, .held_bytes, .held_port, .held_taken(read_held), .ended(fill_ended), .ended_uncached(fill_uncached),
+    .held, .held_bytes, .held_port, .held_taken(read_held || table_taken), .ended(fill_ended), .ended_uncached(fill_uncached),
     .uncacheable);
 
   // the store's line the bus interface's code line may be (one line a clock: the read under way's, else the
@@ -283,8 +366,8 @@ module data_memory (
     .wbuf_second_valid(second_valid), .wbuf_second_dword(second_dword), .wbuf_second_be(second_be),
     .wbuf_second_data(second_data), .wbuf_second_unlock(second_unlock), .wbuf_second_pcd(second_pcd),
     .wbuf_second_pwt(second_pwt), .wbuf_pop(pop),
-    .dread_req(read_request && !walk_owns), .dread_dword(read_request_dword), .dread_be(read_be), .dread_lock(read_lock),
-    .dread_pair(1'b0), .dread_uncached(read_uncached), .dread_pcd(read_uncached), .dread_pwt(1'b0), .cache_disable(1'b0),
+    .dread_req(read_request && !sweep_owns), .dread_dword(read_request_dword), .dread_be(read_be), .dread_lock(read_lock),
+    .dread_pair(1'b0), .dread_uncached(read_uncached), .dread_pcd(read_uncached), .dread_pwt(table_state == TABLE_WAIT && table_pwt), .cache_disable(1'b0),
     .dread_accept(read_accepted), .dread_done(read_done),
     .io_req(io_request), .io_write, .io_dword(read_request_dword), .io_be(io_lanes), .io_data, .io_accept(io_accepted),
     .io_done,

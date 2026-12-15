@@ -1725,7 +1725,9 @@ programs in core_random, D21's rows, mutants.
       its own page (an access crossing a page needs both: either missing stops it, and the refetch walks the
       other); a bank's hit is any cache way whose tag equals the frame of a TLB way that hits its page (the
       16 compares), without PG its linear 31:12. The privilege is the committed CPL's (user at 3), but
-      supervisor for a descriptor table's load (and the walker's own reads): a micro-op that survives to use a
+      supervisor for a linear access (SEGMENT_LINEAR: the GDT's, the IDT's and the TSS's reads, a ring change's
+      frame on the inner stack, as the model's `supervisor` accesses; carried through the load queue for a
+      retry) and the walker's own reads: a micro-op that survives to use a
       hit has no older instruction in flight that changes CPL (those redirect), so the check is exact where it
       matters. A load needs U when user; a store needs W when user or WP, and D set (else the walker sets it).
       Stores take their frames (of their two lines' pages) from the store address port's lookup into the store
@@ -1739,8 +1741,42 @@ programs in core_random, D21's rows, mutants.
       address as the micro-op's result value (it has none else), as a descriptor load's assist passes its
       form. *Built so far (2026-12-15):* the refetch after CR0 and CR3 writes; the cache's tags at 31:12; the
       TLB in data_memory with the load's lookup (candidate frames into the cache's compare, `mapped` out,
-      the privilege the committed CPL's and a descriptor table's supervisor); no fills yet (the walker is
+      the privilege the committed CPL's and a linear access's supervisor); no fills yet (the walker is
       step 4), so nothing runs paged on the core yet.
+      *Steps 3 and 4's design (decided 2026-12-15).* A micro-op done with a page miss stops at the ROB's head (as
+      a fault does) and gives `page_walk`: its linear address (its value), whether it writes, its privilege. The
+      ROB flushes behind it and fetch starts again at its instruction, as an assist's does; rename holds while
+      the walk runs, so nothing younger reaches memory. The walk starts once the committed stores are written
+      (`stores_written`: the store queue and the write pipeline empty), so the tables it reads hold every older
+      store. HSoC's walker (unchanged) asks for its dword reads and its locked write; data_memory serves each
+      read as the code miss serves its line, because the data cache is write-back (D22) and may hold an entry
+      dirty: the cache's flush of the entry's line first (written back if dirty, dropped), then the fill
+      buffer's head access (uncached, LOCK# for the locked read), its held dword taken by the walker; the
+      locked write goes to the write buffer as its unlocking entry (`push_unlock`), as a locked instruction's.
+      A walk that succeeds fills the TLB and rename goes on (the instruction runs again and hits); one that
+      faults raises #PF there (its error code {U, W, P}) with CR2 the linear address, delivered as the ROB's
+      events are. Why not microcode the walk: the walker exists and is checked (HSoC), its reads need no
+      renamed registers, and the PPro walks in hardware too. Why flush rather than look the entry up in the
+      cache: no second read path into the cache; a program rarely touches its tables, so their lines leaving
+      costs nothing measurable (Quake doesn't page). The WBINVD and INVD write-back of every line, which
+      data_memory called its `walk`, is renamed its `sweep`, so `walk` means the page walk alone.
+      *The data cache's ways and paging (2026-12-15).* With 4 ways a way is 8 KB, its set address bits 12:5:
+      bit 12 is above the page, so under paging one physical line could sit in two sets (each store, install and
+      flush, the walker's own and a code miss's, then needs the linear bit beside the physical line, and an
+      install the other set flushed first). Ways of a page have no alias (the Pentium Pro's L1D: 8 KB in 2 ways).
+      Perf, frames 5-40 (build/perf/geometry): at a 2-clock memory 32 KB in 4 ways 3.416M clocks a frame, in 8
+      ways 3.421M, 16 KB in 4 ways 3.432M; at 30 clocks (DDR4's) 4.400M, 4.417M (+0.4%) and 4.642M (+5.5%).
+      8 ways was taken and then dropped: the user keeps 4 ways, and chose 16 KB in 4 ways of 4 KB over 32 KB with
+      the alias logic (their decision, 2026-12-15): no alias, z86's L1D size; the 5.5% at DDR4 is the L2's to
+      take back (M7c).
+      *The order from here (2026-12-15, with the user).* M6e1's load side to a green commit (nothing changes
+      without paging); then the measurements made board-true before more paging: HSoC's HIT (timer, I/O 40h) and
+      HIC (interrupt controller, I/O 20h), unchanged, onto the Quake board, so Quake can time itself on the board
+      (its Sys_FloatTime reading the HIT: a change of the measured port, the user's to approve, D12), and the L2
+      in UltraRAM (M7c) with a next-line prefetch on a miss, measured on tb/quake_board. Beside the L2: the fill's
+      early restart (a load now retries only after its line's install ends: about 11 clocks a fill at the head,
+      the review's point), and the forward path's x87 conversion off the worst path (w_forward_store to
+      result_x87_value, 17 levels). Then M6e1's store side and the code side, then HSoC's paging programs.
 - **M6f: debug**: TF's single step, DR0 to DR7, #DB, RF, the instruction and data breakpoints, the test
   registers.
 - **M6g: the x87's events and the cache's system side**: #MF, #NM (CR0's EM, MP, TS, WAIT), the snoop of a dirty

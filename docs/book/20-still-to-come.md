@@ -20,7 +20,7 @@ steps"). Built so far, M6a, stage A's:
   CR2, CR3, GDTR and IDTR. MOV to and from a control register is one
   micro-op, SGDT two stores, LGDT two loads, and none serializes (the i486
   book's 4 clocks for MOV CR, r rule a refetch out).
-- **WBINVD and INVD** start a walk of the data cache as they commit, which
+- **WBINVD and INVD** start a sweep of the data cache as they commit, which
   writes back and drops every line behind the instructions after them,
   taking the cache's flush only while nothing waits for the bus. INVD
   writes back too: the model keeps every store.

@@ -53,6 +53,11 @@
 // stage); one that faults is done at once, never blocked (it asks for no
 // line), with `w_faults` (#GP(0), SS's #SS(0): the ROB makes the event).
 // A retry is never checked: a load that waits passed its check.
+// Under paging (step4_plan.md M6e) a memory read whose page is not mapped
+// for it in the TLB (data_memory's lookup, its retries' too) is done at once
+// as well, with `w_page_misses`, its value the linear address of its first
+// byte in that page (the model's CR2): at the ROB's head it stops for the
+// page walk, and runs again once the walk has filled the TLB.
 // A descriptor's load whose purpose is checked (hpro_pkg's descriptor_use_t,
 // step4_plan.md M6c2b) reads the GDT's limit as its third source; its
 // selector (the index before its FFF8h mask), its purpose, and whether the
@@ -92,6 +97,7 @@ module load_port
   input  descriptor_use_t                retry_purpose,        // a descriptor's: what for, its selector, and whether
   input  logic [15:0]                    retry_selector,   // that is outside the GDT
   input  logic                           retry_outside,
+  input  logic                           retry_supervisor,
   // the ROB's answers for its sources (c's tag: the grant's, or the retry's: core.sv reads the ROB with them
   // a clock ahead), the architectural file, the producers' finishing and write stages
   input  logic [2:0]                     read_hit,
@@ -109,12 +115,14 @@ module load_port
   output tag_t                           a_tag,
   // the data cache: asked for a dword and the next in the address stage, answered in the memory stage
   output logic [31:2]                    data_read_dword,
-  output logic                           data_read_table,  // ... a descriptor table's (supervisor, paged: M6e)
+  output logic                           data_read_supervisor,  // ... a linear access's: a system table's or an
+                                                                // inner stack's (paged as supervisor: M6e)
   output logic [31:2]                    data_read_next_dword,
   output logic                           data_read_at_head, // the oldest load's retry
   input  logic [63:0]                    data_read_bytes,
   input  logic [1:0]                     data_read_hit,    // [0] the dword's line is there, [1] the next's
   input  logic                           data_read_held,   // the oldest load's retry: its head access is held
+  input  logic [1:0]                     data_read_mapped, // each dword's page is mapped for the load (M6e)
   // the memory stage's search of the store queue
   output logic                           m_valid,
   output tag_t                           m_tag,
@@ -161,6 +169,7 @@ module load_port
   output descriptor_use_t                w_purpose,            // (a descriptor's, for a retry)
   output logic [15:0]                    w_selector,
   output logic                           w_outside,
+  output logic                           w_supervisor,     // ... a linear access's: supervisor (M6e)
   // its result, the write stage's outcome registered: into the ROB, and the producers' write stage (PRODUCERS)
   output logic                           result_valid,
   output tag_t                           result_tag,
@@ -170,7 +179,9 @@ module load_port
   output x87_raised_t                    result_raised,    // ... and the flags it raises
   output logic                           result_assists,   // eight bytes not 4-aligned: the assist
   output logic                           result_faults,    // its segment's check failed (done at once)
-  output logic                           result_raises     // its descriptor's check failed (its value the event_t)
+  output logic                           result_raises,    // its descriptor's check failed (its value the event_t)
+  output logic                           result_page_misses, // its page isn't mapped (its value the linear address)
+  output logic                           result_supervisor   // ... its privilege: supervisor (else CPL's)
 );
   // the retry, as the read stage holds it
   logic             r_retry;
@@ -187,7 +198,7 @@ module load_port
   tag_t             r_retry_merged_source;
   descriptor_use_t  r_retry_purpose;
   logic [15:0]      r_retry_selector;
-  logic             r_retry_outside;
+  logic             r_retry_outside, r_retry_supervisor;
   always_ff @(posedge clk) begin
     r_retry <= !reset && !flush && retry;
     r_retry_load <= retry_load;
@@ -204,6 +215,7 @@ module load_port
     r_retry_purpose <= retry_purpose;
     r_retry_selector <= retry_selector;
     r_retry_outside <= retry_outside;
+    r_retry_supervisor <= retry_supervisor;
   end
 
   // the third source: the register a narrow load merges into, the grant's (its destination) or the retry's; or a
@@ -239,6 +251,7 @@ module load_port
   logic             a_descriptor;                  // a descriptor's load, not a retry: its index the selector
   logic [15:0]      a_retry_selector;
   logic             a_retry_outside;
+  logic             a_supervisor;
   store_position_t  a_store;
   load_index_t      a_load;
   logic [31:0]      read_segment_base;
@@ -283,6 +296,7 @@ module load_port
     a_descriptor <= !r_retry && (issue_uop.x87_format == X87_FORMAT_DESCRIPTOR || issue_uop.descriptor_use != USE_NONE);
     a_retry_selector <= r_retry_selector;
     a_retry_outside <= r_retry_outside;
+    a_supervisor <= r_retry ? r_retry_supervisor : issue_uop.segment == SEGMENT_LINEAR;
   end
 
   // address
@@ -303,7 +317,7 @@ module load_port
   assign data_read_dword = address[31:2];
   assign data_read_next_dword = a_retry ? a_next[31:2] : linear_next[31:2];
   assign data_read_at_head = a_at_head;
-  assign data_read_table = a_format == X87_FORMAT_DESCRIPTOR;
+  assign data_read_supervisor = a_supervisor;
   logic m_at_head;
   load_function_t m_function;
   logic           m_data_pointer;
@@ -317,7 +331,7 @@ module load_port
   logic [31:0]    m_merge_base;
   descriptor_use_t m_purpose;
   logic [15:0]    m_selector;
-  logic           m_outside;
+  logic           m_outside, m_supervisor;
   logic [31:0]    third_value;
   assign third_value = bypassed(a_merge_base, a_bypass[2], 1'b0, all_w_result);
   always_ff @(posedge clk) begin
@@ -344,11 +358,12 @@ module load_port
     m_purpose <= a_purpose;
     m_selector <= a_retry ? a_retry_selector : index_read[15:0];
     m_outside <= a_retry ? a_retry_outside : index_read[2] || {16'd0, index_read[15:3], 3'b111} > third_value;
+    m_supervisor <= a_supervisor;
   end
 
   // memory: the segment's check; a miss when a dword the load needs isn't in the cache and no store covers
   // the load; the oldest load's retry, when its head access isn't held; IN, OUT and a locked load, else
-  logic faults, needs_next, missed, stopped;
+  logic faults, needs_next, missed, stopped, page_misses;
   logic segment_faults, second_faults;
   segment_check u_check (.descriptor(descriptors[m_segment == SEGMENT_LINEAR ? SEGMENT_ES : m_segment]),
                          .offset(m_offset), .size(m_size), .write(1'b0), .faults(segment_faults), .second_faults);
@@ -356,9 +371,13 @@ module load_port
   assign needs_next = m_size == 2'd3 || (m_size == 2'd2 ? m_address[1:0] != 2'd0 : m_size == 2'd1 && m_address[1:0] == 2'd3);
   assign missed = m_at_head ? !data_read_held
                             : m_function != LOAD_MEMORY || !forward && !(data_read_hit[0] && (data_read_hit[1] || !needs_next));
-  assign stopped = (blocked || missed) && !faults;
+  assign page_misses = !faults && (m_function == LOAD_MEMORY || m_function == LOAD_LOCKED)
+                    && !(data_read_mapped[0] && (data_read_mapped[1] || !needs_next));
+  assign stopped = (blocked || missed) && !faults && !page_misses;
   // ... into the write stage
   logic        w_faults;
+  logic        w_page_misses;
+  logic [31:0] w_page_linear;
   logic        w_forward;
   logic [63:0] w_memory;                         // the cache's two dwords
   logic [31:0] w_merge_base;
@@ -372,6 +391,8 @@ module load_port
     w_blocked <= !reset && !flush && m_valid && stopped;
     failed <= !reset && !flush && m_valid && stopped;
     w_faults <= faults;
+    w_page_misses <= page_misses;
+    w_page_linear <= data_read_mapped[0] ? {m_next_dword, 2'd0} : m_address;   // (the next dword: the next page's)
     w_missed <= !blocked && (m_function == LOAD_MEMORY || m_at_head);   // (IN, OUT, locked: first the head)
     w_missed_dword <= data_read_hit[0] && !m_at_head ? m_next_dword : m_address[31:2];
     w_at_head <= m_at_head;
@@ -397,6 +418,7 @@ module load_port
     w_purpose <= m_purpose;
     w_selector <= m_selector;
     w_outside <= m_outside;
+    w_supervisor <= m_supervisor;
   end
 
   // write: the value, merged into the old value of the register it goes into (none: zero-extended); a byte
@@ -438,7 +460,8 @@ module load_port
                   code_long: long_descriptor && !stacks,
                   ring_change: changes_ring};   // (a GDT not 4-aligned: both long, from CS's assist)
   always_comb
-    case (w_size)
+    if (w_page_misses) w_value = w_page_linear;
+    else case (w_size)
       2'd0:    w_value = w_merged.high_byte ? {w_merge_base[31:16], loaded[7:0], w_merge_base[7:0]}
                                             : {w_merge_base[31:8], loaded[7:0]};
       2'd1:    w_value = w_format == X87_FORMAT_CONTROL_WORD ? {16'd0, loaded[15:0] & 16'h1F3F | 16'h0040}
@@ -523,8 +546,10 @@ module load_port
     result_x87 <= w_format != X87_FORMAT_NONE;
     result_x87_value <= w_x87_value;
     result_raised <= w_raised;
-    result_assists <= w_assists;
+    result_assists <= w_assists && !w_page_misses;   // (its bytes are none of its page's)
     result_faults <= w_faults;
-    result_raises <= w_raises;
+    result_raises <= w_raises && !w_page_misses;
+    result_page_misses <= w_page_misses;
+    result_supervisor <= w_supervisor;
   end
 endmodule

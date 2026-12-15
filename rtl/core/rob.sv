@@ -44,7 +44,11 @@
 // is an access whose segment's check failed (`faults`: the load port's, the
 // store address's): its event is #GP(0), or #SS(0) through SS, made here
 // from the micro-op's segment (step4_plan.md M6c2); either comes before an
-// assist the same micro-op would take. Before both, CS's limit: a micro-op
+// assist the same micro-op would take. Under paging (step4_plan.md M6e) a
+// load done with `page_misses` (its page not mapped for it: its value the
+// linear address, `supervisor` its privilege's) is not retired either:
+// retirement stops before it (`page_walk`), and the core walks the tables
+// with fetch started again at its instruction. Before all, CS's limit: a micro-op
 // whose instruction's bytes fetched by it (uop_t's `fetched`, as an offset)
 // end past the limit raises #GP(0), done or not (step4_plan.md M6c2c: the
 // model's fetch). The limit comes a clock late (core.sv's `code_bound`), so
@@ -141,6 +145,8 @@ module rob
   input  logic                         load_complete_assists,  // ... its instruction takes the assist
   input  logic                         load_complete_faults,   // ... its segment's check failed
   input  logic                         load_complete_raises,   // ... its descriptor's check failed (an event)
+  input  logic                         load_complete_page_misses,  // ... its page isn't mapped (M6e)
+  input  logic                         load_complete_supervisor,   // ... a linear access: supervisor
   input  logic [DONES-1:0]             done_complete,
   input  tag_t [DONES-1:0]             done_complete_tag,
   input  logic [DONES-1:0]             done_writes_code,       // ... its store writes a code line in flight
@@ -203,9 +209,14 @@ module rob
   output logic                         event_raised,           // the oldest not retiring raises an event
   output event_t                       event_value,            // ... its value
   output logic [31:0]                  event_eip,              // ... its instruction's address
-  output logic [3:0]                   event_length            // ... and length (a trap's next EIP)
+  output logic [3:0]                   event_length,           // ... and length (a trap's next EIP)
+  output logic                         page_walk,              // the oldest not retiring missed its page
+  output logic [31:0]                  page_walk_linear,       // ... the linear address (CR2's on a #PF)
+  output logic                         page_walk_supervisor,   // ... a linear access's: supervisor
+  output logic [31:0]                  page_walk_eip           // ... its instruction's address
 );
   logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, fell_through, writes_code, assists, events, faults;
+  logic [ROB_ENTRIES-1:0]       page_misses, supervisor;
   logic                         code_written;   // a micro-op retired of the instruction retiring wrote code
   logic                         code_written_next;
   logic                         keeping, keeping_next;   // ... kept its instruction's destination
@@ -396,7 +407,7 @@ module rob
   // a load's outcome is written a clock after its done (load_complete: the load's result), so a load retiring
   // the clock after its done takes it as it is written: each retiring slot's entry, that write over it (the
   // load's x87 value and raised flags: x87_complete's and raise's [1])
-  logic [RETIRES-1:0]        slot_loading, slot_assists, slot_faults, slot_events;
+  logic [RETIRES-1:0]        slot_loading, slot_assists, slot_faults, slot_events, slot_page_misses, slot_supervisor;
   x87_raised_t [RETIRES-1:0] slot_raised;
   always_comb
     for (int k = 0; k < RETIRES; k++) begin
@@ -404,6 +415,8 @@ module rob
       slot_assists[k] = slot_loading[k] ? load_complete_assists : assists[entry(head + tag_t'(k))];
       slot_faults[k] = slot_loading[k] ? load_complete_faults : faults[entry(head + tag_t'(k))];
       slot_events[k] = slot_loading[k] ? load_complete_raises : events[entry(head + tag_t'(k))];
+      slot_page_misses[k] = slot_loading[k] ? load_complete_page_misses : page_misses[entry(head + tag_t'(k))];
+      slot_supervisor[k] = slot_loading[k] ? load_complete_supervisor : supervisor[entry(head + tag_t'(k))];
       slot_raised[k] = slot_loading[k] && raise[1] ? raised[1] : raised_read[k];
     end
   always_comb begin
@@ -427,6 +440,10 @@ module rob
     event_value = '0;
     event_eip = '0;
     event_length = '0;
+    page_walk = 1'b0;
+    page_walk_linear = '0;
+    page_walk_supervisor = 1'b0;
+    page_walk_eip = '0;
     ended = 1'b0;
     for (int k = 0; k < RETIRES; k++) begin
       automatic result_t result;
@@ -465,8 +482,14 @@ module rob
         event_eip = allocated_read[k].eip;
         event_length = allocated_read[k].length;
       end
+      if (going && valid[oldest[k]] && done[oldest[k]] && slot_page_misses[k] && !past_limit) begin
+        page_walk = 1'b1;
+        page_walk_linear = result.value;
+        page_walk_supervisor = slot_supervisor[k];
+        page_walk_eip = allocated_read[k].eip;
+      end
       going = going && valid[oldest[k]] && done[oldest[k]] && !(slot_assists[k] && !slot_faults[k])
-           && !slot_events[k] && !faulting && !past_limit
+           && !slot_events[k] && !faulting && !past_limit && !slot_page_misses[k]
            && !((ended || k > 1) && allocated_read[k].state_made);
       ended = ended || allocated_read[k].last;
       retire[k] = going;
@@ -581,6 +604,8 @@ module rob
         assists[loading] <= load_complete_assists;
         faults[loading] <= load_complete_faults;
         events[loading] <= load_complete_raises;
+        page_misses[loading] <= load_complete_page_misses;
+        supervisor[loading] <= load_complete_supervisor;
       end
       if (x87_complete[0]) done[x87_completing[0]] <= 1'b1;   // (a load's: load_done)
       for (int k = 0; k < WIDTH; k++) if (born_done[k]) done[born_entry[k]] <= 1'b1;
@@ -606,6 +631,7 @@ module rob
           assists[allocating[k]] <= allocate_assists[k];
           events[allocating[k]] <= 1'b0;
           faults[allocating[k]] <= 1'b0;
+          page_misses[allocating[k]] <= 1'b0;
         end
       tail <= tail + count(8'(allocate));
     end
