@@ -24,7 +24,9 @@
 // writes, kept a clock (`passed`). The bits retirement's choice reads
 // (valid, done, redirect) are flops.
 // A store-address micro-op found writing a code line in flight (M4d2: its
-// done says so) makes its instruction refetch: retirement stops after the
+// done says so), and a write of CR0 or CR3 (M6e: what comes after is
+// translated as it leaves them), make their instruction refetch:
+// retirement stops after the
 // instruction's last micro-op (`retire_refetch`), as after a redirect, and
 // fetch starts again at the next instruction (core.sv). (A load of CS that
 // changes CPL needs no refetch: a jump that always redirects follows it, a
@@ -405,7 +407,7 @@ module rob
       slot_raised[k] = slot_loading[k] && raise[1] ? raised[1] : raised_read[k];
     end
   always_comb begin
-    logic       going, written, keeps;
+    logic       going, written, keeps, translates;
     logic       ended;                               // an instruction ended before, this clock
     logic [5:0] masks, unmasked;
     logic       before_result;                       // an operation's unmasked IE, DE or ZE
@@ -413,6 +415,7 @@ module rob
     code_settling_next = 1'b0;
     between_next = between;
     written = code_written;
+    translates = 1'b0;
     code_written_next = code_written;
     keeps = keeping;
     keeping_next = keeping;
@@ -470,6 +473,9 @@ module rob
       retire_last[k] = allocated_read[k].last || redirect[oldest[k]] && allocated_read[k].exits;
       if (going) between_next = retire_last[k] || allocated_read[k].after == AFTER_BATCH;
       written = written || writes_code[oldest[k]];
+      translates = translates || allocated_read[k].destination.valid
+                              && (allocated_read[k].destination.number == register_number_t'(CR0)
+                                  || allocated_read[k].destination.number == register_number_t'(CR3));
       retire_raised[k] = allocated_read[k].raises ? slot_raised[k] : '0;
       unmasked = retire_raised[k].exceptions & ~masks;
       before_result = !allocated_read[k].store && !allocated_read[k].load
@@ -484,7 +490,7 @@ module rob
         retire_raised[k].round_up = 1'b0;
       end
       retire_kept[k] = keeps;
-      retire_refetch[k] = (written || keeps) && retire_last[k];   // (its flush clears both)
+      retire_refetch[k] = (written || keeps || translates) && retire_last[k];   // (its flush clears both)
       if (going) {code_written_next, keeping_next} = {written, keeps};
       if (going && allocated_read[k].destination.valid && allocated_read[k].destination.number == register_number_t'(CONTROL))
         masks = result.value[5:0];
