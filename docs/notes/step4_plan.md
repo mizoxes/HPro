@@ -1563,6 +1563,26 @@ programs in core_random, D21's rows, mutants.
       core takes one, the model is given it (its pin) at that boundary, and an event the model could take
       must be taken within 16 instructions. HSoC's stage D random system programs (with HLT) and its
       directed programs that raise interrupts.
+  - **Built (2026-12-15): M6d, the external events**, as designed above (rtl/core/interrupts.sv, the ROB's
+    `boundary`, `after_t` on each micro-op, the rest and its special cycles in core.sv, `heads_held` in the
+    load queue, the INTA pair and special cycles in data_memory and the BIU). *Found on the way, all in the
+    bench:* its event checks ran before the bus slave's pins for the clock settled; an event is owed to the
+    first retirement after the clock it was taken in (those seen in that clock are older), and a delivery's
+    retirement carries the EIP it pushes, so the RDTSC and transcendental checks skip it; the end rule
+    allows the verdict's OUT and the HLT retiring together; the watchdog counts clocks at rest apart (an
+    event wakes the core); HSoC's 20,000-clock INTR drop is shorter than a batch of 4,096 dwords on the
+    slowest bus, so the bench waits 100,000; a shutdown is the end only when no event can wake it.
+    *Decided:* the bench may raise NMI and INTR together (bit 17 of a request), its taken events queued for
+    the model, so an event taken inside another's delivery shows (a lost NMI); with one event at a time an
+    event at a delivery's head is invisible, the delivered instruction running again.
+    **Verified:** `make core_interrupts` (tb/core/interrupts.asm's 20 checks: IF and STI's shadow, HLT woken
+    by INTR and NMI, NMI blocked to its IRET, POP SS's and MOV SS's shadows, events between REP batches with
+    ECX not yet 0, STI then HLT with INTR waiting, NMI's delay swept over an HLT, NMI ending a shutdown, NMI
+    and INTR together, a sweep over an INTO trap, head accesses, CLI/STI/POPF and MOV SS; HSoC's
+    sti_rep_irq and ext_converted) on 8 buses; stage D's random programs (HLT, about 20 random events each;
+    200 seeds in `make test`), the whole `make test` and core_latency. Mutants (build/m6/mutants_m6d*.sh):
+    15 of 15 fail, four only after the checks above were added (an event during a delivery, no boundary
+    between batches, an event at rest before its special cycle, NMI not ending a shutdown).
 - **M6e: paging** (stage E, docs/notes/paging.md): CR0.PG, the TLB and the walker (HSoC's), #PF with CR2, A and
   D bits, U/S, R/W, WP, PCD and PWT, INVLPG; code fetch translated; stores into code through another mapping.
 - **M6f: debug**: TF's single step, DR0 to DR7, #DB, RF, the instruction and data breakpoints, the test

@@ -21,7 +21,8 @@
 // them, and no store forwards to it; a copy load's own store, its bytes'
 // destination, is written after it: hpro_pkg's copies); IN, OUT and a locked read wait so
 // from their first block. Then their retry is a head access (at_head: data_memory.sv), and
-// they wait for its end like any miss. A retry is chosen a clock ahead (`retry_next`, from flops), so the memory
+// they wait for its end like any miss; none starts while an external event waits at the head's boundary
+// (`heads_held`, step4_plan.md M6d: an access at the head happens once, so it is never flushed). A retry is chosen a clock ahead (`retry_next`, from flops), so the memory
 // queue grants no load in the clock the retry takes the port.
 // A flush drops every load (all are younger than the flush).
 module load_queue
@@ -73,6 +74,7 @@ module load_queue
   // the oldest micro-op (the ROB's head), and no store in the cache's write pipeline or the write buffer
   input  tag_t                           oldest_tag,
   input  logic                           stores_quiet,
+  input  logic                           heads_held,       // no head access starts (above)
   // the retry: taken this clock when retry_next was set at its start
   output logic                           retry_next,
   output load_index_t                    retry_load,
@@ -164,7 +166,7 @@ module load_queue
     for (int i = 0; i < LOAD_ENTRIES; i++)
       if (waiting[i]) begin
         if (waits_for_head[i])
-          ready_next[i] = tag[i] == oldest_tag && stores_quiet
+          ready_next[i] = tag[i] == oldest_tag && stores_quiet && !heads_held
                        && written_store == store[i] - store_position_t'(copies(size[i], format[i]));
         else if (missed[i] && fill_ended && fill_uncached && !at_head[i]) to_head[i] = 1'b1;
         else if (missed[i] ? fill_ended

@@ -377,6 +377,12 @@ module string_sequencer
       uops[k].length = 4'(s.next_eip - s.eip);
       uops[k].fetched = uops[k].length;    // (each checks the whole instruction: a string never loads CS)
       uops[k].last = ends && 3'(k) == count - 3'd1;
+      // a batch's end with another to follow (its updates', or a stepping one's last element's): a boundary
+      // within the instruction, between two of the model's elements (M6d)
+      if (!ends && 3'(k) == count - 3'd1 && current.more
+          && (phase == PHASE_UPDATES || steps && !checking && phase != PHASE_WAIT && index + 13'd1 == elements
+                                          && (second_half || stepping_size <= half)))
+        uops[k].after = AFTER_BATCH;
     end
   end
   assign more = !ends;

@@ -78,6 +78,7 @@ module core
   input  logic             bus_rdy_n, bus_brdy_n, bus_ken_n,
   input  logic [31:0]      bus_d_in,
   input  logic             bus_boff_n,
+  input  logic             intr, nmi,        // the external events (interrupts.sv)
   output logic             stores_written,   // every committed store is in memory (none waits to be written)
   // retirement and the architectural state, for the testbench
   output logic [2:0]       retired,          // in order: retired[k] only with retired[k - 1]
@@ -86,8 +87,8 @@ module core
   output logic [7:0][31:0] registers,
   output flags_t           flags,
   output decoded_flags_t   decoded_flags,    // DF, IF, IOPL, ID (hpro_pkg)
-  output logic             decode_halted,    // rename is held at HLT
-  output logic             shutdown          // ... by a shutdown (a fault delivering #DF), until reset
+  output logic             halted,           // an HLT retired: the core rests until an external event
+  output logic             shutdown          // ... or a shutdown (a fault delivering #DF): until reset or NMI
 );
   localparam int PORTS = INTEGER_PORTS;
   localparam int WIDTH = 3;                  // micro-ops renamed a clock, and retired
@@ -97,8 +98,20 @@ module core
   localparam int LOAD_READ = PORTS * 3, ADDRESS_READ = PORTS * 3 + 3, DATA_READ = PORTS * 3 + 5,
                  CONTROL_READ = PORTS * 3 + 6;
 
+  // the external events (below: interrupts.sv)
+  logic                   external_taken /* verilator public_flat_rd */;   // (the testbench gives the model
+  logic                   retirement_held, heads_held;                      // each event the core takes)
+  logic                   inta_request, inta_accepted, inta_done /* verilator public_flat_rd */;
+  logic [7:0]             external_vector, inta_vector;
+  logic                   head_started;      // the head's access is on the bus (until a retirement, or a flush)
+  logic                   passed, shadowing, returned;
+  logic [31:0]            resting_eip;
+  logic                   special_request, special_accepted;
+  logic [3:0]             special_bytes;
+
   // ---- commit: the clock after retirement, its results go into the architectural file and the map ----
   logic [WIDTH-1:0]       committing, commit_writes_flags, commit_writes_decoded_flags, commit_last;
+  after_t [WIDTH-1:0]     commit_after;
   commit_action_t [WIDTH-1:0] commit_action;
   tag_t [WIDTH-1:0]       commit_tag;
   tag_t [WIDTH-1:0]       retire_tag;          // (the ROB's: [0] is the oldest micro-op, which the load queue needs)
@@ -379,7 +392,11 @@ module core
     .string_batch(w_string_setup[1] ? w_string_batch[1] : w_string_batch[0]),
     .string_miss(|w_string_miss), .string_miss_eip(w_string_miss[1] ? w_string_eip[1] : w_string_eip[0]),
     .head_valid(uop_valid), .head_uop(renamed), .read_count(dispatched));
-  assign decode_halted = uop_valid[0] && renamed[0].halts;
+  // HLT: rename stops after it, until a flush (an event's)
+  logic halting;
+  always_ff @(posedge clk)
+    if (reset || flush) halting <= 1'b0;
+    else for (int k = 0; k < WIDTH; k++) if (dispatch[k] && renamed[k].after == AFTER_HLT) halting <= 1'b1;
 
   // ---- rename and dispatch: in order, while there is room for three everywhere; a pair (hpro_pkg's paired)
   // together ----
@@ -408,11 +425,11 @@ module core
     logic going;
     logic [SEGMENTS:0] loading;
     going = rob_room && integer_room && memory_room && x87_room && load_room && store_room && !flush && !steering
-         && !shutdown;
+         && !shutdown && !halting;
     loading = segment_loading;
     dispatched = '0;
     for (int k = 0; k < WIDTH; k++) begin
-      going = going && uop_valid[k] && !renamed[k].halts && !segment_waits(renamed[k], loading)
+      going = going && uop_valid[k] && !segment_waits(renamed[k], loading)
            && !(paired(renamed[k]) && (k == WIDTH - 1 || !uop_valid[k + 1 < WIDTH ? k + 1 : k]));
       if (loads_hidden_part(renamed[k].commit_action)) loading[loaded_part(renamed[k].commit_action)] = 1'b1;
       dispatch[k] = going;
@@ -420,6 +437,7 @@ module core
       memory_uop[k] = is_memory(renamed[k].kind);
       x87_uop[k] = renamed[k].kind == KIND_X87;
       born_done[k] = done_at_allocation(renamed[k]);
+      going = going && renamed[k].after != AFTER_HLT;
     end
   end
   assign waiting = in_rob & ~woken;
@@ -856,7 +874,7 @@ module core
     .data_coming(data_granted), .coming_store(data_granted_store), .data_reading(memory_issue_valid[2]),
     .reading_store(memory_issue_store[2]), .data_arrived(data_valid),
     .data_store, .store_written(store_released), .written_store(store_head),
-    .fill_ended, .fill_uncached, .oldest_tag(retire_tag[0]), .stores_quiet(data_quiet),
+    .fill_ended, .fill_uncached, .oldest_tag(retire_tag[0]), .stores_quiet(data_quiet), .heads_held,
     .retry_next, .retry_load, .retry_tag, .retry_address, .retry_size, .retry_store, .retry_at_head, .retry_function, .retry_format,
     .retry_merged, .retry_merged_in_rob, .retry_merged_source, .retry_purpose, .retry_selector, .retry_outside);
 
@@ -889,6 +907,7 @@ module core
     .code_last_valid,
     .code_last_line, .code_last_bytes, .code_install, .code_install_line, .code_install_bytes, .code_store,
     .code_store_lines,
+    .special_request, .special_bytes, .special_accepted, .inta_request, .inta_accepted, .inta_done, .inta_vector,
     .bus_a, .bus_be_n, .bus_ads_n, .bus_m_io, .bus_d_c, .bus_w_r, .bus_blast_n, .bus_lock_n, .bus_pcd, .bus_d_out, .bus_d_drive,
     .bus_rdy_n, .bus_brdy_n, .bus_ken_n, .bus_d_in, .bus_boff_n);
   assign stores_written = store_head == store_tail && data_quiet;
@@ -911,11 +930,14 @@ module core
   code_position_t [WIDTH-1:0] allocate_code_tail, retire_code_tail;
   logic [WIDTH-1:0]       allocate_state_made, retire_state_made;
   x87_state_t [WIDTH-1:0] allocate_x87_state, retire_x87_state;
-  logic                   assist, event_raised;
-  logic [31:0]            assist_eip, event_eip;
+  logic                   assist, event_raised, rob_event_raised;
+  logic [31:0]            assist_eip, event_eip, rob_event_eip;
   transfer_form_t         assist_form;
-  event_t                 event_value;
+  event_t                 event_value, rob_event_value;
   logic [3:0]             event_length;
+  after_t [WIDTH-1:0]     allocate_after, retire_after;
+  logic                   boundary;
+
   // an exception's delivery in flight (the front end's; INT n's, INT 3's and INTO's are their instructions'):
   // an event it raises meets its vector by the i486's double-fault rules (the model's): two contributory, or #PF
   // and then either, make #DF (code 0), and one raised delivering #DF shuts down: nothing is delivered, and
@@ -943,7 +965,45 @@ module core
     if (reset) delivering <= 1'b0;
     else if (event_raised) {delivering, delivered_vector} <= {!delivered_value.software, delivered_value.vector_number};
     else if (|(retire & retire_last)) delivering <= 1'b0;
-    shutdown <= !reset && (shutdown || shuts_down);
+    shutdown <= !reset && (shutdown && !external_taken || shuts_down);
+  end
+  // ---- the external events (interrupts.sv, step4_plan.md M6d): taken at the ROB head's boundary, or while the
+  // core rests (an HLT retired, or a shutdown: the ROB empty, at the address kept as it came to rest), once its
+  // special cycle has gone out; then delivered as the ROB's own events are ----
+  always_comb begin
+    {passed, shadowing, returned} = '0;
+    for (int k = 0; k < WIDTH; k++)
+      if (retire[k] && (retire_last[k] || retire_after[k] == AFTER_BATCH)) begin
+        passed = 1'b1;
+        shadowing = retire_last[k] && retire_after[k] == AFTER_SHADOW;
+        if (retire_last[k] && retire_after[k] == AFTER_IRET) returned = 1'b1;
+      end
+  end
+  always_ff @(posedge clk)
+    head_started <= !(reset || flush || |retire) && (head_started || retry_next && retry_at_head);
+  interrupts u_interrupts (.clk, .reset, .intr, .nmi, .boundary(boundary && !flush),
+    .resting((halted || shutdown) && !special_request), .shut_down(shutdown), .delivering,
+    .interrupts_enabled(architectural_decoded_flags.interrupts),
+    .flags_settling(|(committing & commit_writes_decoded_flags)),
+    .head_access(head_started || retry_next && retry_at_head), .passed, .shadowing, .returned,
+    .inta_request, .inta_accepted, .inta_done, .inta_vector, .heads_held, .holding(retirement_held),
+    .taken(external_taken), .vector(external_vector));
+  assign event_raised = rob_event_raised || external_taken;
+  assign event_value = external_taken ? '{vector_number: external_vector, external: 1'b1, default: '0}
+                                      : rob_event_value;
+  assign event_eip = !external_taken ? rob_event_eip : halted || shutdown ? resting_eip : retire_eip[0];
+  // the core at rest: from an HLT's commit (its special cycle, halt's, asked for then) or a shutdown (its own),
+  // to the event that ends it
+  always_ff @(posedge clk) begin
+    if (reset || external_taken) halted <= 1'b0;
+    else for (int k = 0; k < WIDTH; k++)
+      if (committing[k] && commit_last[k] && commit_after[k] == AFTER_HLT) begin
+        halted <= 1'b1;
+        resting_eip <= commit_fall_through[k];
+        {special_request, special_bytes} <= {1'b1, 4'b0100};
+      end
+    if (shuts_down) {resting_eip, special_request, special_bytes} <= {rob_event_eip, 1'b1, 4'b0001};
+    if (reset || special_accepted) special_request <= 1'b0;
   end
   x87_effect_t [WIDTH-1:0] allocate_x87, retire_x87;
   x87_value_t [WIDTH-1:0] retire_x87_value;
@@ -977,18 +1037,19 @@ module core
       allocate_segment[k] = renamed[k].segment;
       allocate_raises[k] = raises_x87(renamed[k]);
       allocate_assists[k] = renamed[k].assists;
+      allocate_after[k] = renamed[k].after;
       allocate_store[k] = renamed[k].kind == KIND_STORE_DATA
                        || renamed[k].kind == KIND_LOAD && copies(renamed[k].size, renamed[k].x87_format);
     end
   rob #(.WIDTH(WIDTH), .RETIRES(WIDTH), .PORTS(PORTS), .DONES(2), .READS(READS), .X87_READS(3), .X87_WRITES(2),
         .RAISE_WRITES(3), .OFFSET_WRITES(2)) u_rob (
-    .clk, .reset, .flush, .hold(flush),
+    .clk, .reset, .flush, .hold(flush || retirement_held),
     .allocate(dispatch), .allocate_destination, .allocate_writes_flags, .allocate_writes_decoded_flags, .allocate_eip,
     .allocate_last, .allocate_exits, .allocate_commit_action,
     .allocate_load, .allocate_store, .allocate_branch, .allocate_length, .allocate_fetched_last, .code_bound,
     .allocate_btb, .allocate_code_tail,
     .allocate_done(born_done), .allocate_state_made, .allocate_x87_state, .allocate_x87, .allocate_data_pointer, .allocate_segment, .allocate_raises,
-    .allocate_assists, .retire_kept,
+    .allocate_assists, .allocate_after, .retire_kept,
     .new_tag,
     .room(rob_room),
     .complete(w_valid), .complete_tag(w_tag), .complete_value(w_result), .complete_flags(w_flags),
@@ -1013,8 +1074,9 @@ module core
     .retire_flags,
     .retire_eip, .retire_redirect, .retire_refetch, .retire_target, .retire_fell_through, .retire_last, .retire_load, .retire_store, .retire_branch,
     .retire_length, .retire_btb, .retire_code_tail, .retire_x87_value, .retire_x87, .retire_raised,
-    .retire_data_pointer, .retire_segment, .retire_offset, .retire_state_made, .retire_x87_state, .assist,
-    .assist_eip, .assist_form, .event_raised, .event_value, .event_eip, .event_length);
+    .retire_data_pointer, .retire_segment, .retire_offset, .retire_state_made, .retire_x87_state, .retire_after,
+    .boundary, .assist, .assist_eip, .assist_form, .event_raised(rob_event_raised), .event_value(rob_event_value),
+    .event_eip(rob_event_eip), .event_length);
 
   logic [1:0] loads_retiring, stores_retiring;
   always_comb begin
@@ -1064,7 +1126,8 @@ module core
     commit_shutdown <= shuts_down;
     commit_event_eip <= event_eip;
     commit_delivery <= '{vector_number: delivered_value.vector_number, has_code: delivered_value.has_code,
-                         code: delivered_value.code, fault: !delivered_value.trap, software: delivered_value.software,
+                         code: delivered_value.code, fault: !delivered_value.trap && !delivered_value.external,
+                         software: delivered_value.software,
                          eip: event_eip + (delivered_value.trap ? 32'(event_length) : 32'd0) - fetch_base};
     commit_redirect <= retire & retire_redirect;
     commit_refetch <= retire & retire_refetch;
@@ -1095,6 +1158,7 @@ module core
     commit_x87 <= retire_x87;
     commit_state_made <= retire_state_made;
     commit_x87_state <= retire_x87_state;
+    commit_after <= retire_after;
     commit_raised <= retire_raised;
     commit_kept <= retire_kept;
     commit_data_pointer <= retire_data_pointer;

@@ -107,7 +107,44 @@ again in its long form. IRET is the same routine run backwards: CS, its
 descriptor, EIP and EFLAGS popped, then the same always-redirecting jump.
 INT n with IRET takes 22 clocks an instruction, against the i486's 32.
 
-## 15.6 What never needs undoing
+## 15.6 External events
+
+INTR and NMI (M6d, rtl/core/interrupts.sv) take the same path as a fault:
+a flush, then the pseudo instruction, with the address of the next
+instruction to run as both its place and its pushed EIP. The decoders mark
+each micro-op with the **boundary after it** (`after_t`), and the ROB knows
+when its head is a **boundary**: the first micro-op of an instruction, or
+the next after a REP string's batch (at most 4,096 elements, chapter 9).
+An event is taken there, before the head instruction, so nothing of it has
+retired:
+- **NMI** first. It is an edge, kept pending, and blocked from its delivery
+  until an IRET retires.
+- **INTR** needs IF: the architectural decoded flag, so not at a boundary
+  where a retiring micro-op writes the decoded flags.
+- **The shadow**: the boundary after STI (from IF clear), MOV SS and POP SS
+  is passed over, as on the i486.
+- **Never during a delivery**: from an event's flush until its jump retires.
+- **Never in a head access**: an IN, OUT, uncached or locked read under way
+  at the head is finished first (the bus cycle can't be taken back, 15.7).
+  While an event waits, `heads_held` lets no new one start.
+
+INTR's two INTA cycles (a locked pair; the vector in the second's low byte)
+run first, with retirement held at the boundary, and then the flush. The
+pushed frame is a fault's but for RF, which stays as it stands.
+
+**HLT** retires; rename takes nothing after it, and once the core is empty
+it rests at the next instruction's address and runs the halt special cycle.
+A shutdown (15.5) rests the same way with its own special cycle, and only NMI
+or reset ends it. An event at rest is taken once the special cycle is done.
+
+The testbench raises events at random times by HSoC's schedule (one at a
+time; INTR held until its INTA pair, NMI a two-clock pulse), or when a
+program asks through port FFE4h, which may ask for NMI and INTR together. The model is given the event at the pseudo
+instruction's retirement; in a REP string it first runs to the element where
+the core's ECX stands. Any event the model could take must be taken within
+16 instructions.
+
+## 15.7 What never needs undoing
 
 Stores, uncached and I/O accesses and locked sequences happen only after
 retirement or at the ROB's head (chapter 13). Training happens at commit. So

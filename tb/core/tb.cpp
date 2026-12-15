@@ -3,8 +3,9 @@
 // registers, the status flags, DF and ID, and the x87's state (but FCS and FDS) after each clock that ends with a whole
 // instruction retired (an instruction's micro-ops may retire over two
 // clocks). The program is a flat binary at address 0 that ends at `jmp $`
-// (tools/random_program.py) or HLT (h86's programs; HLT itself is M6's: the
-// bench ends before it). The core reads its code and reads and writes
+// (tools/random_program.py) or HLT at CPL 0 (h86's programs; with external
+// events, the HLT after testlib's OUT 84h: the others are run, and an event
+// wakes the core). The core reads its code and reads and writes
 // its data through the i486 bus, behind which is a copy of the memory
 // (bus_slave.h); the model has a copy of its own. So with the 64 K ports:
 // the bus slave's and the model's, each a byte a port, a read adding one to
@@ -18,6 +19,11 @@
 // core's RDTSC retired with (EAX's and EDX's micro-ops, as they retire),
 // checked to be a sample of the core's counter taken since the previous one
 // (HSoC's check).
+// External events (external_events.h: HPRO_IRQ=SEED, or the program's
+// requests): when the core takes one, the model is given it (its pin) at the
+// same boundary: before the instruction the core delivers it at, or, within a
+// REP string, at the element where the core's ECX stands; and one the model
+// could take must be taken within 16 instructions.
 // A transcendental instruction's results (D78) are accepted within an ulp of
 // the model's, and each of a general operand's must be the truth rounded by
 // RC, with C1 its direction where that is known (x87_truth.h): the results
@@ -31,10 +37,12 @@
 #include "Vcore.h"
 #include "Vcore___024root.h"
 #include "bus_slave.h"
+#include "external_events.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <vector>
 extern "C" {
 #include "../../model/model.h"
@@ -69,7 +77,8 @@ static uint32_t read_port(void *, uint16_t port, int bytes) {
 static void write_port(void *, uint16_t port, int bytes, uint32_t value) {
     for (int k = 0; k < bytes; k++) model_ports[(port + k) & (PORT_BYTES - 1)] = (uint8_t)(value >> (8 * k));
 }
-static int acknowledge(void *) { return 0; }
+static ExternalEvents events;
+static int acknowledge(void *) { return events.vector; }   // (INTR's, as the core's INTA pair read it)
 
 static bool is_rdtsc(uint32_t address) {
     return read_bytes(model_memory, address, 2) == 0x310F;
@@ -300,6 +309,11 @@ int main(int argc, char **argv) {
     model_t m;
     m.bus = (bus_t){nullptr, model_read, model_write, read_port, write_port, acknowledge};
     model_reset(&m, 0);
+    if (getenv("HPRO_IRQ")) events.seed(strtoul(getenv("HPRO_IRQ"), nullptr, 0));
+    struct Owed { int kind; unsigned long at; };   // an event the core took (the clock it took it in), for the
+    std::deque<Owed> owed_events;                  // model at its delivery: the retirements this testbench sees
+                                                   // then commit, a clock after retiring, so are older; a delivery
+                                                   // retires before the next is taken, seen in the same clock
 
     Vcore core;
     core.bus_rdy_n = core.bus_brdy_n = core.bus_ken_n = core.bus_boff_n = 1;
@@ -322,10 +336,19 @@ int main(int argc, char **argv) {
     bool draining = false;                         // at the end: until the last stores are written
     bool shut_down = false;                        // ... a shutdown's
     unsigned long drained = 0;
+    unsigned long rest_for = 0;                  // clocks at rest (halted or shut down) since the last retirement
+    bool rested = false;                           // at rest the clock before
+    unsigned long rest_cycles = 0;                 // the bus's special cycles as the core came to rest
+    bool model_shut_down = false;                  // the model stepped to the core's shutdown
     for (;;) {
         core.clk = 0;
+        bool intr_pin, nmi_pin;
+        events.clock(clocks, intr_pin, nmi_pin);
+        core.intr = intr_pin;
+        core.nmi = nmi_pin;
         core.eval();
         // what this clock does, seen before its edge: the bus slave's pins for it
+        bus.inta_vector = events.vector;
         if (bus.clock(core, core_memory, core_ports)) {
             fprintf(stderr, "%s: the bus at clock %lu (model EIP %08X)\n", argv[1], clocks, m.eip);
             return 1;
@@ -361,6 +384,32 @@ int main(int argc, char **argv) {
         }
         core.eval();
         unsigned retired = core.retired, last = core.retired_last;   // (in order: 0, 1, 3 or 7)
+        // the external events, with the bus slave's pins for this clock in: INTR's INTA pair answered; a program's
+        // request; the core taking one (its kind the one raised: INTR acknowledged, or NMI), owed to the model at
+        // its delivery
+        // (at rest: once its special cycle, halt's or shutdown's, has run, and only then INTA's)
+        bool resting = core.halted || core.shutdown;
+        if (resting && !rested) rest_cycles = bus.halts + bus.shutdowns;
+        rested = resting;
+        if (resting && (bus.inta_answered || root->core__DOT__external_taken)
+            && bus.halts + bus.shutdowns == rest_cycles) {
+            fprintf(stderr, "%s: an event taken at rest at clock %lu before the special cycle\n", argv[1], clocks);
+            return 1;
+        }
+        if (bus.inta_answered) events.inta_done();
+        if (bus.io_wrote && bus.io_dword == ExternalEvents::IRQ_PORT / 4) events.ask(clocks, bus.io_value);
+        if (root->core__DOT__external_taken) {
+            int kind = root->core__DOT__inta_done ? ExternalEvents::INTR : ExternalEvents::NMI;
+            if (!(kind == ExternalEvents::INTR ? events.intr_raised && events.acknowledged : events.nmi_raised)) {
+                fprintf(stderr, "%s: the core took %s at clock %lu, not raised\n", argv[1],
+                        kind == ExternalEvents::INTR ? "INTR" : "NMI", clocks);
+                return 1;
+            }
+            if (trace) fprintf(stderr, "clock %lu: takes %s%s\n", clocks, kind == ExternalEvents::INTR ? "INTR" : "NMI",
+                               core.halted ? " (halted)" : core.shutdown ? " (shut down)" : "");
+            owed_events.push_back({kind, clocks});
+            events.took(clocks, kind);
+        }
         uint32_t eips[3] = {core.retired_eip[0], core.retired_eip[1], core.retired_eip[2]};
         uint32_t values[3] = {root->core__DOT__commit_value[0], root->core__DOT__commit_value[1],
                               root->core__DOT__commit_value[2]};
@@ -369,7 +418,6 @@ int main(int argc, char **argv) {
         memcpy(x87_values, root->core__DOT__commit_x87_value.data(), sizeof x87_values);
         uint64_t raised = root->core__DOT__commit_raised;              // three x87_raised_t, 14 bits each
         unsigned commit_kept = root->core__DOT__commit_kept;
-        bool halted = core.decode_halted;
         flushes += root->core__DOT__flush;
         refetches += root->core__DOT__flush_fetch;
         core.clk = 1;
@@ -416,28 +464,37 @@ int main(int argc, char **argv) {
                 return 1;
             }
             printf("%s: passed (%lu instructions, %lu clocks, %lu flushes, %lu refetching; bus: %lu cycles, "
-                   "%lu line reads, %lu uncached reads, %lu I/O cycles, %lu locked sequences, %lu BOFF#)\n", argv[1],
+                   "%lu line reads, %lu uncached reads, %lu I/O cycles, %lu locked sequences, %lu BOFF#; %lu external "
+                   "events taken of %lu raised, %lu INTA pairs, %lu halts)\n", argv[1],
                    instructions, clocks, flushes, refetches, bus.cycles,
-                   bus.lines, bus.uncached, bus.ios, bus.locks, bus.boffs);
+                   bus.lines, bus.uncached, bus.ios, bus.locks, bus.boffs, events.taken, events.raised, bus.inta_pairs,
+                   bus.halts);
             return 0;
         }
         if (!retired) {
-            if (core.shutdown) {                   // the end: a shutdown, as the model's at its instruction
+            if (core.shutdown && !model_shut_down) {   // a shutdown, as the model's at its instruction
                 if (model_step(&m) != STEP_SHUTDOWN) {
                     fprintf(stderr, "%s: the core shut down at %08X, the model didn't\n", argv[1], m.eip);
                     return 1;
                 }
-                draining = shut_down = true;
+                model_shut_down = true;
+            }
+            if (core.shutdown && (!events.enabled || model_ports[0x86] == 0x5D)) {   // the end (none can wake it,
+                draining = shut_down = true;                                           // or the program says so)
                 continue;
             }
-            if (++since_retirement > 1000) {
-                fprintf(stderr, "%s: no retirement for 1000 clocks at clock %lu (model EIP %08X)%s\n", argv[1],
-                        clocks, m.eip, halted ? ", rename held at HLT" : "");
+            if (resting) since_retirement = 0;     // (an event wakes it: the bench's next within DROP_AFTER)
+            if (resting ? ++rest_for > 2 * ExternalEvents::DROP_AFTER : ++since_retirement > 1000) {
+                fprintf(stderr, "%s: no retirement for %lu clocks at clock %lu (model EIP %08X)%s; external events "
+                        "%lu taken of %lu raised, outstanding (1 INTR, 2 NMI): %d, %lu INTA pairs, %lu halts\n", argv[1],
+                        since_retirement - 1, clocks, m.eip, resting ? ", at rest" : "", events.taken, events.raised,
+                        events.intr_raised + 2 * events.nmi_raised, bus.inta_pairs, bus.halts);
                 return 1;
             }
             continue;
         }
-        since_retirement = 0;
+        since_retirement = rest_for = 0;
+        model_shut_down = false;
         uint32_t eip = 0;
         bool whole = false;                        // the clock's last micro-op ends its instruction
         for (int k = 0; k < 3 && (retired >> k & 1); k++) {
@@ -470,7 +527,10 @@ int main(int argc, char **argv) {
                 return 1;
             }
             stored.clear();
-            if (is_rdtsc(eip)) {
+            // the core's pseudo instruction delivers the external event it took (at the EIP it pushes, not the
+            // instruction there): the model takes it there too
+            bool owed = !owed_events.empty() && clocks - 1 > owed_events.front().at;
+            if (is_rdtsc(eip) && !owed) {
                 uint64_t now = root->core__DOT__tsc;
                 if (rdtsc_value < last_tsc || rdtsc_value > now) {
                     fprintf(stderr, "%s: RDTSC at %08X gave %016llX, not between the last %016llX and the counter "
@@ -493,13 +553,40 @@ int main(int argc, char **argv) {
             uint16_t gdt_limit = m.gdt_limit;
             std::vector<bool> accessed = accessed_descriptors(gdt_base, gdt_limit);
             unsigned cpl = m.seg[CS].selector & 3;
+            if (owed) {                                    // (within a REP string, at the element where the
+                                                           // core's ECX stands)
+                for (int k = 0; k < (1 << 20) && is_repeated_string(m.eip) && m.reg[1] != core.registers[1]; k++)
+                    if (model_step(&m) != STEP_OK) {
+                        fprintf(stderr, "%s: the model's REP string at %08X ended before ECX %08X\n", argv[1],
+                                m.eip, core.registers[1]);
+                        return 1;
+                    }
+                if (owed_events.front().kind == ExternalEvents::NMI) m.nmi = 1; else m.intr = 1;
+            }
             step_t step;                                   // (an event's: its delivery, the core's pseudo
-            do                                             // instruction's)
-                if (step = model_step(&m); step != STEP_OK && step != STEP_EVENT) {
+            do                                             // instruction's; HLT's: the model halts)
+                if (step = model_step(&m); step != STEP_OK && step != STEP_EVENT
+                                           && !(step == STEP_HALTED && read_bytes(model_memory, eip, 1) == 0xF4)) {
                     fprintf(stderr, "%s: the model stopped at %08X\n", argv[1], eip);
                     return 1;
                 }
-            while (repeated && m.eip == eip);
+            while (repeated && m.eip == eip && step == STEP_OK);
+            m.intr = 0;
+            if (owed && step != STEP_EVENT) {
+                fprintf(stderr, "%s: the core delivered an external event at %08X, the model didn't take it\n",
+                        argv[1], eip);
+                return 1;
+            }
+            if (owed) owed_events.pop_front();
+            // an event the model could take: the core must take it within 16 instructions
+            if (m.eflags & 0x200) events.arm(clocks);
+            bool nmi_takeable = events.nmi_raised && !m.nmi_blocked;
+            bool intr_takeable = events.intr_raised && !events.acknowledged && (m.eflags & 0x200) != 0;
+            if (step == STEP_OK && !m.shadow && (nmi_takeable || intr_takeable) && ++events.waited > 16) {
+                fprintf(stderr, "%s: %s pending for 16 instructions the model could take it at (the last %08X)\n",
+                        argv[1], nmi_takeable ? "NMI" : "INTR", eip);
+                return 1;
+            }
             locked += locks && step == STEP_OK;
             // a locked sequence for each accessed bit set; and through a GDT not 4-aligned (a descriptor read in
             // the assist's long form, which sets the bit locked whether it was set or not), for a segment load, a
@@ -521,7 +608,7 @@ int main(int argc, char **argv) {
             // FSINCOS's and FPTAN's pushed value first, so ST(0), then ST(1)); C1 the core's, and UE where a result
             // and the model's are an ulp apart about the smallest normal (FPATAN's: the host takes a small quotient
             // rounded alone)
-            if (uint32_t modrm = transcendental(eip); modrm && !kept) {
+            if (uint32_t modrm = transcendental(eip); modrm && !kept && !owed) {
                 Truths expected = faulted ? Truths{{}, 0} : truths(modrm, operand, dividend);
                 bool tiny_apart = false;                   // a result an ulp from the model's about the smallest normal
                 for (size_t r = 0; r < results.size(); r++) {
@@ -622,7 +709,16 @@ int main(int argc, char **argv) {
             fprintf(stderr, " flags %02X decoded %02X\n", model_flags(m.eflags), model_decoded_flags(m.eflags));
             return 1;
         }
-        // the end: jmp $, or HLT next at CPL 0 (where it halts: above, it raises #GP)
-        if (m.eip == eip || read_bytes(model_memory, m.eip, 1) == 0xF4 && (m.seg[CS].selector & 3) == 0) draining = true;
+        // the end: jmp $, or HLT next at CPL 0 (where it halts: above, it raises #GP); with external events, the
+        // HLT after testlib's verdict (OUT 84h, EAX: its head access found every older store written, so memory
+        // is compared before an event taken after it could store), the others run (an event wakes the core)
+        // (the HLT may have retired with the instruction before it: then the model is halted past it)
+        uint32_t end_hlt = m.halted ? eip : m.eip;
+        bool verdict = read_bytes(model_memory, end_hlt - 2, 1) == 0xE7 && read_bytes(model_memory, end_hlt - 1, 1) == 0x84;
+        if (m.eip == eip || read_bytes(model_memory, end_hlt, 1) == 0xF4 && (m.seg[CS].selector & 3) == 0
+                            && (!events.enabled || verdict)) {
+            draining = true;
+            events.stop();
+        }
     }
 }

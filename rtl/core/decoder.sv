@@ -707,10 +707,11 @@ module decoder
           operation.size = 2'd2;
           operation.immediate = image_of(flags_after);
           operation.writes_decoded_flags = 1'b1;
+          if (flags_after.interrupts && !flags.interrupts) operation.after = AFTER_SHADOW;   // (STI from IF clear)
         end
-        8'hF4: begin                      // HLT: rename stops at it (M6d: until an interrupt)
+        8'hF4: begin                      // HLT: the core rests once it retires (M6d)
           operation.kind = KIND_NOP;
-          operation.halts = 1'b1;
+          operation.after = AFTER_HLT;
         end
         8'hCE: begin                      // INTO: #OF, a trap, when OF is set
           operation.kind = KIND_EVENT;
@@ -1191,6 +1192,10 @@ module decoder
   assign head = refused ? whole : known ? (reads_before_immediate ? whole - immediate_bytes : whole)
               : shape.opcode.known_opcode ? whole - 4'(two_byte && opcode == 8'hBA)
               : 4'(eip - own.eip) + at + 4'd1;
+  // the boundary after a routine's instruction (M6d): MOV SS and POP SS take no event at the next; IRET unblocks NMI
+  after_t routine_after;
+  assign routine_after = !two_byte && (opcode == 8'h8E && reg_field == 3'd2 || opcode == 8'h17) ? AFTER_SHADOW
+                       : !two_byte && opcode == 8'hCF ? AFTER_IRET : AFTER_NOTHING;
   always_comb
     for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) begin
       placed[k] = when(refused && k == 0, refused_uop)
@@ -1212,6 +1217,7 @@ module decoder
       placed[k].fetched = delivers || step != 5'd0 ? 4'd0
                         : k == 0 ? head : k == 1 && reads_before_immediate ? whole : 4'd0;
       placed[k].last = !more && 3'(k) == count - 3'd1;
+      if (known && routine && !refused && placed[k].last) placed[k].after = routine_after;
       if (x87 && placed[k].last) placed[k].x87 = x87_effect;
       if (locked && placed[k].kind == KIND_LOAD) placed[k].function_code[1:0] = 2'(LOAD_LOCKED);
       if (locked && placed[k].kind == KIND_STORE_ADDRESS) placed[k].function_code[STORE_UNLOCKS] = 1'b1;

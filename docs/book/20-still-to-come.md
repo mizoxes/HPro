@@ -125,16 +125,20 @@ And M6b's segment loads:
   ENTER with a level check their whole frame on the stack before the first
   store, as the model writes none of a frame that faults (PUSHA keeps its
   pushes before the faulting one, D84, as it is).
+- **External events** (M6d, chapter 15.6). INTR and NMI are taken at a
+  ROB boundary through the faults' path, HLT rests the core with the halt
+  special cycle, and a shutdown ends at NMI. HSoC's directed interrupt
+  programs and its stage D random programs (HLT, random events) run.
 
 Still to come:
-- **The other events at retirement**: interrupts, #DB, page misses.
+- **The other events at retirement**: #DB and page misses.
 - **Paging** with HSoC's TLBs (a 32-entry 4-way TLB and a 4-entry code TLB)
   and walker. The code cache's tags become physical.
 - **The DR registers**, debug breakpoints, and the test registers.
 - **The write-back cache's system side**: a snoop of a dirty line (HITM#)
   and PWT. The data cache's flush operation (chapter 13) serves the snoop.
-- **Verification**: HSoC's random system programs (stages C to E; A and B run), interrupt
-  injection, h86's system programs.
+- **Verification**: HSoC's random system programs (stage E; A to D run) and
+  h86's system programs.
 
 ## 20.3 M4c2: recovery at the branch
 

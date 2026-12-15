@@ -1,7 +1,7 @@
 // tb/core/bus_slave.h: memory and ports behind the i486 bus, for tb/core
 // (from HSoC's tb/cpu/bus_slave.h, cut to what the core drives so far:
-// memory reads and writes, code reads, I/O reads and writes, locked sequences; no
-// HOLD, AHOLD or EADS#). An I/O read of a port's byte adds one to it (as the testbench's
+// memory reads and writes, code reads, I/O reads and writes, locked sequences, INTA
+// pairs and special cycles; no HOLD, AHOLD or EADS#). An I/O read of a port's byte adds one to it (as the testbench's
 // model's IN does), so a port read twice, or read early, shows in the
 // ports' compare. Each transfer waits 0 to
 // max_wait clocks; a read transfer ends with BRDY# (burst_percent) or RDY#;
@@ -13,11 +13,16 @@
 // time, the burst order, BLAST# on a cycle's last transfer and only there,
 // an I/O cycle a single transfer below port 10000h; LOCK# (D69) from a
 // memory read's first clock, holding only memory reads and writes, released
-// after a write's ready, its writes covering every byte it read. `head_access` marks the
+// after a write's ready, its writes covering every byte it read; an INTA pair
+// (the data book, 7.2.10) locked, its first cycle at byte address 4, its
+// second at 0 answered with `inta_vector`; a special cycle (7.2.11) at
+// address 0, one transfer: HLT's (BE2#) and a shutdown's (BE0#) counted, the
+// others refused (the core makes none yet). `head_access` marks the
 // ADS# of a cycle only the oldest instruction makes (I/O, or a read with
 // PCD): the testbench checks that every older store, and no younger, is in
 // memory by then. `written` lists the memory bytes the bus wrote (the
-// testbench takes them each clock).
+// testbench takes them each clock); `io_wrote` a dword written to the ports
+// this clock (the testbench's IRQ_PORT).
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -28,6 +33,12 @@ struct BusSlave {
     uint32_t random_state = 1;
     // the cycle under way
     bool active = false, write = false, io = false;   // (io: an I/O cycle)
+    bool special = false, inta = false;                // (a special cycle; an INTA cycle)
+    bool inta_second = false;                          // the INTA pair's first cycle has ended
+    uint8_t inta_vector = 0;                           // the second's vector (the testbench's)
+    bool inta_answered = false;                        // the second's ready this clock
+    bool io_wrote = false;                             // a write to the ports this clock: its dword and value
+    uint32_t io_dword = 0, io_value = 0;
     uint32_t dword = 0, first = 0;   // the transfer's address >> 2, and the burst order's first
     int wait = 0;
     bool line_reading = false;       // a read KEN# made a line: its transfers so far
@@ -43,7 +54,7 @@ struct BusSlave {
     std::vector<uint32_t> lock_read, lock_written;
     int boff_left = 0, boff_length = 0;
     unsigned long cycles = 0, boffs = 0, lines = 0, uncached = 0, ios = 0;   // (uncached: memory reads with PCD)
-    unsigned long locks = 0;
+    unsigned long locks = 0, inta_pairs = 0, halts = 0, shutdowns = 0;
 
     // the bus's behaviour from a seed: 0 the fastest (no waits, every transfer a burst, no BOFF#)
     void choose(unsigned seed) {
@@ -67,12 +78,15 @@ struct BusSlave {
         core.bus_brdy_n = 1;
         ken_before = ken;
         head_access = false;
+        inta_answered = false;
+        io_wrote = false;
         // LOCK#, checked every clock (kept through a BOFF# of a locked sequence)
         if (!core.bus_lock_n && !in_lock) {
-            if (core.bus_ads_n || core.bus_w_r || !core.bus_m_io || !core.bus_d_c)
-                return error("LOCK# not starting with a memory data read");
+            bool inta_start = !core.bus_ads_n && !core.bus_m_io && !core.bus_d_c && !core.bus_w_r;
+            if ((core.bus_ads_n || core.bus_w_r || !core.bus_m_io || !core.bus_d_c) && !inta_start)
+                return error("LOCK# not starting with a memory data read or INTA");
             in_lock = true; lock_last_write = false; lock_read.clear(); lock_written.clear();
-            locks++;
+            if (!inta_start) locks++;                // (an INTA pair's lock is none of an instruction's)
         } else if (core.bus_lock_n && in_lock) {
             if (!lock_last_write || active) return error("LOCK# released but not after a write's ready");
             for (uint32_t read : lock_read) {
@@ -96,17 +110,30 @@ struct BusSlave {
         if (boff_left > 0) { ken = false; core.bus_ken_n = 1; return 0; }
         if (!core.bus_ads_n) {                      // T1: a cycle starts
             if (active) return error("ADS# inside a cycle");
-            if (!core.bus_d_c && !(core.bus_m_io && !core.bus_w_r))
-                return error("a cycle that isn't a data, code or I/O cycle");
+            bool own = !core.bus_m_io && !core.bus_d_c;  // the core's own: a special cycle, or INTA
+            if (!core.bus_d_c && !own && !(core.bus_m_io && !core.bus_w_r))
+                return error("a cycle that isn't a data, code, I/O, special or INTA cycle");
             active = true;
             dword = core.bus_a; first = dword;
-            write = core.bus_w_r;
-            io = !core.bus_m_io;
+            special = own && core.bus_w_r;
+            inta = own && !core.bus_w_r;
+            write = core.bus_w_r && !special;
+            io = !core.bus_m_io && !own;
+            if (special) {
+                unsigned enabled = ~core.bus_be_n & 15;
+                if (dword != 0 || (enabled != 4 && enabled != 1)) return error("a special cycle not HLT's or a shutdown's");
+                (enabled == 4 ? halts : shutdowns)++;
+                if (in_lock) return error("a special cycle inside a locked sequence");
+            }
+            if (inta) {
+                if ((~core.bus_be_n & 15) != 1 || dword != (inta_second ? 0u : 1u) || core.bus_lock_n)
+                    return error("an INTA cycle not the pair's (BE0#, address 4 then 0, locked)");
+            }
             pcd = core.bus_pcd;
             if (pcd && !write && !io) uncached++;
             if (io) ios++;
             if (io && dword >> 14) return error("an I/O cycle above port FFFF");
-            if (in_lock) {
+            if (in_lock && !inta) {
                 if (io) return error("an I/O cycle inside a locked sequence");
                 (write ? lock_written : lock_read).push_back(dword << 4 | (~core.bus_be_n & 15));
                 lock_last_write = false;
@@ -117,7 +144,7 @@ struct BusSlave {
             continuing = false;
             wait = max_wait ? random() % (max_wait + 1) : 0;
             uint32_t address = (dword * 4) & mask;
-            ken = !write && !io && !(address >= uncached_from && address < uncached_to);
+            ken = !write && !io && !special && !inta && !(address >= uncached_from && address < uncached_to);
             core.bus_ken_n = !ken;
             cycles++;
             return 0;
@@ -127,6 +154,17 @@ struct BusSlave {
         if (core.bus_a != dword) return error("the address isn't the burst order's");
         if (wait > 0) { wait--; return 0; }
         bool last = !core.bus_blast_n;
+        if (special || inta) {                      // the core's own: one transfer, RDY#
+            if (!last) return error("no BLAST# on a special or INTA cycle");
+            if (inta) {
+                core.bus_d_in = inta_second ? (random() & 0xFFFFFF00u) | inta_vector : random();
+                if (inta_second) { inta_pairs++; inta_answered = true; lock_last_write = true; }
+                inta_second = !inta_second;
+            }
+            core.bus_rdy_n = 0;
+            active = false;
+            return 0;
+        }
         if (write) {                                // a write: one transfer
             if (!last) return error("a write without BLAST#");
             if (!core.bus_d_drive) return error("a write without its data");
@@ -136,6 +174,7 @@ struct BusSlave {
                     space[(dword * 4 + k) & (space.size() - 1)] = (uint8_t)(core.bus_d_out >> (8 * k));
                     if (!io) written.push_back((dword * 4 + k) & mask);
                 }
+            if (io) { io_wrote = true; io_dword = dword; io_value = core.bus_d_out; }
             core.bus_rdy_n = 0;
             active = false;
             lock_last_write = in_lock;

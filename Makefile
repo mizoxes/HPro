@@ -7,7 +7,7 @@ BUILD := build
 
 .PHONY: all test clean
 all: test
-test: host_check model_programs model_random_system hasm_check perf_test core_random core_random_system core_system core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_integer core_x87_load_integer core_x87_multiplier core_x87_divider core_x87_exponent core_x87_bcd core_x87_transcendental core_directed first_light
+test: host_check model_programs model_random_system hasm_check perf_test core_random core_random_system core_system core_interrupts core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_integer core_x87_load_integer core_x87_multiplier core_x87_divider core_x87_exponent core_x87_bcd core_x87_transcendental core_directed first_light
 clean:
 	rm -rf $(BUILD)
 
@@ -179,6 +179,7 @@ CORE_SOURCES := $(CORE_PACKAGES) $(filter-out $(CORE_PACKAGES),$(wildcard rtl/co
 CORE_SEEDS   ?= 200
 CORE_MODES   ?= reg memory cache io full fastx87 x87
 $(BUILD)/core_tb/Vcore: $(CORE_SOURCES) rtl/core/predecode.svh rtl/core/x87_tables.svh tb/core/tb.cpp tb/core/bus_slave.h \
+                        tb/core/external_events.h \
                         tb/core/x87_truth.h $(BUILD)/model/libmodel.a
 	verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
 	  -Irtl/core --top-module core -Mdir $(BUILD)/core_tb $(CORE_SOURCES) tb/core/tb.cpp $(abspath $(BUILD)/model/libmodel.a) \
@@ -207,16 +208,17 @@ first_light: $(BUILD)/first_light/sim/Vtest_system $(BUILD)/hasm
 	  $(BUILD)/first_light/sim/Vtest_system $$d/program.bin $$d cached > /dev/null || { echo "first_light: $$d"; exit 1; }; \
 	done; echo "first_light: the test board's runs end as the model's"
 # core_random_system: CORE_SEEDS of HSoC's random system programs (its tools/random_system.py, read, never
-# written) in each stage the milestones have reached (M6a: A; M6b: B; M6c: C), each run to its HLT
-CORE_SYSTEM_STAGES ?= A B C
+# written) in each stage the milestones have reached (M6a: A; M6b: B; M6c: C; M6d: D, with HLTs and the random
+# events of HPRO_IRQ), each run to its end
+CORE_SYSTEM_STAGES ?= A B C D
 .PHONY: core_random_system
 core_random_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@mkdir -p $(BUILD)/core_random_system
 	@cp $(HSOC)/tests/programs/testlib.inc $(BUILD)/core_random_system/
 	@for t in $(CORE_SYSTEM_STAGES); do for s in $$(seq 1 $(CORE_SEEDS)); do \
-	  python3 $(HSOC)/tools/random_system.py $$s 300 $$t > $(BUILD)/core_random_system/p.asm && \
+	  python3 $(HSOC)/tools/random_system.py $$s 300 $$t $$( [ $$t = D ] && echo hlt ) > $(BUILD)/core_random_system/p.asm && \
 	  $(BUILD)/hasm $(BUILD)/core_random_system/p.asm -o $(BUILD)/core_random_system/p.bin > /dev/null && \
-	  HPRO_VERDICT=1 $(BUILD)/core_tb/Vcore $(BUILD)/core_random_system/p.bin $$s > /dev/null || \
+	  HPRO_VERDICT=1 env $$( [ $$t = D ] && echo HPRO_IRQ=$$s ) $(BUILD)/core_tb/Vcore $(BUILD)/core_random_system/p.bin $$s > /dev/null || \
 	    { echo "core_random_system: stage $$t seed $$s failed"; exit 1; }; \
 	done; done; echo "core_random_system: $(CORE_SEEDS) programs passed in each stage ($(CORE_SYSTEM_STAGES))"
 # core_system: tb/core/cpuid.asm (every leaf), tb/core/rdtsc_wrap.asm with the counter started at each of
@@ -245,6 +247,17 @@ core_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	system_registers, write_back, segments, far_transfers, protection, events, faults, descriptors, code_limit, \
 	string_faults, multiple_stores, image_loads, rings, cpl_checks, frames, int_soft, system and int_fault \
 	on 8 buses"
+# core_interrupts (M6d): tb/core/interrupts.asm (through HSoC's testlib) and HSoC's directed programs that ask
+# for their own events (tests/cpu: sti_rep_irq, ext_converted), on 8 buses
+.PHONY: core_interrupts
+core_interrupts: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
+	@mkdir -p $(BUILD)/core_interrupts
+	@for p in interrupts $(HSOC)/tests/cpu/sti_rep_irq $(HSOC)/tests/cpu/ext_converted; do \
+	  source=$$( [ -f $$p.asm ] && echo $$p.asm || echo tb/core/$$p.asm ); p=$$(basename $$p); \
+	  $(BUILD)/hasm $$source -I $(HSOC)/tests/programs -o $(BUILD)/core_interrupts/$$p.bin && \
+	  for s in 0 1 2 3 4 5 6 7; do HPRO_VERDICT=1 $(BUILD)/core_tb/Vcore $(BUILD)/core_interrupts/$$p.bin $$s > /dev/null || \
+	    { echo "core_interrupts: $$p failed on bus seed $$s"; exit 1; }; \
+	done; done; echo "core_interrupts: interrupts, sti_rep_irq and ext_converted on 8 buses"
 # core_lock: tb/core/lock.asm (the locked forms on lines held and not, crossing, uncached) on 16 buses
 .PHONY: core_lock
 core_lock: $(BUILD)/core_tb/Vcore $(BUILD)/hasm

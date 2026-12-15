@@ -32,7 +32,7 @@ module test_system (
   logic             bus_ads_n, bus_m_io, bus_d_c, bus_w_r, bus_blast_n, bus_lock_n, bus_pcd, bus_d_drive;
   logic [31:0]      bus_d_out, bus_d_in;
   logic             bus_rdy_n, bus_brdy_n, bus_ken_n, bus_boff_n;
-  logic             stores_written, decode_halted, shutdown;
+  logic             stores_written, halted, shutdown;
   logic [2:0]       retired, retired_last;
   logic [2:0][31:0] retired_eip;
   logic [7:0][31:0] registers;
@@ -40,10 +40,10 @@ module test_system (
   hpro_pkg::decoded_flags_t decoded_flags;
   core u_core (.clk, .reset(core_reset), .bus_a, .bus_be_n, .bus_ads_n, .bus_m_io, .bus_d_c, .bus_w_r, .bus_blast_n,
     .bus_lock_n, .bus_pcd, .bus_d_out, .bus_d_drive, .bus_rdy_n, .bus_brdy_n, .bus_ken_n, .bus_d_in, .bus_boff_n,
-    .stores_written, .retired, .retired_last, .retired_eip, .registers, .flags, .decoded_flags, .decode_halted,
-    .shutdown);
-  test_board u_board (.clk, .reset, .core_reset, .bus_a, .bus_be_n, .bus_ads_n, .bus_m_io, .bus_w_r, .bus_blast_n,
-    .bus_d_out, .bus_rdy_n, .bus_brdy_n, .bus_ken_n, .bus_boff_n, .bus_d_in, .retired, .retired_last, .retired_eip,
+    .intr(1'b0), .nmi(1'b0), .stores_written, .retired, .retired_last, .retired_eip, .registers, .flags,
+    .decoded_flags, .halted, .shutdown);
+  test_board u_board (.clk, .reset, .core_reset, .bus_a, .bus_be_n, .bus_ads_n, .bus_m_io, .bus_d_c, .bus_w_r,
+    .bus_blast_n, .bus_d_out, .bus_rdy_n, .bus_brdy_n, .bus_ken_n, .bus_boff_n, .bus_d_in, .retired, .retired_last, .retired_eip,
     .registers, .flags, .stores_written, .shutdown, .s_axi_awaddr, .s_axi_awlen, .s_axi_awvalid, .s_axi_awready,
     .s_axi_wdata, .s_axi_wstrb, .s_axi_wvalid, .s_axi_wready, .s_axi_bresp, .s_axi_bvalid, .s_axi_bready,
     .s_axi_araddr, .s_axi_arlen, .s_axi_arvalid, .s_axi_arready, .s_axi_rdata, .s_axi_rresp, .s_axi_rlast,

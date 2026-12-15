@@ -2,7 +2,8 @@
 // light, step4_plan.md: the order from 2026-12-15), as tb/core's bus slave
 // serves them in simulation (bus_slave.h at seed 0: no waits, every read
 // transfer BRDY#, no BOFF#): 256 KB of memory and the 64 K I/O ports, an
-// I/O read adding one to each port byte it reads (as the model's IN does).
+// I/O read adding one to each port byte it reads (as the model's IN does);
+// a special cycle (HLT's, a shutdown's) answered and nothing more.
 // KEN# is a control bit: off, every access is a bus cycle, so memory at the
 // end is exact; on, reads fill lines (stores then may stay in the data cache,
 // so only the registers and the ports compare).
@@ -30,7 +31,7 @@ module test_board (
   output logic             core_reset,
   input  logic [29:0]      bus_a,
   input  logic [3:0]       bus_be_n,
-  input  logic             bus_ads_n, bus_m_io, bus_w_r, bus_blast_n,
+  input  logic             bus_ads_n, bus_m_io, bus_d_c, bus_w_r, bus_blast_n,
   input  logic [31:0]      bus_d_out,
   output logic             bus_rdy_n, bus_brdy_n, bus_ken_n, bus_boff_n,
   output logic [31:0]      bus_d_in,
@@ -77,7 +78,7 @@ module test_board (
   assign core_reset = reset || !running;
 
   // ---- the core's bus: a cycle starts at ADS# (T1); each transfer is the next clock on, ready at once ----
-  logic        active, writing, io;                 // a cycle under way: a write; an I/O cycle
+  logic        active, writing, io, special;        // a cycle under way: a write; an I/O cycle; a special one
   logic [29:0] dword, first;                        // the transfer's dword; the burst's first
   logic        ken_cycle;
   logic [29:0] next_dword;                          // the burst's next dword, in the i486 order
@@ -90,8 +91,8 @@ module test_board (
   assign transferring = running && active;
   assign ken = cacheable && bus_m_io && !bus_w_r;
   assign bus_ken_n = !(starting ? ken : transferring && ken_cycle);
-  assign bus_brdy_n = !(transferring && !writing && !io);
-  assign bus_rdy_n = !(transferring && (writing || io));
+  assign bus_brdy_n = !(transferring && !writing && !io && !special);
+  assign bus_rdy_n = !(transferring && (writing || io || special));
   assign bus_boff_n = 1'b1;
   always_ff @(posedge clk)
     if (core_reset) active <= 1'b0;
@@ -99,10 +100,11 @@ module test_board (
       active <= 1'b1;
       {dword, first} <= {bus_a, bus_a};
       writing <= bus_w_r;
-      io <= !bus_m_io;
+      io <= !bus_m_io && bus_d_c;
+      special <= !bus_m_io && !bus_d_c;
       ken_cycle <= ken;
     end else if (transferring) begin
-      if (!bus_blast_n || writing || io) active <= 1'b0;
+      if (!bus_blast_n || writing || io || special) active <= 1'b0;
       dword <= next_dword;
     end
 
@@ -158,7 +160,7 @@ module test_board (
     if (running) begin
       memory_read_address = 16'(starting ? bus_a : next_dword);
       port_read_address = 14'(bus_a);
-      memory_write = transferring && writing && !io;
+      memory_write = transferring && writing && !io && !special;
       port_write = transferring && io;               // (a read: its bytes one more)
       memory_write_address = 16'(dword);
       port_write_address = 14'(dword);

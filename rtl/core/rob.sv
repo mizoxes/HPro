@@ -71,6 +71,10 @@
 // first or second in its clock, after micro-ops of its own instruction (an
 // image's two), so that state is whole when it commits (and its consumers
 // wake: hpro_pkg's wakeup_t).
+// The head is at a boundary (`boundary`, step4_plan.md M6d) when none of its
+// instruction's micro-ops has retired, or the last retired ended a REP
+// string's batch (AFTER_BATCH), and its fields are read: an external event
+// may be taken before it.
 module rob
   import hpro_pkg::*;
 #(
@@ -114,6 +118,7 @@ module rob
   input  segment_t [WIDTH-1:0]         allocate_segment,       // ... and FDS its segment's selector
   input  logic [WIDTH-1:0]             allocate_raises,        // its port writes the flags it raises (raises_x87)
   input  logic [WIDTH-1:0]             allocate_assists,       // it takes the assist (a stack fault's, uop_t)
+  input  after_t [WIDTH-1:0]           allocate_after,         // the boundary after it (uop_t's)
   output tag_t [WIDTH-1:0]             new_tag,       // the tags the allocations take
   output logic                         room,          // WIDTH entries are free (a flop)
   // completion
@@ -187,6 +192,8 @@ module rob
   output logic [RETIRES-1:0][31:0]     retire_offset,
   output logic [RETIRES-1:0]           retire_state_made,
   output x87_state_t [RETIRES-1:0]     retire_x87_state,
+  output after_t [RETIRES-1:0]         retire_after,
+  output logic                         boundary,               // the head is at a boundary (above)
   output logic                         assist,                 // the oldest not retiring takes the assist
   output logic [31:0]                  assist_eip,             // ... its instruction's address
   output transfer_form_t               assist_form,            // ... a far transfer's form (a load's assist:
@@ -237,6 +244,7 @@ module rob
     logic        data_pointer, raises;
     segment_t    segment;
     x87_effect_t x87;
+    after_t      after;
   } allocated_t;
   localparam int RESULT_READS = READS + RETIRES;
   logic [PORTS:0]                          result_write;
@@ -283,6 +291,7 @@ module rob
       allocated_written[k].segment = allocate_segment[k];
       allocated_written[k].raises = allocate_raises[k];
       allocated_written[k].x87 = allocate_x87[k];
+      allocated_written[k].after = allocate_after[k];
     end
   end
   multiport_ram #(.WORDS(ROB_ENTRIES), .WIDTH($bits(result_t)), .WRITES(PORTS + 1), .READS(RESULT_READS)) u_results (
@@ -373,12 +382,15 @@ module rob
   // a load of CS (nor the clock after that: code_settling), and not one that takes the assist or raises an event
   logic [RETIRES-1:0][ROB_INDEX-1:0] oldest;
   logic code_settling, code_settling_next;
+  logic between, between_next;                     // no micro-op of the head's instruction (batch) retired
   // a store's data's unmasked exception that suppresses it (IE, OE or UE: the x87's rule)
   function automatic logic suppresses(input x87_raised_t data_raised, input logic [5:0] masks);
     automatic logic [5:0] unmasked = data_raised.exceptions & ~masks;
     suppresses = unmasked[X87_IE] || unmasked[X87_OE] || unmasked[X87_UE];
   endfunction
   always_ff @(posedge clk) code_settling <= !reset && code_settling_next;
+  always_ff @(posedge clk) between <= reset || flush || between_next;
+  assign boundary = between && valid[entry(head)] && !newborn(entry(head)) && !code_settling;
   // a load's outcome is written a clock after its done (load_complete: the load's result), so a load retiring
   // the clock after its done takes it as it is written: each retiring slot's entry, that write over it (the
   // load's x87 value and raised flags: x87_complete's and raise's [1])
@@ -399,6 +411,7 @@ module rob
     logic       before_result;                       // an operation's unmasked IE, DE or ZE
     going = !hold && !code_settling;
     code_settling_next = 1'b0;
+    between_next = between;
     written = code_written;
     code_written_next = code_written;
     keeps = keeping;
@@ -455,6 +468,7 @@ module rob
       ended = ended || allocated_read[k].last;
       retire[k] = going;
       retire_last[k] = allocated_read[k].last || redirect[oldest[k]] && allocated_read[k].exits;
+      if (going) between_next = retire_last[k] || allocated_read[k].after == AFTER_BATCH;
       written = written || writes_code[oldest[k]];
       retire_raised[k] = allocated_read[k].raises ? slot_raised[k] : '0;
       unmasked = retire_raised[k].exceptions & ~masks;
@@ -498,6 +512,7 @@ module rob
       retire_segment[k] = allocated_read[k].segment;
       retire_state_made[k] = allocated_read[k].state_made;
       retire_x87_state[k] = allocated_read[k].x87_state;
+      retire_after[k] = allocated_read[k].after;
     end
     retired_masks_next = masks;
   end

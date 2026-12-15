@@ -217,7 +217,9 @@ package hpro_pkg;
   // an event, as a raising micro-op's value carries it to retirement (KIND_EVENT's immediate; #DE's: 0) and the
   // front end's delivery takes it: its vector and error code; a trap's pushed EIP is its instruction's next one
   typedef struct packed {
-    logic [4:0]  unused;
+    logic [3:0]  unused;
+    logic        external;               // INTR's or NMI's (interrupts.sv): its own EIP pushed, as a fault's, but
+                                         // with RF as it stands
     logic        software;               // INTO's (as INT n's: no EXT in its delivery's error codes)
     logic        trap;                   // (INTO's)
     logic        has_code;
@@ -801,6 +803,16 @@ package hpro_pkg;
     status_action_t action;
   } x87_effect_t;
 
+  // the boundary after a micro-op (step4_plan.md M6d: where an external event may be taken): its
+  // instruction's last micro-op's, or a REP string's batch's (a boundary within the instruction, the model
+  // standing between two elements)
+  typedef enum logic [2:0] {AFTER_NOTHING,         // (an instruction's end: a boundary)
+                            AFTER_BATCH,           // a REP string's batch ended, another follows: a boundary
+                            AFTER_SHADOW,          // the next boundary takes no event (STI from IF clear, MOV SS,
+                                                   // POP SS)
+                            AFTER_IRET,            // IRET: NMI no longer blocked
+                            AFTER_HLT              // HLT: the core rests until an event (rename stops after it)
+                           } after_t;
   // what a micro-op does to the machine as it commits, beyond its value (M6)
   typedef enum logic [2:0] {COMMIT_NOTHING,
                             COMMIT_WRITE_BACK,       // WBINVD, INVD: the data cache's walk (data_memory.sv)
@@ -844,7 +856,7 @@ package hpro_pkg;
     logic         last;                  // the instruction's last micro-op
     logic         exits;                 // ... or, when it redirects, its last (a REPE's or REPNE's exit)
     commit_action_t commit_action;       // what it does to the machine as it commits
-    logic         halts;                 // HLT's: rename stops at it (M6d: until an interrupt)
+    after_t       after;                 // the boundary after it (after_t)
     logic         assists;               // its instruction takes the assist (its first micro-op: a stack
                                          // fault's, x87_decode.sv)
     x87_format_t  x87_format;            // an x87 load's or store data's format (x87_format_t)

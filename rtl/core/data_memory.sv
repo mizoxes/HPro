@@ -30,7 +30,8 @@
 // waits for. No data read starts while the walk owns the flush: its line
 // leaves the cache before its dirty bytes reach the write buffer, and a
 // read of it then (a locked head access, LTR's) would pass their write.
-// Not yet: special cycles, INTA, HOLD, AHOLD and EADS# (M6).
+// The core's own cycles (M6d): a special cycle (HLT's halt, a shutdown's) and INTR's INTA pair, passed to the
+// bus interface. Not yet: the flush and write-back special cycles, HOLD, AHOLD and EADS# (M6g).
 module data_memory (
   input  logic         clk,
   input  logic         reset,
@@ -78,6 +79,15 @@ module data_memory (
   output logic         code_store,            // a store written: its lines (its first byte's, its last's)
   output logic [1:0][31:4] code_store_lines,
   // the bus pins (active-low pins as levels: 0 asserted)
+  // the core's own cycles: a special cycle's request (its byte enables, 1 = asserted: halt 0100, shutdown 0001;
+  // dropped when accepted), INTR's INTA pair's (the vector at its second cycle's ready)
+  input  logic         special_request,
+  input  logic [3:0]   special_bytes,
+  output logic         special_accepted,
+  input  logic         inta_request,
+  output logic         inta_accepted,
+  output logic         inta_done,
+  output logic [7:0]   inta_vector,
   output logic [29:0]  bus_a,                // A31-A2
   output logic [3:0]   bus_be_n,
   output logic         bus_ads_n,
@@ -236,8 +246,9 @@ module data_memory (
     .store_bit11(1'b0), .code_valid(code_last_valid), .code_line(code_last_line), .code_bytes(code_last_bytes),
     .xfer(transfer), .xfer_dword(transfer_dword), .xfer_data(transfer_data), .xfer_code(), .xfer_io(),
     .line_first, .line_last, .line_cacheable, .fb_idle(fill_idle), .install_code(code_install),
-    .special_req(1'b0), .unpaged_pcd(1'b0), .unpaged_pwt(1'b0), .special_be('0), .special_accept(),
-    .special_done(), .inta_req(1'b0), .inta_accept(), .inta_done(), .inta_vector(), .code_dropped(),
+    .special_req(special_request), .unpaged_pcd(1'b0), .unpaged_pwt(1'b0), .special_be(special_bytes),
+    .special_accept(special_accepted), .special_done(), .inta_req(inta_request), .inta_accept(inta_accepted), .inta_done,
+    .inta_vector, .code_dropped(),
     .install_line(code_install_line), .install_bytes(code_install_bytes),
     .a(bus_a), .be_n(bus_be_n), .ads_n(bus_ads_n), .m_io(bus_m_io), .d_c(bus_d_c), .w_r(bus_w_r),
     .blast_n(bus_blast_n), .lock_n(bus_lock_n), .pcd(bus_pcd), .pwt(), .d_out(bus_d_out), .d_drive(bus_d_drive),
