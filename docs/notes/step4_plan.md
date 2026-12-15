@@ -186,7 +186,7 @@ Latencies (`tools/latency.py`): every multiply 4 (IMUL r,r; r,r,i; r,m; MUL r32;
      - **The user's decision (2026-12-11), on those numbers: out of order, its area cut** to the standalone budget (about 24K ALMs with x87), D21 whole: the expensive blocks rebuilt leaner, each measured against the budget; if a step shows the DE10-Nano can't be reached, stop and report.
      - **The user's decision (2026-12-12): a larger FPGA.** Asked whether the CPU needs a bigger part to sit comfortably: yes, as specified (the Pentium Pro's widths and clocks, x87 at its latencies), the whole design about 65K ALMs now and perhaps 45-55K after the area work, against the DE10-Nano's 41,910; on an A9-class part it fills about half, leaving the fitter room to duplicate for speed, SignalTap room for the bring-up, and room to grow. **Target: the 5CEFA9F23C7** (Cyclone V E A9: 113,560 ALMs, 1,220 M10Ks, 342 DSPs; speed grade 7 as the DE10-Nano's I7, so the Fmax figures carry over; the GX C9 and GT D9 are the same die, so the board is open among them, chosen at M7), Quartus Lite as before (tools/quartus.sh). The same family and speed: Fmax stays about 75-90 MHz, demo1 about 20-25 fps; more would take a faster family (Quartus Pro). So area is no longer the work: M4c2, M5 (x87) and M6 (system) come first again, and area and Fmax are worked where a fit or a path asks. The block-RAM conversions above stay (they cost nothing and help Fmax).
      - **What the A9's room buys in clocks (2026-12-12, perf on Quake, HPro's sizes as the base: 3.666M clocks a frame; build/perf/size_sweep.txt, build/perf/a9/).** Rename waits on the front end 0.45 clocks a step and on the ROB 0.29; the bus is busy 26%. Smaller: ROB 24 +3.9%, 16 +12%; micro-op queue 8 +2.0%, 6 +9.7%; load queue 8 +1.5%, 6 +6.2%; rename and retire 2 wide +5.1%; the integer queue 8 +1.0%, the memory queue 6 +0.6%, the store queue 8 +0.5%. Larger: data cache 32K -2.7%; both caches 16K -1.9%; an L2 of 256K -3.6%; ROB 48 with the queues to match -3.1%, ROB 64 -6.9%; ROB 48, caches 16K/32K and the L2 together -7.6% (3.387M); with three decoders -9.9% (3.302M). So clocks a frame stay near the Pentium Pro's whatever the room: fps is Fmax's.
-     - **Fps against the Pentium Pro and z86 (2026-12-12).** A Pentium Pro 200 gives about 42-45 fps on demo1 (published: 41.9, 44.9), about 4.5M clocks a frame (its 66 MHz bus makes a miss dearer than perf's memory at the core's clock). z86 (an open-source out-of-order x86 on Xilinx UltraScale+, the 4-1-1 decoders, ROB 40, 16K/16K L1 and 512K L2) gives 37.8 fps at 150 MHz on a ZCU104 (about 4.0M clocks a frame), 22.5 on a KV260 with its lite core; its worst-case Fmax is 105-115 MHz. HPro on a Cyclone V: about 22-30 fps at 75-100 MHz. The user keeps the Cyclone V A9 (over the KV260); the board stays open to M7 (Intel's A9-class kit about $1,300; the BeMicro CV A9 has our die, C8, price unknown).
+     - **Fps against the Pentium Pro and z86 (2026-12-12).** A Pentium Pro 200 gives about 42-45 fps on demo1 (published: 41.9, 44.9; their document was not recorded, and a search on 2026-12-15 found only owners' reports on vogons.org, 45.9 and 47.3 fps with a 256 KB L2, resolution and settings unstated, and DOS Quake's assembly renderer, not D12's C-only binary: a rough figure, not a controlled one), about 4.5M clocks a frame (its 66 MHz bus makes a miss dearer than perf's memory at the core's clock). z86 (an open-source out-of-order x86 on Xilinx UltraScale+, the 4-1-1 decoders, ROB 40, 16K/16K L1 and 512K L2) gives 37.8 fps at 150 MHz on a ZCU104 (about 4.0M clocks a frame), 22.5 on a KV260 with its lite core; its worst-case Fmax is 105-115 MHz. HPro on a Cyclone V: about 22-30 fps at 75-100 MHz. The user keeps the Cyclone V A9 (over the KV260); the board stays open to M7 (Intel's A9-class kit about $1,300; the BeMicro CV A9 has our die, C8, price unknown).
      - **First fit on the A9 (2026-12-12, 13 ns): 44,497 ALMs (39%), 289 M10Ks, 7 DSPs, 34.9 MHz.** The slowest path (28.2 ns): a string's prefixes into the string sequencer's elements a clock, `(4 - first) / batched_size` a divider and `taken * batched_size` a DSP multiply, into the decode's count and the return stack's top. Both are now small tables (`elements_fitting`, `slots`: the values are at most four): 35.2 MHz, the slowest then fetch's turn.
      - **Fetch's turn, side by side (2026-12-12).** The first taken way was found in a chain through the eight ways (each compared with the one chosen so far, whose place was then chosen for the next), and the conditionals before it counted after it: from the BTB's and gshare's RAMs into the history, 26 ns. Now each way's place is compared with every other's at once (`earlier`; `ahead` the lower way first among equals, so one is chosen), the first taken an AND, the history's count from the same compares (strict, as before: fetch's history must stay commit's). 39.4 MHz; the slowest then the decode into the return stack.
      - **The return stack a step an instruction, its decoded push a clock later (2026-12-12).** The decoders' calls and returns moved the top through every micro-op slot up to each one's count (the string sequencer's, late); an instruction has one branch at most, so the stack now moves once an instruction by the decoder's kind (`branch`, a new output), and a call's return address is the aligned instruction's address and length (flops). 48.4 MHz, the slowest still decode (its prediction choosing the redirect's places) into the write of the stack's entries; so the decoded push is written the clock after (`pending`), from flops. Nothing on the right path reads the entry in between (after a redirect that clock refetches; without one the push is an indirect call's that fetch went past, the wrong path behind it until it executes): a bypass was built and a mutant without it survived, so it was dropped. The prediction mutants' anchors brought up to date (three had gone stale): all caught. 1,000 random programs (200 a mode), every directed suite, no instruction slower.
@@ -1508,6 +1508,27 @@ programs in core_random, D21's rows, mutants.
   (Quake's DOS extender may page), (5) M6f and M6g; (6) M7: the system on the ZCU104 (DDR4 through the
   processing system's ports, video, keyboard, the SD card), Quake's demo1, and a screenshot read from the
   frame buffer by the ARM side; timing toward 200 MHz alongside throughout.
+  **The user's direction (2026-12-15), for after M7: an Ethernet controller in the chipset (its requests
+  through HIC, M6d's INTR), and a small NT4-like operating system of our own with a driver for it.** Not
+  scheduled yet. To weigh then: the ZCU104's RJ45 port is wired to the processing system's Ethernet MAC, so
+  the controller's back end is either that MAC served by the ARM side, or a MAC in the fabric on another port.
+  **Decided (2026-12-15): Quake on the core in simulation (M7a) before M6e.** Quake's port (tests/quake) runs
+  flat at CPL 0 with no paging, interrupts, timer or keyboard (HSoC's quake_paged is a variant: paging off
+  against on cost it 0.8% of the clocks); it needs only memory, the console and frame ports and the display
+  controller's palette and VRAM. So the core can run it now, and it is both the shortest way to the user's
+  screenshot and the largest test the core has seen (a hundred million instructions against the model).
+  tb/quake (`make quake_core`): the core with tb/core's bus slave at seed 0 (its new high window places
+  E0000000h's VRAM at 64 MB, uncached), the model beside it at every retired instruction, each frame's screen
+  written as a PPM and compared with the model's. M6e to M6g follow it, for the ISA; Quake doesn't wait for them.
+  **Built (2026-12-15): M7a, Quake's demo1 on the core**, all 80 frames, 343.7M instructions in 393.6M clocks,
+  every frame's screen the model's to the pixel (the transcendentals' ulp never parted them). Over frames 5-80
+  (perf's range): **4.144M clocks a frame**, 0.94 instructions a clock (frames 13-80, the 3D view alone: 3.957M);
+  the 3D frames 0.86-0.94 a clock, the console's 1.05-1.08. That is on the bus at seed 0 (no waits: memory at
+  its best), so a ceiling: 36.2 fps at 150 MHz, 39.8 at 164.9, 48.3 at 200. Perf's estimate for HPro's sizes
+  was 3.666M with its slower memory: the core takes 13% more than the model of it, to be found (perf's
+  simplifications against the RTL's stalls) before trusting perf's sweeps again. The first screens:
+  build/quake_core/screen_NNN.ppm (tools/ppm_to_png.py). Next for fps: the bus given DDR4's latency through
+  the processing system (the board's memory), and the 13% found.
 - **Built (2026-12-15): first light, in simulation** (`make first_light`, part of `make test`). Decided: a test
   board that serves the core as tb/core's bus slave does at seed 0, so the core needs no change and a program's
   end on the board is the model's: rtl/bringup/test_board.sv (256 KB of block RAM, the 64 K ports with IN's
@@ -1585,6 +1606,46 @@ programs in core_random, D21's rows, mutants.
     between batches, an event at rest before its special cycle, NMI not ending a shutdown).
 - **M6e: paging** (stage E, docs/notes/paging.md): CR0.PG, the TLB and the walker (HSoC's), #PF with CR2, A and
   D bits, U/S, R/W, WP, PCD and PWT, INVLPG; code fetch translated; stores into code through another mapping.
+  - **M6e's design (decided 2026-12-15)**, HSoC's visible behaviour (~/HSoC/docs/notes/paging.md) kept:
+    - *The TLBs are HSoC's*: the main TLB 32 entries, 4 ways of 8 sets (linear 14:12), pseudo-LRU, in flops,
+      read by the load port and the store address port each (two read ports; a wrong-path lookup may touch the
+      tree, as HSoC's may: tests rely on no victim); the code TLB 4 entries, true LRU. Stage E's programs
+      always INVLPG or reload CR3 after writing a PTE, so the TLBs need hold nothing stale the model wouldn't.
+    - *The lookup beside the cache's, no clock added* (the load stays at 3, D21): the address stage reads the
+      TLB's set by linear 14:12 (a short carry from the adder's low bits), registered with the arrays' read;
+      the memory stage compares the set's four linear tags and, at once, each cache way's tag with each TLB
+      way's frame (16 compares of 20 bits), the hit the OR of both agreeing (HSoC's tlb_cs form, as its
+      dcache's paged compares). Without PG the frame is the linear page.
+    - *Walks only for the oldest* (the model sets A and D only for instructions it runs, so no walk may be
+      speculative): a load or store address that misses the TLB is done with `page_miss`; at retirement the
+      ROB stops before it, as for an event, and the walker (page_unit) runs as a head access: the directory
+      and table entries read single (no line filled, the table's PCD and PWT on the pins), A and D set by a
+      locked read-modify-write each where they change; a fault is #PF (CR2, the error code); else the TLB is
+      filled and the instruction refetched (the assist's flush). A write to an entry with D clear, and a
+      locked read (checked as a write), walk again the same way. The cost, a refill of the window, falls only
+      on misses (HSoC measured paging at +0.8% on its in-order core; Quake's port runs without it).
+    - *Data cache aliases* (its 8 KB ways index by linear 12:4, so a physical line could sit in two sets):
+      the tags become physical 31:12; a line is installed only after its other set (linear bit 12 flipped)
+      is flushed of it, through the existing flush (a dirty copy written back first). So a physical line is
+      in one place at a time, and a store or load through the alias misses, fills, and moves it. Only under
+      PG; rare outside stage E's aliases. (8 ways of 4 KB would avoid it at twice the compares on the load's
+      path; the PPro's 8 KB L1 had none to avoid.)
+    - *The store queue's forwarding* compares linear addresses, as now, and under PG also blocks a load
+      whose dwords match an older store's in page offset (11:2) but not in page: it waits until the store is
+      written (the Pentium Pro's 4K aliasing, the same clocks). Stores carry their frame from their lookup
+      for the cache's physical compares and the code side's invalidation.
+    - *Fetch*: the code cache's tags (2 KB ways: no alias) become physical 31:11, compared in the asking clock
+      against each code TLB entry's frame at once (the target is registered before it is asked); no entry
+      for the page: neither hit nor miss, and the page is looked up in the main TLB, or walked only when the
+      ROB is empty with fetch waiting at an instruction's start (HSoC's exactness: no A bit set for a fetch
+      the model never makes). A fetch #PF rides with the bytes, as CS's limit fault does. The code lines in
+      flight and the code cache's invalidation compare physical lines under PG, so a store through another
+      mapping is seen (stage E's patched routines).
+    - *INVLPG and a CR3 write* drop the page or all from both TLBs and refetch (serializing, as now for CR
+      writes); PG's change refetches too. PCD and PWT go out with every cycle (D88), CR0.CD forcing PCD.
+    - *Order of the work*: the walker and #PF with the main TLB on the data side first (stage E's loads and
+      stores, aliases included), then fetch translated, then the SMC compares physical; mutants and stage E
+      throughout.
 - **M6f: debug**: TF's single step, DR0 to DR7, #DB, RF, the instruction and data breakpoints, the test
   registers.
 - **M6g: the x87's events and the cache's system side**: #MF, #NM (CR0's EM, MP, TS, WAIT), the snoop of a dirty

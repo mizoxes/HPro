@@ -22,14 +22,18 @@
 // PCD): the testbench checks that every older store, and no younger, is in
 // memory by then. `written` lists the memory bytes the bus wrote (the
 // testbench takes them each clock); `io_wrote` a dword written to the ports
-// this clock (the testbench's IRQ_PORT).
+// this clock (the testbench's IRQ_PORT). A memory address at or past
+// `high_from` is served from `high_to` on in the memory (tb/quake: the
+// board's VRAM at E0000000h).
 #include <cstdint>
 #include <cstdio>
 #include <vector>
 
 struct BusSlave {
     int max_wait = 0, burst_percent = 100, boff_rate = 0;
-    uint32_t uncached_from = ~0u, uncached_to = ~0u;   // reads in [from, to) get KEN# inactive
+    uint32_t uncached_from = ~0u, uncached_to = ~0u;   // reads in [from, to) (placed: below) get KEN# inactive
+    uint32_t high_from = 0;                            // the high window (0: none): its first address, its place
+    size_t high_to = 0;
     uint32_t random_state = 1;
     // the cycle under way
     bool active = false, write = false, io = false;   // (io: an I/O cycle)
@@ -72,6 +76,10 @@ struct BusSlave {
     int error(const char *what) { fprintf(stderr, "bus: %s (address %08X)\n", what, dword << 2); return 1; }
 
     // before each clock's edge, the core's pins settled: the slave's pins for this edge (0 or an error)
+    // a memory byte's place in the memory (`mask` its size less one)
+    size_t place(uint32_t address, size_t mask) const {
+        return (high_from && address >= high_from ? high_to + (address - high_from) : address) & mask;
+    }
     template <class Core> int clock(Core &core, std::vector<uint8_t> &memory, std::vector<uint8_t> &ports) {
         size_t mask = memory.size() - 1;
         core.bus_rdy_n = 1;
@@ -143,7 +151,7 @@ struct BusSlave {
             if (goes_on) first = continue_first; else line_reading = false;
             continuing = false;
             wait = max_wait ? random() % (max_wait + 1) : 0;
-            uint32_t address = (dword * 4) & mask;
+            uint32_t address = (uint32_t)place(dword * 4, mask);
             ken = !write && !io && !special && !inta && !(address >= uncached_from && address < uncached_to);
             core.bus_ken_n = !ken;
             cycles++;
@@ -168,11 +176,14 @@ struct BusSlave {
         if (write) {                                // a write: one transfer
             if (!last) return error("a write without BLAST#");
             if (!core.bus_d_drive) return error("a write without its data");
-            std::vector<uint8_t> &space = io ? ports : memory;
             for (int k = 0; k < 4; k++)
                 if (!(core.bus_be_n >> k & 1)) {
-                    space[(dword * 4 + k) & (space.size() - 1)] = (uint8_t)(core.bus_d_out >> (8 * k));
-                    if (!io) written.push_back((dword * 4 + k) & mask);
+                    uint8_t byte = (uint8_t)(core.bus_d_out >> (8 * k));
+                    if (io) ports[(dword * 4 + k) & (ports.size() - 1)] = byte;
+                    else {
+                        memory[place(dword * 4 + k, mask)] = byte;
+                        written.push_back(place(dword * 4 + k, mask));
+                    }
                 }
             if (io) { io_wrote = true; io_dword = dword; io_value = core.bus_d_out; }
             core.bus_rdy_n = 0;
@@ -190,7 +201,7 @@ struct BusSlave {
             active = false;
             return 0;
         }
-        for (int k = 0; k < 4; k++) value |= (uint32_t)memory[(dword * 4 + k) & mask] << (8 * k);
+        for (int k = 0; k < 4; k++) value |= (uint32_t)memory[place(dword * 4 + k, mask)] << (8 * k);
         core.bus_d_in = value;
         // the line: KEN# active at the edge before its first transfer
         if (!line_reading && ken_before && !pcd) { line_reading = true; line_count = 0; lines++; }

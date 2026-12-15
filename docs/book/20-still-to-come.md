@@ -157,5 +157,8 @@ their age. The model gives about 1.6% of a frame for it.
   board-side helpers: booting, the disk image, the keyboard. Memory is the
   processing system's DDR4 behind its AXI ports. A miss costs more there than
   in the performance model, and an L2 in UltraRAM is the answer to measure.
-- **Quake in simulation** against its trace first, clocks a frame against the
-  model. Then on the board, `timedemo demo1`.
+- **Quake in simulation** (M7a, built: `make quake_core`, tb/quake). Demo1's
+  80 frames run on the core beside the model, every screen the model's to the
+  pixel: 4.14M clocks a frame over frames 5-80 with memory at its best (no
+  waits), 13% more than the performance model's figure, which is to be
+  explained. Then on the board, `timedemo demo1`.
