@@ -665,7 +665,8 @@ module core
   logic             retry_merged_in_rob, load_w_merged_in_rob;
   tag_t             retry_merged_source, load_w_merged_source;
   logic [63:0]      data_read_bytes;
-  logic [1:0]       data_read_hit;
+  logic [1:0]       data_read_hit, data_read_mapped;
+  logic             data_read_table;
   logic [31:0]      load_w_address;
   logic [1:0]       load_w_size;
   logic [63:0]      load_w_bytes;
@@ -700,7 +701,7 @@ module core
     .all_finishing_valid(producer_finishing_valid), .all_finishing_tag(producer_finishing_tag), .all_w_valid(producer_w_valid), .all_w_tag(producer_w_tag),
     .all_w_result(producer_w_result),
     .segment_base, .descriptors, .a_valid(load_a_valid), .a_tag(load_a_tag),
-    .data_read_dword, .data_read_next_dword, .data_read_at_head, .data_read_bytes, .data_read_hit, .data_read_held,
+    .data_read_dword, .data_read_table, .data_read_next_dword, .data_read_at_head, .data_read_bytes, .data_read_hit, .data_read_held,
     .m_valid, .m_tag, .m_address, .m_next_dword, .m_previous_dword, .m_size, .m_format, .m_store, .m_load, .forward, .forward_store, .forward_shift, .w_forward_store(forwarding_store),
     .w_forward_shift(forwarding_shift),
     .forward_data, .blocked, .blocked_on, .blocked_until_written,
@@ -897,7 +898,10 @@ module core
   end
   data_memory u_data_memory (
     .clk, .reset, .read_dword(data_read_dword), .read_next_dword(data_read_next_dword),
-    .read_at_head(data_read_at_head), .read_bytes(data_read_bytes), .read_hit(data_read_hit), .read_held(data_read_held),
+    .read_at_head(data_read_at_head),
+    .read_user(architectural[SELECTOR + int'(SEGMENT_CS)][1:0] == 2'd3 && !data_read_table),
+    .read_bytes(data_read_bytes), .read_hit(data_read_hit), .read_mapped(data_read_mapped), .read_held(data_read_held),
+    .paging(architectural[CR0][31]),
     .miss(load_w_blocked && load_w_missed), .miss_dword(load_w_missed_dword), .miss_at_head(load_w_at_head),
     .miss_function(load_w_function), .miss_offset(load_w_address[1:0]), .miss_size(load_w_size),
     .miss_data(architectural[TEMPORARY]), .fill_ended, .fill_uncached,   // (OUT's data: its move committed)

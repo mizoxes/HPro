@@ -109,6 +109,7 @@ module load_port
   output tag_t                           a_tag,
   // the data cache: asked for a dword and the next in the address stage, answered in the memory stage
   output logic [31:2]                    data_read_dword,
+  output logic                           data_read_table,  // ... a descriptor table's (supervisor, paged: M6e)
   output logic [31:2]                    data_read_next_dword,
   output logic                           data_read_at_head, // the oldest load's retry
   input  logic [63:0]                    data_read_bytes,
@@ -302,6 +303,7 @@ module load_port
   assign data_read_dword = address[31:2];
   assign data_read_next_dword = a_retry ? a_next[31:2] : linear_next[31:2];
   assign data_read_at_head = a_at_head;
+  assign data_read_table = a_format == X87_FORMAT_DESCRIPTOR;
   logic m_at_head;
   load_function_t m_function;
   logic           m_data_pointer;

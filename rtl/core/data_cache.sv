@@ -61,7 +61,11 @@ module data_cache (
   // the load's lookup: in its address stage, its dword and the next
   input  logic [31:2]       read_dword,
   input  logic [31:2]       read_next_dword,
-  // ... and in its memory stage, the two dwords and whether each one's line is here
+  // ... and in its memory stage, each bank's candidate frames (physical 31:12: where its line's page may be,
+  // data_memory's TLB lookup; without paging the linear 31:12 alone), the two dwords, and whether each one's
+  // line is here
+  input  logic [1:0][3:0][19:0] read_frames,
+  input  logic [1:0][3:0]   read_frame_valid,
   output logic [63:0]       read_bytes,
   output logic [1:0]        read_hit,
   // a committed store (the store queue's oldest unsent): a dword's and the next's byte lanes
@@ -153,7 +157,6 @@ module data_cache (
 
   // ---- the load's lookup (its port taken a clock for a dirty line leaving: stealing) ----
   logic [31:4]          read_line0, read_line1;
-  line_tag_t [1:0]      m_tag;                   // the memory stage: each bank's line's tag
   logic                 m_bank0, m_bank1;        // ... the two dwords' banks and places in their lines
   logic [1:0]           m_index0, m_index1;
   logic                 stealing, m_stolen;      // the arrays read for the leaving line (the load's lookup lost)
@@ -164,7 +167,6 @@ module data_cache (
     for (int k = 0; k < 2; k++) load_set[k] = stealing ? leaving_set : set_of(in_bank(1'(k), read_line0, read_line1));
   always_ff @(posedge clk) begin
     m_stolen <= stealing;
-    for (int k = 0; k < 2; k++) m_tag[k] <= tag_of(in_bank(1'(k), read_line0, read_line1));
     m_bank0 <= read_line0[4];
     m_bank1 <= read_line1[4];
     m_index0 <= read_dword[3:2];
@@ -177,10 +179,11 @@ module data_cache (
       bank_hit[k] = 1'b0;
       bank_line[k] = '0;
       for (int v = 0; v < WAYS; v++)
-        if (load_tag[k][v].valid && load_tag[k][v].tag == m_tag[k]) begin
-          bank_hit[k] = 1'b1;
-          bank_line[k] = bank_line[k] | line_data[k][v];
-        end
+        for (int j = 0; j < 4; j++)   // (16 compares a bank, each way's tag against each candidate)
+          if (load_tag[k][v].valid && read_frame_valid[k][j] && load_tag[k][v].tag == read_frames[k][j]) begin
+            bank_hit[k] = 1'b1;
+            bank_line[k] = bank_line[k] | line_data[k][v];
+          end
     end
   assign read_bytes = {bank_line[m_bank1][m_index1], bank_line[m_bank0][m_index0]};
   assign read_hit = {bank_hit[m_bank1], bank_hit[m_bank0]} & {2{!m_stolen}};

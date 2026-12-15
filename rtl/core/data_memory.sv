@@ -41,8 +41,12 @@ module data_memory (
   input  logic [31:2]  read_dword,
   input  logic [31:2]  read_next_dword,
   input  logic         read_at_head,
+  input  logic         read_user,          // ... its privilege (user: CPL 3, not a descriptor table's)
   output logic [63:0]  read_bytes,
   output logic [1:0]   read_hit,
+  output logic [1:0]   read_mapped,        // ... and whether each dword's page is mapped for it (M6e)
+  // paging (M6e): CR0.PG committed (a write of CR0 refetches what follows it)
+  input  logic         paging,
   output logic         read_held,
   // a load's miss (taken when the fill buffer is idle): a line, or the oldest load's head access (its first
   // dword, function, first byte's offset, size, and OUT's EAX); an access's end (loads waiting for one
@@ -172,8 +176,51 @@ module data_memory (
       end
     end
 
+  // ---- the main TLB (tlb.sv, M6e): the load's lookup, in its memory stage, of each bank's line's page. A
+  // TLB way hitting the page gives its frame as a candidate the cache's tags are compared with; the page is
+  // mapped for the load when a way hits that the privilege may read (U for a user's). Without paging the
+  // linear page is the one candidate. The replacement tree moves on fills alone: what the TLB holds is
+  // never seen by a program (stage E's programs drop an entry after writing it, and the model keeps none)
+  logic [31:0]       tlb_valid, tlb_u, tlb_w, tlb_d, tlb_pcd, tlb_pwt;
+  logic [31:0][16:0] tlb_tag;
+  logic [31:0][19:0] tlb_frame;
+  // the plain lookup: the store address port's (its page, given with the store; M6e1's step 2)
+  logic [31:12]      store_page, store_frame;
+  logic              store_page_hit, store_u, store_w, store_d, store_pcd, store_pwt;
+  logic [1:0]        store_hit_way;
+  assign store_page = '0;
+  tlb u_tlb (.clk, .rst(reset), .page(store_page), .hit(store_page_hit), .hit_way(store_hit_way),
+    .frame(store_frame), .u(store_u), .w(store_w), .d(store_d), .pcd(store_pcd), .pwt(store_pwt),
+    .touch(1'b0), .touch_set(3'd0), .touch_way(2'd0), .fill(1'b0), .fill_page(20'd0), .fill_frame(20'd0),
+    .fill_u(1'b0), .fill_w(1'b0), .fill_d(1'b0), .fill_pcd(1'b0), .fill_pwt(1'b0), .drop(1'b0), .drop_page(20'd0),
+    .flush(1'b0), .e_valid(tlb_valid), .e_tag(tlb_tag), .e_frame(tlb_frame), .e_u(tlb_u), .e_w(tlb_w),
+    .e_d(tlb_d), .e_pcd(tlb_pcd), .e_pwt(tlb_pwt));
+  logic [31:4]          m_read_line0, m_read_line1;
+  logic                 m_read_user;
+  always_ff @(posedge clk) begin
+    m_read_line0 <= read_dword[31:4];
+    m_read_line1 <= read_next_dword[31:4];
+    m_read_user <= read_user;
+  end
+  logic [1:0][3:0][19:0] read_frames;
+  logic [1:0][3:0]       read_frame_valid;
+  logic [1:0]            bank_mapped;
+  always_comb
+    for (int k = 0; k < 2; k++) begin
+      automatic logic [31:12] page = m_read_line0[4] == 1'(k) ? m_read_line0[31:12] : m_read_line1[31:12];
+      bank_mapped[k] = !paging;
+      for (int j = 0; j < 4; j++) begin
+        automatic logic [4:0] entry = {page[14:12], 2'(j)};
+        automatic logic hits = tlb_valid[entry] && tlb_tag[entry] == page[31:15];
+        read_frames[k][j] = paging ? tlb_frame[entry] : page;
+        read_frame_valid[k][j] = paging ? hits : j == 0;
+        if (paging && hits && (!m_read_user || tlb_u[entry])) bank_mapped[k] = 1'b1;
+      end
+    end
+  assign read_mapped = {bank_mapped[m_read_line1[4]], bank_mapped[m_read_line0[4]]};
+
   data_cache u_cache (
-    .clk, .reset, .read_dword, .read_next_dword, .read_bytes(cache_bytes), .read_hit,
+    .clk, .reset, .read_dword, .read_next_dword, .read_frames, .read_frame_valid, .read_bytes(cache_bytes), .read_hit,
     .store, .store_dword, .store_lanes, .store_data, .store_unlocks, .write_buffer_tight(tight), .store_accepted, .store_released,
     .store_writing(code_store), .store_writing_lines(code_store_lines), .push, .push_dword, .push_lanes, .push_data, .push_unlock, .asking, .asked_line, .asked_taken(store_miss), .uncacheable,
     .install, .install_line, .install_bytes, .install_cancelled, .install_accepted, .install_ended,

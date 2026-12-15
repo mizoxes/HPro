@@ -1721,7 +1721,17 @@ programs in core_random, D21's rows, mutants.
       matters. A load needs U when user; a store needs W when user or WP, and D set (else the walker sets it).
       Stores take their frames (of their two lines' pages) from the store address port's lookup into the store
       queue, for the cache's S1 compare and the write buffer's physical address. The fill buffer carries a
-      miss's physical line for the bus and its linear bit 12 for the install's set.
+      miss's physical line for the bus and its linear bit 12 for the install's set. The interface: in the
+      memory stage data_memory gives the cache each bank's candidate frames (a TLB way's frame where it hits
+      the bank's page; without PG the linear 31:12 alone), and the load port each dword's `mapped` (its page
+      hit with the rights the access needs); a miss's dword is made physical with the frames registered from
+      the same pass (a retry passes the memory stage again, so a TLB fill between can't stale it). A page
+      miss travels as the segment fault does (the load port's done, the ROB's bit for each entry), its linear
+      address as the micro-op's result value (it has none else), as a descriptor load's assist passes its
+      form. *Built so far (2026-12-15):* the refetch after CR0 and CR3 writes; the cache's tags at 31:12; the
+      TLB in data_memory with the load's lookup (candidate frames into the cache's compare, `mapped` out,
+      the privilege the committed CPL's and a descriptor table's supervisor); no fills yet (the walker is
+      step 4), so nothing runs paged on the core yet.
 - **M6f: debug**: TF's single step, DR0 to DR7, #DB, RF, the instruction and data breakpoints, the test
   registers.
 - **M6g: the x87's events and the cache's system side**: #MF, #NM (CR0's EM, MP, TS, WAIT), the snoop of a dirty
