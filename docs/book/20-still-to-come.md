@@ -144,11 +144,11 @@ restored from a checkpoint taken at the branch, the ROB's and queues' tails
 move back, and younger micro-ops are dropped from the queues and ports by
 their age. The model gives about 1.6% of a frame for it.
 
-## 20.4 M7: Quake on the KV260
+## 20.4 M7: Quake on the ZCU104
 
-- **The flow moves to Vivado**: the free edition, with the Zynq UltraScale+
-  and Kria devices. The block RAM wrappers gain Xilinx's style hints, and
-  the core is synthesized for its first LUT and Fmax figures.
+- **The flow is Vivado's** (chapter 19), the core placed and routed on the
+  board's XCZU7EV; first light runs the test programs on the board
+  (chapter 18).
 - **The board**: the ARM processing system takes the roles of HSoC's
   board-side helpers: booting, the disk image, the keyboard. Memory is the
   processing system's DDR4 behind its AXI ports. A miss costs more there than

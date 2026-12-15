@@ -1518,8 +1518,51 @@ programs in core_random, D21's rows, mutants.
   processing system to write or boot for the first light, and the board's one USB cable does it. The ends come
   from the model (tools/first_light/expect.c: a program's first `jmp $`), leaving out what can't compare (RDTSC,
   the transcendentals' last ulp). The runs: reg, memory, io and full, each uncached and cached, as the model's.
+  *The bitstream (2026-12-15)*: tools/first_light.sh at 150 MHz (the MMCM's 1200 MHz VCO divided by 8) met
+  timing, worst slack +0.077 ns, on 142,370 LUTs (62%), 154.5 BRAM tiles, 157 DSPs. The board's steps:
+  docs/notes/first_light.md (JTAG to WSL through Vivado Lab's hw_server on Windows, or usbipd-win).
 - **M6d: external interrupts** (stage D): INTR (two INTA cycles) and NMI taken between instructions, the STI and
   MOV SS shadows, HLT woken; the testbench's injection told to the model at the same instruction.
+  - **M6d's design (decided 2026-12-15).** The model (exec.c's model_step) looks at each instruction boundary:
+    NMI first (an edge, held pending; blocked from its delivery until an IRET), then INTR when IF is set,
+    neither in a shadow (STI from IF clear, MOV SS, POP SS: the boundary after them); either wakes HLT, and
+    NMI ends a shutdown. Built as follows.
+    - *Taken at a boundary, before the head instruction, through the faults' path.* The ROB says when its
+      head is an instruction's first micro-op (`boundary`: no micro-op of the head's instruction retired yet);
+      an external event is taken there, before the instruction runs, as a fault at its address is: the flush,
+      then the front end's pseudo instruction delivers it (its pushed EIP the head's; EXT in any error code
+      its delivery raises, as USE_HANDLER_EXTERNAL already gives). Resting (HLT retired, or a shutdown),
+      the ROB is empty and the address is the one kept as the core came to rest: the HLT's next
+      instruction, or the shutdown's.
+    - *Only where the model could take it, never in doubt.* IF is the committed decoded flags' and taken
+      only when no committing micro-op writes them (CLI, STI, POPF, IRET, a delivery: that boundary is let
+      go, the next one is exact); the shadow is a flag the retiring instruction sets (the micro-op's
+      `shadows`: STI from IF clear, MOV SS and POP SS) and the next instruction's retirement clears; not
+      while an exception's delivery is in flight (the model delivers within the faulting step, so no
+      boundary lies between). A boundary let go costs only the clocks to the next one.
+    - *A head access is never flushed.* IN, OUT, an uncached or locked read happen once, when their
+      micro-op is the oldest; one under way makes the boundary unusable until its instruction retires, and
+      while an event waits at a boundary none starts (the load queue's head accesses wait).
+    - *INTR's vector from the INTA pair, before the flush*: at a usable boundary retirement holds (the ROB's
+      hold), the bus unit runs the locked INTA pair, and the vector at its second cycle's ready is the
+      event's. Holding at the boundary keeps the state the model takes it in exact while the pair runs
+      (nothing commits); NMI needs no pair. Once INTA starts, INTR is taken whatever the pin does then.
+    - *HLT retires*: rename stops after it (nothing younger is renamed until a flush), and its commit
+      rests the core with its next instruction's address; a halt special cycle goes out on the bus (and a
+      shutdown's at a shutdown), as the i486's (the data book: BE2# low for HLT, BE0# for shutdown, at
+      address 0). `halted` replaces `decode_halted` as the core's output.
+    - *Why this way*: no new delivery (one routine for every event, as M6c1 decided); a boundary is where the
+      model can stand, so the bench tells the model the event at the very boundary the core took it at
+      (HSoC's bench had to guess among orders); the hold costs only the INTA pair's clocks, and only when
+      an interrupt is taken. Interrupts within a REP string's batch wait for its end (at most 4096
+      elements), as the plan's batches allow (the bench then tells the model at the element the batch
+      ended).
+    - *The bench*: HSoC's schedule (tb/cpu/irq_schedule.h: INTR held with a vector from 20h-2Fh until the
+      second INTA, NMI a pulse, one at a time, nothing before the program first sets IF) and its directed
+      requests (a dword OUT to FFE4h), the bus slave answering INTA pairs and special cycles; when the
+      core takes one, the model is given it (its pin) at that boundary, and an event the model could take
+      must be taken within 16 instructions. HSoC's stage D random system programs (with HLT) and its
+      directed programs that raise interrupts.
 - **M6e: paging** (stage E, docs/notes/paging.md): CR0.PG, the TLB and the walker (HSoC's), #PF with CR2, A and
   D bits, U/S, R/W, WP, PCD and PWT, INVLPG; code fetch translated; stores into code through another mapping.
 - **M6f: debug**: TF's single step, DR0 to DR7, #DB, RF, the instruction and data breakpoints, the test

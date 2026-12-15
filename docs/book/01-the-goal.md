@@ -49,7 +49,10 @@ The target has moved as the design's size became known:
 - **a larger Zynq UltraScale+**, the ZU7EV's class (230K LUTs, as on the
   ZCU104 and ZCU106), the user's decision on 2026-12-14. The core came to
   138.9K LUTs once the cuts that cost no clocks were made, past the XCK26's
-  117K. The user chose the larger part over making the core slower to fit.
+  117K. The user chose the larger part over making the core slower to fit,
+  and on 2026-12-14 bought the board: AMD's **ZCU104** (XCZU7EV-2, 230K
+  LUTs, 312 BRAM36, 96 UltraRAMs, 1,728 DSPs, with DDR4 and DisplayPort on
+  its processing system).
 
 With it the clock goal became explicit: **200 MHz, with clocks per
 instruction the same as or fewer than the Pentium Pro's**, the paths

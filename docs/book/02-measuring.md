@@ -56,7 +56,7 @@ cost. Any instruction slower than the P6 fails the run, and so fails `make test`
 
 **FPGA tools at milestones.** Quartus (for the Cyclone V targets, until
 2026-12-12) built each milestone's core alone and reported its ALMs, block
-RAMs and Fmax. Vivado takes over for the KV260. Each block's cost was measured
+RAMs and Fmax. Vivado takes over for the Zynq UltraScale+ parts. Each block's cost was measured
 before it was built (docs/notes/proposal.md): for example, a unified 16-entry
 scheduler at 77 MHz against split 8-entry ones at 110 to 117. Those
 measurements chose the split schedulers (D16).

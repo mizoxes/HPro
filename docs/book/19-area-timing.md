@@ -74,7 +74,8 @@ widths. The user's decisions:
   made, a larger part instead (the ZU7EV's class) and a clock of 200 MHz
   with the Pentium Pro's clocks per instruction or fewer. A sweep had
   priced two cuts: rename and retire two wide saved 9.6K LUTs for 5.1% more
-  clocks a frame, and a store queue of 8 saved 2.7K for 0.5%.
+  clocks a frame, and a store queue of 8 saved 2.7K for 0.5%. The board is
+  the ZCU104 (XCZU7EV-2), bought the same day.
 
 ## 19.4 What sets the clock
 
@@ -88,7 +89,7 @@ On the A9 the slowest paths were found and taken apart one at a time:
   push written a clock later.
 
 The core reached 48.4 MHz on the Cyclone V, the slowest path still in decode.
-The next figures are Vivado's, for the KV260. z86, an open out-of-order x86,
+The figures from here on are Vivado's. z86, an open out-of-order x86,
 reaches 105 to 115 MHz worst case on UltraScale+, which shows what the
 fabric allows.
 

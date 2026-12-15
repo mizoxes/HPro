@@ -44,9 +44,11 @@ brief.
 
 ## Where the design stands
 
-As of 2026-12-12: milestones M1 to M5 are built. That covers the whole integer
-instruction set and the whole x87 out of order, branch prediction with resteer
-at the branch, the write-back data cache on the i486 bus, the code cache and
-self-modifying code. Every instruction built is at or under the Pentium Pro's
-clocks. The system (M6: protection, paging, interrupts) comes next, then Quake
-on the Kria KV260 (M7).
+As of 2026-12-15: milestones M1 to M5 are built, and M6's segments, protection
+and faults (M6a to M6c). That covers the whole integer instruction set and the
+whole x87 out of order, branch prediction with resteer at the branch, the
+write-back data cache on the i486 bus, the code cache and self-modifying code.
+Every instruction built is at or under the Pentium Pro's clocks. The core runs
+its test programs on a test board in simulation, ready for the ZCU104 (chapter
+18). The rest of the system (M6d to M6g: interrupts, paging, debug, the
+cache's system side) comes next, then Quake on the ZCU104 (M7).

@@ -41,7 +41,7 @@ write_checkpoint -force first_light.routed.dcp
 write_bitstream -force first_light.bit
 catch { write_debug_probes -force first_light.ltx }   ;# (the JTAG-to-AXI core's probes, for the hardware manager)
 TCL
-cd "$work" || exit 1
+cd "$work" && mkdir -p ip || exit 1
 (ulimit -v $(( ${VIVADO_MEMORY_GB:-12} * 1048576 )); LOCPATH=$HOME/.local/share/locale-hpro \
   LD_LIBRARY_PATH=$HOME/.local/lib/vivado-compat nice "$vivado" -mode batch -nojournal -log first_light.vivado.log \
   -source first_light.tcl > /dev/null 2>&1) || { echo "first_light.sh: failed (see $work/first_light.vivado.log)"; exit 1; }

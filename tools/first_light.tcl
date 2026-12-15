@@ -15,7 +15,7 @@ open_hw_target
 set device [lindex [get_hw_devices xczu7*] 0]
 current_hw_device $device
 set_property PROGRAM.FILE $bitstream $device
-set_property PROBES.FILE [file rootname $bitstream].ltx $device
+if {[file exists [file rootname $bitstream].ltx]} { set_property PROBES.FILE [file rootname $bitstream].ltx $device }
 program_hw_devices $device
 refresh_hw_device $device
 set axi [lindex [get_hw_axis] 0]

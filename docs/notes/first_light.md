@@ -1,0 +1,36 @@
+# First light on the ZCU104
+
+The core runs its random test programs on the board, each checked against the
+model's end (step4_plan.md, first light; the book's chapter 18.6). The board
+is driven over its USB JTAG through Vivado's JTAG-to-AXI master: no software on
+the ARM side is needed.
+
+## Once: the board and the JTAG cable
+
+1. Set the board's boot mode to JTAG (SW6: all four switches ON, as the ZCU104
+   user guide's table gives for JTAG boot), plug in the power and the micro-USB
+   cable to J164 (JTAG and the UARTs), and switch it on (SW1).
+2. The JTAG cable reaches WSL in one of two ways:
+   - **Vivado Lab Edition on Windows** (a free, small install): run its
+     `hw_server` on Windows; WSL's Vivado connects to it over TCP. With WSL's
+     mirrored networking the URL is `localhost:3121`; otherwise the Windows
+     host's address as WSL sees it (`ip route | awk '/default/ {print $3}'`),
+     port 3121, with the Windows firewall letting it through.
+   - **usbipd-win**: attach the board's FTDI device to WSL
+     (`usbipd bind`, then `usbipd attach --wsl`), and run `hw_server` in WSL
+     (Vivado's `bin/hw_server`); the URL is then `localhost:3121`. The cable
+     drivers must be installed in WSL (Vivado's `install_drivers`).
+
+## Each time
+
+```sh
+tools/first_light.sh build/vivado/first_light          # the bitstream (about an hour; one heavy job)
+python3 tools/first_light.py prepare build/first_light/board 20   # programs and the model's ends
+vivado -mode batch -source tools/first_light.tcl \
+  -tclargs localhost:3121 build/vivado/first_light/first_light.bit build/first_light/board/runs.list
+python3 tools/first_light.py compare build/first_light/board      # a line a program
+```
+
+The LEDs: GPIO_LED_0 lit while the core runs, GPIO_LED_1 a heartbeat (the
+core's clock is alive), GPIO_LED_2 the clock locked. A program that doesn't
+end in about two seconds is stopped and reported.
