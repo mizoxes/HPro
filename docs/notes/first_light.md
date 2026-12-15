@@ -34,3 +34,23 @@ python3 tools/first_light.py compare build/first_light/board      # a line a pro
 The LEDs: GPIO_LED_0 lit while the core runs, GPIO_LED_1 a heartbeat (the
 core's clock is alive), GPIO_LED_2 the clock locked. A program that doesn't
 end in about two seconds is stopped and reported.
+
+## Quake on the board (M7b)
+
+The core on the Quake board (rtl/bringup/quake_board.sv): Quake's memory in the processing system's DDR4,
+loaded over JTAG by xsdb (no software on the ARM side), the screen read back at a chosen frame.
+
+```sh
+tools/quake_board.sh build/vivado/quake_board                     # the bitstream and psu_init.tcl (one heavy job)
+make quake_files                                                  # build/quake: quake.bin, args.txt, id1/pak0.pak
+~/Xilinx/2026.1/Vivado/bin/xsdb tools/quake_board.tcl tcp:localhost:3121 build/vivado/quake_board build/quake 70 \
+  build/quake_board/board                                         # run to frame 70, its screen saved
+python3 tools/quake_board.py build/quake_board/board              # the console, and screen.png
+```
+
+Each frame's clocks print as Quake runs. In simulation the same board runs with a C++ DDR4 of a chosen latency
+(`make quake_board_sim QUAKE_BOARD_FRAME=70 QUAKE_DDR_LATENCY=30`), its screen compared with tb/quake's.
+
+The first build (2026-12-15, Vivado 2026.1, 4 threads, synthesis on one: about 6.3 GB at its peak) met 150 MHz
+with 0.184 ns to spare: 144,250 LUTs (62.6%), 87 block RAM tiles, 1 UltraRAM. Not yet run: the board arrives
+about 2026-12-16.
