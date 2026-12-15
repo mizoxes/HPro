@@ -1540,8 +1540,17 @@ programs in core_random, D21's rows, mutants.
   of the RTL (build/gap_profile, a scratch copy of tb/quake reading the ROB's and load queue's state) over frames
   13-14, in retirement slots lost a step (of 3 a clock): the ROB empty 0.11, done but held 0.03, the oldest not
   done 1.92: a load that missed 0.55 (about 11 clocks a fill at the head, on a bus with no waits), a load in
-  flight 0.09, blocked by a store 0.002, any other micro-op 1.30. Next: that other's units (x87, the divider,
-  the multiplier, chains of ALU), and the miss's clocks from the load to its retry, each against perf's.
+  flight 0.09, blocked by a store 0.002, any other micro-op 1.30. By instruction (the lost slots charged to the
+  next instruction retired, build/gap_profile/lost_at.txt): D_DrawSpans8's three FDIVs 14% (Quake's perspective
+  divide, 38 clocks in RTL and perf alike: the port's Sys_LowFPPrecision is empty, so PC stays at 64 bits,
+  where x86 Quake's sets 24 for its rendering and FDIV takes 18: an option, as it changes the binary measured,
+  not taken), VID_Update's REP MOVSD into the uncached VRAM 4% (16,000 dwords a frame at 4.9 clocks each, where
+  the bus at seed 0 needs 2: the write path's own clocks, about 46K a frame, and as many on the board, whose VRAM
+  answers at once), memcpy's REP MOVSD 5%, the texture fetch's misses 6%, IMUL with its load 5%, the span
+  drawers' IDIVs 4%. The VRAM copy's 4.9 clocks a dword are HSoC's bus rule that a read waits for the write
+  buffer to empty (biu.sv): each of the source's line misses (its 64 KB doesn't stay in the cache) waits for
+  the writes before it, 4 dwords at 2 clocks each, then fills; kept, as the bus's order is HSoC's spec. Next:
+  the miss's clocks from the load to its retry, against perf's.
   **Decided (2026-12-15): M7b, Quake on the ZCU104, before M6e**, as Quake needs nothing of M6e-g, and the board
   arrives now. No ARM software: xsdb (installed with Vivado) programs the bitstream, runs the processing system's
   psu_init (its DDR4 controller up), and loads Quake, its pak and its argument line straight into DDR4 over the
