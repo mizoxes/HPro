@@ -1768,7 +1768,12 @@ programs in core_random, D21's rows, mutants.
       ways 3.421M, 16 KB in 4 ways 3.432M; at 30 clocks (DDR4's) 4.400M, 4.417M (+0.4%) and 4.642M (+5.5%).
       8 ways was taken and then dropped: the user keeps 4 ways, and chose 16 KB in 4 ways of 4 KB over 32 KB with
       the alias logic (their decision, 2026-12-15): no alias, z86's L1D size; the 5.5% at DDR4 is the L2's to
-      take back (M7c).
+      take back (M7c). Measured on the RTL (tb/quake, a memory that answers at once): frames 2 and 3 take 6.20M and
+      6.16M clocks against 32 KB's 5.96M and 5.92M, +4.0% (perf said +0.5%: the RTL's fill costs more, about 11
+      clocks, no early restart). Asked again with that figure, the user keeps 16 KB in 4 ways of 4 KB
+      (2026-12-15): the L2 and the fill's early restart are to take the loss back. To frame 14
+      (build/quake_core_16k.log, every screen the model's): frames 5-12 5.975M clocks a frame (32 KB: 5.737M,
+      +4.2%), frames 13-14 3.146M (3.087M, +1.9%).
       *The order from here (2026-12-15, with the user).* M6e1's load side to a green commit (nothing changes
       without paging); then the measurements made board-true before more paging: HSoC's HIT (timer, I/O 40h) and
       HIC (interrupt controller, I/O 20h), unchanged, onto the Quake board, so Quake can time itself on the board
@@ -1777,6 +1782,148 @@ programs in core_random, D21's rows, mutants.
       early restart (a load now retries only after its line's install ends: about 11 clocks a fill at the head,
       the review's point), and the forward path's x87 conversion off the worst path (w_forward_store to
       result_x87_value, 17 levels). Then M6e1's store side and the code side, then HSoC's paging programs.
+      *A unified scheduler, tried (asked by the user, 2026-12-15): adopted only if it keeps the same or better
+      performance, else the split queues stay.* (1) Perf on Quake: unified sizes 20, 24, 32, 36 against the
+      split 12/16/8, clocks a frame; (2) Vivado on the XCZU7EV: the smallest unified size that matches,
+      alone (its wakeup and selection, its ports), against today's integer and memory queues built the same
+      way: it must reach 200 MHz, or not be slower than the core's worst path; (3) only then the RTL, the full
+      suite, tb/quake and the bitstream's timing. D16's figures were Quartus's on the Cyclone V (unified 16:
+      77 MHz; the split queues 110-117 MHz; +1.2% clocks split).
+      *The ablation table (2026-12-15, the user's ask: measure programs, not instructions).* Perf given a
+      Pentium Pro configuration (a unified 20-entry station, ROB 40, 8 KB caches of 32-byte lines, the code
+      4-way and the data 2-way, 4 misses in flight, its L2, and its predictor: two-level, 4 bits of local
+      history, to be added to perf), then HPro's choices swapped in one at a time, on Quake's two builds.
+      *The Pentium Pro's BTB and predictor, tried (asked by the user, 2026-12-15): adopted only if as good or better,
+      else ours stays.* Ours: 512 entries in 8 ways, a fetch block's branches in one set, gshare of 16 bits. The
+      PPro's: 512 entries in 4 ways by the branch's address, each entry its own 4 outcomes choosing among its 16
+      counters (perf's new `local_history=4`, from Agner Fog's description, recalled). Perf on Quake: ours; the
+      PPro's whole; its 4-way BTB with our gshare; our BTB with its local history. Then, if it holds, fetch's turn
+      with the entry's counter chosen by its own history, in Vivado at 200 MHz, before any RTL.
+      *Measured (build/perf/p6, frames 5-40, 16 KB data cache, split queues): ours 3.144M clocks a frame; the
+      PPro's whole (4-way BTB, local history 4) 3.328M (+5.8%); our BTB with local history 3.328M; a 4-way BTB
+      with our gshare 3.128M with the model's idealized history (block_history 0), 3.145M with fetch's (ours 8-way:
+      3.128M and 3.144M): the ways make no difference on Quake, the history's timing the 0.5%.* Decided: gshare
+      stays (local history loses 5.8%), and 8 ways stay: our BTB keeps a block's branches in one set (fetch reads
+      them with the block), and M4a3 measured four ways thrashing on a block of eight two-byte CALL r (CALL r;
+      RET 9.7 clocks: against D21). The PPro's 4 ways work there because it indexes by each branch's address,
+      which here would take several reads a block. *Schedulers:* unified 20 3.138M (-0.2%), 24 to 36 the same:
+      the clocks pass. *The loop alone in Vivado* (rtl/explore/explore_scheduler.sv on the XCZU7EV, at 4 ns,
+      build/vivado/scheduler; tools/vivado.sh now takes VIVADO_GENERICS): unified 20 entries for 6 ports 250 MHz,
+      11 levels, 4,475 LUTs; the integer queue's 12 for 2 ports 290 MHz, 9 levels, 1,237; the memory queue's 16
+      for 3 ports 270 MHz, 9 levels, 2,275. Decided: the split queues stay. The unified loop's ceiling is 7-14%
+      below theirs, and every block loses some of its own figure inside the whole core, so it would have the least
+      margin against 200 MHz; 0.2% of clocks doesn't pay for that, nor any LUTs saved.
+      *HIT and HIC on the Quake board (2026-12-15).* HSoC's hit.sv and hic.sv copied unchanged into rtl/chipset
+      (its commit named); quake_board decodes I/O 20h-3Fh and 40h-7Fh to them, answers the INTA pair (the first at
+      address 4) with the HIC's vector, and the HIC's INTR is the core's; the HIT's reference is 1 MHz
+      (quake_top: the core clock divided, 75 clocks a half period at 150 MHz; the bench the same). Checked by
+      `make board_timer` (in `test`): tests/board/timer.S reads both IDs, takes five of channel 0's interrupts
+      at 100 us through the HIC with HLT between, and times four periods by RDTSC, 60000 clocks within 1000 (a
+      copy expecting 50000 fails, as it must). The bench now ends at a halt only if no instruction retired since
+      its last check (a HLT waiting for an interrupt is not the end), and its EXPECTED "-" prints the console in
+      place of a screen. *Quake's time, decided:* the default binary keeps its 1/72 s a frame: it must stay
+      D12's, byte for byte (QUAKE_MD5, checked: unchanged), and the board's clocks a frame already give its
+      real rate on the hardware. (This corrects what I told the user: reading the HIT at timedemo's start and
+      end would have changed the default binary.) `make quake_real_time` builds sys_board.c with
+      QUAKE_REAL_TIME: Sys_FloatTime counts the HIT's microseconds, Host_Frame is given the time since the
+      last, and timedemo's closing line gives the real seconds and fps; for the board, not for comparisons.
+      Quake on the board's simulation with them (`make quake_board_sim QUAKE_BOARD_FRAME=2`, DDR4 at 30
+      clocks): frame 2's screen tb/quake's to the byte; frame 1 139.2M clocks, frame 2 8.75M (7.8M before on the
+      32 KB data cache: the 16 KB cache costs 12% at DDR4's latency, against 4% with no waits). The real-time
+      build on the same bench to frame 6 (build/board/real_time.log): it boots, plays demo1 with its time from
+      the HIT, frames 2-6 8.17M-8.70M clocks.
+      *The board's bitstream for its first day (2026-12-16):* tools/quake_board.sh with the HIT, the HIC and the
+      16 KB data cache met 150 MHz with 0.047 ns to spare, 146,369 LUTs (63.5%); kept in
+      build/vivado/quake_board_m7b. (Its script ended with a syntax error after Vivado had finished: I edited
+      tools/quake_board.sh while it ran, and a shell reads its script as it goes. A running script is not to be
+      edited, as the RTL a running build reads is not.)
+      **M7c built (2026-12-16): the L2 on the board, and a miss bringing 32 bytes.** rtl/bringup/l2_cache.sv
+      (and rtl/lib/ultra_ram.sv), between quake_board's bus and its AXI port: its line reads ask the L2, its
+      writes go to DDR4 and into the L2 (handed over while it is idle), a 32-byte line posted to holds back the
+      L2's read of it; the AXI read gives arlen, arburst and arsize (two WRAP beats of 16 bytes), the bench's
+      DDR4 serving bursts. fill_buffer.sv: after a cacheable line's install, its partner (bit 4 flipped) as a
+      second burst. Checked: make l2_cache (three seeds of 200,000; a copy whose write update is broken fails),
+      board_timer, core_directed, core_random (7 modes), core_string, core_smc; Quake on the board's
+      simulation to frame 5, its screen tb/quake's: frames 2-5 6.73M, 6.60M, 6.55M, 6.53M clocks (8.75M and
+      about 8.7M before; 6.20M-6.13M with memory answering at once), frame 1 106.6M (139.2M).
+      **The Pentium Pro's bus, measured (the user, 2026-12-16: "a bus similar to that of pentium pro if it will
+      boost speed significantly").** perf's new bus_bytes (4 the i486's, 8 the P6's), fills_in_flight (1: a fill
+      holds the bus from its address to its last transfer; more: a pipelined bus, only the transfers held) and
+      l2_on_bus (1: an L2 hit is a transfer over the bus, as on our board; 0: the P6's back side);
+      build/perf/bus. HPro as built (32-byte data fills, 1 MB L2 on the bus at 5 clocks), frames 5-40: 3.277M
+      and 2.306M. A 64-bit bus -1.9 / -3.6%; pipelined with 4 fills -1.5 / -2.4%; both -3.2 / -5.6%; the L2 on a
+      bus of its own alone -5.2 / -8.7%; all three -5.4 / -9.0%. (Frames 2-5: perf 5.23M against the board
+      simulation's 6.53M-6.73M: perf runs about 20% under the RTL, as M7a found.) **Decided: the L2 moves to the
+      core's side, the i486 bus stays.** The gain is the L2's place, not the bus: as the P6 has its L2 in its
+      package on a back-side bus, HPro's L2 goes beside its fill buffer on a wide path of its own, and only its
+      misses go out on the i486 bus (HSoC's, spec §5, kept). With it, the P6's wider and pipelined bus would add
+      0.2-0.3%: not worth changing HSoC's bus. To build: the L2 between the fill buffer (and the code cache's
+      fills) and the bus interface, a hit a line in about three clocks, a miss two i486 bursts; written through,
+      as now; and snooped with the L1 when M6g's snoop comes.
+      **Paging finished before the board (the user, 2026-12-16: "I want it fully working and ready before
+      deploying our bitstream on the FPGA", with HSoC's programs to test against).** So the order is now: M6e's
+      store side, INVLPG, the code side, then HSoC's paging, paging_data and paging_code on the core and stage
+      E's random programs (with mutants); the L2's move to the core's side after. *And Quake paged (the user,
+      2026-12-16: "we could test quake paged as hsoc did"):* `make quake_paged` on tb/quake with HSoC's
+      tests/board/quake_paged.asm and tools/quake_paged.py, read in place (the stub turns paging on before
+      Quake's start, its hunk and malloc area on shuffled frames, A and D clear), every frame's screen the
+      unpaged run's and the core the model's at each instruction; then on the board's simulation and the board.
+      It needs the code side (every fetch translated), so it is paging's last check; its clocks against the
+      unpaged run's give paging's cost (HSoC's: +0.8%).
+      *The store side's design (decided 2026-12-16).* (1) The lookup in the store's done stage (core.sv's, a
+      clock after its address, where the segment check is), from the TLB's flops as the load's, for each of
+      its two lines' pages: mapped when a way hits, U for a user's, W for a user's or under WP, and D set; else
+      the store address is done with a page miss (its walk a write's: D set by the walker, W checked). No
+      clock added: the done stage exists. Its linear address for CR2 and the walk is the first byte not
+      mapped (the store's own, or its next page's first). (2) The ROB keeps it beside the entry (a store
+      address has no result value): `page_writes` and the address in a small table written by the done port,
+      read at the head; walk_write from it. (3) The store queue takes the two frames at the done stage and
+      gives the cache physical dwords; a store crossing a page under PG is sent as two writes, its bytes in
+      each page with that page's frame (the head freed at the second's release), so nothing past the queue
+      sees a store across a page and every `dword + 1` there (S0's second line, the parked store's, the write
+      buffer's, the fill buffer's touch) stays right. Such stores are rare, and the i486 and the P6 write them
+      in two bus cycles too. (4) Forwarding stays linear; under PG a load whose dwords match an
+      older store's in page offset (11:2) but not in page is blocked until that store is written (two pages
+      may map one frame: the P6's 4K aliasing), made by comparing the low and high bits apart, the low alone
+      choosing under PG. (5) The code cache's tags stay linear until the code side (step after INVLPG), so a
+      store into code through another mapping waits for it.
+      *The ablation table, measured (build/perf/ablation: run.sh, split.sh, settings.sh; perf's new `p6_ports`,
+      the PPro's binding of multiplies, divides and the x87 to port 0).* Quake's frames 5-40, clocks a frame, C
+      build and assembly build, every row on the board's DDR4 (30 clocks to a line's first dword), HPro's
+      pipeline depth and latencies in all. The Pentium Pro (decode 3, a 6-entry micro-op queue, ROB 40, a
+      unified 20, its ports, 512 4-way BTB with local history 4, a return stack of 16, loads 16 and stores 12,
+      32-byte lines, 8 KB code 4-way and data 2-way, a 256 KB L2 at 6 clocks): 3.960M and 2.681M. Each of HPro's
+      choices alone in it: without the L2 +17.5% / +28.9%; the split queues +0.9 / +0.4%; HPro's ports -0.2 /
+      -0.1%; HPro's predictor -5.1 / -0.7%; a return stack of 8 0.0%; two decoders +0.8 / +0.3%; a 12-entry
+      micro-op queue -8.9 / -7.3%; ROB 32 +1.1 / +1.0%; stores 16 -0.3%; 16-byte lines +6.3 / +9.6%; a 16 KB
+      4-way data cache -0.5 / -0.7%. HPro whole: 4.362M and 3.426M (+10.1 / +27.8%); with 32-byte lines 3.944M
+      and 2.997M; with the PPro's L2 3.744M and 2.752M; with both 3.469M and 2.477M (-12.4 / -7.6% against the
+      PPro). (perf's figures run 13% under the RTL's, M7a: the differences are its, not the board's.)
+      **Decided: the L2 (M7c), then a miss bringing 32 bytes.** The L2 is worth 14% to HPro, 32 bytes a miss
+      another 7% with it. The bus stays the i486's (spec §5: a burst is 16 bytes), so 32 bytes a miss is either
+      a 32-byte line filled by two bursts back to back, or the next 16-byte line prefetched into the cache
+      after each miss; the RTL's fill path decides. *Which cache gains (perf's new `code_line_bytes`,
+      build/perf/ablation/lines.sh):* 32-byte data lines alone 3.983M and 3.043M (-8.7 / -11.2%), 32-byte code
+      lines alone 4.323M and 3.379M (-0.9 / -1.3%); with the L2, data lines 3.469M and 2.477M, code lines 3.697M
+      and 2.704M. Decided: the data cache brings 32 bytes a miss; the code cache stays at 16.
+      *The L2's size, ways and latency (build/perf/ablation/l2.sh; HPro with 32-byte data lines; C build):*
+      128 KB 4-way at 6/10/14 clocks 3.539M/3.574M/3.614M; 256 KB 3.469M/3.508M/3.554M; 512 KB 3.303M/3.354M/
+      3.413M; 1 MB at 10 3.184M (assembly 2.176M). Direct-mapped at 10: 256 KB 3.513M (+0.1%), 512 KB 3.391M
+      (+1.1%), 1 MB 3.257M (+2.3%). Each 4 clocks of latency about 1.3%.
+      **M7c's design (decided 2026-12-15).** *1 MB, 4 ways, 32-byte lines, the first dword within 10 clocks of
+      the bus's ADS#.* The PPro 200 was sold with 256 KB, 512 KB and 1 MB L2s; 1 MB is its largest and Quake's
+      textures and BSP want it (-5.1% against 512 KB); 32 of the ZU7EV's 96 UltraRAMs (a way 256 KB: 8 of them,
+      128 bits wide by 16K, so a line is two words). *Where:* on the board's side of the i486 bus (as a 486
+      motherboard's external cache), in front of the AXI port: quake_board's line read asks the L2 first, and
+      on a miss the L2 asks DDR4 for the 32-byte line (one AXI burst of two 128-bit beats, WRAP so the asked-for
+      half arrives first) and serves the bus from the first beat. *Write-through, no allocation on a write:* a
+      write updates a line it hits and goes on to DDR4 as now (posted), so DDR4 is always current: the host's
+      reads, and its loads while the core is held, need no flush; the tags are cleared at the core's reset
+      (a sweep of the tag RAM, the core held until it ends). Tags in block RAM (8K sets x 4 ways, tag bits
+      25:18 of the 64 MB and a valid bit), the way replaced round robin per set. *And in the core:* a data miss
+      brings 32 bytes, the missed 16-byte line (critical dword first, as now) and then its partner in the other
+      bank (address bit 4 flipped: the same set, the cache's two banks already even and odd), as a second burst
+      the fill buffer asks for once the first ends; a load waiting on either takes its line when it is in.
 - **M6f: debug**: TF's single step, DR0 to DR7, #DB, RF, the instruction and data breakpoints, the test
   registers.
 - **M6g: the x87's events and the cache's system side**: #MF, #NM (CR0's EM, MP, TS, WAIT), the snoop of a dirty

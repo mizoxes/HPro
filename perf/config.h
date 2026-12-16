@@ -29,6 +29,8 @@ typedef struct {
     int btb_entries, btb_ways;
     int history_bits;               /* gshare: the global history's length; the table has 2^bits counters (0: each
                                        BTB entry's own counter) */
+    int local_history;              /* with no gshare: each BTB entry's own history of this many outcomes (at most
+                                       4: the Pentium Pro's), indexing its own 2-bit counters (0: one counter) */
     int block_history;              /* 0: each conditional indexed with the history just before it (the model's);
                                        1: a fetch block's with the history from before it, and a block reached in
                                        sequence from before the block before (HPro M4b: a row read a block, asked
@@ -47,9 +49,11 @@ typedef struct {
                                        wakeup/select loop (dependent one-clock micro-ops back to back) */
     int retire_width;
     int load_queue, store_queue;    /* a load's entry is freed at retirement, a store's when it is written */
-    int alu_ports;                  /* integer ALUs; the first also shifts, multiplies, divides and does LEA,
-                                       the last also branches */
+    int alu_ports;                  /* integer ALUs, each with a multiplier; the first also shifts and does LEA,
+                                       the last also branches and divides */
     int fp_ports;                   /* x87 issue ports: 1 (adder and multiplier share it) or 2 (one each) */
+    int p6_ports;                   /* 1: the Pentium Pro's binding: multiplies, divides and every x87 micro-op
+                                       on the first ALU's port (no x87 port of its own: fp_ports unused) */
     int issue_width;                /* 0: micro-ops issue out of order; else in program order, this many a clock at
                                        most (a micro-op waits for its operands and the ones before it, never for an
                                        older one's result it doesn't read: a load's miss stalls its first use) */
@@ -59,12 +63,17 @@ typedef struct {
     int unpipelined[UOP_CLASS_COUNT];   /* 1: the unit is busy for the whole latency */
 
     /* caches (sizes in bytes) */
-    int line_bytes;
+    int line_bytes;                 /* the data cache's and the L2's lines */
+    int code_line_bytes;            /* the code cache's (0: line_bytes) */
     int icache_bytes, icache_ways;
     int dcache_bytes, dcache_ways;
     int dcache_write_back;          /* 0: write-through, no allocation on a write miss (HSoC's) */
     int write_buffer;               /* write-through: stores waiting for the bus */
     int l2_bytes, l2_ways, l2_latency;   /* l2_bytes = 0: no L2 */
+    int l2_on_bus;                  /* 1: the L2 is on the bus (the board's, HPro's): a hit is a transfer over it,
+                                       l2_latency to its first; 0: on a bus of its own (the P6's back side) */
+    int bus_bytes;                  /* bytes a bus transfer: 4 (the i486's) or 8 (the P6's) */
+    int fills_in_flight;            /* 1: a fill holds the bus to its end (the i486's); more: a pipelined bus */
     int forward_latency;            /* a load taken from an older store in the store queue */
 
     /* the bus and memory, in core clocks */

@@ -48,9 +48,27 @@ make quake_files                                                  # build/quake:
 python3 tools/quake_board.py build/quake_board/board              # the console, and screen.png
 ```
 
-Each frame's clocks print as Quake runs. In simulation the same board runs with a C++ DDR4 of a chosen latency
+Each frame's clocks print as Quake runs.
+
+**Live, on the laptop's screen:** give FRAME as `live` and run the viewer beside it, then open
+http://localhost:8320/ in a Windows browser. The core stops at each frame while xsdb reads its screen over
+JTAG, so the picture comes at JTAG's pace (a frame is 64 KB; expect a few a second at best), while each frame's
+clocks are still its own:
+
+```sh
+python3 tools/quake_view.py build/quake_board/live &
+~/Xilinx/2026.1/Vivado/bin/xsdb tools/quake_board.tcl tcp:localhost:3121 build/vivado/quake_board build/quake live \
+  build/quake_board/live
+```
+
+**Real seconds and fps from Quake itself:** `make quake_real_time` builds Quake timed by the board's HIT
+(1 MHz) into build/quake_real_time; give that as QUAKE_DIR, and timedemo's closing line prints the real rate. The default binary keeps 1/72 s a frame (D12's,
+byte for byte): its rate on the board is 150 MHz over its clocks a frame. In simulation the same board runs with a C++ DDR4 of a chosen latency
 (`make quake_board_sim QUAKE_BOARD_FRAME=70 QUAKE_DDR_LATENCY=30`), its screen compared with tb/quake's.
 
 The first build (2026-12-15, Vivado 2026.1, 4 threads, synthesis on one: about 6.3 GB at its peak) met 150 MHz
 with 0.184 ns to spare: 144,250 LUTs (62.6%), 87 block RAM tiles, 1 UltraRAM. Not yet run: the board arrives
-about 2026-12-16.
+about 2026-12-16. The second (2026-12-16), with the HIT, the HIC and the 16 KB data cache, met 150 MHz
+with 0.047 ns to spare: 146,369 LUTs (63.5%). It is kept in build/vivado/quake_board_m7b (its quake_top.bit
+and psu_init.tcl: give that directory as WORK) for the board's first day, whatever later builds do; the L2
+(M7c) comes in a later build.

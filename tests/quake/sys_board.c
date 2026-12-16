@@ -15,7 +15,12 @@
  *
  * Time: Host_Frame is given 1/72 s a frame; under timedemo, Quake plays
  * one demo message a frame whatever the time, so a run is the same on
- * every model. "-frames N" quits after N timedemo frames. */
+ * every model (the board's clocks a frame give its real rate). Built with
+ * QUAKE_REAL_TIME (make quake_real_time: for the board, apart from D12's
+ * binary), the time is the board's instead: the HIT's channel 0 (I/O 40h,
+ * rtl/chipset/hit.sv) counting microseconds, so timedemo's closing line
+ * gives the real seconds and fps. "-frames N" quits after N timedemo
+ * frames. */
 #include "quakedef.h"
 
 #define QUAKE_HUNK_BASE  0x00400000UL
@@ -35,6 +40,19 @@ __asm__(".globl quake_malloc_start\n.set quake_malloc_start, 0x02800000\n"
 static void port_out32(unsigned short port, unsigned long value) {
     __asm__ volatile("outl %0, %w1" : : "a"(value), "Nd"(port));
 }
+
+#if QUAKE_REAL_TIME
+#define HIT_DIV          0x40
+#define HIT_CTRL0        0x50
+#define HIT_RELOAD0      0x54
+#define HIT_COUNT0       0x58
+
+static unsigned long port_in32(unsigned short port) {
+    unsigned long value;
+    __asm__ volatile("inl %w1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+#endif
 
 void quake_halt(void) {
     for (;;) __asm__ volatile("cli; hlt");
@@ -112,7 +130,30 @@ void Sys_mkdir(char *path) { (void)path; }
 static double quake_time;
 static double time_step;   /* (each call a little later: callers may want it to move) */
 
+#if QUAKE_REAL_TIME
+/* the seconds since the first call: the HIT's channel 0 started then, a tick each 1 MHz reference period,
+ * counting down from 2^32 (RELOAD 0); each call adds the ticks since the last (wrapping: calls are far less
+ * than 2^32 us apart) */
+double Sys_FloatTime(void) {
+    static int started;
+    static unsigned long last;
+    static double seconds;
+    unsigned long now;
+    if (!started) {
+        port_out32(HIT_DIV, 0);
+        port_out32(HIT_RELOAD0, 0);
+        port_out32(HIT_CTRL0, 1);
+        last = port_in32(HIT_COUNT0);
+        started = 1;
+    }
+    now = port_in32(HIT_COUNT0);
+    seconds += (last - now) * 1e-6;
+    last = now;
+    return seconds;
+}
+#else
 double Sys_FloatTime(void) { time_step += 1e-6; return quake_time + time_step; }
+#endif
 char *Sys_ConsoleInput(void) { return NULL; }
 void Sys_SendKeyEvents(void) { }
 #if !id386   /* (the assembly build, measured apart from D12's binary, takes these from id's sys_dosa.s) */
@@ -187,10 +228,21 @@ int main(void) {
     Sys_SetFPCW();      /* (the assembly's rounding and precision control words, as Linux's Sys_Init) */
 #endif
     Host_Init(&parms);
+#if QUAKE_REAL_TIME
+    quake_time = Sys_FloatTime();
+#endif
     for (;;) {
+#if QUAKE_REAL_TIME
+        int frames_before = host_framecount;
+        double now = Sys_FloatTime();
+        Host_Frame((float)(now - quake_time));
+        quake_time = now;
+        if (host_framecount == frames_before) continue;   /* (too soon after the last: Host_FilterTime) */
+#else
         Host_Frame((float)QUAKE_FRAME_TIME);
         quake_time += QUAKE_FRAME_TIME;
         time_step = 0;
+#endif
         port_out32(FRAME_PORT, (unsigned long)++frame);
         if (cls.timedemo) {
             was_timedemo = 1;

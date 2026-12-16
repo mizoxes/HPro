@@ -3,7 +3,8 @@
 // xsdb reads and writes it over the board's JTAG (tools/quake_board.tcl). The processing system is the block
 // design `ps` (tools/quake_board.sh: AMD's ZCU104 preset, the two ports made external, their clocks the core's).
 // The clock: the board's 300 MHz through an MMCM, its VCO at 1200 MHz, divided by CLOCK_DIVIDE (8: 150 MHz),
-// as first_light.sv's. The LEDs: 0 the core runs, 1 a heartbeat, 2 the clock is locked.
+// as first_light.sv's; the HIT's 1 MHz reference is the core clock divided (600 / CLOCK_DIVIDE clocks a half
+// period: exact for the dividers of 600, 8's 75). The LEDs: 0 the core runs, 1 a heartbeat, 2 the clock is locked.
 // FPGA only (Vivado's primitives and the block design): the simulation runs quake_system.
 module quake_top #(
   parameter real CLOCK_DIVIDE = 8.0
@@ -22,9 +23,18 @@ module quake_top #(
   always_ff @(posedge clk) locked_sync <= {locked_sync[0], locked};
   logic reset;
   assign reset = !locked_sync[1];
+  localparam int TIMER_HALF = int'(600.0 / CLOCK_DIVIDE);   // core clocks in half a microsecond
+  logic [$clog2(TIMER_HALF)-1:0] timer_count;
+  logic                          timer_clock;
+  always_ff @(posedge clk)
+    if (timer_count == $bits(timer_count)'(TIMER_HALF - 1)) {timer_count, timer_clock} <= {'0, !timer_clock};
+    else timer_count <= timer_count + 1'b1;
 
   // the memory port (the board's master into S_AXI_HP0_FPD) and the host port (M_AXI_HPM0_FPD into the board)
   logic [31:0]  araddr, awaddr;
+  logic [7:0]   arlen;
+  logic [1:0]   arburst;
+  logic [2:0]   arsize;
   logic         arvalid, arready, rvalid, rready, awvalid, awready, wvalid, wready, bvalid, bready;
   logic [127:0] rdata, wdata;
   logic [15:0]  wstrb;
@@ -36,9 +46,9 @@ module quake_top #(
   logic [31:0]  h_wdata, h_rdata;
   ps_wrapper u_ps (
     .saxihp0_fpd_aclk(clk), .maxihpm0_fpd_aclk(clk),
-    .S_AXI_HP0_FPD_0_araddr({17'd0, araddr[31:0]}), .S_AXI_HP0_FPD_0_arburst(2'b01), .S_AXI_HP0_FPD_0_arcache(4'b0011),
-    .S_AXI_HP0_FPD_0_arid(6'd0), .S_AXI_HP0_FPD_0_arlen(8'd0), .S_AXI_HP0_FPD_0_arlock(1'b0),
-    .S_AXI_HP0_FPD_0_arprot(3'b000), .S_AXI_HP0_FPD_0_arqos(4'd0), .S_AXI_HP0_FPD_0_arsize(3'b100),
+    .S_AXI_HP0_FPD_0_araddr({17'd0, araddr[31:0]}), .S_AXI_HP0_FPD_0_arburst(arburst), .S_AXI_HP0_FPD_0_arcache(4'b0011),
+    .S_AXI_HP0_FPD_0_arid(6'd0), .S_AXI_HP0_FPD_0_arlen(arlen), .S_AXI_HP0_FPD_0_arlock(1'b0),
+    .S_AXI_HP0_FPD_0_arprot(3'b000), .S_AXI_HP0_FPD_0_arqos(4'd0), .S_AXI_HP0_FPD_0_arsize(arsize),
     .S_AXI_HP0_FPD_0_aruser(1'b0), .S_AXI_HP0_FPD_0_arvalid(arvalid), .S_AXI_HP0_FPD_0_arready(arready),
     .S_AXI_HP0_FPD_0_rdata(rdata), .S_AXI_HP0_FPD_0_rid(), .S_AXI_HP0_FPD_0_rlast(), .S_AXI_HP0_FPD_0_rresp(),
     .S_AXI_HP0_FPD_0_rvalid(rvalid), .S_AXI_HP0_FPD_0_rready(rready),
@@ -65,8 +75,8 @@ module quake_top #(
     .M_AXI_HPM0_FPD_0_rlast(h_rlast), .M_AXI_HPM0_FPD_0_rvalid(h_rvalid), .M_AXI_HPM0_FPD_0_rready(h_rready));
 
   logic running;
-  quake_system u_system (.clk, .reset,
-    .m_axi_araddr(araddr), .m_axi_arvalid(arvalid), .m_axi_arready(arready), .m_axi_rdata(rdata),
+  quake_system u_system (.clk, .reset, .timer_clock,
+    .m_axi_araddr(araddr), .m_axi_arlen(arlen), .m_axi_arburst(arburst), .m_axi_arsize(arsize), .m_axi_arvalid(arvalid), .m_axi_arready(arready), .m_axi_rdata(rdata),
     .m_axi_rvalid(rvalid), .m_axi_rready(rready), .m_axi_awaddr(awaddr), .m_axi_awvalid(awvalid),
     .m_axi_awready(awready), .m_axi_wdata(wdata), .m_axi_wstrb(wstrb), .m_axi_wvalid(wvalid),
     .m_axi_wready(wready), .m_axi_bvalid(bvalid), .m_axi_bready(bready),

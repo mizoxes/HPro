@@ -29,6 +29,8 @@
 #   VIVADO_FLATTEN         synth_design's -flatten_hierarchy (default rebuilt;
 #                          none keeps the blocks apart: less memory, no
 #                          optimization across them)
+#   VIVADO_GENERICS        the top's parameters, NAME=VALUE separated by spaces
+#                          (e.g. "ENTRIES=20 PORTS=6")
 #   VIVADO_EXPLORE         set: implementation at its strongest directives
 #                          (Explore, ExtraTimingOpt, AggressiveExplore, and a
 #                          physical optimization after routing too: about twice
@@ -42,7 +44,7 @@ for source in "$@"; do sources="$sources $(realpath "$source")"; done
 cat > "$work/$top.tcl" <<EOF
 set_param general.maxThreads 1
 read_verilog -sv {$sources}
-synth_design -top $top -part ${VIVADO_PART:-xczu7ev-ffvc1156-2-e} -mode out_of_context -flatten_hierarchy ${VIVADO_FLATTEN:-rebuilt} -include_dirs {$(realpath rtl) $(realpath rtl/core)}
+synth_design -top $top $(for g in ${VIVADO_GENERICS:-}; do printf -- '-generic %s ' "$g"; done)-part ${VIVADO_PART:-xczu7ev-ffvc1156-2-e} -mode out_of_context -flatten_hierarchy ${VIVADO_FLATTEN:-rebuilt} -include_dirs {$(realpath rtl) $(realpath rtl/core)}
 if {[llength [get_ports -quiet clk]]} {
   create_clock -name clk -period $clock_ns [get_ports clk]
 } else {

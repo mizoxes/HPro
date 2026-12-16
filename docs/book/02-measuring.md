@@ -35,6 +35,15 @@ answers, on HPro's machine (3.67 M clocks a frame on the C build):
 - every clock of mispredict penalty costs 0.8%;
 - recovering a mispredict at retirement in place of at the branch costs 5%.
 
+**HPro against the Pentium Pro, choice by choice** (build/perf/ablation; Quake's
+frames 5-40 on the board's DDR4, the same pipeline depth in every row): the
+Pentium Pro's structures take 3.96 M clocks a frame on the C build. Swapped in
+one at a time, HPro's choices are worth: its predictor -5.1%, its 12-entry
+micro-op queue -8.9%, its separate x87 port -0.2%; its split queues +0.9%, its
+32-entry ROB +1.1%, two decoders +0.8%; 16-byte lines +6.3% (the data cache's,
+nearly all of it), and no L2 +17.5%. HPro as built takes 4.36 M; with
+32-byte data lines and a 1 MB L2 (M7c) 3.18 M.
+
 ## 2.2 The Pentium Pro's clocks: the latency check
 
 `tools/latency.py` (`make core_latency`) runs each instruction on the RTL as

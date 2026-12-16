@@ -12,7 +12,12 @@
 //              isn't cacheable, or a store to it went to the write buffer
 //              since it was asked for (the bus may bring the line without
 //              that store's bytes);
-// then idle, with `ended` (loads waiting for a line try again), and
+// then, when the line was cacheable, its partner (the other half of its
+// 32 bytes: address bit 4 flipped, the cache's other bank, the same set) is
+// brought the same way, a second burst, as a miss brings 32 bytes
+// (step4_plan.md M7c; the cache drops its install if the set has it);
+// then idle, with `ended` at each install's end (loads waiting for a line
+// try again), and
 // `ended_uncached` when KEN# didn't make a load's line cacheable (those loads
 // then wait to be the oldest); `uncacheable` says so of any line. The
 // oldest load's miss (at_head) is a head access: a memory read of its
@@ -93,6 +98,7 @@ module fill_buffer
   logic [3:0][31:0] line;
   logic             cacheable, spoiled;
   logic             for_store;               // a store's line
+  logic             partner;                 // the missed line's partner (no load or store waits for it)
   logic             at_head;                 // a head access
   logic             port, port_write;        // ... an I/O one (IN, OUT)
   logic             locked;                  // ... a locked instruction's read
@@ -124,7 +130,7 @@ module fill_buffer
   assign held_bytes = head_words;
   assign held_port = port;
   assign ended = install_ended || hold_began || (held && held_taken);
-  assign ended_uncached = install_ended && !cacheable && !for_store;
+  assign ended_uncached = install_ended && !cacheable && !for_store && !partner;
   assign uncacheable = install_ended && !cacheable;
 
   // a store touching the line: its dword's lanes, or the next dword's
@@ -147,6 +153,7 @@ module fill_buffer
             cacheable <= 1'b0;
             spoiled <= 1'b0;
             for_store <= miss_store;
+            partner <= 1'b0;
             at_head <= miss_at_head;
             port <= miss_at_head && is_port(miss_function);
             locked <= miss_at_head && miss_function == LOAD_LOCKED;
@@ -168,7 +175,12 @@ module fill_buffer
             hold_began <= 1'b1;
           end
         INSTALLING: if (install_accepted) state <= WAITING;
-        WAITING: if (install_ended) state <= IDLE;
+        WAITING:
+          if (install_ended && cacheable && !partner) begin
+            state <= ASKING;
+            dword <= {dword[31:5], !dword[4], 2'd0};
+            {partner, cacheable, spoiled} <= 3'b100;
+          end else if (install_ended) state <= IDLE;
         HOLDING: if (held_taken) state <= IDLE;
         default: state <= IDLE;
       endcase

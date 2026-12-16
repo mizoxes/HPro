@@ -9,13 +9,14 @@
 #include "predict.h"
 #include <stdlib.h>
 
-void predictor_init(predictor_t *predictor, int btb_entries, int btb_ways, int history_bits, int block_history,
-                    int stack_depth) {
+void predictor_init(predictor_t *predictor, int btb_entries, int btb_ways, int history_bits, int local_history,
+                    int block_history, int stack_depth) {
     *predictor = (predictor_t){ 0 };
     predictor->btb_ways = btb_ways > 0 ? btb_ways : 1;
     predictor->btb_sets = btb_entries / predictor->btb_ways;
     predictor->btb = calloc((size_t)(predictor->btb_sets * predictor->btb_ways) + 1, sizeof *predictor->btb);
     predictor->history_bits = history_bits;
+    predictor->local_history = local_history < 0 ? 0 : local_history > 4 ? 4 : local_history;
     predictor->block_history = block_history;
     predictor->block = ~0u;
     predictor->counters = malloc((size_t)1 << history_bits);
@@ -46,7 +47,9 @@ static void btb_install(predictor_t *predictor, uint32_t eip, uint32_t target) {
         if (!set[way].valid) { victim = &set[way]; break; }
         if (set[way].last_use < victim->last_use) victim = &set[way];
     }
-    *victim = (btb_entry_t){ .eip = eip, .target = target, .valid = 1, .counter = 2, .last_use = ++predictor->btb_uses };
+    *victim = (btb_entry_t){ .eip = eip, .target = target, .valid = 1, .counter = 2, .local = 1,
+                             .last_use = ++predictor->btb_uses };   /* (as taken) */
+    for (int k = 0; k < 16; k++) victim->patterns[k] = 2;
 }
 
 static void stack_push(predictor_t *predictor, uint32_t address) {
@@ -80,7 +83,8 @@ prediction_t predict(predictor_t *predictor, branch_kind_t kind, uint32_t eip, i
             history = predictor->block_index_history;
         }
         uint32_t index = (eip ^ history) & ((1u << predictor->history_bits) - 1);
-        uint8_t *counter = predictor->history_bits ? &predictor->counters[index] : entry ? &entry->counter : 0;
+        uint8_t *counter = predictor->history_bits ? &predictor->counters[index]
+                         : !entry ? 0 : predictor->local_history ? &entry->patterns[entry->local] : &entry->counter;
         if (entry) outcome = (*counter >= 2) == taken ? PREDICT_CORRECT : PREDICT_MISPREDICT;
         else {
             int backward = direct_target < eip;
@@ -88,6 +92,8 @@ prediction_t predict(predictor_t *predictor, branch_kind_t kind, uint32_t eip, i
         }
         if (counter && taken && *counter < 3) (*counter)++;
         if (counter && !taken && *counter > 0) (*counter)--;
+        if (entry && predictor->local_history)
+            entry->local = (uint8_t)((entry->local << 1 | taken) & ((1u << predictor->local_history) - 1));
         if (entry || !predictor->block_history)             /* (fetch knows a conditional by its entry) */
             predictor->history = predictor->history << 1 | (uint32_t)taken;
         break;

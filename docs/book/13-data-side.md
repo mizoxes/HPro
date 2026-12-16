@@ -92,6 +92,15 @@ The install is cancelled when the line is not cacheable, or when a store to
 it went to the write buffer since it was asked for: the bus may bring the
 line without that store's bytes.
 
+**A miss brings 32 bytes** (M7c). Once a cacheable line's install has ended,
+and the loads waiting for it have retried, the buffer brings the line's
+partner the same way: the other half of its 32 bytes, address bit 4
+flipped, so the cache's other bank at the same set. That is a second i486
+burst, as the bus's line is 16 bytes. The cache drops the install when its set
+already has the partner. In the performance model, 32 bytes a miss saves 8.7%
+of Quake's clocks; on the board, with the L2 (chapter 20.4), frames 2 to 5
+take 6.5 M to 6.7 M clocks instead of 8.7 M.
+
 ## 13.4 Head accesses: what waits to be the oldest
 
 Some accesses may not run speculatively (chapter 3): an uncached read, IN and

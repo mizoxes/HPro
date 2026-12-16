@@ -75,6 +75,10 @@ static uint64_t scheduler_entry(scheduler_t *scheduler, uint64_t earliest) {
 
 /* ---- caches and memory ---- */
 
+static int code_line_bytes(const config_t *config) {
+    return config->code_line_bytes ? config->code_line_bytes : config->line_bytes;
+}
+
 /* installs a line arriving at `ready`; a dirty line it evicts is written back */
 static cache_line_t *install(core_t *core, cache_t *cache, uint32_t address, uint64_t ready) {
     cache_line_t evicted, *line = cache_install(cache, address, &evicted);
@@ -84,14 +88,20 @@ static cache_line_t *install(core_t *core, cache_t *cache, uint32_t address, uin
     return line;
 }
 
-/* a line missing from a first-level cache, requested at `earliest`: from the L2 or memory; returns when
- * the requested word is there, *line_ready when the whole line is */
-static uint64_t fill(core_t *core, uint32_t address, uint64_t earliest, uint64_t *line_ready) {
+/* a line of line_bytes missing from a first-level cache, requested at `earliest`: from the L2 or memory;
+ * returns when the requested word is there, *line_ready when the whole line is */
+static uint64_t fill(core_t *core, uint32_t address, int line_bytes, uint64_t earliest, uint64_t *line_ready) {
     if (core->config.l2_bytes) {
         cache_line_t *line = cache_lookup(&core->l2, address);
-        if (line) return *line_ready = max64(earliest + (uint64_t)core->config.l2_latency, line->ready);
+        if (line && !core->config.l2_on_bus)
+            return *line_ready = max64(earliest + (uint64_t)core->config.l2_latency, line->ready);
+        if (line) {
+            fill_t hit = memory_transfer(&core->memory, core->config.l2_latency, line_bytes, max64(earliest, line->ready));
+            *line_ready = hit.last;
+            return hit.first;
+        }
     }
-    fill_t arrival = memory_fill(&core->memory, address, earliest);
+    fill_t arrival = memory_fill(&core->memory, address, line_bytes, earliest);
     if (core->config.l2_bytes) install(core, &core->l2, address, arrival.last);
     *line_ready = arrival.last;
     return arrival.first;
@@ -102,7 +112,7 @@ static uint64_t fetch_line(core_t *core, uint32_t address, uint64_t clock) {
     cache_line_t *line = cache_lookup(&core->icache, address);
     if (line) return max64(clock, line->ready);
     uint64_t line_ready;
-    fill(core, address, clock, &line_ready);
+    fill(core, address, code_line_bytes(&core->config), clock, &line_ready);
     install(core, &core->icache, address, line_ready);
     return line_ready;
 }
@@ -125,7 +135,7 @@ static uint64_t load_data(core_t *core, uint32_t address, int bytes, uint64_t is
     cache_line_t *line = cache_lookup(&core->dcache, address);
     if (line) return max64(hit, line->ready);
     core->load_misses++;
-    uint64_t line_ready, word = fill(core, address, hit, &line_ready);
+    uint64_t line_ready, word = fill(core, address, core->config.line_bytes, hit, &line_ready);
     install(core, &core->dcache, address, line_ready);
     return word;
 }
@@ -138,7 +148,7 @@ static uint64_t write_store(core_t *core, uint32_t address, int dwords, uint64_t
         cache_line_t *line = cache_lookup(&core->dcache, address);
         if (!line) {                                            /* allocate: read the line first */
             uint64_t line_ready;
-            fill(core, address, clock, &line_ready);
+            fill(core, address, core->config.line_bytes, clock, &line_ready);
             line = install(core, &core->dcache, address, line_ready);
         }
         clock = max64(clock, line->ready);
@@ -168,7 +178,7 @@ static uint64_t fetch(core_t *core, uint32_t eip, int length) {
     for (uint32_t block = first; ; block += (uint32_t)core->config.fetch_bytes) {
         if (block != core->fetch_block) {
             uint64_t clock = max64(max64(core->fetch_clock + 1, core->redirect), prefetch_bound(core));
-            for (uint32_t line = block; line < block + (uint32_t)core->config.fetch_bytes; line += (uint32_t)core->config.line_bytes)
+            for (uint32_t line = block; line < block + (uint32_t)core->config.fetch_bytes; line += (uint32_t)code_line_bytes(&core->config))
                 clock = fetch_line(core, line, clock);
             core->fetch_block = block;
             core->fetch_clock = clock;
@@ -207,16 +217,19 @@ static uint64_t decode_clock(core_t *core, const insn_t *insn, uint64_t fetched,
 
 /* the ports a micro-op class can issue to: *count calendars from the one returned */
 static calendar_t *ports(core_t *core, uop_class_t cls, int *count) {
+    int p6 = core->config.p6_ports;
     *count = 1;
     switch (cls) {
-    case UOP_ALU: case UOP_IMUL: *count = core->config.alu_ports; return core->alu;   /* (a multiplier each) */
-    case UOP_BRANCH: case UOP_DIV: return &core->alu[core->config.alu_ports - 1];
+    case UOP_ALU:           *count = core->config.alu_ports; return core->alu;
+    case UOP_IMUL:          if (!p6) *count = core->config.alu_ports; return core->alu;   /* (a multiplier each) */
+    case UOP_BRANCH:        return &core->alu[core->config.alu_ports - 1];
+    case UOP_DIV:           return p6 ? core->alu : &core->alu[core->config.alu_ports - 1];
     case UOP_LOAD:          return &core->load_port;
     case UOP_STORE_ADDRESS: return &core->store_address_port;
     case UOP_STORE_DATA:    return &core->store_data_port;
-    case UOP_FP_MUL: case UOP_FP_DIV: return &core->fp[core->config.fp_ports - 1];
-    case UOP_FP_ADD: case UOP_FP_MOVE: case UOP_FP_CONVERT: case UOP_FP_LONG: return &core->fp[0];
-    default:                return &core->alu[0];               /* shifts, LEA, serial */
+    case UOP_FP_MUL: case UOP_FP_DIV: return p6 ? core->alu : &core->fp[core->config.fp_ports - 1];
+    case UOP_FP_ADD: case UOP_FP_MOVE: case UOP_FP_CONVERT: case UOP_FP_LONG: return p6 ? core->alu : core->fp;
+    default:                return core->alu;                   /* shifts, LEA, serial */
     }
 }
 
@@ -392,9 +405,9 @@ void core_reset_counters(core_t *core) {
 void core_init(core_t *core, const config_t *config) {
     core->config = *config;
     fp_stack_reset(&core->fp_stack);
-    predictor_init(&core->predictor, config->btb_entries, config->btb_ways, config->history_bits, config->block_history,
-                   config->return_stack);
-    cache_init(&core->icache, config->icache_bytes, config->icache_ways, config->line_bytes);
+    predictor_init(&core->predictor, config->btb_entries, config->btb_ways, config->history_bits,
+                   config->local_history, config->block_history, config->return_stack);
+    cache_init(&core->icache, config->icache_bytes, config->icache_ways, code_line_bytes(config));
     cache_init(&core->dcache, config->dcache_bytes, config->dcache_ways, config->line_bytes);
     cache_init(&core->l2, config->l2_bytes, config->l2_ways, config->line_bytes);
     memory_init(&core->memory, &core->config);

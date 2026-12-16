@@ -166,9 +166,24 @@ their age. The model gives about 1.6% of a frame for it.
   HP0 port, and a write is one beat with its dword's strobes. The core goes on
   as soon as a write is handed over, with up to 8 in flight. AXI keeps no
   read behind a write, so a read waits only while one of them is to its own
-  line. The VRAM and Quake's ports are in the FPGA; a host side reads them,
-  holding the core at a chosen frame for the screenshot. In simulation
+  line. The VRAM and Quake's ports are in the FPGA, and so are HSoC's
+  interrupt controller (HIC, I/O 20h) and interval timer (HIT, I/O 40h,
+  ticking at 1 MHz), unchanged, the HIC driving the core's INTR and answering
+  its INTA cycles (`make board_timer` checks them: tests/board/timer.S). A
+  host side reads the VRAM, holding the core at a chosen frame for the
+  screenshot. Quake keeps its fixed 1/72 s a frame (D12's binary), so the
+  board's rate is its clocks a frame; `make quake_real_time` builds it timed
+  by the HIT instead, its timedemo line then the real fps. In simulation
   (`make quake_board_sim`, a C++ DDR4 answering 30 clocks after each address)
   the screens are tb/quake's to the byte, and frames 2-5 take 7.8M clocks
   each against 5.9M with no waits: DDR4's latency costs about a third, which
   an L2 in UltraRAM is to win back.
+- **The L2** (M7c, rtl/bringup/l2_cache.sv, checked alone by `make
+  l2_cache` and on the board's simulation; not yet in a bitstream). On the board's side of the bus, as a 486
+  motherboard's external cache: 1 MB in 4 ways of 32-byte lines, the data in
+  UltraRAM and the tags in block RAM. A hit is there three clocks after the
+  board asks. A miss asks DDR4 for the line as one burst, the asked-for half
+  first. Writes go through to DDR4 and update a line that holds them, so
+  DDR4 is always current and nothing is written back. With it, and a data
+  miss in the core bringing 32 bytes (chapter 13.3), frames 2-5 take 6.5 M to
+  6.7 M clocks on the board's DDR4, 7% over memory that answers at once.

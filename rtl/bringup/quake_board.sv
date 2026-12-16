@@ -1,16 +1,20 @@
 // quake_board: the board Quake's port (tests/quake) runs on in the FPGA (step4_plan.md M7b), on the core's i486
 // bus, as tb/quake serves it in simulation:
 //   memory   from 0, in the processing system's DDR4 from DDR_BASE, through an AXI4 master of 128 bits (its
-//            S_AXI_HP0_FPD): a read asks for its line (one beat) and serves its transfers from it in the i486
-//            burst order with BRDY# (KEN# on: the core fills the line; one transfer otherwise); a write is one
-//            beat with its dword's strobes, ready (RDY#) once its address and data are taken: up to
-//            POSTED writes await their responses (one ID: in order), and as AXI orders no read after a
-//            write, a read waits while one of them is to its line;
+//            S_AXI_HP0_FPD), behind the L2 (l2_cache.sv: 1 MB of 32-byte lines): a read asks the L2 for its
+//            16-byte line and serves its transfers from it in the i486 burst order with BRDY# (KEN# on: the
+//            core fills the line; one transfer otherwise), the L2 asking DDR4 for its 32-byte line on a miss;
+//            a write is one beat to DDR4 with its dword's strobes, and into the L2's line if it holds it, ready
+//            (RDY#) once its address and data are taken: up to POSTED writes await their responses (one ID: in
+//            order), and as AXI orders no read after a write, the L2 asks DDR4 for no line one of them is to;
 //   VRAM     E0000000h-E000FFFFh, the display controller's, in block RAM, uncached (KEN# off);
-//   ports    OUT B0h a console character (bits 7:0) into a ring of 4096; OUT B4h the frame count; OUT 144h the
-//            palette's index, OUT 148h an entry (00RRGGBBh), the index then one more; the display
-//            controller's other registers taken and dropped; an IN all ones;
-//   special  cycles (HLT's, a shutdown's) answered.
+//   ports    HSoC's HIC (interrupt controller, 20h-3Fh) and HIT (interval timer, 40h-7Fh: its reference
+//            clock `timer_clock`, 1 MHz), unchanged (rtl/chipset), the HIC's INTR the core's; OUT B0h a console
+//            character (bits 7:0) into a ring of 4096; OUT B4h the frame count; OUT 144h the palette's index,
+//            OUT 148h an entry (00RRGGBBh), the index then one more; the display controller's other registers
+//            taken and dropped; an IN of any other port all ones;
+//   special  cycles (HLT's, a shutdown's) answered; the INTA pair (its first at address 4) answered from the
+//            HIC, the vector at the second.
 // A host (xsdb through the processing system's M_AXI_HPM0_FPD: tools/quake_board.tcl) loads Quake into DDR4
 // while the core is held in reset, then sets `run`. It may name a frame to stop at: the OUT of that frame's
 // count is held unanswered (`paused`), the core waiting on it, until the host clears the pause, so the screen
@@ -39,8 +43,13 @@ module quake_board #(
   output logic [31:0]      bus_d_in,
   input  logic [2:0]       retired, retired_last,
   input  logic             halted,
+  input  logic             timer_clock,       // the HIT's reference (asynchronous)
+  output logic             intr,              // the core's INTR
   // the memory: an AXI4 master (one beat of 16 bytes a transaction, one at a time)
   output logic [31:0]      m_axi_araddr,
+  output logic [7:0]       m_axi_arlen,
+  output logic [1:0]       m_axi_arburst,
+  output logic [2:0]       m_axi_arsize,
   output logic             m_axi_arvalid,
   input  logic             m_axi_arready,
   input  logic [127:0]     m_axi_rdata,
@@ -81,13 +90,15 @@ module quake_board #(
   localparam logic [15:0] VRAM_PAGE = 16'hE000;     // the VRAM's address bits 31:16
   localparam logic [13:0] CONSOLE_PORT = 14'h002C, FRAME_PORT = 14'h002D;   // (dword numbers: B0h, B4h,
   localparam logic [13:0] PALETTE_INDEX = 14'h0051, PALETTE_DATA = 14'h0052; // 144h, 148h)
+  localparam logic [10:0] HIC_PORTS = 11'h001;      // (dword bits 13:3: 20h-3Fh)
+  localparam logic [9:0]  HIT_PORTS = 10'h001;      // (dword bits 13:4: 40h-7Fh)
 
   logic        running, paused, released;           // (released: the pause ended, its OUT not yet answered)
   logic [31:0] stop_frame, frame, clocks, instructions, console_count, frame_clocks;
   assign core_reset = reset || !running;
 
   // ---- the core's bus: a cycle starts at ADS#; its kind decides how its transfers are answered ----
-  typedef enum logic [2:0] {IDLE, LOCAL, LINE_ASK, LINE_WAIT, LINE_SERVE, WRITE_ASK} cycle_t;
+  typedef enum logic [2:0] {IDLE, LOCAL, LINE_ASK, LINE_SERVE, WRITE_ASK} cycle_t;
   cycle_t      cycle;
   logic        writing, io, special, vram, ken_cycle;
   logic [29:0] dword, first, next_dword;
@@ -128,8 +139,7 @@ module quake_board #(
         if (!bus_blast_n || writing || io || special) cycle <= IDLE;
         dword <= next_dword;
       end
-      LINE_ASK: if (m_axi_arvalid && m_axi_arready) cycle <= LINE_WAIT;
-      LINE_WAIT: if (m_axi_rvalid) begin line <= m_axi_rdata; cycle <= LINE_SERVE; end
+      LINE_ASK: if (l2_read_done) begin line <= l2_read_data; cycle <= LINE_SERVE; end
       LINE_SERVE: begin
         if (!bus_blast_n) cycle <= IDLE;
         dword <= next_dword;
@@ -142,12 +152,13 @@ module quake_board #(
       default: cycle <= IDLE;
     endcase
 
-  // ---- the memory's AXI side: the cycle's line, or its dword's lane ----
+  // ---- the memory: the cycle's line from the L2, or its dword's lane to DDR4 (and the L2) ----
   logic [21:0] line_number;                         // the core's address bits 25:4 (64 MB)
   logic [31:0] line_address;
   assign line_number = dword[23:2];
   assign line_address = DDR_BASE + {6'd0, line_number, 4'b0000};
-  // the posted writes' lines, oldest first (a ring); a response ends the oldest
+  // the posted writes' lines, oldest first (a ring); a response ends the oldest; the L2's 32-byte line of the
+  // read in hand is posted if either half is
   logic [POSTED-1:0][21:0]     posted_line;
   localparam int POSTED_BITS = $clog2(POSTED);
   logic [POSTED_BITS-1:0]      posted_oldest;
@@ -156,7 +167,8 @@ module quake_board #(
   always_comb begin
     line_posted = 1'b0;
     for (int k = 0; k < POSTED; k++)
-      if (k < posted_count && posted_line[POSTED_BITS'(posted_oldest + k)] == line_number) line_posted = 1'b1;
+      if (k < posted_count && posted_line[POSTED_BITS'(posted_oldest + k)][21:1] == line_number[21:1])
+        line_posted = 1'b1;
   end
   assign posted_full = posted_count == (POSTED_BITS + 1)'(POSTED);
   assign write_taken = cycle == WRITE_ASK && (aw_done || m_axi_awvalid && m_axi_awready)
@@ -168,16 +180,22 @@ module quake_board #(
       if (m_axi_bvalid) posted_oldest <= posted_oldest + 1'd1;
       posted_count <= posted_count + (POSTED_BITS + 1)'(write_taken) - (POSTED_BITS + 1)'(m_axi_bvalid);
     end
-  assign m_axi_araddr = line_address;
-  assign m_axi_arvalid = cycle == LINE_ASK && !line_posted;
-  assign m_axi_rready = cycle == LINE_WAIT;
+  logic         l2_idle, l2_read_done;
+  logic [127:0] l2_read_data;
+  l2_cache #(.DDR_BASE(DDR_BASE)) u_l2 (.clk, .reset(core_reset), .idle(l2_idle), .read(cycle == LINE_ASK),
+    .read_line(line_number), .read_allowed(!line_posted), .read_done(l2_read_done), .read_data(l2_read_data),
+    .write(write_taken), .write_dword(dword[23:0]), .write_data(bus_d_out), .write_lanes,
+    .m_axi_araddr, .m_axi_arlen, .m_axi_arburst, .m_axi_arsize, .m_axi_arvalid, .m_axi_arready, .m_axi_rdata,
+    .m_axi_rvalid, .m_axi_rready);
+  // (a write waits for the L2 to be idle: it takes one only then; a write cycle never meets a read in it, so the
+  // L2 stays idle until the write is taken)
   assign m_axi_awaddr = line_address;
-  assign m_axi_awvalid = cycle == WRITE_ASK && !aw_done && !posted_full;
+  assign m_axi_awvalid = cycle == WRITE_ASK && !aw_done && !posted_full && l2_idle;
   assign m_axi_wdata = {4{bus_d_out}};
   logic [3:0] write_lanes;                          // (4 bits: inverted at 16, the strobe would cover the
   assign write_lanes = ~bus_be_n;                   // line's higher dwords too)
   assign m_axi_wstrb = {12'd0, write_lanes} << (4 * dword[1:0]);
-  assign m_axi_wvalid = cycle == WRITE_ASK && !w_done && !posted_full;
+  assign m_axi_wvalid = cycle == WRITE_ASK && !w_done && !posted_full && l2_idle;
   assign m_axi_bready = 1'b1;
 
   // ---- the host's side: one transaction at a time; a word a beat, read the clock after its address ----
@@ -217,11 +235,14 @@ module quake_board #(
     end
 
   // ---- the VRAM (the core's, or the host's while the core waits or is held), the palette, the console ----
-  logic        core_writes_vram, core_writes_port;
+  logic        core_writes_vram, core_writes_port, at_hic, at_hit, inta;
   logic [31:0] vram_word, palette_word, console_word;
   logic [7:0]  palette_index;
   assign core_writes_vram = local_transfer && writing && vram;
   assign core_writes_port = local_transfer && io && writing;
+  assign at_hic = io && dword[13:3] == HIC_PORTS;
+  assign at_hit = io && dword[13:4] == HIT_PORTS;
+  assign inta = special && !writing;
   block_ram #(.WORDS(16384)) u_vram (.clk,
     .read_address(running && !paused ? (starting ? bus_a[13:0] : next_dword[13:0]) : host_address[15:2]),
     .read_data(vram_word), .write(core_writes_vram), .write_address(dword[13:0]), .write_bytes(~bus_be_n),
@@ -232,10 +253,22 @@ module quake_board #(
   block_ram #(.WORDS(4096)) u_console (.clk, .read_address(host_address[13:2]), .read_data(console_word),
     .write(core_writes_port && dword[13:0] == CONSOLE_PORT), .write_address(console_count[11:0]),
     .write_bytes(4'b0001), .write_data(bus_d_out));
+  // ---- HSoC's interrupt controller and timer (their registers read and written by IN and OUT) ----
+  logic [31:0] hic_word, hit_word;
+  logic [1:0]  timer_irq;
+  logic [7:0]  inta_vector;
+  hic u_hic (.clk, .rst(core_reset), .lines({30'd0, timer_irq}), .write(core_writes_port && at_hic),
+    .offset({dword[2:0], 2'd0}), .write_data(bus_d_out), .byte_enable(~bus_be_n), .read_data(hic_word),
+    .inta1(local_transfer && inta && dword[0]), .inta2(local_transfer && inta && !dword[0]), .inta_vector, .intr);
+  hit u_hit (.clk, .rst(core_reset), .tref(timer_clock), .write(core_writes_port && at_hit),
+    .offset({2'd0, dword[3:0], 2'd0}), .write_data(bus_d_out), .byte_enable(~bus_be_n), .read_data(hit_word),
+    .irq(timer_irq));
+
   always_comb begin
     bus_d_in = vram_word;
     if (line_transfer) bus_d_in = line[32 * dword[1:0] +: 32];
-    if (io) bus_d_in = '1;
+    if (io) bus_d_in = at_hic ? hic_word : at_hit ? hit_word : '1;
+    if (inta) bus_d_in = dword[0] ? '0 : {24'd0, inta_vector};
   end
 
   // ---- the control block's word (read the clock after its address, as the RAMs') ----

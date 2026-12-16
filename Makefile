@@ -7,7 +7,7 @@ BUILD := build
 
 .PHONY: all test clean
 all: test
-test: host_check model_programs model_random_system hasm_check perf_test core_random core_random_system core_system core_interrupts core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_integer core_x87_load_integer core_x87_multiplier core_x87_divider core_x87_exponent core_x87_bcd core_x87_transcendental core_directed first_light
+test: host_check model_programs model_random_system hasm_check perf_test core_random core_random_system core_system core_interrupts core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_integer core_x87_load_integer core_x87_multiplier core_x87_divider core_x87_exponent core_x87_bcd core_x87_transcendental core_directed first_light board_timer l2_cache
 clean:
 	rm -rf $(BUILD)
 
@@ -135,6 +135,20 @@ $(BUILD)/quake/args.txt: FORCE
 FORCE:
 quake_files: $(BUILD)/quake/quake.bin $(BUILD)/quake/id1/pak0.pak $(BUILD)/quake/args.txt
 
+# Quake timed by the board's HIT (sys_board.c's QUAKE_REAL_TIME): for the board, not D12's binary (its time, and
+# so its frames, differ run to run); build/quake_real_time then holds what tools/quake_board.tcl loads
+$(BUILD)/quake_real_time/quake.bin: $(QUAKE_FILES:%=$(BUILD)/quake/obj/%.o) $(QUAKE_PORT) tests/quake/quake.ld \
+                                    $(wildcard tests/quake/include/*.h)
+	@mkdir -p $(@D)
+	$(QUAKE_CC) -DQUAKE_REAL_TIME=1 -nostdlib -static -Wl,-m,elf_i386 -Wl,-T,tests/quake/quake.ld \
+	  -Wl,--build-id=none -Wl,--no-warn-rwx-segments -o $(BUILD)/quake_real_time/quake.elf $(QUAKE_PORT) \
+	  $(QUAKE_FILES:%=$(BUILD)/quake/obj/%.o)
+	objcopy -O binary $(BUILD)/quake_real_time/quake.elf $@
+.PHONY: quake_real_time
+quake_real_time: $(BUILD)/quake_real_time/quake.bin quake_files
+	ln -sfn ../quake/id1 $(BUILD)/quake_real_time/id1
+	ln -sf ../quake/args.txt $(BUILD)/quake_real_time/args.txt
+
 # Quake with id's x86 assembly (id386): measured apart, not D12's binary. The same C files and port with
 # __i386__ kept, plus id's renderer and math assembly as the Linux build has it (sys_dosa.s for the FPU
 # control words; no snd_mixa.s: the port's sound is snd_null)
@@ -225,7 +239,8 @@ quake_core: $(BUILD)/quake_core/Vcore quake_files
 # the host port, against tb/quake's (make quake_core first, to that frame or past it). Not in `test` (hours).
 QUAKE_BOARD_FRAME ?= 2
 QUAKE_DDR_LATENCY ?= 30
-QUAKE_BOARD_SOURCES := $(CORE_SOURCES) rtl/bringup/quake_board.sv rtl/bringup/quake_system.sv
+QUAKE_BOARD_SOURCES := $(CORE_SOURCES) rtl/lib/ultra_ram.sv rtl/chipset/hic.sv rtl/chipset/hit.sv \
+                       rtl/bringup/l2_cache.sv rtl/bringup/quake_board.sv rtl/bringup/quake_system.sv
 $(BUILD)/quake_board/Vquake_system: $(QUAKE_BOARD_SOURCES) rtl/core/predecode.svh rtl/core/x87_tables.svh \
                                     tb/quake_board/tb.cpp
 	verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
@@ -234,6 +249,24 @@ $(BUILD)/quake_board/Vquake_system: $(QUAKE_BOARD_SOURCES) rtl/core/predecode.sv
 quake_board_sim: $(BUILD)/quake_board/Vquake_system quake_files
 	$(BUILD)/quake_board/Vquake_system $(BUILD)/quake/quake.bin $(BUILD)/quake/id1/pak0.pak $(BUILD)/quake/args.txt \
 	  $(QUAKE_BOARD_FRAME) $(QUAKE_DDR_LATENCY) $(BUILD)/quake_board/screen $(BUILD)/quake_core/screen
+
+# l2_cache: the board's L2 (rtl/bringup/l2_cache.sv, M7c) alone, at 64 sets a way, three seeds (in `test`)
+$(BUILD)/l2_cache/Vl2_cache: rtl/lib/ultra_ram.sv rtl/bringup/l2_cache.sv tb/l2_cache/tb.cpp
+	verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -GSETS=64 --top-module l2_cache \
+	  -Mdir $(BUILD)/l2_cache rtl/lib/ultra_ram.sv rtl/bringup/l2_cache.sv tb/l2_cache/tb.cpp
+.PHONY: l2_cache
+l2_cache: $(BUILD)/l2_cache/Vl2_cache
+	for seed in 1 2 3; do $< $$seed || exit 1; done
+
+# board_timer: tests/board/timer.S on the same bench, the HIT's interrupts through the HIC timed (in `test`)
+$(BUILD)/board/timer.bin: tests/board/timer.S
+	@mkdir -p $(@D)
+	gcc -m32 -nostdlib -static -Wl,-m,elf_i386 -Wl,-Ttext=0 -Wl,--build-id=none -o $(BUILD)/board/timer.elf $<
+	objcopy -O binary $(BUILD)/board/timer.elf $@
+.PHONY: board_timer
+board_timer: $(BUILD)/quake_board/Vquake_system $(BUILD)/board/timer.bin
+	$(BUILD)/quake_board/Vquake_system $(BUILD)/board/timer.bin /dev/null /dev/null 1 $(QUAKE_DDR_LATENCY) \
+	  $(BUILD)/board/screen -
 
 # core_random_system: CORE_SEEDS of HSoC's random system programs (its tools/random_system.py, read, never
 # written) in each stage the milestones have reached (M6a: A; M6b: B; M6c: C; M6d: D, with HLTs and the random

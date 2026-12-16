@@ -3,7 +3,8 @@
 // processing system's, as the board will add), and its host port driven as tools/quake_board.tcl drives it over
 // JTAG: Quake loaded into DDR4, the stop frame set, `run`; at the stop the screen is read back through the host
 // port, written as SCREENS_NNN.ppm and compared with EXPECTED_NNN.ppm (tb/quake's, the model's to the pixel).
-// Each frame's clocks are printed as the board counts them.
+// Each frame's clocks are printed as the board counts them. EXPECTED "-": no screen, the console printed at the
+// stop instead (a board check's: tests/board).
 //
 // usage: Vquake_system PROGRAM.bin PAK ARGS.txt FRAME LATENCY SCREENS EXPECTED
 #include <cstdint>
@@ -24,29 +25,37 @@ static std::vector<uint8_t> ddr(RAM_BYTES);
 static unsigned latency;
 static unsigned long clocks;
 
-// the DDR4: one read at a time; writes taken at once, each response LATENCY clocks after, in order
+// the DDR4: one read burst at a time, its first beat LATENCY clocks after its address and the rest on the clocks
+// after it; writes taken at once, each response LATENCY clocks after, in order
 struct Ddr {
     bool reading = false;
-    unsigned read_wait = 0;
+    unsigned read_wait = 0, read_beat = 0, read_beats = 0;
     uint32_t read_address = 0;
     std::deque<unsigned> responses;                  // the writes' clocks to their responses, oldest first
     static size_t place(uint32_t address) { return (address - DDR_BASE) & (RAM_BYTES - 1); }
     void drive() {
         top.m_axi_arready = !reading;
         top.m_axi_rvalid = reading && read_wait == 0;
+        // a WRAP burst's beat: from the asked-for one, round its read_beats * 16 bytes
+        uint32_t span = read_beats * 16, beat = (read_address & ~(span - 1)) | ((read_address + 16 * read_beat) & (span - 1));
         for (int k = 0; k < 4; k++) {
             uint32_t word;
-            memcpy(&word, &ddr[place(read_address + 4 * k)], 4);
+            memcpy(&word, &ddr[place(beat + 4 * k)], 4);
             top.m_axi_rdata[k] = word;
         }
         top.m_axi_awready = top.m_axi_wready = 1;    // (the board sends a write's address and data together)
         top.m_axi_bvalid = !responses.empty() && responses.front() == 0;
     }
     void sample() {                                  // the handshakes of the clock ending
-        if (reading && read_wait == 0 && top.m_axi_rready) reading = false;
+        if (reading && read_wait == 0 && top.m_axi_rready) reading = ++read_beat < read_beats;
         else if (reading && read_wait) read_wait--;
         if (!reading && top.m_axi_arvalid && top.m_axi_arready) {
+            if (top.m_axi_arburst != 2 || top.m_axi_arsize != 4) {
+                fprintf(stderr, "quake_board: a read burst not WRAP of 16-byte beats\n");
+                exit(1);
+            }
             reading = true; read_wait = latency; read_address = top.m_axi_araddr;
+            read_beat = 0; read_beats = top.m_axi_arlen + 1u;
         }
         if (top.m_axi_bvalid && top.m_axi_bready) responses.pop_front();
         for (unsigned &wait : responses) if (wait) wait--;
@@ -61,15 +70,21 @@ struct Ddr {
 };
 static Ddr memory;
 
+// the clock's rising edge; the HIT's 1 MHz reference as on the board (quake_top.sv: 75 clocks a half period, the
+// core at 150 MHz)
+static void rise() {
+    top.clk = 1;
+    top.eval();
+    clocks++;
+    top.timer_clock = clocks / 75 % 2;
+}
 static void tick() {
     top.clk = 0;
     top.eval();
     memory.drive();
     top.eval();
     memory.sample();
-    top.clk = 1;
-    top.eval();
-    clocks++;
+    rise();
 }
 
 // the host's single-beat transactions
@@ -83,7 +98,7 @@ static void host_write(uint32_t address, uint32_t value) {
         address_taken = address_taken || top.s_axi_awready;
         data_taken = data_taken || (address_taken && top.s_axi_wready);
         memory.sample();
-        top.clk = 1; top.eval(); clocks++;
+        rise();
         if (address_taken) top.s_axi_awvalid = 0;
         if (data_taken) top.s_axi_wvalid = 0;
         if (response) break;
@@ -97,7 +112,7 @@ static uint32_t host_read(uint32_t address) {
         bool taken = top.s_axi_arready, answered = top.s_axi_rvalid;
         uint32_t value = top.s_axi_rdata;
         memory.sample();
-        top.clk = 1; top.eval(); clocks++;
+        rise();
         if (taken) top.s_axi_arvalid = 0;
         if (answered) { top.s_axi_rready = 0; return value; }
     }
@@ -136,7 +151,7 @@ int main(int argc, char **argv) {
     // A check every 2^16 clocks; progress every 2^24; stuck if no instruction ends in 2^26 (a REP ends once, and
     // Quake's longest, 300K dwords, takes far fewer clocks than that even at a long latency).
     unsigned frame = 0;
-    uint32_t last_frame_clocks = 0, instructions_before = 0;
+    uint32_t last_frame_clocks = 0, instructions_before = 0, instructions_at_check = 0;
     for (unsigned long checks = 1; !(host_read(CONTROL) & 2); checks++) {   // until paused at the stop frame
         for (int k = 0; k < 65536; k++) tick();
         if (checks % 256 == 0)
@@ -158,14 +173,22 @@ int main(int argc, char **argv) {
             frame = now;
             last_frame_clocks = at;
         }
-        if (host_read(CONTROL + 0x18) & 1) {
+        // halted with no instruction since the last check: halted for good (a HLT waiting for an interrupt ends
+        // well within 2^16 clocks: tests/board's)
+        uint32_t instructions = host_read(CONTROL + 0x10);
+        if (host_read(CONTROL + 0x18) & 1 && instructions == instructions_at_check) {
             print_console();
             fprintf(stderr, "quake_board: the core halted at clock %u\n", host_read(CONTROL + 0xC));
             return 1;
         }
+        instructions_at_check = instructions;
     }
     // (the board's clocks stop at the pause: the stop frame's are those since the last frame)
     fprintf(stderr, "frame %u: %u clocks\n", stop, host_read(CONTROL + 0xC) - last_frame_clocks);
+    if (!strcmp(argv[7], "-")) {
+        print_console();
+        return 0;
+    }
     // the stop frame's screen, through the host port
     std::vector<uint8_t> screen(WIDTH * HEIGHT * 3);
     uint32_t palette[256];

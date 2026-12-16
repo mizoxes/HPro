@@ -6,7 +6,11 @@ module quake_system #(
 ) (
   input  logic          clk,
   input  logic          reset,
+  input  logic          timer_clock,          // the HIT's 1 MHz reference
   output logic [31:0]   m_axi_araddr,
+  output logic [7:0]    m_axi_arlen,
+  output logic [1:0]    m_axi_arburst,
+  output logic [2:0]    m_axi_arsize,
   output logic          m_axi_arvalid,
   input  logic          m_axi_arready,
   input  logic [127:0]  m_axi_rdata,
@@ -56,13 +60,15 @@ module quake_system #(
   logic [7:0][31:0] registers;
   hpro_pkg::flags_t flags;
   hpro_pkg::decoded_flags_t decoded_flags;
+  logic             intr;
   core u_core (.clk, .reset(core_reset), .bus_a, .bus_be_n, .bus_ads_n, .bus_m_io, .bus_d_c, .bus_w_r, .bus_blast_n,
     .bus_lock_n, .bus_pcd, .bus_d_out, .bus_d_drive, .bus_rdy_n, .bus_brdy_n, .bus_ken_n, .bus_d_in, .bus_boff_n,
-    .intr(1'b0), .nmi(1'b0), .stores_written, .retired, .retired_last, .retired_eip, .registers, .flags,
+    .intr, .nmi(1'b0), .stores_written, .retired, .retired_last, .retired_eip, .registers, .flags,
     .decoded_flags, .halted, .shutdown);
   quake_board #(.DDR_BASE(DDR_BASE)) u_board (.clk, .reset, .core_reset, .bus_a, .bus_be_n, .bus_ads_n, .bus_m_io,
     .bus_d_c, .bus_w_r, .bus_blast_n, .bus_d_out, .bus_rdy_n, .bus_brdy_n, .bus_ken_n, .bus_boff_n, .bus_d_in,
-    .retired, .retired_last, .halted, .m_axi_araddr, .m_axi_arvalid, .m_axi_arready, .m_axi_rdata,
+    .retired, .retired_last, .halted, .timer_clock, .intr, .m_axi_araddr, .m_axi_arlen, .m_axi_arburst, .m_axi_arsize,
+    .m_axi_arvalid, .m_axi_arready, .m_axi_rdata,
     .m_axi_rvalid, .m_axi_rready, .m_axi_awaddr, .m_axi_awvalid, .m_axi_awready, .m_axi_wdata, .m_axi_wstrb,
     .m_axi_wvalid, .m_axi_wready, .m_axi_bvalid, .m_axi_bready, .s_axi_awid, .s_axi_awaddr, .s_axi_awlen,
     .s_axi_awvalid, .s_axi_awready, .s_axi_wdata, .s_axi_wvalid, .s_axi_wready, .s_axi_bid, .s_axi_bvalid,
