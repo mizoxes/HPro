@@ -1,7 +1,7 @@
 # First light on the ZCU104
 
 The core runs its random test programs on the board, each checked against the
-model's end (step4_plan.md, first light; the book's chapter 18.6). The board
+model's end (step4_plan.md, first light; the book's chapter 19.6). The board
 is driven over its USB JTAG through Vivado's JTAG-to-AXI master: no software on
 the ARM side is needed.
 

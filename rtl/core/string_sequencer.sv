@@ -7,16 +7,18 @@
 //                STRING_BATCH elements, whether ECX has more, and whether
 //                MOVS or STOS may move eight bytes a pair), which the
 //                integer port that writes it passes back (`setup`), and
-//                moves ECX past it (a batched form's); the sequencer waits
-//                for it, as the P6's microcode reads ECX, and then gives
-//                exactly that many elements: no loop branch.
+//                moves ECX past it (a batched form's, without paging); the
+//                sequencer waits for it, as the P6's microcode reads ECX,
+//                and then gives exactly that many elements: no loop branch.
 //   elements     MOVS, STOS, LODS, INS and OUTS address element i at the
 //                pointer plus i times the size (minus, with DF): MOVS 3
 //                micro-ops (the load into the temporary, the store address
 //                and data), STOS 2, LODS 1 (merged into eAX), INS 3 (IN
 //                into the temporary), OUTS 2 (the load, then OUT, which
 //                takes the temporary at the head); then ESI and EDI move
-//                once for the batch. SCAS and CMPS update the
+//                once for the batch, and under paging ECX too (after its
+//                elements: a page fault at its first, which the setup can't
+//                foresee, moves nothing; integer_check.sv). SCAS and CMPS update the
 //                pointers in each element (SCAS 3, CMPS 5: the loads, the
 //                compare into the flags), and with REP, ECX, then a Jcc on ZF
 //                to the next instruction (REPE: out on ZF clear; REPNE: on ZF
@@ -62,6 +64,7 @@ module string_sequencer
   input  logic [2:0]    known,        // ECX, ESI, EDI are known before the instruction (the front end's)
   input  logic [2:0][31:0] known_value,   // ... their values
   input  logic          followed,     // the next instruction goes in the last clock (one micro-op at most)
+  input  logic          paging,       // CR0.PG, committed (a write that changes it refetches: rob.sv)
   output uop_t [UOPS_PER_INSTRUCTION-1:0] uops,
   output logic [2:0]    count,
   output logic          more          // another clock follows (the instruction stays)
@@ -113,7 +116,7 @@ module string_sequencer
   assign mine = prediction_of(s.eip);
   prediction_index_t missed;             // a missing check's
   assign missed = prediction_of(miss_eip);
-  assign made = '{moves_ecx: !steps, pairs_wanted: (s.operation == STRING_MOVS || s.operation == STRING_STOS)
+  assign made = '{moves_ecx: !steps && !paging, pairs_wanted: (s.operation == STRING_MOVS || s.operation == STRING_STOS)
                                                    && !s.direction,
                   pairs_read: s.operation == STRING_MOVS, size: s.size, direction: s.direction,
                   sourced: reads_source, source_segment: s.segment, destined: writes_destination,
@@ -367,6 +370,7 @@ module string_sequencer
         count = 3'd0;
         if (reads_source && !steps) begin uops[count] = move(ESI, span(elements)); count = count + 3'd1; end
         if (writes_destination && !steps) begin uops[count] = move(EDI, span(elements)); count = count + 3'd1; end
+        if (!steps && paging) begin uops[count] = move(ECX, -32'(elements)); count = count + 3'd1; end
         if (steps && elements == 13'd0) begin uops[count] = move(ECX, 32'd0); count = count + 3'd1; end
         ends = !held.more || !repeats;
       end

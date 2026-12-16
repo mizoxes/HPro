@@ -14,11 +14,15 @@
 // for the sequencer. A check whose batch isn't the one predicted redirects
 // to the instruction itself, to run again, ECX kept (one predicted without
 // pairs is right: the sequencer then moves an element at a time); else ECX
-// moves past the batch (when the batch moves it: string_setup_t). The batch
-// ends before its first element whose segment check would fail (step4_plan.md
-// M6c3a: a fault then comes only at a batch's first element, the registers
-// moved for the batches before); when that is its first, it is that element
-// alone, and ECX stays (the element raises the event).
+// moves past the batch (when the setup moves it: string_setup_t; under paging
+// a micro-op after the elements does). The batch ends before its first
+// element whose segment check would fail (step4_plan.md M6c3a: a fault then
+// comes only at a batch's first element, the registers moved for the batches
+// before); when that is its first, it is that element alone, and ECX stays
+// (the element raises the event). Under paging (M6e) it
+// ends, too, before the first element beyond its first's pages, the first
+// byte's and (when the first crosses) the next: so a page miss comes only at
+// a batch's first element, nothing of the batch moved.
 //   CPUID's values are HSoC's (its model's exec.c).
 module integer_check
   import hpro_pkg::*;
@@ -30,6 +34,7 @@ module integer_check
   input  flags_t        flags_in,
   input  logic [63:0]   tsc,               // the time-stamp counter (clocks since reset)
   input  logic [1:0]    cpl,               // the committed CS selector's RPL (PROTECTION_GATE's)
+  input  logic          paging,            // CR0.PG, committed (a string's batch ends at its first's pages)
   input  descriptor_t   source_part,       // the committed hidden parts the checks read (a REP string's source
   input  descriptor_t   destination_part,  // segment's and ES's, an image's segment's: integer_port.sv)
   input  descriptor_t   task_part,         // ... TR's (PROTECTION_TASK_STACK's)
@@ -71,7 +76,7 @@ module integer_check
   assign image = u.kind == KIND_PROTECTION && u.function_code == 4'(PROTECTION_IMAGE);
   assign image_check = image_check_t'(u.immediate);
   assign unit_size = image_check.dwords ? 2'd2 : 2'd1;
-  assign first_unit = u_a - 32'(image_check.below);
+  assign first_unit = u_a;
   assign last_unit = first_unit + 32'(image_check.extent) - (image_check.dwords ? 32'd3 : 32'd1);
   segment_check u_source_check (.descriptor(u_source_part), .offset(image ? first_unit : u_a),
                                 .size(image ? unit_size : setup.size), .write(1'b0), .faults(source_faults),
@@ -93,9 +98,22 @@ module integer_check
     elements_within = !setup.direction ? ({1'b0, top} - {1'b0, offset} + 33'd1) >> setup.size
                     : ({1'b0, expand_down ? offset - limit - 32'd1 : offset} >> setup.size) + 33'd1;
   endfunction
+  // under paging, the elements from one at linear `at` in its first's pages: up, those that start in its page
+  // and end there (the first at least: it may cross); down, every one from it to the page's start (only the
+  // first can reach the next)
+  function automatic logic [32:0] elements_in_page(input logic [31:0] at);
+    logic [12:0] up;
+    up = (13'h1000 - 13'(at[11:0])) >> setup.size;
+    elements_in_page = !paging ? '1 : !setup.direction ? (up == '0 ? 33'd1 : 33'(up)) : 33'(at[11:0] >> setup.size) + 33'd1;
+  endfunction
+  function automatic logic [32:0] least(input logic [32:0] x, input logic [32:0] y);
+    least = x < y ? x : y;
+  endfunction
   logic [32:0] source_room, destination_room;
-  assign source_room = setup.sourced ? elements_within(u_source_part, u_a) : '1;
-  assign destination_room = setup.destined ? elements_within(u_destination_part, u_b) : '1;
+  assign source_room = setup.sourced ? least(elements_within(u_source_part, u_a),
+                                             elements_in_page(base_of(u_source_part) + u_a)) : '1;
+  assign destination_room = setup.destined ? least(elements_within(u_destination_part, u_b),
+                                                   elements_in_page(base_of(u_destination_part) + u_b)) : '1;
 
   // PROTECTION_GATE's event (the model's interrupt(), in its order): the gate past the IDT's limit (b) or not a
   // 32-bit interrupt or trap gate, #GP(vector * 8 + 2 + EXT); a software event's gate below CPL, the same
@@ -117,11 +135,22 @@ module integer_check
   // PROTECTION_IMAGE's event: a unit of the image fails its check, as the model reads it unit by unit, when its
   // first or last does, or one lies across 4 G (the offset wraps, as the model's: an image across 4 G whose
   // first and last units pass is in a flat segment, every unit within, as no other bound allows both)
-  logic         image_crosses, image_aligned, image_faults;
+  logic         image_crosses, image_aligned, image_faults, image_first_faults;
   event_t       image_event;
   assign image_crosses = {1'b0, first_unit} + 33'(image_check.extent) > 33'h0_FFFF_FFFF;
   assign image_aligned = image_check.dwords ? first_unit[1:0] == 2'd0 : !first_unit[0];
   assign image_faults = source_faults || destination_faults || image_crosses && !image_aligned;
+  // ... raised for the first unit alone (it fails, or lies across 4 G); its value the reach: the units within the
+  // segment's bound from the first (its limit, or an expand-down segment's top), the first failing beyond them
+  logic [32:0] image_bound, units_within;
+  logic [6:0]  image_reach;
+  assign image_first_faults = source_faults
+                           || {1'b0, first_unit} + (image_check.dwords ? 33'd3 : 33'd1) > 33'h0_FFFF_FFFF;
+  assign image_bound = !expands_down(u_source_part) ? {1'b0, limit_of(u_source_part)}
+                     : u_source_part.high[22] ? 33'h0_FFFF_FFFF : 33'h0_0000_FFFF;
+  assign units_within = (image_bound - {1'b0, first_unit} + 33'd1) >> (image_check.dwords ? 2 : 1);
+  assign image_reach = !image_faults ? image_check.extent
+                     : 7'(units_within) * (image_check.dwords ? 7'd4 : 7'd2) - 7'd1;
   assign image_event = '{vector_number: u.segment == SEGMENT_SS ? VECTOR_SS : VECTOR_GP, has_code: 1'b1,
                          default: '0};
   // a ring change's stack checks (step4_plan.md M6c4), each raising the immediate's event: the new SS (a) not
@@ -222,7 +251,7 @@ module integer_check
       checked = string_refused ? 32'(event_t'{vector_number: VECTOR_GP, has_code: 1'b1, default: '0})
               : system_value(system_function_t'(u.function_code), u_a, u_b, u_tsc);
     else if (u.function_code == 4'(PROTECTION_GATE)) checked = gate_event;
-    else if (image) checked = image_event;
+    else if (image) checked = image_first_faults ? image_event : 32'(image_reach);
     else if (u.function_code == 4'(PROTECTION_STACK_LEVEL)) checked = stack_event;
     else if (u.function_code == 4'(PROTECTION_TASK_STACK))
       checked = task_faults ? stack_event : base_of(u_task_part) + task_field;
@@ -233,7 +262,7 @@ module integer_check
     end
   end
   assign checked_raises = u.kind == KIND_PROTECTION && u.function_code == 4'(PROTECTION_GATE) && gate_faults
-                       || image && image_faults || level_faults || task_faults || string_refused;
+                       || image && image_first_faults || level_faults || task_faults || string_refused;
 
   // ---- c2: the checks ----
   uop_t          v;
@@ -250,10 +279,9 @@ module integer_check
   end
 
   // ---- c2 to c3: the batch and the result ----
-  // The batch is one of four, each made beside the others with ECX after it (less its count, when the batch moves
-  // ECX) and whether it is the one predicted, then chosen (so no adder follows the choice): ECX's; the room of
-  // the pointer whose segment ends first (each pointer's: its elements from the first whose checks pass), when
-  // that is fewer; or the first element alone, when its check fails
+  // The batch is one of four, each made beside the others with whether it is the one predicted, then chosen:
+  // ECX's; the room of the pointer whose segment (or page) ends first (each pointer's: its elements from the
+  // first whose checks pass), when that is fewer; or the first element alone, when its check fails
   string_setup_t v_setup;
   assign v_setup = string_setup_t'(v.immediate[$bits(string_setup_t)-1:0]);
   typedef struct packed {

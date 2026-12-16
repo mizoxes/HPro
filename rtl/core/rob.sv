@@ -24,8 +24,9 @@
 // writes, kept a clock (`passed`). The bits retirement's choice reads
 // (valid, done, redirect) are flops.
 // A store-address micro-op found writing a code line in flight (M4d2: its
-// done says so), and a write of CR0 or CR3 (M6e: what comes after is
-// translated as it leaves them), make their instruction refetch:
+// done says so), and what changes how memory is reached (M6e: what comes
+// after is translated as they leave): an INVLPG, a CR3 write under paging, a
+// CR0 write that changes PG, CD, NW or WP; make their instruction refetch:
 // retirement stops after the
 // instruction's last micro-op (`retire_refetch`), as after a redirect, and
 // fetch starts again at the next instruction (core.sv). (A load of CS that
@@ -45,8 +46,11 @@
 // store address's): its event is #GP(0), or #SS(0) through SS, made here
 // from the micro-op's segment (step4_plan.md M6c2); either comes before an
 // assist the same micro-op would take. Under paging (step4_plan.md M6e) a
-// load done with `page_misses` (its page not mapped for it: its value the
-// linear address, `supervisor` its privilege's) is not retired either:
+// load or a store address done with `page_misses` (its page not mapped for
+// it: a load's value the linear address, a store's given by the core, which
+// keeps the oldest; `supervisor` its privilege's, `page_writes` whether it
+// is a write's), or a fetch's page miss (allocated so, decoder.sv: its
+// address its last byte fetched, through CS's base), is not retired either:
 // retirement stops before it (`page_walk`), and the core walks the tables
 // with fetch started again at its instruction. Before all, CS's limit: a micro-op
 // whose instruction's bytes fetched by it (uop_t's `fetched`, as an offset)
@@ -98,6 +102,8 @@ module rob
   input  logic                         reset,
   input  logic                         flush,
   input  logic                         hold,          // no retirement this clock (a redirect is under way)
+  input  logic [31:0]                  cr0,           // the committed CR0 (its memory bits: a write that changes
+                                                      // them refetches)
   // allocation (allocate[k] only with allocate[k - 1])
   input  logic [WIDTH-1:0]             allocate,
   input  register_t [WIDTH-1:0]        allocate_destination,
@@ -124,6 +130,8 @@ module rob
   input  segment_t [WIDTH-1:0]         allocate_segment,       // ... and FDS its segment's selector
   input  logic [WIDTH-1:0]             allocate_raises,        // its port writes the flags it raises (raises_x87)
   input  logic [WIDTH-1:0]             allocate_assists,       // it takes the assist (a stack fault's, uop_t)
+  input  logic [WIDTH-1:0]             allocate_page_misses,   // its fetch's page miss (uop_t's fetch_misses)
+  input  logic [31:0]                  fetch_base,             // CS's base (a fetch's page miss's address)
   input  after_t [WIDTH-1:0]           allocate_after,         // the boundary after it (uop_t's)
   output tag_t [WIDTH-1:0]             new_tag,       // the tags the allocations take
   output logic                         room,          // WIDTH entries are free (a flop)
@@ -147,11 +155,15 @@ module rob
   input  logic                         load_complete_raises,   // ... its descriptor's check failed (an event)
   input  logic                         load_complete_page_misses,  // ... its page isn't mapped (M6e)
   input  logic                         load_complete_supervisor,   // ... a linear access: supervisor
+  input  logic                         load_complete_page_writes,  // ... its walk a write's
   input  logic [DONES-1:0]             done_complete,
   input  tag_t [DONES-1:0]             done_complete_tag,
   input  logic [DONES-1:0]             done_writes_code,       // ... its store writes a code line in flight
   input  logic [DONES-1:0]             done_assists,           // ... its instruction takes the assist
   input  logic [DONES-1:0]             done_faults,            // ... its segment's check failed
+  input  logic [DONES-1:0]             done_page_misses,       // ... its page isn't mapped for its write (M6e)
+  input  logic [DONES-1:0]             done_supervisor,        // ... a linear access: supervisor
+  input  logic [31:0]                  store_miss_linear,      // the oldest store's page miss: its address
   input  logic [X87_WRITES-1:0]        x87_complete,           // an x87 result (the load's done by load_complete)
   input  tag_t [X87_WRITES-1:0]        x87_complete_tag,
   input  x87_value_t [X87_WRITES-1:0]  x87_complete_value,
@@ -213,10 +225,11 @@ module rob
   output logic                         page_walk,              // the oldest not retiring missed its page
   output logic [31:0]                  page_walk_linear,       // ... the linear address (CR2's on a #PF)
   output logic                         page_walk_supervisor,   // ... a linear access's: supervisor
+  output logic                         page_walk_write,        // ... a write's
   output logic [31:0]                  page_walk_eip           // ... its instruction's address
 );
   logic [ROB_ENTRIES-1:0]       valid, wrap, done, redirect, fell_through, writes_code, assists, events, faults;
-  logic [ROB_ENTRIES-1:0]       page_misses, supervisor;
+  logic [ROB_ENTRIES-1:0]       page_misses, supervisor, page_writes;
   logic                         code_written;   // a micro-op retired of the instruction retiring wrote code
   logic                         code_written_next;
   logic                         keeping, keeping_next;   // ... kept its instruction's destination
@@ -408,6 +421,7 @@ module rob
   // the clock after its done takes it as it is written: each retiring slot's entry, that write over it (the
   // load's x87 value and raised flags: x87_complete's and raise's [1])
   logic [RETIRES-1:0]        slot_loading, slot_assists, slot_faults, slot_events, slot_page_misses, slot_supervisor;
+  logic [RETIRES-1:0]        slot_page_writes;
   x87_raised_t [RETIRES-1:0] slot_raised;
   always_comb
     for (int k = 0; k < RETIRES; k++) begin
@@ -417,10 +431,15 @@ module rob
       slot_events[k] = slot_loading[k] ? load_complete_raises : events[entry(head + tag_t'(k))];
       slot_page_misses[k] = slot_loading[k] ? load_complete_page_misses : page_misses[entry(head + tag_t'(k))];
       slot_supervisor[k] = slot_loading[k] ? load_complete_supervisor : supervisor[entry(head + tag_t'(k))];
+      slot_page_writes[k] = slot_loading[k] ? load_complete_page_writes : page_writes[entry(head + tag_t'(k))];
       slot_raised[k] = slot_loading[k] && raise[1] ? raised[1] : raised_read[k];
     end
+  function automatic logic writes(input register_t destination, input int number);
+    writes = destination.valid && destination.number == register_number_t'(number);
+  endfunction
   always_comb begin
     logic       going, written, keeps, translates;
+    logic [31:0] modes;                              // CR0 as the retirements before leave it (its memory bits)
     logic       ended;                               // an instruction ended before, this clock
     logic [5:0] masks, unmasked;
     logic       before_result;                       // an operation's unmasked IE, DE or ZE
@@ -429,6 +448,7 @@ module rob
     between_next = between;
     written = code_written;
     translates = 1'b0;
+    modes = cr0;
     code_written_next = code_written;
     keeps = keeping;
     keeping_next = keeping;
@@ -443,6 +463,7 @@ module rob
     page_walk = 1'b0;
     page_walk_linear = '0;
     page_walk_supervisor = 1'b0;
+    page_walk_write = 1'b0;
     page_walk_eip = '0;
     ended = 1'b0;
     for (int k = 0; k < RETIRES; k++) begin
@@ -484,8 +505,10 @@ module rob
       end
       if (going && valid[oldest[k]] && done[oldest[k]] && slot_page_misses[k] && !past_limit) begin
         page_walk = 1'b1;
-        page_walk_linear = result.value;
+        page_walk_linear = allocated_read[k].load ? result.value
+                         : slot_page_writes[k] ? store_miss_linear : allocated_read[k].fetched_last[31:0] + fetch_base;
         page_walk_supervisor = slot_supervisor[k];
+        page_walk_write = slot_page_writes[k];
         page_walk_eip = allocated_read[k].eip;
       end
       going = going && valid[oldest[k]] && done[oldest[k]] && !(slot_assists[k] && !slot_faults[k])
@@ -496,9 +519,9 @@ module rob
       retire_last[k] = allocated_read[k].last || redirect[oldest[k]] && allocated_read[k].exits;
       if (going) between_next = retire_last[k] || allocated_read[k].after == AFTER_BATCH;
       written = written || writes_code[oldest[k]];
-      translates = translates || allocated_read[k].destination.valid
-                              && (allocated_read[k].destination.number == register_number_t'(CR0)
-                                  || allocated_read[k].destination.number == register_number_t'(CR3));
+      translates = translates || allocated_read[k].commit_action.kind == COMMIT_INVLPG
+                   || writes(allocated_read[k].destination, CR3) && modes[CR0_PG]
+                   || writes(allocated_read[k].destination, CR0) && (result.value & CR0_MEMORY) != (modes & CR0_MEMORY);
       retire_raised[k] = allocated_read[k].raises ? slot_raised[k] : '0;
       unmasked = retire_raised[k].exceptions & ~masks;
       before_result = !allocated_read[k].store && !allocated_read[k].load
@@ -515,9 +538,10 @@ module rob
       retire_kept[k] = keeps;
       retire_refetch[k] = (written || keeps || translates) && retire_last[k];   // (its flush clears both)
       if (going) {code_written_next, keeping_next} = {written, keeps};
-      if (going && allocated_read[k].destination.valid && allocated_read[k].destination.number == register_number_t'(CONTROL))
+      if (going && writes(allocated_read[k].destination, CONTROL))
         masks = result.value[5:0];
       if (going && loads_code) code_settling_next = 1'b1;
+      if (going && writes(allocated_read[k].destination, CR0)) modes = result.value;
       going = going && !redirect[oldest[k]] && !retire_refetch[k] && !loads_code;
       retire_destination[k] = allocated_read[k].destination;
       retire_writes_flags[k] = allocated_read[k].writes_flags;
@@ -606,6 +630,7 @@ module rob
         events[loading] <= load_complete_raises;
         page_misses[loading] <= load_complete_page_misses;
         supervisor[loading] <= load_complete_supervisor;
+        page_writes[loading] <= load_complete_page_writes;
       end
       if (x87_complete[0]) done[x87_completing[0]] <= 1'b1;   // (a load's: load_done)
       for (int k = 0; k < WIDTH; k++) if (born_done[k]) done[born_entry[k]] <= 1'b1;
@@ -615,6 +640,9 @@ module rob
           writes_code[finishing[p]] <= done_writes_code[p];
           assists[finishing[p]] <= done_assists[p];
           faults[finishing[p]] <= done_faults[p];
+          page_misses[finishing[p]] <= done_page_misses[p];
+          supervisor[finishing[p]] <= done_supervisor[p];
+          page_writes[finishing[p]] <= 1'b1;                      // (a store's walk is a write's)
         end
       for (int k = 0; k < RETIRES; k++)
         if (released[k]) valid[released_entry[k]] <= 1'b0;
@@ -631,7 +659,9 @@ module rob
           assists[allocating[k]] <= allocate_assists[k];
           events[allocating[k]] <= 1'b0;
           faults[allocating[k]] <= 1'b0;
-          page_misses[allocating[k]] <= 1'b0;
+          page_misses[allocating[k]] <= allocate_page_misses[k];
+          supervisor[allocating[k]] <= 1'b0;
+          page_writes[allocating[k]] <= 1'b0;
         end
       tail <= tail + count(8'(allocate));
     end

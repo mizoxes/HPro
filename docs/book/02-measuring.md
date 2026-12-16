@@ -81,7 +81,7 @@ memory cap.
 
 ## 2.4 Correctness is measured too
 
-The lockstep testbench (chapter 18) runs:
+The lockstep testbench (chapter 19) runs:
 - random programs in several modes, each on a bus whose waits, bursts and
   back-offs its seed chooses;
 - HSoC's and h86's directed programs;

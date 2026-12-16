@@ -1,15 +1,16 @@
-# 20. Still to come
+# 21. Still to come
 
 The order is decided (2026-12-12): the x87 (now built) and the system, which
 Quake needs to run at all, come before the speed-up of recovering rename at
 the branch.
 
-## 20.1 M5: the x87
+## 21.1 M5: the x87
 
-The x87 is built (chapter 17). What remains of it waits for the system:
-#MF, #NM, the reserved forms' #UD, and a fault inside an image (20.2).
+The x87 is built (chapter 18). What remains of it waits for the system:
+#MF, #NM and the reserved forms' #UD (21.2). (A fault inside an image is
+done: chapter 17.3.)
 
-## 20.2 M6: the system
+## 21.2 M6: the system
 
 M6 follows HSoC's random system stages, A to E (step4_plan.md's "M6 in
 steps"). Built so far, M6a, stage A's:
@@ -121,26 +122,31 @@ And M6b's segment loads:
   delivering #DF shuts the core down (rename holds, nothing is delivered).
   RF is a decoded flag: POPF and IRET load it, every other instruction
   clears it as it ends, and a frame pushes it.
-- **Frames whole** (M6c4). A delivery at the same level, a far CALL and
-  ENTER with a level check their whole frame on the stack before the first
-  store, as the model writes none of a frame that faults (PUSHA keeps its
-  pushes before the faulting one, D84, as it is).
+- **Frames** (M6c4, then M6e). A delivery, a far CALL and ENTER push
+  store by store, each push checking its segment and page, and move ESP
+  (ENTER's EBP) after the last: a push that faults leaves the registers as
+  they were and the pushes before it in memory, as x86 allows; chapter 17.3.
 - **External events** (M6d, chapter 15.6). INTR and NMI are taken at a
   ROB boundary through the faults' path, HLT rests the core with the halt
   special cycle, and a shutdown ends at NMI. HSoC's directed interrupt
   programs and its stage D random programs (HLT, random events) run.
 
-Still to come:
-- **The other events at retirement**: #DB and page misses.
-- **Paging** with HSoC's TLBs (a 32-entry 4-way TLB and a 4-entry code TLB)
-  and walker. The code cache's tags become physical.
-- **The DR registers**, debug breakpoints, and the test registers.
-- **The write-back cache's system side**: a snoop of a dirty line (HITM#)
-  and PWT. The data cache's flush operation (chapter 13) serves the snoop.
-- **Verification**: HSoC's random system programs (stage E; A to D run) and
-  h86's system programs.
+- **Paging** (M6e, chapter 17). HSoC's TLBs and walker, page misses taken
+  at the ROB's head, the code TLB filled from the main one, physical code
+  tags, INVLPG, and an instruction that faults partway changing nothing.
+  HSoC's paging programs and its stage E random programs run.
 
-## 20.3 M4c2: recovery at the branch
+Still to come:
+- **#DB**, the DR registers, debug breakpoints, and the test registers
+  (HSoC's `paging_code.asm` needs them).
+- **The write-back cache's system side**: a snoop of a dirty line (HITM#),
+  PCD and PWT (D88) and CR0.CD. The data cache's flush operation (chapter 13)
+  serves the snoop.
+- **Quake paged**, as HSoC runs it on its board, model-checked for some
+  frames.
+- **Verification**: h86's system programs.
+
+## 21.3 M4c2: recovery at the branch
 
 Today a resteer starts fetch at once, but rename waits until the branch
 retires (chapter 15). M4c2 restores rename at the branch. The map is
@@ -148,11 +154,11 @@ restored from a checkpoint taken at the branch, the ROB's and queues' tails
 move back, and younger micro-ops are dropped from the queues and ports by
 their age. The model gives about 1.6% of a frame for it.
 
-## 20.4 M7: Quake on the ZCU104
+## 21.4 M7: Quake on the ZCU104
 
-- **The flow is Vivado's** (chapter 19), the core placed and routed on the
+- **The flow is Vivado's** (chapter 20), the core placed and routed on the
   board's XCZU7EV; first light runs the test programs on the board
-  (chapter 18).
+  (chapter 19).
 - **Quake in simulation** (M7a, built: `make quake_core`, tb/quake). Demo1's
   80 frames run on the core beside the model, every screen the model's to the
   pixel: 4.14M clocks a frame over frames 5-80 with memory at its best (no

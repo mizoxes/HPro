@@ -42,7 +42,11 @@
 // LOAD_LOCKED, its store address unlocking; XCHG m is locked without it;
 // elsewhere LOCK is ignored, as the model ignores it).
 // Anything else is one
-// micro-op raising #UD (step4_plan.md M6c1). The
+// micro-op raising #UD (step4_plan.md M6c1). An instruction whose bytes
+// reach a block fetch couldn't map (M6e: a faulted block, fetch_queue.sv)
+// is, before all, one micro-op done as it is allocated with its page miss:
+// its `fetched` reaches the first faulted byte (its first, or its next
+// block's first), CR2's on a #PF. The
 // decoded flags are the decoders' (as hpro_pkg says): each takes them from
 // the instruction before and passes them on, changed by CLD, STD, CLI and
 // STI. So are the prefixes an
@@ -73,6 +77,8 @@ module decoder
   input  x87_stack_t       x87_stack,    // the x87 stack before it (x87_decode.sv)
   input  prefixes_t        prefixes,     // the prefixes before its own
   input  logic [4:0]       step,         // the sequencer's clock within the instruction (0: its first)
+  input  logic             missed,       // its bytes reach a faulted block (M6e)
+  input  logic             missed_first, // ... its first byte's
   output uop_t [UOPS_PER_INSTRUCTION-1:0] uops,   // the first `count` are the instruction's, this clock's
   output logic [2:0]       count,
   output logic             more,         // another clock follows (the instruction stays)
@@ -161,7 +167,7 @@ module decoder
   logic        x87_memory_stores;
   logic        x87_data_pointer;
   logic        x87_image_loads;
-  assign x87 = !two_byte && opcode[7:3] == 5'b11011;
+  assign x87 = !missed && !two_byte && opcode[7:3] == 5'b11011;
   logic m80;                             // an m80 (FLD, FSTP, FBLD, FBSTP: the significand's format first)
   assign m80 = x87_memory_format == X87_FORMAT_SIGNIFICAND;
   x87_decode u_x87_decode (.escape(opcode[2:0]), .modrm, .stack_before(x87_stack), .known(x87_known),
@@ -261,7 +267,7 @@ module decoder
   assign immediate8_signed = byte_at(window, length - 4'd1, 1'b1);
   assign immediate16 = word_at(window, length - 4'd2);
   assign immediate32 = dword_at(window, length - 4'd4);
-  assign immediate_move = !two_byte && !operand16 && (opcode[7:3] == 5'b10111 || opcode == 8'hC7 && !memory);
+  assign immediate_move = !missed && !two_byte && !operand16 && (opcode[7:3] == 5'b10111 || opcode == 8'hC7 && !memory);
   assign group_immediate = group_size == 2'd0 ? immediate8 : group_size == 2'd1 ? immediate16 : immediate32;
   assign next_eip = eip + 32'(length);
   // (eip + length + displacement: one carry-save step, then one adder, not two in a row; 66h: rel16, and the
@@ -1074,7 +1080,7 @@ module decoder
 
   // a string instruction, for the string sequencer: INS 6C, OUTS 6E, MOVS A4, CMPS A6, STOS AA, LODS AC, SCAS AE
   always_comb begin
-    string_instruction.valid = SEQUENCER && known && !refused && form == FORM_STRING;
+    string_instruction.valid = SEQUENCER && !missed && known && !refused && form == FORM_STRING;
     case ({opcode[7], opcode[3:1]})
       4'b0110: string_instruction.operation = STRING_INS;
       4'b0111: string_instruction.operation = STRING_OUTS;
@@ -1154,8 +1160,8 @@ module decoder
                                          || opcode[7:2] == 6'b011011 && own.repeat_prefix == REPEAT_NONE);
   assign refused = !delivers && shape.opcode.form != FORM_PREFIX
                 && (privileged && cpl != 2'd0 || input_output && cpl > flags.privilege);
-  assign count = !known || stack_faults || refused ? 3'd1 : routine ? routine_count : form_count;
-  assign more = known && !stack_faults && !refused && (routine ? routine_more : beyond_four && !step[0]);
+  assign count = missed || !known || stack_faults || refused ? 3'd1 : routine ? routine_count : form_count;
+  assign more = !missed && known && !stack_faults && !refused && (routine ? routine_more : beyond_four && !step[0]);
 
   // placed: each position takes its role's micro-op (an AND-OR, not a chain of overrides), with the
   // instruction's address (its first prefix's); a locked instruction's load and store address marked; its
@@ -1174,6 +1180,15 @@ module decoder
                          : call ? BRANCH_CALL : BRANCH_JUMP;
   endfunction
   uop_t [UOPS_PER_INSTRUCTION-1:0] placed;
+  // a page miss: the first faulted byte's place from the instruction's first (its first prefix's)
+  uop_t       missed_uop;
+  logic [3:0] missed_at;
+  always_comb begin
+    missed_uop = '0;
+    missed_uop.kind = KIND_NOP;
+    missed_uop.fetch_misses = 1'b1;
+    missed_at = (missed_first ? eip[3:0] : 4'd0) - own.eip[3:0];
+  end
   logic ordinary;                        // known, its form's roles
   assign ordinary = known && !routine && !stack_faults && !refused;
   // the bytes the model has fetched by the first micro-op, checked against CS's limit as it retires
@@ -1198,7 +1213,8 @@ module decoder
                        : !two_byte && opcode == 8'hCF ? AFTER_IRET : AFTER_NOTHING;
   always_comb
     for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) begin
-      placed[k] = when(refused && k == 0, refused_uop)
+      placed[k] = missed ? when(k == 0, missed_uop) :
+                  when(refused && k == 0, refused_uop)
                 | when(!known && !refused && k == 0, unknown_uop)
                 | when(known && stack_faults && k == 0, assist_uop)
                 | when(known && routine && !refused, routine_uops[k])
@@ -1215,9 +1231,10 @@ module decoder
       placed[k].eip = own.eip;
       placed[k].length = whole;
       placed[k].fetched = delivers || step != 5'd0 ? 4'd0
+                        : missed ? (k == 0 ? missed_at + 4'd1 : 4'd0)
                         : k == 0 ? head : k == 1 && reads_before_immediate ? whole : 4'd0;
       placed[k].last = !more && 3'(k) == count - 3'd1;
-      if (known && routine && !refused && placed[k].last) placed[k].after = routine_after;
+      if (!missed && known && routine && !refused && placed[k].last) placed[k].after = routine_after;
       if (x87 && placed[k].last) placed[k].x87 = x87_effect;
       if (locked && placed[k].kind == KIND_LOAD) placed[k].function_code[1:0] = 2'(LOAD_LOCKED);
       if (locked && placed[k].kind == KIND_STORE_ADDRESS) placed[k].function_code[STORE_UNLOCKS] = 1'b1;

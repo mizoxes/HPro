@@ -22,6 +22,9 @@
 // before another prefix is an instruction of its own, length 1, whose prefix
 // the decoders pass on (instruction_shape.sv). A redirect empties the ring
 // and starts again at the target, from its offset in its block.
+// A block on a page fetch can't map (M6e) arrives faulted: its bytes NOPs
+// (core.sv), its quarter marked, so the instructions before it get their
+// lengths; one that uses a faulted byte is decoded as its page miss.
 // Prediction (step4_plan.md M4a3, M4b): the BTB's ways for a block come
 // with it (an entry is kept in the block of its branch's first byte), and
 // its gshare row, read with the history as the block was asked for; of the
@@ -48,6 +51,7 @@ module fetch_queue (
   output logic [31:4]   fetch_block,
   input  logic [127:0]  fetch_bytes,          // the block asked for in the previous clock, byte 0 lowest
   input  logic          fetch_hit,            // ... there
+  input  logic          fetch_faulted,        // ... faulted (with fetch_hit): its page has no mapping
   output logic          fetch_miss,
   output logic [31:4]   fetch_miss_block,
   input  logic          hold,                 // ask for none (the code lines in flight are full, M4d2)
@@ -59,6 +63,7 @@ module fetch_queue (
   output logic [1:0][63:0]       wraps,       // the end is past the ring's last byte
   output hpro_pkg::shape_t [1:0][63:0] shapes,   // its shape
   output logic [3:0][31:4]  blocks,           // the block in each quarter of the ring
+  output logic [3:0]        faulted,          // ... arrived faulted
   output logic [6:0]        head,             // with its wrap bit
   output logic [6:0]        available,        // bytes from the head, 0 to 64
   output logic [6:0]        tail,             // past the newest byte, with its wrap bit
@@ -270,6 +275,7 @@ module fetch_queue (
       if (writing) begin
         tail <= {tail[6:4] + 3'd1, 4'd0};
         blocks[quarter] <= in_flight_block;
+        faulted[quarter] <= fetch_faulted;
         starts[quarter] <= in_flight_skip;
         jumps[quarter] <= turn && !ways[turn_way].crosses || carry.valid;
         jump_from[quarter] <= {quarter, carry.valid ? carry.last : ways[turn_way].last} + 6'd1;

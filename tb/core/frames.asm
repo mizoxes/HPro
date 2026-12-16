@@ -1,16 +1,15 @@
 ; tb/core/frames.asm: M6c4's frames at a stack's limit, checked against the model at every retirement (`make
 ; core_system`, 8 buses), through HSoC's testlib. On a ring 3 stack whose limit is a page (SMALL3), a frame
-; that doesn't fit raises #SS(0) and writes none of itself, ESP kept (the model's: not D84's), whether its
-; bottom wraps past the limit (1-13: ESP 6, one dword fits below it) or its top is past the limit (20-29: ESP
-; just above it, the bottom fitting): INT n through a conforming handler (the same level), #UD's delivery the
-; same way, a far CALL, ENTER with a level; while PUSHAD's pushes before its faulting one stay written (D84).
-; ENTER's frame fitting but a copy's read past the limit writes nothing either. Ring 3's deliveries to ring 3
-; handlers (conforming, and CODE3's) also take the predicted inward form's assist back to the short form. The stack's bytes where a
-; frame would go start marked, and each is checked unwritten. Each #SS is delivered at ring 0.
+; that doesn't fit raises #SS(0), ESP (and ENTER's EBP) kept, whether its bottom wraps past the limit (1-13:
+; ESP 6, one dword fits below it) or its top is past the limit (20-29: ESP just above it, the bottom
+; fitting): INT n through a conforming handler (the same level), #UD's delivery the same way, a far CALL,
+; ENTER with a level, PUSHAD; and ENTER's frame fitting but a copy's read past the limit (31-32). The pushes
+; before the faulting one stay written, below ESP (x86's rule; the bench gives them to the model, whose
+; write log drops them but PUSHAD's, D84). Ring 3's deliveries to ring 3 handlers (conforming, and CODE3's)
+; also take the predicted inward form's assist back to the short form. Each #SS is delivered at ring 0.
     INCLUDE "testlib.inc"
 
 SMALL3  EQU     88h + 3                 ; ring 3 data, base 60000h, limit 0FFFh, B
-MARK    EQU     0A5A5A5A5h
 
 ; to ring 3 by IRETD
 IRET_TO MACRO   ss_sel, esp_value, cs_sel, target
@@ -35,16 +34,6 @@ tests:
         mov     word ptr [idt + 6 * 8 + 2], CONF0
         SET_GATE 25h, conforming_return         ; INT 25h: CODE3's
         mov     word ptr [idt + 25h * 8 + 2], CODE3
-        mov     edi, 60000h                     ; the stack's first 16 bytes marked, and its last 16 and the 16 past it
-        mov     eax, MARK
-        mov     ecx, 4
-        rep stosd
-        mov     edi, 60FF0h
-        mov     ecx, 8
-        rep stosd
-        mov     edi, 60070h
-        mov     ecx, 4
-        rep stosd
         IRET_TO SMALL3, 6, CODE3, ring3
 
 ring3:
@@ -56,15 +45,11 @@ ring3:
         CATCH   c1, 12, 0, 1
         cmp     esp, 6
         CHECK   e, 2
-        cmp     dword ptr [60002h], MARK        ; (EFLAGS's dword not written)
-        CHECK   e, 14
         TRY     c3
         ud2                                     ; #UD's frame the same
         CATCH   c3, 12, -1, 3
         cmp     esp, 6
         CHECK   e, 4
-        cmp     dword ptr [60002h], MARK
-        CHECK   e, 15
         TRY     c5
         DB      9Ah                             ; CALL FAR CODE3:never: CS at 2, EIP past the limit
         DD      OFFSET never
@@ -72,8 +57,6 @@ ring3:
         CATCH   c5, 12, 0, 5
         cmp     esp, 6
         CHECK   e, 6
-        cmp     dword ptr [60002h], MARK
-        CHECK   e, 16
         mov     ebp, 100h
         TRY     c7
         enter   8, 2                            ; EBP at 2, the level's copy past the limit
@@ -82,8 +65,6 @@ ring3:
         CHECK   e, 8
         cmp     ebp, 100h
         CHECK   e, 9
-        cmp     dword ptr [60002h], MARK
-        CHECK   e, 17
         mov     esp, 0Eh                        ; PUSHAD: EAX, ECX, EDX written, EBX past the limit
         mov     eax, 11111111h
         mov     ecx, 22222222h
@@ -101,8 +82,6 @@ ring3:
         CATCH   c20, 12, 0, 20
         cmp     esp, 1006h
         CHECK   e, 21
-        cmp     dword ptr [60FFAh], MARK        ; (EIP's dword not written)
-        CHECK   e, 29
         TRY     c22
         ud2
         CATCH   c22, 12, -1, 22
@@ -114,8 +93,6 @@ ring3:
         CATCH   c23, 12, 0, 23
         cmp     esp, 1004h
         CHECK   e, 24
-        cmp     dword ptr [60FFCh], MARK        ; (EIP's dword not written)
-        CHECK   e, 30
         mov     ebp, 100h
         TRY     c25
         enter   8, 2                            ; EBP past the limit first
@@ -135,8 +112,6 @@ ring3:
         CATCH   c31, 12, 0, 31
         cmp     ebp, 6
         CHECK   e, 32
-        cmp     dword ptr [6007Ch], MARK        ; (EBP's push not written)
-        CHECK   e, 33
         mov     esp, 100h                       ; frames that fit
         int     24h
         cmp     esp, 100h

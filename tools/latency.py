@@ -193,6 +193,11 @@ CASES = [
     ("popad (+ sub)",    "",                                              "sub esp, 32\n    popad",    1, 8),
     ("pushad; popad",    "",                                              "pushad\n    popad",        2, 8),
     ("enter i,0; leave", "",                                              "db 0C8h, 8, 0, 0\n    leave", 2, 3.5),
+    # ENTER with a level, at Agner's ca. 18 + 4L micro-ops on p01 (on two ports), LEAVE at 1 (HPro: 3L + 4)
+    ("enter i,1; leave", "mov ebp, 1800h", "db 0C8h, 8, 0, 1\n    leave",  2, 6),
+    ("enter i,3; leave", "mov ebp, 1800h", "db 0C8h, 8, 0, 3\n    leave",  2, 8),
+    ("enter i,20; leave", "mov ebp, 1800h", "db 0C8h, 8, 0, 20\n    leave", 2, 25),
+    ("enter i,31; leave", "mov ebp, 1800h", "db 0C8h, 8, 0, 31\n    leave", 2, 36),
     # (8 a link after the pointers' moves, a clock: the P6 decodes one a clock, MOVS and CMPS in two)
     ("8 movsd",          "", "mov esi, 3000h\n    mov edi, 5000h\n    %s" % "\n    ".join(["movsd"] * 8), 1, 1 + 16),
     ("8 cmpsd",          "", "mov esi, 3000h\n    mov edi, 5000h\n    %s" % "\n    ".join(["cmpsd"] * 8), 1, 1 + 16),

@@ -6,15 +6,17 @@
 // (Agner Fog's counts), given four a clock as its are:
 //   PUSHA (17; the P6 18)  each register stored below ESP (ESP as it was),
 //                          then ESP's move;
-//   POPA (8; 10)           each register but ESP loaded from ESP up, then
-//                          ESP's move (a word with 66h, merged);
-//   ENTER (i, 0: 4; 14;    EBP pushed; with a nesting level L (the model's
-//     1: 7, L: 3L + 5;     imm8 & 31), first the frame checked below ESP and
-//     18 + 4L)             the copies' reads below EBP (a frame's check, as
-//                          below), then the L - 1 frame pointers below EBP
-//                          copied (a clock each: load, store), then the new
-//                          frame pushed; EBP the new frame (merged with 66h),
-//                          ESP below it by imm16;
+//   POPA (10; 10)          its pops checked as an image (PROTECTION_IMAGE)
+//                          and their pages touched to its reach, so none
+//                          can fault once one has written (M6e); each
+//                          register but ESP loaded from ESP up, then ESP's
+//                          move (a word with 66h, merged);
+//   ENTER (i, 0: 4; 12;    EBP pushed; with a nesting level L (the model's
+//     1: 7, L: 3L + 4;     imm8 & 31) the new frame pointer made ahead, the
+//     ca. 18 + 4L)         L - 1 frame pointers below EBP copied (a clock
+//                          each: load, store), then the new one pushed; EBP
+//                          the new frame (merged with 66h), ESP below it by
+//                          imm16 (after every push: a fault leaves them);
 //   BT* m, r (5, 7; 8, 10) the address the bit offset reaches (the model's:
 //                          the ModRM's plus the operand's size times the
 //                          offset shifted down by its bits, signed) into the
@@ -35,12 +37,11 @@
 //     (4; 9), LDS, LES,    eight bytes linear at GDTR's base plus the
 //     LFS, LGS, LSS (5;    selector's offset (load_port.sv: it checks the
 //     11), far JMP (5;     descriptor for its purpose, after a far pointer's
-//     22), far CALL (11;   or a return's offset is read: the model reads
+//     22), far CALL (10;   or a return's offset is read: the model reads
 //     33), RETF (6; 26)    every operand first; staged as it commits), its
 //                          base into the second temporary; a far pointer's
 //                          offset, or a far transfer's target, into the
-//                          temporary; a far CALL's pushes of CS and EIP (its
-//                          frame checked whole first: frame_checked); the
+//                          temporary; a far CALL's pushes of CS and EIP; the
 //                          selector's
 //                          register, whose commit puts the staged descriptor
 //                          in the hidden part; then POP's, a far CALL's or
@@ -59,7 +60,9 @@
 //   LAR, LSL (6, 8; the    the selector (from its register, else loaded into
 //     i486's 10), VERR,    the temporary); its offset in the GDT, 0 when it
 //     VERW (5; 10)         names no descriptor there; the descriptor's high
-//                          dword (LSL: and low) at it; the level it must
+//                          dword (LSL: and low) by the selector (USE_PROBE:
+//                          none read when it names none, as the model's);
+//                          the level it must
 //                          allow (none at offset 0); LSL's limit; the probe,
 //                          ZF; LAR's and LSL's register written when ZF is
 //                          set (step4_plan.md M6b4);
@@ -68,13 +71,13 @@
 //                          written, the low dword read (staged), then TR's
 //                          selector, whose commit takes the staged descriptor;
 //   an event's delivery    the dword at the gate's byte 2 (its selector, the
-//     (19, 21 with an      gate's type above it), the gate checked
+//     (18, 20 with an      gate's type above it), the gate checked
 //     error code; the      (PROTECTION_GATE), the handler's code
 //                          descriptor (as a far transfer's, or its long
 //     i486's 44): INT n,   form), the gate's offset as two words, the
 //     INT 3, the front     handler's linear address, EFLAGS (RF set by a
-//     end's pseudo         fault), the frame checked whole, then CS, EIP and
-//     instruction          the error code pushed, the
+//     end's pseudo         fault), then CS, EIP and the error code pushed,
+//     instruction          the
 //                          flags (IF cleared by an interrupt gate), CS's
 //                          selector, ESP, and a jump that always redirects
 //                          (step4_plan.md M6c1);
@@ -192,17 +195,22 @@ module routine
     push_part = stack_access(KIND_STORE_ADDRESS, ESP, offset, at_size);
     if (data) push_part = data_of(push_part, value);
   endfunction
-  // a frame's stack checked whole before its first store (PROTECTION_IMAGE through SS: the model writes none of
-  // a frame that faults): `frame_bytes` below `base` (ESP, or EBP for ENTER's copies), in dwords or words
-  function automatic uop_t frame_checked(input register_t base, input logic [31:0] frame_bytes, input logic dwords);
-    frame_checked = '0;
-    frame_checked.kind = KIND_PROTECTION;
-    frame_checked.function_code = 4'(PROTECTION_IMAGE);
-    frame_checked.size = 2'd2;
-    frame_checked.source_a = base;
-    frame_checked.segment = SEGMENT_SS;
-    frame_checked.immediate = image_check_t'{below: 8'(frame_bytes), dwords: dwords, extent: 7'(frame_bytes - 1),
-                                             default: '0};
+  // an image's check (PROTECTION_IMAGE: its units of `extent` + 1 bytes from offset `base` in SS, its reach into
+  // the temporary), and the touch of its pages to the reach (LOAD_TOUCHES), after which its loads can't fault
+  function automatic uop_t image_checked(input register_t base, input logic dwords, input logic [6:0] extent);
+    image_checked = '0;
+    image_checked.kind = KIND_PROTECTION;
+    image_checked.function_code = 4'(PROTECTION_IMAGE);
+    image_checked.size = 2'd2;
+    image_checked.destination = TEMPORARY_REGISTER;
+    image_checked.source_a = base;
+    image_checked.segment = SEGMENT_SS;
+    image_checked.immediate = image_check_t'{dwords: dwords, extent: extent, default: '0};
+  endfunction
+  function automatic uop_t range_touch(input register_t base, input logic [6:0] extent);
+    range_touch = stack_access(KIND_LOAD, base, 32'(extent), 2'd2);
+    range_touch.source_b = TEMPORARY_REGISTER;
+    range_touch.function_code[LOAD_TOUCHES] = 1'b1;
   endfunction
 
   // a processor's value (KIND_SYSTEM) into a register, of a
@@ -215,13 +223,14 @@ module routine
     system.source_a = a;
   endfunction
 
-  logic pusha, popa, enter, cpuid, rdtsc, tables;
+  logic pusha, popa, enter, cpuid, rdtsc, tables, invalidates;
   assign pusha = !two_byte && opcode == 8'h60;
   assign popa = !two_byte && opcode == 8'h61;
   assign enter = !two_byte && opcode == 8'hC8;
   assign cpuid = two_byte && opcode == 8'hA2;
   assign rdtsc = two_byte && opcode == 8'h31;
-  assign tables = two_byte && opcode == 8'h01;
+  assign tables = two_byte && opcode == 8'h01 && reg_field != 3'd7;
+  assign invalidates = two_byte && opcode == 8'h01 && reg_field == 3'd7;   // INVLPG
   // the descriptor table's registers (IDTR's for reg 1 and 3), and the limit's and base's places
   register_t table_limit, table_base;
   uop_t      limit_at, base_at;
@@ -443,8 +452,8 @@ module routine
   typedef enum logic [5:0] {
     SEG_NONE, SEG_POPPED_SELECTOR, SEG_STACK_SELECTOR, SEG_MODRM_SELECTOR, SEG_DIRECT_SELECTOR, SEG_GATE,
     SEG_GATE_CHECKED, SEG_OFFSET, SEG_EFLAGS_CHECKED, SEG_WHOLE, SEG_HIGH_CHECKED, SEG_SET[5], SEG_LOW, SEG_HIGH,
-    SEG_BASE, SEG_GATE_OFFSET[3], SEG_HANDLER_ADDRESS, SEG_PUSHED_FLAGS, SEG_FRAME_CHECKED, SEG_FRAME[8],
-    SEG_POPPED_EFLAGS, SEG_FLAGS, SEG_DIRECT_OFFSET, SEG_CALL_CHECKED, SEG_CALL[4], SEG_SELECTOR_REGISTER,
+    SEG_BASE, SEG_GATE_OFFSET[3], SEG_HANDLER_ADDRESS, SEG_PUSHED_FLAGS, SEG_FRAME[8],
+    SEG_POPPED_EFLAGS, SEG_FLAGS, SEG_DIRECT_OFFSET, SEG_CALL[4], SEG_SELECTOR_REGISTER,
     SEG_STACK_MOVE, SEG_POINTER_REGISTER, SEG_HANDLER_JUMP, SEG_FAR_JUMP, SEG_ITEMS
   } segment_item_t;
   typedef struct packed {
@@ -488,14 +497,12 @@ module routine
     if (to_handler) segment_order.items[n++] = SEG_HANDLER_ADDRESS;
     if (by_delivery) begin             // EFLAGS (RF set by a fault), CS and EIP pushed, and the error code
       segment_order.items[n++] = SEG_PUSHED_FLAGS;
-      segment_order.items[n++] = SEG_FRAME_CHECKED;
       for (int i = 0; i < (of.has_code ? 8 : 6); i++) segment_order.items[n++] = segment_item_t'(int'(SEG_FRAME0) + i);
     end
     if (by_iret) segment_order.items[n++] = SEG_POPPED_EFLAGS;
     if (to_handler) segment_order.items[n++] = SEG_FLAGS;
     if (by_direct) segment_order.items[n++] = SEG_DIRECT_OFFSET;
     if (by_call) begin                 // CS and EIP pushed (CS's selector as it was)
-      segment_order.items[n++] = SEG_CALL_CHECKED;
       for (int i = 0; i < 4; i++) segment_order.items[n++] = segment_item_t'(int'(SEG_CALL0) + i);
     end
     segment_order.items[n++] = SEG_SELECTOR_REGISTER;
@@ -561,7 +568,6 @@ module routine
     segment_items[SEG_HANDLER_ADDRESS] = lea(TEMPORARY_REGISTER, TEMPORARY_REGISTER, TEMPORARY2_REGISTER, 2'd0,
                                              32'd0, 2'd2);
     segment_items[SEG_PUSHED_FLAGS] = pushed_flags(TEMPORARY2_REGISTER, pushed_image);
-    segment_items[SEG_FRAME_CHECKED] = frame_checked(ESP, frame, 1'b1);
     // (each store's data right after its address: the store queue's)
     segment_items[SEG_FRAME0] = frame_part(1'b0, 32'd4, NO_REGISTER, 32'd0);
     segment_items[SEG_FRAME1] = frame_part(1'b1, 32'd4, TEMPORARY2_REGISTER, 32'd0);
@@ -577,7 +583,6 @@ module routine
     segment_items[SEG_FLAGS] = returns_from_interrupt ? returned_flags(TEMPORARY2_REGISTER, size, flags_image)
                                                       : handler_flags(TEMPORARY2_REGISTER, flags_image);
     segment_items[SEG_DIRECT_OFFSET] = move(TEMPORARY_REGISTER, NO_REGISTER, far_offset, 2'd2);
-    segment_items[SEG_CALL_CHECKED] = frame_checked(ESP, stack_bytes(32'd2, operand16), !operand16);
     segment_items[SEG_CALL0] = push_part(1'b0, -bytes, NO_REGISTER, size);
     segment_items[SEG_CALL1] = push_part(1'b1, -bytes, CS_SELECTOR, size);
     segment_items[SEG_CALL2] = push_part(1'b0, -stack_bytes(32'd2, operand16), NO_REGISTER, size);
@@ -937,12 +942,10 @@ module routine
     if (of.kind != TASK_LOAD) begin
       protection_order.items[n++] = PROT_OFFSET;
       protection_order.items[n++] = PROT_HIGH;
+      if (of.kind == PROBE_LSL) protection_order.items[n++] = PROT_LOW;   // (by the selector, before LEVEL's write)
       protection_order.items[n++] = PROT_LEVEL;
       protection_order.items[n++] = PROT_REACH;
-      if (of.kind == PROBE_LSL) begin
-        protection_order.items[n++] = PROT_LOW;
-        protection_order.items[n++] = PROT_LIMIT;
-      end
+      if (of.kind == PROBE_LSL) protection_order.items[n++] = PROT_LIMIT;
       protection_order.items[n++] = PROT_PROBE;
       if (of.kind == PROBE_LAR || of.kind == PROBE_LSL) protection_order.items[n++] = PROT_REGISTER;
     end else begin                     // LTR: the busy bit set by a locked read-modify-write
@@ -976,14 +979,16 @@ module routine
     protection_items[PROT_SELECTOR].size = 2'd1;
     protection_items[PROT_OFFSET] = protection(PROTECTION_OFFSET, TEMPORARY3_REGISTER, probed,
                                                full_register(GDT_LIMIT));
-    protection_items[PROT_HIGH] = load_into(descriptor_access(KIND_LOAD, TEMPORARY3_REGISTER, 32'd4, 2'd2),
+    protection_items[PROT_HIGH] = load_into(descriptor_access(KIND_LOAD, probed, 32'd4, 2'd2),
                                             TEMPORARY2_REGISTER, 1'b0);
+    protection_items[PROT_HIGH].descriptor_use = USE_PROBE;
     protection_items[PROT_LEVEL] = protection(PROTECTION_LEVEL, TEMPORARY_REGISTER, probed, CS_SELECTOR);
     protection_items[PROT_REACH] = protection(PROTECTION_REACH, TEMPORARY_REGISTER, TEMPORARY_REGISTER,
                                               TEMPORARY3_REGISTER);
-    protection_items[PROT_LOW] = load_into(descriptor_access(KIND_LOAD, TEMPORARY3_REGISTER, 32'd0, 2'd2),
-                                           TEMPORARY3_REGISTER, 1'b0);
-    protection_items[PROT_LIMIT] = protection(PROTECTION_LIMIT, TEMPORARY3_REGISTER, TEMPORARY3_REGISTER,
+    protection_items[PROT_LOW] = load_into(descriptor_access(KIND_LOAD, probed, 32'd0, 2'd2),
+                                           TEMPORARY4_REGISTER, 1'b0);
+    protection_items[PROT_LOW].descriptor_use = USE_PROBE;
+    protection_items[PROT_LIMIT] = protection(PROTECTION_LIMIT, TEMPORARY3_REGISTER, TEMPORARY4_REGISTER,
                                               TEMPORARY2_REGISTER);
     protection_items[PROT_PROBE] = protection(lar ? PROTECTION_LAR : lsl ? PROTECTION_LSL
                                               : reg_field[0] ? PROTECTION_VERW : PROTECTION_VERR,
@@ -1026,8 +1031,10 @@ module routine
   function automatic logic [2:0] pushed(input logic [4:0] at_step, input int k);
     pushed = {at_step[1:0], 1'b0} + 3'(k >> 1);
   endfunction
-  function automatic logic [2:0] popped(input logic [4:0] at_step, input int k);
-    popped = 3'(4 * int'(at_step[0]) + k + (at_step[0] || k == 3 ? 1 : 0));
+  function automatic logic [2:0] popped(input logic [4:0] at_step, input int k);   // (after the check and touch)
+    logic [2:0] n;                     // the pop's
+    n = 3'(4 * int'(at_step) + k - 2);
+    popped = n < 3'd3 ? n : n + 3'd1;
   endfunction
   logic [31:0] below;                  // ENTER: the new frame's push, below ESP as it was
   assign below = stack_bytes(32'(level) + 32'd1, operand16);
@@ -1087,32 +1094,42 @@ module routine
         count = 3'd1;
       end
       more = step != 5'd4;
-    end else if (popa) begin           // 7 loads from ESP up into EDI ... EAX (ESP's slot skipped), ESP's move
+    end else if (popa) begin           // the pops checked as an image and their pages touched (M6e: the model
+                                       // writes no register of a POPA that faults); 7 loads from ESP up into
+                                       // EDI ... EAX (ESP's slot skipped); ESP's move
       for (int k = 0; k < UOPS_PER_INSTRUCTION; k++)
         uops[k] = load_into(stack_access(KIND_LOAD, ESP, stack_bytes(32'(popped(step, k)), operand16), size),
                             gpr(3'd7 - popped(step, k)), operand16);
-      if (step[0]) uops[3] = lea(ESP, ESP, NO_REGISTER, 2'd0, bytes << 3, 2'd2);
-      more = !step[0];
+      if (step == 5'd0) begin
+        uops[0] = image_checked(ESP, !operand16, 7'(stack_bytes(32'd8, operand16) - 32'd1));
+        uops[1] = range_touch(ESP, 7'(stack_bytes(32'd8, operand16) - 32'd1));
+      end
+      if (step == 5'd2) begin
+        uops[1] = lea(ESP, ESP, NO_REGISTER, 2'd0, bytes << 3, 2'd2);
+        count = 3'd2;
+      end
+      more = step != 5'd2;
     end else if (enter) begin          // EBP pushed; L - 1 frame pointers copied; the frame pushed, EBP, ESP
-      if (step == 5'd0) begin          // (with a level, the frame and the copies' reads checked first)
-        uops[0] = frame_checked(ESP, below, !operand16);
-        uops[1] = frame_checked(EBP, stack_bytes(32'(level) - 32'd1, operand16), !operand16);
-        uops[level >= 5'd2 ? 2 : level == 5'd1 ? 1 : 0] = push_part(1'b0, -bytes, NO_REGISTER, size);
-        uops[level >= 5'd2 ? 3 : level == 5'd1 ? 2 : 1] = push_part(1'b1, -bytes, gpr(3'd5), size);
-        count = level >= 5'd2 ? 3'd4 : level == 5'd1 ? 3'd3 : 3'd2;
+      // (the new frame pointer made in a temporary ahead, EBP moved after the last push: a push that faults
+      // leaves the registers as they were, x86's rule, the pushes before it in memory)
+      if (step == 5'd0) begin
+        uops[0] = push_part(1'b0, -bytes, NO_REGISTER, size);
+        uops[1] = push_part(1'b1, -bytes, gpr(3'd5), size);
+        if (level == 5'd0) begin         // (L = 0: all of it in this clock)
+          uops[2] = lea(gpr(3'd5), ESP, NO_REGISTER, 2'd0, -bytes, size);
+          uops[3] = lea(ESP, ESP, NO_REGISTER, 2'd0, -(below + {16'd0, frame_size}), 2'd2);
+        end else uops[2] = lea(TEMPORARY2_REGISTER, ESP, NO_REGISTER, 2'd0, -bytes, size);
+        count = level == 5'd0 ? 3'd4 : 3'd3;
       end else if (step != level) begin
-        uops[0] = load_into(stack_access(KIND_LOAD, EBP, -stack_bytes(32'(step), operand16), size), TEMPORARY_REGISTER,
-                            1'b0);
+        uops[0] = load_into(stack_access(KIND_LOAD, EBP, -stack_bytes(32'(step), operand16), size),
+                            TEMPORARY_REGISTER, 1'b0);
         uops[1] = push_part(1'b0, -stack_bytes(32'(step) + 32'd1, operand16), NO_REGISTER, size);
         uops[2] = push_part(1'b1, -stack_bytes(32'(step) + 32'd1, operand16), TEMPORARY_REGISTER, size);
         count = 3'd3;
-      end
-      if (step == level) begin         // (L = 0: after EBP's push, in the same clock)
-        uops[level == 5'd0 ? 2 : 0] = lea(gpr(3'd5), ESP, NO_REGISTER, 2'd0, -bytes, size);
-        if (level != 5'd0) begin
-          uops[1] = push_part(1'b0, -below, NO_REGISTER, size);
-          uops[2] = push_part(1'b1, -below, EBP, size);
-        end
+      end else begin                     // the frame pointer's push, then EBP and ESP
+        uops[0] = push_part(1'b0, -below, NO_REGISTER, size);
+        uops[1] = push_part(1'b1, -below, TEMPORARY2_REGISTER, size);
+        uops[2] = move(gpr(3'd5), TEMPORARY2_REGISTER, 32'd0, size);
         uops[3] = lea(ESP, ESP, NO_REGISTER, 2'd0, -(below + {16'd0, frame_size}), 2'd2);
         count = 3'd4;
       end
@@ -1126,6 +1143,11 @@ module routine
       uops[0] = system(SYSTEM_TSC_LOW, gpr(3'd0), NO_REGISTER);
       uops[1] = system(SYSTEM_TSC_HIGH, gpr(3'd2), gpr(3'd0));
       count = 3'd2;
+    end else if (invalidates) begin    // its operand's offset, its page dropped as it commits
+      uops[0] = lea(TEMPORARY_REGISTER, modrm_address.source_a, modrm_address.source_b, modrm_address.scale,
+                    modrm_address.immediate, 2'd2);
+      uops[0].commit_action = '{kind: COMMIT_INVLPG, segment: modrm_address.segment};
+      count = 3'd1;
     end else if (tables) begin
       if (reg_field[1]) begin          // LGDT, LIDT
         uops[0] = load_into(limit_at, table_limit, 1'b0);

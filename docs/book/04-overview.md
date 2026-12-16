@@ -18,7 +18,7 @@ HPro is a Pentium Pro-shaped machine:
                                                        ├→ memory queue ──→ load port
    ▲  BTB, gshare,                                     │                   store-address port
    │  return stack                                     │                   store-data port
-                                                       └→ x87 queue ─────→ x87 port (chapter 17)
+                                                       └→ x87 queue ─────→ x87 port (chapter 18)
    │                                                       ROB (32) ← results ─┘
    └─── restarts: flush (retirement), resteer (a branch executing), decode redirect
                                                           ↓ retire 3, commit

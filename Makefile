@@ -233,6 +233,17 @@ $(BUILD)/quake_core/Vcore: $(CORE_SOURCES) rtl/core/predecode.svh rtl/core/x87_t
 quake_core: $(BUILD)/quake_core/Vcore quake_files
 	$(BUILD)/quake_core/Vcore $(BUILD)/quake/quake.bin $(BUILD)/quake/id1/pak0.pak $(BUILD)/quake/args.txt \
 	  $(QUAKE_CORE_FRAMES) $(BUILD)/quake_core/screen
+# quake_core_paged (M6e): the same under paging, as HSoC runs it on its board: its tests/board/quake_paged.asm
+# (read, never written) put before Quake's start by its tools/quake_paged.py (A and D clear, the hunk and the
+# malloc area on shuffled frames); QUAKE_PAGED_FRAMES frames, the screens as build/quake_core/paged_NNN.ppm
+QUAKE_PAGED_FRAMES ?= 5
+.PHONY: quake_core_paged
+quake_core_paged: $(BUILD)/quake_core/Vcore quake_files $(BUILD)/hasm
+	$(BUILD)/hasm $(HSOC)/tests/board/quake_paged.asm -o $(BUILD)/quake_core/paged_start.bin
+	python3 $(HSOC)/tools/quake_paged.py $(BUILD)/quake/quake.bin $(BUILD)/quake_core/paged_start.bin \
+	  $(BUILD)/quake_core/quake_paged.bin
+	$(BUILD)/quake_core/Vcore $(BUILD)/quake_core/quake_paged.bin $(BUILD)/quake/id1/pak0.pak \
+	  $(BUILD)/quake/args.txt $(QUAKE_PAGED_FRAMES) $(BUILD)/quake_core/paged
 
 # ---- the Quake board in simulation (tb/quake_board, M7b): the core on rtl/bringup/quake_board.sv, a C++ DDR4
 # answering QUAKE_DDR_LATENCY clocks after each address, stopped at QUAKE_BOARD_FRAME and its screen read through
@@ -270,8 +281,8 @@ board_timer: $(BUILD)/quake_board/Vquake_system $(BUILD)/board/timer.bin
 
 # core_random_system: CORE_SEEDS of HSoC's random system programs (its tools/random_system.py, read, never
 # written) in each stage the milestones have reached (M6a: A; M6b: B; M6c: C; M6d: D, with HLTs and the random
-# events of HPRO_IRQ), each run to its end
-CORE_SYSTEM_STAGES ?= A B C D
+# events of HPRO_IRQ; M6e: E, paging), each run to its end
+CORE_SYSTEM_STAGES ?= A B C D E
 .PHONY: core_random_system
 core_random_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@mkdir -p $(BUILD)/core_random_system
@@ -287,8 +298,9 @@ core_random_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 # tb/core/write_back.asm (M6a), tb/core/segments.asm, tb/core/far_transfers.asm and tb/core/protection.asm
 # (M6b), tb/core/events.asm, tb/core/faults.asm, tb/core/descriptors.asm, tb/core/code_limit.asm,
 # tb/core/string_faults.asm, tb/core/multiple_stores.asm, tb/core/image_loads.asm, tb/core/rings.asm,
-# tb/core/cpl_checks.asm and tb/core/frames.asm (M6c, through HSoC's testlib), and HSoC's own int_soft.asm, system.asm and int_fault.asm
-# (its end a shutdown), on 8 buses
+# tb/core/cpl_checks.asm and tb/core/frames.asm (M6c, through HSoC's testlib), and HSoC's own int_soft.asm,
+# system.asm, int_fault.asm (its end a shutdown), paging.asm and paging_data.asm, with tb/core/frame_pages.asm
+# (M6e), on 8 buses
 .PHONY: core_system
 core_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@mkdir -p $(BUILD)/core_system
@@ -299,15 +311,15 @@ core_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	  $(BUILD)/core_tb/Vcore $(BUILD)/core_system/rdtsc_wrap.bin 0 $$((0x100000000 - d)) > /dev/null || \
 	    { echo "core_system: RDTSC with the counter at 2^32 - $$d failed"; exit 1; }; \
 	done
-	@for p in system_flags system_registers write_back segments far_transfers protection events faults descriptors code_limit string_faults multiple_stores image_loads rings cpl_checks frames $(HSOC)/tests/programs/int_soft $(HSOC)/tests/programs/system $(HSOC)/tests/programs/int_fault; do \
+	@for p in system_flags system_registers write_back segments far_transfers protection events faults descriptors code_limit string_faults multiple_stores image_loads rings cpl_checks frames $(HSOC)/tests/programs/int_soft $(HSOC)/tests/programs/system $(HSOC)/tests/programs/int_fault $(HSOC)/tests/programs/paging $(HSOC)/tests/programs/paging_data frame_pages; do \
 	  source=$$( [ -f $$p.asm ] && echo $$p.asm || echo tb/core/$$p.asm ); p=$$(basename $$p); \
 	  $(BUILD)/hasm $$source -I $(HSOC)/tests/programs -o $(BUILD)/core_system/$$p.bin && \
 	  for s in 0 1 2 3 4 5 6 7; do HPRO_VERDICT=1 $(BUILD)/core_tb/Vcore $(BUILD)/core_system/$$p.bin $$s > /dev/null || \
 	    { echo "core_system: $$p failed on bus seed $$s"; exit 1; }; \
 	done; done; echo "core_system: CPUID passed; RDTSC passed at the 40 counters below a wrap; system_flags, \
 	system_registers, write_back, segments, far_transfers, protection, events, faults, descriptors, code_limit, \
-	string_faults, multiple_stores, image_loads, rings, cpl_checks, frames, int_soft, system and int_fault \
-	on 8 buses"
+	string_faults, multiple_stores, image_loads, rings, cpl_checks, frames, int_soft, system, int_fault, paging, \
+	paging_data and frame_pages on 8 buses"
 # core_interrupts (M6d): tb/core/interrupts.asm (through HSoC's testlib) and HSoC's directed programs that ask
 # for their own events (tests/cpu: sti_rep_irq, ext_converted), on 8 buses
 .PHONY: core_interrupts

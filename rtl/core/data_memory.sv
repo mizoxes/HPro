@@ -27,14 +27,19 @@
 // takes it only while nothing waits for the bus (no code miss, the fill
 // buffer free, no store asking for its line, no load missing): its
 // write-backs would keep the write buffer from emptying, which a line read
-// waits for. No data read starts while the sweep owns the flush: its line
+// waits for; nor while a store waits to be written, or a head access or a
+// page walk waits for the write buffer to empty, or a load for a line or its
+// retry (a dirty line's flush takes the load's lookup: a retry then would
+// miss again, its line read again; and a sweep of a cache all dirty is
+// thousands of clocks, which would stall retirement through it). No data read starts while the sweep owns the flush: its line
 // leaves the cache before its dirty bytes reach the write buffer, and a
 // read of it then (a locked head access, LTR's) would pass their write.
 // The core's own cycles (M6d): a special cycle (HLT's halt, a shutdown's) and INTR's INTA pair, passed to the
 // bus interface. Not yet: the flush and write-back special cycles, HOLD, AHOLD and EADS# (M6g).
-// Paging (step4_plan.md M6e, the load side so far): the main TLB (tlb.sv) gives the load's lookup each
-// bank's candidate frames, which the cache's tags are compared with, and whether each dword is mapped for
-// the load; a miss's dwords go to the fill buffer physical. A page walk (walker.sv) runs for the oldest
+// Paging (step4_plan.md M6e): the main TLB (tlb.sv) gives the load port's lookup each bank's candidate
+// frames, which the cache's tags are compared with, and whether each dword is mapped for the access (a
+// store address's as a write: its frames go to its store queue entry, core.sv); a miss's dwords go to the
+// fill buffer physical. A page walk (walker.sv) runs for the oldest
 // instruction with the core quiet behind it: each table read is the code miss's way (the entry's line
 // flushed from the cache, then read as a head access), its locked write the write buffer's unlocking entry.
 module data_memory (
@@ -47,9 +52,11 @@ module data_memory (
   input  logic [31:2]  read_next_dword,
   input  logic         read_at_head,
   input  logic         read_user,          // ... its privilege (user: CPL 3, and not a linear access's)
+  input  logic         read_writes,        // ... it checks its pages as a write's (a locked read: its store's)
   output logic [63:0]  read_bytes,
   output logic [1:0]   read_hit,
   output logic [1:0]   read_mapped,        // ... and whether each dword's page is mapped for it (M6e)
+  output logic [1:0]   read_readable,      // ... for a read (where it checks as a write: its walk then a write's)
   // paging (M6e): CR0.PG and WP, CR3 as committed (a write of either refetches what follows it; one of CR3
   // empties the TLB); a page walk for the oldest instruction (held until done: the core quiet behind it, its
   // committed stores written), and its end, with #PF's error code {U, W, P} when it faults
@@ -57,6 +64,8 @@ module data_memory (
   input  logic         write_protect,
   input  logic [31:0]  page_directory,
   input  logic         tlb_flush,
+  input  logic         tlb_drop,             // INVLPG's page
+  input  logic [31:12] tlb_drop_page,
   input  logic         walk,
   input  logic [31:0]  walk_linear,
   input  logic         walk_write,
@@ -65,12 +74,26 @@ module data_memory (
   output logic         walk_faults,
   output logic [2:0]   walk_fault_code,
   output logic         read_held,
+  // a store's check (M6e), in its done stage: its first byte's page and the next (its last byte's, when it
+  // crosses into it), its privilege; each page's frame, and whether it is mapped for the write
+  input  logic [1:0][31:12] write_pages,
+  input  logic              write_user,
+  output logic [1:0][31:12] write_frames,
+  output logic [1:0]        write_mapped,
+  // the code TLB's refill (M6e): fetch's page looked up (combinational): an entry has it, its frame and U
+  input  logic [31:12]      code_page,
+  output logic              code_page_hit,
+  output logic [31:12]      code_page_frame,
+  output logic              code_page_u,
   // a load's miss (taken when the fill buffer is idle): a line, or the oldest load's head access (its first
   // dword, function, first byte's offset, size, and OUT's EAX); an access's end (loads waiting for one
   // retry), and whether it was a line KEN# didn't make cacheable (they then wait to be the oldest)
   input  logic         miss,
   input  logic [31:2]  miss_dword,
   input  logic         miss_at_head,
+  input  logic         head_waiting,         // the oldest load's head access waits for the write buffer to empty
+  input  logic         walk_waiting,         // a page walk waits for it too (the core's `walking`)
+  input  logic         lines_waiting,        // a load waits for a line, or to retry once it came
   input  hpro_pkg::load_function_t miss_function,
   input  logic [1:0]   miss_offset,
   input  logic [1:0]   miss_size,
@@ -105,6 +128,7 @@ module data_memory (
   input  logic         special_request,
   input  logic [3:0]   special_bytes,
   output logic         special_accepted,
+  output logic         special_done,       // ... its ready
   input  logic         inta_request,
   output logic         inta_accepted,
   output logic         inta_done,
@@ -178,7 +202,8 @@ module data_memory (
   assign code_flushes = code_state == CODE_FLUSH && !held && !sweep_flushing && table_state != TABLE_FLUSHING;
   assign sweep_flushes = sweeping && !sweep_restart && !sweep_flushing && !held && code_state == CODE_IDLE && fill_free
                       && table_state == TABLE_IDLE
-                     && !asking && !miss;
+                     && !asking && !miss && !store && !head_waiting && !walk_waiting
+                     && !lines_waiting;
   assign sweep_owns = sweep_flushes || sweep_flushing;
   always_ff @(posedge clk)
     if (reset) {sweeping, sweep_flushing, sweep_restart} <= '0;
@@ -202,47 +227,72 @@ module data_memory (
   logic [31:0]       tlb_valid, tlb_u, tlb_w, tlb_d, tlb_pcd, tlb_pwt;
   logic [31:0][16:0] tlb_tag;
   logic [31:0][19:0] tlb_frame;
-  // the plain lookup: the store address port's (its page, given with the store; M6e1's step 2)
-  logic [31:12]      store_page, store_frame;
-  logic              store_page_hit, store_u, store_w, store_d, store_pcd, store_pwt;
-  logic [1:0]        store_hit_way;
-  assign store_page = '0;
   // the walk (walker.sv): its result fills the TLB
   logic [31:12]      walk_frame;
   logic              walk_u, walk_w, walk_d, walk_pcd, walk_pwt;
-  tlb u_tlb (.clk, .rst(reset), .page(store_page), .hit(store_page_hit), .hit_way(store_hit_way),
-    .frame(store_frame), .u(store_u), .w(store_w), .d(store_d), .pcd(store_pcd), .pwt(store_pwt),
+  // (its plain lookup the code TLB's refill: the load's lookup and the store's check read the entries)
+  logic [1:0]   plain_way;
+  logic         plain_w, plain_d, plain_pcd, plain_pwt;
+  tlb u_tlb (.clk, .rst(reset), .page(code_page), .hit(code_page_hit), .hit_way(plain_way), .frame(code_page_frame),
+    .u(code_page_u), .w(plain_w), .d(plain_d), .pcd(plain_pcd), .pwt(plain_pwt),
     .touch(1'b0), .touch_set(3'd0), .touch_way(2'd0), .fill(walk_done && !walk_faults),
     .fill_page(walk_linear[31:12]), .fill_frame(walk_frame), .fill_u(walk_u), .fill_w(walk_w), .fill_d(walk_d),
-    .fill_pcd(walk_pcd), .fill_pwt(walk_pwt), .drop(1'b0), .drop_page(20'd0),
+    .fill_pcd(walk_pcd), .fill_pwt(walk_pwt), .drop(tlb_drop), .drop_page(tlb_drop_page),
     .flush(tlb_flush), .e_valid(tlb_valid), .e_tag(tlb_tag), .e_frame(tlb_frame), .e_u(tlb_u), .e_w(tlb_w),
     .e_d(tlb_d), .e_pcd(tlb_pcd), .e_pwt(tlb_pwt));
   logic [31:4]          m_read_line0, m_read_line1;
-  logic                 m_read_user;
+  logic                 m_read_user, m_read_writes;
   always_ff @(posedge clk) begin
     m_read_line0 <= read_dword[31:4];
     m_read_line1 <= read_next_dword[31:4];
     m_read_user <= read_user;
+    m_read_writes <= read_writes;
   end
   logic [1:0][3:0][19:0] read_frames;
   logic [1:0][3:0]       read_frame_valid;
-  logic [1:0]            bank_mapped;
   logic [1:0][31:12]     bank_frame, w_bank_frame;   // each bank's page's frame (where mapped), for its miss
   always_comb
     for (int k = 0; k < 2; k++) begin
       automatic logic [31:12] page = m_read_line0[4] == 1'(k) ? m_read_line0[31:12] : m_read_line1[31:12];
-      bank_mapped[k] = !paging;
       bank_frame[k] = paging ? '0 : page;
       for (int j = 0; j < 4; j++) begin
         automatic logic [4:0] entry = {page[14:12], 2'(j)};
         automatic logic hits = tlb_valid[entry] && tlb_tag[entry] == page[31:15];
         read_frames[k][j] = paging ? tlb_frame[entry] : page;
         read_frame_valid[k][j] = paging ? hits : j == 0;
-        if (paging && hits && (!m_read_user || tlb_u[entry])) bank_mapped[k] = 1'b1;
         if (paging && hits) bank_frame[k] = bank_frame[k] | tlb_frame[entry];   // (a page hits one way at most)
       end
     end
-  assign read_mapped = {bank_mapped[m_read_line1[4]], bank_mapped[m_read_line0[4]]};
+  // each dword's page's rights (its line's: a touch's two lines may share a bank): readable when a way hits that
+  // the privilege may read; mapped as well, where the load checks as a write, when the store check's rights
+  // (below: W for a user's, or a supervisor's under WP, and D) hold
+  always_comb
+    for (int k = 0; k < 2; k++) begin
+      automatic logic [31:12] page = k == 0 ? m_read_line0[31:12] : m_read_line1[31:12];
+      read_readable[k] = !paging;
+      read_mapped[k] = !paging;
+      for (int j = 0; j < 4; j++) begin
+        automatic logic [4:0] entry = {page[14:12], 2'(j)};
+        if (paging && tlb_valid[entry] && tlb_tag[entry] == page[31:15] && (!m_read_user || tlb_u[entry])) begin
+          read_readable[k] = 1'b1;
+          read_mapped[k] = !m_read_writes || (tlb_w[entry] || !m_read_user && !write_protect) && tlb_d[entry];
+        end
+      end
+    end
+  // a store's pages, from the same entries: mapped for the write when a way hits that the privilege may write
+  // (W for a user's, or a supervisor's under WP) with D set (else its walk sets D: the model's write walks again)
+  always_comb
+    for (int k = 0; k < 2; k++) begin
+      write_mapped[k] = !paging;
+      write_frames[k] = paging ? '0 : write_pages[k];
+      for (int j = 0; j < 4; j++) begin
+        automatic logic [4:0] entry = {write_pages[k][14:12], 2'(j)};
+        automatic logic hits = paging && tlb_valid[entry] && tlb_tag[entry] == write_pages[k][31:15];
+        if (hits) write_frames[k] = write_frames[k] | tlb_frame[entry];
+        if (hits && (!write_user || tlb_u[entry]) && (tlb_w[entry] || !write_user && !write_protect) && tlb_d[entry])
+          write_mapped[k] = 1'b1;
+      end
+    end
   // a load's miss comes from its write stage, a clock after this lookup (a retry's too: it looks up again), and
   // its dword is made physical with the frame of its line's bank; the next dword's too (a head access that
   // crosses into it: maybe the next page's). I/O isn't paged
@@ -269,7 +319,7 @@ module data_memory (
     .wp(write_protect), .cr3_base(page_directory[31:12]), .cr3_pcd(page_directory[4]), .cr3_pwt(page_directory[3]),
     .done(walk_done), .fault(walk_faults), .fault_code(walk_fault_code), .frame(walk_frame), .u(walk_u),
     .w(walk_w), .d(walk_d), .pcd(walk_pcd), .pwt(walk_pwt),
-    .rd_req(table_read), .rd_addr(table_read_dword), .rd_lock(table_locked), .rd_accept(table_state == TABLE_IDLE),
+    .rd_req(table_read), .rd_addr(table_read_dword), .rd_lock(table_locked), .rd_accept(table_read && table_state == TABLE_IDLE),
     .rd_done(table_taken), .rd_abandon(1'b0), .rd_data(held_bytes[31:0]),
     .wr_req(table_write), .wr_addr(table_write_dword), .wr_data(table_write_data), .wr_done(table_push),
     .table_pcd, .table_pwt);
@@ -292,7 +342,7 @@ module data_memory (
   assign table_owns = table_flushes || table_state == TABLE_FLUSHING;
   assign table_miss = table_state == TABLE_READ && fill_free && !miss && !store_miss;
   assign table_taken = table_state == TABLE_WAIT && held;
-  assign table_push = table_write && !push && !tight;
+  assign table_push = table_write && !push && !tight;   // (a locked read-modify-write's write: the testbench counts it)
 
   data_cache u_cache (
     .clk, .reset, .read_dword, .read_next_dword, .read_frames, .read_frame_valid, .read_bytes(cache_bytes), .read_hit,
@@ -377,7 +427,7 @@ module data_memory (
     .xfer(transfer), .xfer_dword(transfer_dword), .xfer_data(transfer_data), .xfer_code(), .xfer_io(),
     .line_first, .line_last, .line_cacheable, .fb_idle(fill_idle), .install_code(code_install),
     .special_req(special_request), .unpaged_pcd(1'b0), .unpaged_pwt(1'b0), .special_be(special_bytes),
-    .special_accept(special_accepted), .special_done(), .inta_req(inta_request), .inta_accept(inta_accepted), .inta_done,
+    .special_accept(special_accepted), .special_done, .inta_req(inta_request), .inta_accept(inta_accepted), .inta_done,
     .inta_vector, .code_dropped(),
     .install_line(code_install_line), .install_bytes(code_install_bytes),
     .a(bus_a), .be_n(bus_be_n), .ads_n(bus_ads_n), .m_io(bus_m_io), .d_c(bus_d_c), .w_r(bus_w_r),

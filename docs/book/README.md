@@ -33,22 +33,24 @@ brief.
 14. [The bus](14-bus.md)
 15. [Restarts](15-restarts.md): flushes, resteers, decode redirects, refetches
 16. [Self-modifying code](16-self-modifying-code.md)
-17. [The x87](17-x87.md): the stack at decode, the units, the transcendentals, the images
+17. [Paging](17-paging.md): the TLBs, the walk, an instruction that faults midway
+18. [The x87](18-x87.md): the stack at decode, the units, the transcendentals, the images
 
 **Part III: proof and measure**
-18. [Verification](18-verification.md)
-19. [Area and timing](19-area-timing.md)
+19. [Verification](19-verification.md)
+20. [Area and timing](20-area-timing.md)
 
 **Part IV: what comes next**
-20. [Still to come](20-still-to-come.md): the system, recovery at the branch, Quake on the board
+21. [Still to come](21-still-to-come.md): the system, recovery at the branch, Quake on the board
 
 ## Where the design stands
 
-As of 2026-12-15: milestones M1 to M5 are built, and M6's segments, protection
-and faults (M6a to M6c). That covers the whole integer instruction set and the
-whole x87 out of order, branch prediction with resteer at the branch, the
-write-back data cache on the i486 bus, the code cache and self-modifying code.
-Every instruction built is at or under the Pentium Pro's clocks. The core runs
-its test programs on a test board in simulation, ready for the ZCU104 (chapter
-18). The rest of the system (M6d to M6g: interrupts, paging, debug, the
-cache's system side) comes next, then Quake on the ZCU104 (M7).
+As of 2026-12-16: milestones M1 to M5 are built, and M6's segments,
+protection and faults, external events and paging (M6a to M6e). That covers
+the whole integer instruction set and the whole x87 out of order, branch
+prediction with resteer at the branch, the write-back data cache on the i486
+bus, the code cache and self-modifying code, and paging with its faults
+exact. Every instruction built is at or under the Pentium Pro's clocks. The
+core runs its test programs on a test board in simulation, ready for the
+ZCU104 (chapter 19). The rest of the system (M6f and M6g: debug, the cache's
+system side) comes next, then Quake on the ZCU104 (M7).

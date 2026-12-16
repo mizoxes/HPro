@@ -26,10 +26,13 @@ package hpro_pkg;
   localparam int CONTROL = 10;           // the x87 control word (FLDCW's load writes it; x87 operations that round
                                          // read it as their third source)
   // the system registers (M6a): renamed as the control word is, so an instruction that reads one (MOV r, CRn,
-  // SGDT, a descriptor's load) takes it from its writer in order, and none serializes. The hardware that reads
-  // CR0 or CR3 itself takes the committed value where its effect is in order (#NM at retirement: M6g), or
-  // waits for an older write in flight (paging and caching: M6e)
+  // SGDT, a descriptor's load) takes it from its writer in order. The hardware that reads CR0 or CR3 itself
+  // takes the committed value where its effect is in order (#NM at retirement: M6g); a write that changes how
+  // memory is reached (CR3 under paging, CR0's memory bits) refetches what follows it (rob.sv: M6e), and no
+  // other serializes
   localparam int CR0 = 11, CR2 = 12, CR3 = 13;
+  localparam int CR0_PG = 31;
+  localparam logic [31:0] CR0_MEMORY = 32'hE001_0000;   // PG, CD, NW, WP: how memory is reached
   localparam int GDT_BASE = 14, GDT_LIMIT = 15;   // GDTR (the limit a word, zero-extended)
   localparam int IDT_BASE = 16, IDT_LIMIT = 17;   // IDTR
   // the segment registers' selectors (M6b), 18 to 23 in segment_t's order: renamed, so MOV r, Sreg and PUSH
@@ -185,12 +188,15 @@ package hpro_pkg;
                                                 // byte 2 (a: the type, DPL and P above the selector) against the
                                                 // IDT's limit (b) and CPL, for the immediate's gate_check_t; it
                                                 // raises #GP or #NP (its value the event_t)
-                            PROTECTION_IMAGE,   // an x87 image loaded (FLDENV's, FRSTOR's: M6c3c) checked before
-                                                // any of it applies: its units at offset a (less the image_check_t
-                                                // immediate's `below`), through the micro-op's segment; it raises
-                                                // #GP(0), or #SS(0) through SS, as the model's first failing unit
-                                                // would. Also a frame's, before its first store (M6c4): a
-                                                // delivery's at the same level, a far CALL's, ENTER's
+                            PROTECTION_IMAGE,   // an image read unit by unit (an x87 image loaded, FLDENV's,
+                                                // FRSTOR's: M6c3c; POPA's pops: M6e) checked before any of it
+                                                // applies: its units at offset a (the immediate's image_check_t),
+                                                // through the micro-op's segment. It raises #GP(0), or #SS(0)
+                                                // through SS, when the first fails; its value the bytes, less
+                                                // one, of the units before the first that fails (all of them
+                                                // when none does): the reach of the touch after it, which
+                                                // raises the same for a later unit once the pages within the
+                                                // reach are mapped (LOAD_TOUCHES: the model's order)
                             PROTECTION_STACK_LEVEL,  // a ring change's new SS (a) at the new CS's level (b's RPL;
                                                      // its TI clear): else the immediate's stack_check_t event
                                                      // with a's selector (step4_plan.md M6c4); and a's TI against
@@ -209,8 +215,7 @@ package hpro_pkg;
     logic [7:0]  vector_number;
   } gate_check_t;
   typedef struct packed {
-    logic [15:0] unused;
-    logic [7:0]  below;                  // its start below a (a frame's bytes below ESP)
+    logic [23:0] unused;
     logic        dwords;                 // its units: dwords (else words: a 16-bit image's, as the model reads it)
     logic [6:0]  extent;                 // its bytes less one
   } image_check_t;
@@ -241,7 +246,7 @@ package hpro_pkg;
     logic [31:0] eip;                    // the EIP pushed
   } delivery_t;
   // what a descriptor is loaded for, by which the load port checks it (descriptor_check.sv, step4_plan.md M6c2b)
-  typedef enum logic [3:0] {USE_NONE,              // LAR, LSL, VERR, VERW, a long form's re-reads: unchecked
+  typedef enum logic [3:0] {USE_NONE,              // not a selector's read (a long form's re-reads at its offset)
                             USE_DATA,              // DS, ES, FS, GS
                             USE_STACK,             // SS
                             USE_TRANSFER,          // CS by a far JMP or CALL
@@ -256,7 +261,9 @@ package hpro_pkg;
                             USE_INNER_HANDLER,     // CS by a delivery in the ring-change form: USE_HANDLER's
                             USE_INNER_HANDLER_EXTERNAL,   // check, without the assist; ... (EXT set)
                             USE_INNER_STACK,       // SS by it, from the TSS: as USE_OUTER_STACK's, its faults #TS
-                            USE_INNER_STACK_EXTERNAL      // ... (EXT set)
+                            USE_INNER_STACK_EXTERNAL,     // ... (EXT set)
+                            USE_PROBE              // LAR, LSL, VERR, VERW: unchecked (PROTECTION_LAR and the rest
+                                                   // judge it), none read for a null selector or one outside
                            } descriptor_use_t;
   // a ring change's stack check's (PROTECTION_STACK_LEVEL's, _TASK_STACK's, _ROOM's): the event and the frame
   typedef struct packed {
@@ -474,6 +481,13 @@ package hpro_pkg;
   // locked instruction's memory read (M3d2: at the head, LOCK# held until its store, the unlocking write)
   typedef enum logic [1:0] {LOAD_MEMORY, LOAD_IN, LOAD_OUT, LOAD_LOCKED} load_function_t;   // (function bits 1:0)
   localparam int LOAD_MERGES = 2;        // function bit 2: the load merges into its register (reads_destination)
+  localparam int LOAD_TOUCHES = 3;       // function bit 3: a touch, no value, of an image's units from its base
+                                         // to its index (PROTECTION_IMAGE's reach): the pages of its first and
+                                         // last bytes checked, a page miss's at the second page's first byte;
+                                         // then, its reach short of its `immediate` (the image's bytes less one),
+                                         // the segment's fault of the unit after it. So the loads of POPA, FLDENV
+                                         // and FRSTOR after it can't fault (x86 writes no register of an
+                                         // instruction that faults)
   // an x87 load's or store data's format: none (an ordinary access); a single (m32) or a double (m64), converted
   // to or from the register format (a store's rounded by the control word, its source b; its value is source a);
   // the same as an operation's operand (_OPERAND: FADD m32 and the like), whose load raises no DE: the operation
@@ -608,8 +622,8 @@ package hpro_pkg;
   } string_batch_t;
   // the setup's and the check's immediate: what the batch is made of, and the check's prediction
   typedef struct packed {
-    logic          moves_ecx;            // ECX moves past the batch (MOVS, STOS, LODS, INS, OUTS: the others
-                                         // move it an element at a time)
+    logic          moves_ecx;            // the setup moves ECX past the batch (MOVS, STOS, LODS, INS, OUTS, without
+                                         // paging; under it, a micro-op after the elements: string_sequencer.sv)
     logic          pairs_wanted;         // MOVS or STOS, DF clear
     logic          pairs_read;           // ... MOVS: ESI's alignment counts too
     logic [1:0]    size;                 // the element's (the batch ends before its first that would fault:
@@ -821,7 +835,9 @@ package hpro_pkg;
                             COMMIT_DESCRIPTOR_HIGH,  // (core.sv)
                             COMMIT_SEGMENT,          // the selector's move: the staged descriptor into its
                                                      // segment's hidden part (a null selector's: zeros)
-                            COMMIT_TASK              // LTR's selector's move: the staged descriptor into TR's
+                            COMMIT_TASK,             // LTR's selector's move: the staged descriptor into TR's
+                            COMMIT_INVLPG            // INVLPG: the page of its value, an offset in its segment, out of
+                                                     // both TLBs (its instruction refetches what follows: rob.sv)
                            } commit_kind_t;
   typedef struct packed {
     commit_kind_t kind;
@@ -859,6 +875,8 @@ package hpro_pkg;
     after_t       after;                 // the boundary after it (after_t)
     logic         assists;               // its instruction takes the assist (its first micro-op: a stack
                                          // fault's, x87_decode.sv)
+    logic         fetch_misses;          // its instruction's bytes reach a page fetch couldn't map (a faulted
+                                         // block, M6e): a page miss at its last byte `fetched`, the first faulted
     x87_format_t  x87_format;            // an x87 load's or store data's format (x87_format_t)
     descriptor_use_t descriptor_use;     // a descriptor's load: what for (its index the selector, masked)
     logic         data_pointer;          // an x87 instruction's memory micro-op (not a control one's): FDP

@@ -56,7 +56,7 @@ module descriptor_check
   always_comb begin
     faults = 1'b1;
     raised = '{vector_number: inner_stack ? VECTOR_TS : VECTOR_GP, has_code: 1'b1, code: code_number, default: '0};
-    if (purpose == USE_NONE || null_selector && purpose == USE_DATA) faults = 1'b0;
+    if (purpose == USE_NONE || purpose == USE_PROBE || null_selector && purpose == USE_DATA) faults = 1'b0;
     else if (null_selector) raised.code = {15'd0, external};
     else if (outside || !allowed) ;
     else if (!present) raised.vector_number = purpose == USE_STACK || purpose == USE_OUTER_STACK || inner_stack

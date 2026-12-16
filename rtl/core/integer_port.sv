@@ -181,7 +181,7 @@ module integer_port
   logic          check_redirect, check_raises;
   string_batch_t check_batch;
   integer_check u_check (.clk, .uop(x_uop), .a, .b, .base, .c, .flags_in(flags_operand), .tsc,
-    .cpl(architectural[SELECTOR + int'(SEGMENT_CS)][1:0]), .source_part(x_source_part),
+    .cpl(architectural[SELECTOR + int'(SEGMENT_CS)][1:0]), .paging(architectural[CR0][31]), .source_part(x_source_part),
     .destination_part(x_destination_part), .task_part, .value(check_value), .flags(check_flags),
     .redirect(check_redirect), .target(check_target), .string_batch(check_batch), .raises(check_raises));
   always_ff @(posedge clk) begin

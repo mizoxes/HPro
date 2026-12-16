@@ -39,7 +39,7 @@ already on the right path (a **steered** flush: `flush` without
 **Cost**: the branch's execution time plus the front end's depth, as on the
 Pentium Pro, instead of the time to retirement. M4c2 will restore rename at
 the branch as well, so the right path need not wait for the branch to retire
-(chapter 20).
+(chapter 21).
 
 ## 15.3 Flush
 
@@ -101,7 +101,7 @@ step. An event the delivery itself raises is delivered in its place, or
 #DF by the i486's rules, and one raised delivering #DF shuts the core down
 (the core remembers the vector being delivered until an instruction
 retires whole). A handler at an inner level is the assist's: the front end
-puts the pseudo instruction in again in its ring-change form (chapter 20). If the handler's code descriptor has its accessed bit clear, the
+puts the pseudo instruction in again in its ring-change form (chapter 21). If the handler's code descriptor has its accessed bit clear, the
 delivery takes the assist, and the front end puts the pseudo instruction in
 again in its long form. IRET is the same routine run backwards: CS, its
 descriptor, EIP and EFLAGS popped, then the same always-redirecting jump.

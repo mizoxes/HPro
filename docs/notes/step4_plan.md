@@ -1887,6 +1887,109 @@ programs in core_random, D21's rows, mutants.
       may map one frame: the P6's 4K aliasing), made by comparing the low and high bits apart, the low alone
       choosing under PG. (5) The code cache's tags stay linear until the code side (step after INVLPG), so a
       store into code through another mapping waits for it.
+      *A frame's stores and a later fault (found 2026-12-16, reading the model before the store side).* A store
+      commits as its data retires, so a page miss found later in the same instruction (its next store, or ENTER's
+      next copy's load) comes after earlier stores are written. The model (exec.c's write log) drops them unless the
+      instruction is one of D84's (PUSHA, SGDT/SIDT, the x87's multi-store forms: kept). D84's need nothing; a
+      delivery's frame, a far CALL's and ENTER's must lose them. HSoC's RTL writes each push as it goes and its
+      random stage E never puts a stack in the paged window, so this was never checked there. (6) *A frame's stores
+      commit together at its instruction's end*: the frame's check micro-op (routine.sv's `frame_checked`) commits
+      as COMMIT_FRAME, and the core holds the store queue's commits from it to the instruction's last micro-op
+      (the held count added then; a flush drops them, as every store not committed). Exact by construction: the
+      walks run at the head in program order (the model's A and D order), a walk that succeeds runs the
+      instruction again from its start with none of its stores written, and one that faults leaves none. No clock
+      added: a frame's stores retire together anyway. The store queue holds at most 13 (16 less the rename's three
+      free entries): a delivery's frame is at most six, a far CALL's two, ENTER L=1's two. (7) *ENTER with copies
+      (L >= 2) touches its pages first*: up to 33 stores can't be held, so its routine first makes every access in
+      the model's order, each copy's read a load into a temporary and each push's write a load that checks as a
+      write (W for a user's or under WP, D set, else a walk that sets it: the same flag a locked read needs, HSoC's
+      paging.md), then copies as now with nothing left to fault (its at most four pages, two a range, in at most
+      two ways of a set: no fill of the instruction's evicts another). The book's bound is 18 + 4L clocks: the
+      touch pass is 2L loads on the load port, the copy L clocks (core_latency checks it). ENTER L>=2's checks
+      don't hold. (Both superseded by x86's rule, (5) below.)
+      *The code side (decided 2026-12-16, HSoC's paging.md read first).* Fetch never walks. (1) A 4-entry code TLB
+      (code_tlb.sv, true LRU as the model's) translates fetch's block in its asking clock; the code cache is
+      physical (its tags 31:11, its misses, its installs, the bus interface's last code line), and without PG the
+      linear page is the frame. (2) A block whose page the code TLB lacks is turned away while the main TLB's
+      plain lookup fills the code TLB (a clock); one the main TLB lacks too (or a user's without U) is answered as
+      a *faulted* block: NOPs (90h) marked faulted in the ring, no bus read. Predecode gives the instructions before
+      it their lengths (a length reads four bytes on), so code that ends at a page's end runs without touching the
+      next page, as the model's. (3) An instruction using a faulted byte decodes as one micro-op, born done with a
+      page miss and whether its first faulted byte is its first or its next block's first; at retirement it walks
+      as a load's miss does (the flush, the walk, the refetch of its instruction; or #PF, CR2 that byte, its code
+      {U, 0, P}), so walks stay in program order, and a wrong path's faulted block walks nothing. HSoC walked from
+      fetch when exact (D1 waiting at an instruction's start, the pipe empty): its prefetch could walk a next page
+      the model never fetches. (4) Self-modifying code compares physical lines: the code lines in flight take each
+      arriving block's frame, a store's done stage gives its lines with its frames, and the store queue turns
+      fetch away by its entries' frames (an entry not yet framed, by its page offset alone). A store through
+      another mapping (stage E's alias call) is caught as one through the same. (5) INVLPG drops its page from
+      both TLBs and refetches after itself; a CR3 or CR0 write empties the code TLB.
+      *An instruction that faults midway (decided 2026-12-16, built with the code side).* The model changes
+      nothing of an instruction that faults (its registers as before, its stores dropped but D84's), and HSoC's
+      paging_data.asm checks it. (1) A locked read checks its page as its store will (W, D), in two steps as the
+      model's: a read walk while the page is unmapped, then a write walk; so the lock it takes never waits on a
+      walk (XCHG m deadlocked: its read held LOCK#, its store's walk needed the bus). (2) A *touch*
+      (hpro_pkg's LOAD_TOUCHES): a load micro-op with no value that checks the pages of its first byte and of its
+      last (its immediate on), a miss at the first unmapped byte, the model's CR2. POPA's first micro-op touches
+      its 32 (16) bytes, so its pops can't fault after one has written a register; FLDENV's and FRSTOR's after
+      their segment check touch the image (a word of the x87 state was applied before); (7) puts the segment's
+      check and the touch in the model's order. Chosen over holding an instruction's retirement until all its micro-ops are done (a scan
+      of the ROB at retirement, for an instruction that may not fit in it). (3) A REP string's batch also ends,
+      under paging, before its first element beyond the pages of its first element (the setup's rooms, beside
+      the segment's: M6c3a), and ECX moves with the pointers after the batch's elements (the setup writes it back
+      unchanged): a page miss then comes only at a batch's first element with nothing of it moved, and the
+      instruction restarts exactly. (4) The data side's page rights are per dword (a touch's two lines may share
+      a cache bank), and a copy load never searches its own store (under paging the 4K alias held it on it).
+      (5) *Frames: x86's rule (decided 2026-12-16, the user: where x86 is simpler, follow x86, not the model
+      to the letter).* x86 asks only that an instruction that faults can be restarted: its registers as before,
+      while the stores it made before the fault may stay (the restart writes them again; they lie below ESP).
+      The model's log drops them (but D84's). So a frame's pushes (a far CALL's, an event's, ENTER's) each check
+      their own segment and page and commit as they retire, the faults coming in the model's order, and ESP
+      (ENTER's EBP too) moves only after the last push: ENTER makes its new frame pointer in TEMPORARY2 ahead.
+      A ring change still checks its inner stack's room up front (RING_ROOM: x86's and the model's order). The
+      testbench gives the model a faulting instruction's committed stores before it steps the fault (tb.cpp:
+      read from the store queue as they retire; a REP string's elements are the model's own steps), and
+      frames.asm and frame_pages.asm check registers and faults, the bench every byte. This replaced, the same
+      day, a design that held a frame's stores in the store queue to the instruction's last micro-op
+      (COMMIT_FRAME, a 4-bit commit count, at most 13 held) and, for ENTER past level 12 (up to 33 stores),
+      touched each later access first in the model's order (COMMIT_FRAME_END, an access touch with a write
+      form, a 6-bit sequencer step): all removed. ENTER L is 3L + 4 clocks at any level (Agner: ca. 18 + 4L
+      micro-ops on p01, so at least 9 + 2L). (6) (merged into (5).) (7) *An image's segment and pages in the model's order.* The model reads POPA's
+      pops and FLDENV's and FRSTOR's units one by one, each checked by segment, then page. PROTECTION_IMAGE now
+      raises for the first unit alone and gives the reach, the bytes of the units before the first that fails;
+      the range touch after it (base, the reach as its index) checks the pages within the reach, then raises
+      the later unit's segment fault itself when the reach falls short of the image (`short_reach`). POPA is
+      the check, the touch, 7 pops and ESP's move: 10 micro-ops (the P6's 10), 8 load-port ones (Agner's 8).
+      POPAD running past SS's limit had written EDI, ESI and EBP before its #SS (found by a test written for
+      this: it never depended on paging). tb/core/frame_pages.asm checks each case. (8) The WBINVD sweep
+      yields to a load waiting for a line or its retry (a dirty line's flush takes the load port's lookup: the
+      retry missed, its line read again, round after round: stage E seed 2), and a null selector's descriptor
+      read reads nothing (no line, no store, no walk: the model reads none; stage E seed 21's walk of an
+      unmapped GDT page), and so does one outside the GDT (TI set, or past its limit). LAR, LSL, VERR and VERW read
+      their descriptor by the selector as such a read (USE_PROBE, unchecked), not at PROTECTION_OFFSET's offset,
+      which is 0 when the selector names nothing: that read of the GDT's base walked its page (seed 185's VERR
+      of an LDT selector set the A bit the model never sets). LSL's low dword goes to TEMPORARY4, read before
+      PROTECTION_LEVEL overwrites the selector of the memory form. Stage E of HSoC's random system programs runs in core_random_system.
+      (9) *A CR write refetches only when it changes how memory is reached (decided 2026-12-16).* The refetch
+      after every CR0 and CR3 write (built with step 2) put MOV CR0, r at 16.3 clocks, CR0 read and write and
+      CR3 write and read at 8.6, CLTS at 16.3: over D21's 4 and 7 (the i486 book's, M6a), in the last commit
+      too. Now the ROB refetches after a CR3 write only under paging, and after a CR0 write only when PG, CD, NW
+      or WP change (hpro_pkg's CR0_MEMORY; WP too, as a younger store may have been checked under the old one),
+      tracking CR0 through the clock's retirements as it tracks the x87's masks: 0.5, 2.5, 2.5, 4 clocks. Under
+      paging a CR3 write still refetches (what follows is fetched through the new tables, as the model fetches
+      it; the P6 serializes MOV CR3, SDM 8.3), and the i486 book's 4 clocks count no TLB refill either.
+      (10) *A REP string's ECX without paging (decided 2026-12-16).* Under paging the setup can't foresee a page
+      miss at a batch's first element, so ECX moves after the elements, a micro-op more; that put REP MOVSD 1
+      at 3.91 clocks, over the P6's 3. Without paging no element page-faults, so the setup moves ECX itself as
+      before (string_setup_t's moves_ecx, the sequencer given the committed PG, which a write that changes it
+      refetches): 3.00 again.
+      (11) *At rest only once the special cycle has ended (found 2026-12-16, core_interrupts on bus seed 1).*
+      The core counted itself at rest from the clock after its halt cycle was accepted, the clock that cycle's
+      ADS# goes out, so an NMI could be taken in the same clock (the i486 runs the halt cycle first). Now
+      `special_ending` holds it from the request to the cycle's ready (the bus interface's special_done).
+      And the testbench, with external events, compares memory at testlib's verdict at once (its OUT waited for
+      every store) rather than after the stores drain, when an interrupt taken after the end could store (stage D
+      seed 119: an NMI's handler counted once more during a WBINVD's sweep).
       *The ablation table, measured (build/perf/ablation: run.sh, split.sh, settings.sh; perf's new `p6_ports`,
       the PPro's binding of multiplies, divides and the x87 to port 0).* Quake's frames 5-40, clocks a frame, C
       build and assembly build, every row on the board's DDR4 (30 clocks to a line's first dword), HPro's
@@ -1928,3 +2031,10 @@ programs in core_random, D21's rows, mutants.
   registers.
 - **M6g: the x87's events and the cache's system side**: #MF, #NM (CR0's EM, MP, TS, WAIT), the snoop of a dirty
   line (HITM#), PCD and PWT on the bus. Then HSoC's remaining directed programs and h86's (muldiv, ud, ucode).
+- **The x87 microcoded, as the Pentium Pro's (the user's decision, 2026-12-16; after the tasks before it).** The
+  long units (the transcendental unit, FBLD/FBSTP's, the divider's iterative slot where it applies) become flows of
+  micro-ops from the sequencer on shared hardware, the Pentium Pro's way, with no instruction's clocks worse than
+  now (D21 kept: every figure in core_latency at or under today's). The flows can't be built of the architectural
+  micro-ops alone (each rounds and normalizes: a Horner step is 8 clocks, M5d3), so the micro-op set grows the
+  internal operations the P6's microcode has: wide fixed-point multiplies and sums without rounding (the 84-bit
+  bank's), table and constant reads, and independent multiplies issued together; its design comes when it starts.

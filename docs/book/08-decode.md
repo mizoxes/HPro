@@ -81,7 +81,7 @@ XCHG with memory is locked without the prefix.
 
 An instruction outside the decoders' set (today: the system instructions,
 M6's, and the x87's reserved forms) is one `unknown` micro-op. Rename stops
-at it, and the testbench reports it. The x87's own decode is chapter 17's.
+at it, and the testbench reports it. The x87's own decode is chapter 18's.
 
 ## 8.4 The decoder's prediction
 

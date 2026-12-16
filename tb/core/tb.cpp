@@ -30,6 +30,10 @@
 // its micro-ops commit are then copied into the model's registers, and its C1
 // into the model's status word, so the two stay in step (HSoC's testbench
 // copies them so).
+// An instruction that faults keeps the stores its micro-ops committed before the fault, as on x86 (its registers
+// are as before it; a restart writes them again): the model, whose log drops them, is given them before it steps
+// the fault (`unfinished`, read from the store queue as they retire). A REP string's elements are the model's
+// steps: their stores its own.
 //
 // usage: Vcore PROGRAM.bin [BUS_SEED [TSC]]   (exit 0 when the core reaches the end in step with the model; the
 // seed chooses the bus's waits, bursts and BOFF#: 0, the default, is the fastest bus; TSC, the counter after
@@ -273,6 +277,25 @@ static void print_x87(const char *who, uint16_t control, uint16_t status, uint16
     fprintf(stderr, "\n");
 }
 
+// a store's bytes as the store queue holds it (its entry, as store_queue.sv writes them: two dwords' lanes from
+// its offset, the second the next page's first when it crosses one)
+using Bytes = std::vector<std::pair<size_t, uint8_t>>;
+static void store_bytes(Vcore___024root *root, unsigned entry, Bytes &bytes) {
+    uint32_t dword = root->core__DOT__u_store_queue__DOT__dword[entry];       // (address bits 31:2)
+    uint64_t frames = root->core__DOT__u_store_queue__DOT__frame[entry];      // (two page numbers, 20 bits each)
+    unsigned lanes = root->core__DOT__u_store_queue__DOT__lanes[entry];
+    uint64_t placed = root->core__DOT__u_store_queue__DOT__store_data[entry]
+                      << (8 * root->core__DOT__u_store_queue__DOT__offset[entry]);
+    bool crosses = root->core__DOT__u_store_queue__DOT__crosses >> entry & 1;
+    for (int k = 0; k < 8; k++) {
+        if (!(lanes >> k & 1)) continue;
+        uint64_t address = k < 4 ? (frames & 0xFFFFF) << 12 | (dword & 0x3FF) << 2 | k
+                         : crosses ? (frames >> 20) << 12 | (k - 4)
+                         : (frames & 0xFFFFF) << 12 | ((dword + 1) & 0x3FF) << 2 | (k - 4);
+        bytes.push_back({(size_t)address & (MEMORY_BYTES - 1), (uint8_t)(placed >> (8 * k))});
+    }
+}
+
 // memory as the program on the core sees it: the bus's, with the bytes the data cache holds dirty
 static std::vector<uint8_t> core_view() {
     std::vector<uint8_t> view = core_memory;
@@ -324,9 +347,14 @@ int main(int argc, char **argv) {
 
     unsigned long clocks = 0, instructions = 0, since_retirement = 0, locked = 0;   // (locked: locked instructions
                                                                                      // run, accessed bits set)
+    const int DRAIN_CLOCKS = 100000;               // the end's wait for every store in memory
+    unsigned long walk_locks = 0;                  // page walks' locked read-modify-writes (an A or D bit set)
     unsigned long flushes = 0;                     // redirects at retirement (mispredicts)
     unsigned long refetches = 0;                   // ... that start fetch again (not resteered when they executed)
     std::vector<size_t> stored;                    // the bytes stored since the model's last step
+    Bytes unfinished;                              // the stores of an instruction not ended, as they retire ...
+    Bytes kept_stores;                             // ... and of one that faulted: the model's before its step
+    unsigned retiring_stores = 0;                  // the core's retiring micro-ops that are stores
     uint64_t rdtsc_value = 0, last_tsc = 0;        // the retiring RDTSC's EDX:EAX; the last one's
     std::vector<std::vector<uint8_t>> results;     // the x87 values the retiring instruction's micro-ops wrote
     bool c1 = false, kept = false, faulted = false;   // ... its C1 (a round-up, a stack fault's overflow); whether
@@ -334,6 +362,7 @@ int main(int argc, char **argv) {
                                                       // whether it was a stack fault (its values the indefinite)
     bool underflow = false;                           // ... whether it raised UE
     bool draining = false;                         // at the end: until the last stores are written
+    bool verdict_end = false;                      // ... at a verdict's HLT, with external events: at once
     bool shut_down = false;                        // ... a shutdown's
     unsigned long drained = 0;
     unsigned long rest_for = 0;                  // clocks at rest (halted or shut down) since the last retirement
@@ -384,6 +413,8 @@ int main(int argc, char **argv) {
         }
         core.eval();
         unsigned retired = core.retired, last = core.retired_last;   // (in order: 0, 1, 3 or 7)
+        unsigned retired_stores = retiring_stores;   // (the core's retirement, registered: `retired`)
+        retiring_stores = root->core__DOT__retire_store;
         // the external events, with the bus slave's pins for this clock in: INTR's INTA pair answered; a program's
         // request; the core taking one (its kind the one raised: INTR acknowledged, or NMI), owed to the model at
         // its delivery
@@ -418,16 +449,20 @@ int main(int argc, char **argv) {
         memcpy(x87_values, root->core__DOT__commit_x87_value.data(), sizeof x87_values);
         uint64_t raised = root->core__DOT__commit_raised;              // three x87_raised_t, 14 bits each
         unsigned commit_kept = root->core__DOT__commit_kept;
-        flushes += root->core__DOT__flush;
+        unsigned store_entry = root->core__DOT__u_store_queue__DOT__committed;   // (`retired`'s stores commit now)
+        bool flushing = root->core__DOT__flush;
+        flushes += flushing;
         refetches += root->core__DOT__flush_fetch;
+        walk_locks += root->core__DOT__u_data_memory__DOT__table_push;
         core.clk = 1;
         core.eval();
         clocks++;
 
         if (draining) {
-            if (!core.stores_written) {
-                if (++drained > 10000) {
-                    fprintf(stderr, "%s: the stores not written 10000 clocks after the end\n", argv[1]);
+            if (!core.stores_written && !verdict_end) {
+                // (a WBINVD's sweep may still run: a cache all dirty is 1024 write-backs of four bus writes)
+                if (++drained > DRAIN_CLOCKS) {
+                    fprintf(stderr, "%s: the stores not written %d clocks after the end\n", argv[1], DRAIN_CLOCKS);
                     return 1;
                 }
                 continue;
@@ -444,9 +479,9 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "%s: port %04zX: core %02X, model %02X\n", argv[1], p, core_ports[p], model_ports[p]);
                     return 1;
                 }
-            if (bus.locks != locked) {
-                fprintf(stderr, "%s: %lu locked instructions, %lu locked sequences on the bus\n", argv[1], locked,
-                        bus.locks);
+            if (bus.locks != locked + walk_locks) {
+                fprintf(stderr, "%s: %lu locked instructions and %lu page walks' writes, %lu locked sequences on the bus\n",
+                        argv[1], locked, walk_locks, bus.locks);
                 return 1;
             }
             uint32_t verdict = 0, untouched = 0;   // (never written: as the ports start)
@@ -471,8 +506,19 @@ int main(int argc, char **argv) {
                    bus.halts);
             return 0;
         }
+        // (a fault: the instruction not ended keeps what it stored, its micro-ops that retire with the flush too)
+        auto keep_unfinished = [&] {
+            kept_stores.insert(kept_stores.end(), unfinished.begin(), unfinished.end());
+            unfinished.clear();
+        };
+        auto give_kept = [&] {                     // (to the model, before it steps the fault)
+            for (auto [a, value] : kept_stores) model_memory[a] = value;
+            kept_stores.clear();
+        };
         if (!retired) {
+            if (flushing) keep_unfinished();
             if (core.shutdown && !model_shut_down) {   // a shutdown, as the model's at its instruction
+                give_kept();
                 if (model_step(&m) != STEP_SHUTDOWN) {
                     fprintf(stderr, "%s: the core shut down at %08X, the model didn't\n", argv[1], m.eip);
                     return 1;
@@ -498,6 +544,10 @@ int main(int argc, char **argv) {
         uint32_t eip = 0;
         bool whole = false;                        // the clock's last micro-op ends its instruction
         for (int k = 0; k < 3 && (retired >> k & 1); k++) {
+            if ((retired_stores >> k & 1) && !(commit_kept >> k & 1)) {
+                if (!is_repeated_string(m.eip)) store_bytes(root, store_entry % 16, unfinished);
+                store_entry++;
+            }
             if (trace)
                 fprintf(stderr, "  %08X: register %u value %08X\n", eips[k], destinations >> (8 * k + 1) & 63,
                         values[k]);
@@ -527,6 +577,7 @@ int main(int argc, char **argv) {
                 return 1;
             }
             stored.clear();
+            unfinished.clear();
             // the core's pseudo instruction delivers the external event it took (at the EIP it pushes, not the
             // instruction there): the model takes it there too
             bool owed = !owed_events.empty() && clocks - 1 > owed_events.front().at;
@@ -563,6 +614,7 @@ int main(int argc, char **argv) {
                     }
                 if (owed_events.front().kind == ExternalEvents::NMI) m.nmi = 1; else m.intr = 1;
             }
+            give_kept();                                   // (after the accessed bits are read)
             step_t step;                                   // (an event's: its delivery, the core's pseudo
             do                                             // instruction's; HLT's: the model halts)
                 if (step = model_step(&m); step != STEP_OK && step != STEP_EVENT
@@ -654,6 +706,7 @@ int main(int argc, char **argv) {
             results.clear();
             c1 = kept = faulted = underflow = false;
         }
+        if (flushing) keep_unfinished();
         if (!whole) continue;
         bool same = model_flags(m.eflags) == core.flags && model_decoded_flags(m.eflags) == core.decoded_flags;
         for (int r = 0; r < 8; r++) same = same && core.registers[r] == m.reg[r];
@@ -711,13 +764,15 @@ int main(int argc, char **argv) {
         }
         // the end: jmp $, or HLT next at CPL 0 (where it halts: above, it raises #GP); with external events, the
         // HLT after testlib's verdict (OUT 84h, EAX: its head access found every older store written, so memory
-        // is compared before an event taken after it could store), the others run (an event wakes the core)
+        // is compared at once, before an event taken after it can store: a WBINVD's sweep may still run), the
+        // others run (an event wakes the core)
         // (the HLT may have retired with the instruction before it: then the model is halted past it)
         uint32_t end_hlt = m.halted ? eip : m.eip;
         bool verdict = read_bytes(model_memory, end_hlt - 2, 1) == 0xE7 && read_bytes(model_memory, end_hlt - 1, 1) == 0x84;
         if (m.eip == eip || read_bytes(model_memory, end_hlt, 1) == 0xF4 && (m.seg[CS].selector & 3) == 0
                             && (!events.enabled || verdict)) {
             draining = true;
+            verdict_end = events.enabled && verdict;
             events.stop();
         }
     }

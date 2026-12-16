@@ -1,10 +1,10 @@
-# 19. Area and timing
+# 20. Area and timing
 
 An out-of-order x86 with the Pentium Pro's widths is large for an FPGA. This
 chapter tells where the area went, what brought it down, and what sets the
 clock.
 
-## 19.1 The first core and its growth
+## 20.1 The first core and its growth
 
 Quartus figures for the core alone, at each milestone:
 
@@ -26,7 +26,7 @@ shaped the design:
 - every "room" a flop chosen late by the grants;
 - rename comparing each source's own tag with the grants.
 
-## 19.2 The big arrays into block RAM
+## 20.2 The big arrays into block RAM
 
 At M4c1, 29,600 of the core's 75,129 ALUTs were four arrays held in flops
 and read through wide multiplexers: the ROB, the memory queue, the integer
@@ -58,7 +58,7 @@ transcendental unit, one micro-op at a time in the iterative slot, share
 the port's normalize. Together these took the transcendental unit from 23.8K
 LUTs to 16.4K, with the results bit for bit the same and no clock longer.
 
-## 19.3 The board follows the design
+## 20.3 The board follows the design
 
 The DE10-Nano (41,910 ALMs) could not hold the core with the Pentium Pro's
 widths. The user's decisions:
@@ -77,7 +77,7 @@ widths. The user's decisions:
   clocks a frame, and a store queue of 8 saved 2.7K for 0.5%. The board is
   the ZCU104 (XCZU7EV-2), bought the same day.
 
-## 19.4 What sets the clock
+## 20.4 What sets the clock
 
 On the A9 the slowest paths were found and taken apart one at a time:
 - a string's elements a clock, computed with a divider and a multiplier:
@@ -106,7 +106,7 @@ checked against the module it replaced, or against the host's x87, on
 millions of values. The worst paths left are about 8.3 ns, spread over many
 blocks.
 
-## 19.5 The FO4 flow
+## 20.5 The FO4 flow
 
 Yosys reads the whole core again (since 2026-12-12), after `sv2v`. Its block RAMs
 and DSP multipliers are black boxes timed as flops (`rtl/lib/fo4/`). Run on
@@ -115,7 +115,7 @@ so `tools/timing.sh` now caps its memory, and a run past the cap fails
 instead of freezing the machine. The FO4 figures are taken per block where a
 path asks for one; the device figures are Vivado's.
 
-## 19.6 Fps
+## 20.6 Fps
 
 The perf model's studies gave 3.3 to 3.7 M clocks a frame on the C build
 and about 2.6 M on the assembly build. The core itself, measured on the C

@@ -62,6 +62,7 @@ module front_end
   input  logic                           flush_assist,      // ... an assist's: its instruction long (align.sv)
   input  transfer_form_t                 flush_form,        // ... a far transfer's form (step4_plan.md M6c4)
   input  logic [1:0]                     cpl,               // the committed CS selector's RPL (the decoders')
+  input  logic                           paging,            // CR0.PG, committed (the string sequencer's)
   input  logic                           flush_event,       // ... an event's: its delivery (flush_target its
   input  delivery_t                      flush_delivery,    // instruction's address)
   input  decoded_flags_t                 flush_flags,       // the committed decoded flags
@@ -91,6 +92,8 @@ module front_end
   output logic [31:4]                    fetch_block,
   input  logic [127:0]                   fetch_bytes,
   input  logic                           fetch_hit,
+  input  logic                           fetch_faulted,     // ... faulted: its page has no mapping (M6e)
+  input  logic [31:12]                   fetch_frame,       // ... its frame (the code lines are physical)
   output logic                           fetch_miss,
   output logic [31:4]                    fetch_miss_block,
   // the code lines in flight (code_lines.sv, M4d2): the youngest instruction retiring's tail there, and a store's
@@ -117,6 +120,7 @@ module front_end
   logic [1:0][63:0]      ring_wraps;
   shape_t [1:0][63:0]    ring_shapes;
   logic [3:0][31:4] ring_blocks;
+  logic [3:0]       ring_faulted;
   logic [6:0]       ring_head, next_head, available;
   logic             decode_redirect;     // a branch decoded last clock turns fetch (below)
   logic [31:0]      decode_target;
@@ -172,13 +176,13 @@ module front_end
   code_lines u_code_lines (
     .clk, .reset, .flush, .cut(resteer || decode_redirect),
     .cut_tail(resteer ? resteer_state.code_tail : decode_cut_tail), .write(arriving),
-    .write_line(arriving_block), .place(code_place), .full(code_lines_full), .retiring, .retiring_tail,
+    .write_line({fetch_frame, arriving_block[11:4]}), .place(code_place), .full(code_lines_full), .retiring, .retiring_tail,
     .store_lines, .written(store_writes_code));
   always_ff @(posedge clk) if (arriving) ring_places[arriving_quarter] <= code_place;
-  fetch_queue u_fetch (.clk, .reset, .fetch_request, .fetch_block, .fetch_bytes, .fetch_hit, .fetch_miss,
+  fetch_queue u_fetch (.clk, .reset, .fetch_request, .fetch_block, .fetch_bytes, .fetch_hit, .fetch_faulted, .fetch_miss,
                        .fetch_miss_block, .hold(code_lines_full), .bytes(ring_bytes),
                        .lengths(ring_lengths), .ends(ring_ends), .wraps(ring_wraps), .shapes(ring_shapes),
-                       .blocks(ring_blocks), .head(ring_head), .available, .tail(ring_tail), .next_head,
+                       .blocks(ring_blocks), .faulted(ring_faulted), .head(ring_head), .available, .tail(ring_tail), .next_head,
                        .redirect(refetch),
                        .redirect_target(flush ? flush_target : resteer ? resteer_target : decode_target),
                        .ways(btb_ways), .counters(gshare_counters), .history, .return_address(returns[return_top]),
@@ -298,6 +302,8 @@ module front_end
   code_position_t [1:0]  aligned_code_tail;   // just after its last block's place in the code lines
   logic                  aligned_long_form;   // the first is an assist's, in its long form
   transfer_form_t        aligned_form;        // ... a far transfer's form
+  logic [1:0]            aligned_missed;      // its bytes reach a faulted block (M6e: decoded as its page miss)
+  logic [1:0]            aligned_missed_first;   // ... its first byte's
   always_ff @(posedge clk) begin
     if (reset || refetch) begin
       aligned <= {1'b0, injects};
@@ -312,6 +318,7 @@ module front_end
                             opcode: '{known: 1'b1, known_opcode: 1'b1, form: FORM_ROUTINE, count: 3'd4}};
       aligned_eip[0] <= flush_target;
       aligned_fetched[0] <= '0;
+      aligned_missed <= '0;
     end else if (moves) begin
       aligned_delivers <= 1'b0;
       aligned <= found;
@@ -322,6 +329,10 @@ module front_end
       aligned_form <= found_shape[0].opcode.form != FORM_PREFIX ? form : '0;
       aligned_eip <= found_address;
       aligned_fetched <= found_fetched;
+      for (int i = 0; i < 2; i++) begin
+        aligned_missed[i] <= ring_faulted[found_at[i][5:4]] || ring_faulted[found_last[i][5:4]];
+        aligned_missed_first[i] <= ring_faulted[found_at[i][5:4]];
+      end
       aligned_set <= found_set;
       aligned_way <= found_way;
       for (int i = 0; i < 2; i++) aligned_code_tail[i] <= ring_places[found_last[i][5:4]] + 1'b1;
@@ -377,7 +388,7 @@ module front_end
       .x87_stack(d == 0 ? x87_stack : x87_stack_after[0]), .x87_stack_after(x87_stack_after[d]), .x87(x87[d]),
       .x87_stack_unknown(stack_unknown[d]),
       .prefixes(d == 0 ? prefixes : '0),
-      .step(d == 0 ? step : 5'd0), .fetch_base,
+      .step(d == 0 ? step : 5'd0), .fetch_base, .missed(aligned_missed[d]), .missed_first(aligned_missed_first[d]),
       .uops(decoder_uops[d]), .count(decoder_count[d]), .more(decoder_more[d]), .branch(branch[d]),
       .direct_target(direct_target[d]), .backward(backward[d]), .next_eip(next_eip[d]),
       .immediate_move(immediate_move[d]), .immediate32(immediate32[d]), .flags_after(flags_after[d]), .prefixes_after(prefixes_after[d]),
@@ -419,7 +430,7 @@ module front_end
     else if (drains) {known, known_value} <= {known_now, known_value_now};
   string_sequencer u_strings (.clk, .reset, .flush(refetch), .instruction(string_first), .advance, .setup(string_setup),
                               .batch(string_batch), .miss(string_miss), .miss_eip(string_miss_eip), .known(known_now),
-                              .known_value(known_value_now), .followed(aligned[1]),
+                              .known_value(known_value_now), .followed(aligned[1]), .paging,
                               .uops(string_uops), .count(string_count), .more(string_more));
   always_comb begin
     decoding = decoder_uops;

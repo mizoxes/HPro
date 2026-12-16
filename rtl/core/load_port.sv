@@ -45,9 +45,11 @@
 // when a far return's selector leaves for an outer level, or a delivery's
 // handler is at an inner one; its value then the transfer's form
 // (transfer_form_t: the ring-change form's, step4_plan.md M6c4, and which
-// descriptor is long); a null
-// selector's reads a dword (its value unused: the hidden part's zeros come
-// as the selector commits) and never assists.
+// descriptor is long); a null selector's, or one's outside the GDT (TI set,
+// or past its limit), reads nothing (its value unused: a null one's hidden
+// part's zeros come as the selector commits, an outside one faults; it waits
+// for no line, no store and, under paging, no walk, as the model reads none)
+// and never assists.
 // Each access through a segment is checked (segment_check.sv: its offset by
 // an adder of its own in the address stage, the compare in the memory
 // stage); one that faults is done at once, never blocked (it asks for no
@@ -57,7 +59,14 @@
 // for it in the TLB (data_memory's lookup, its retries' too) is done at once
 // as well, with `w_page_misses`, its value the linear address of its first
 // byte in that page (the model's CR2): at the ROB's head it stops for the
-// page walk, and runs again once the walk has filled the TLB.
+// page walk, and runs again once the walk has filled the TLB. A locked read
+// checks its pages as its store's (its walk then a write's once the page is
+// readable), so its lock never waits on a walk. A touch (LOAD_TOUCHES) reads
+// nothing, never blocked: the pages of its first byte (its base) and its last
+// (its index on: PROTECTION_IMAGE's reach) are checked, then the segment's
+// fault of the unit past the reach when it falls short of the immediate
+// (`m_short_reach`: the model's order, a unit's page before a later unit's
+// segment).
 // A descriptor's load whose purpose is checked (hpro_pkg's descriptor_use_t,
 // step4_plan.md M6c2b) reads the GDT's limit as its third source; its
 // selector (the index before its FFF8h mask), its purpose, and whether the
@@ -115,6 +124,8 @@ module load_port
   output tag_t                           a_tag,
   // the data cache: asked for a dword and the next in the address stage, answered in the memory stage
   output logic [31:2]                    data_read_dword,
+  output logic                           data_read_writes,      // ... a locked read's: its page checked as its
+                                                                // store's, so its lock never waits on a walk
   output logic                           data_read_supervisor,  // ... a linear access's: a system table's or an
                                                                 // inner stack's (paged as supervisor: M6e)
   output logic [31:2]                    data_read_next_dword,
@@ -123,6 +134,7 @@ module load_port
   input  logic [1:0]                     data_read_hit,    // [0] the dword's line is there, [1] the next's
   input  logic                           data_read_held,   // the oldest load's retry: its head access is held
   input  logic [1:0]                     data_read_mapped, // each dword's page is mapped for the load (M6e)
+  input  logic [1:0]                     data_read_readable,   // ... for a read (a locked load checks as a write)
   // the memory stage's search of the store queue
   output logic                           m_valid,
   output tag_t                           m_tag,
@@ -181,7 +193,8 @@ module load_port
   output logic                           result_faults,    // its segment's check failed (done at once)
   output logic                           result_raises,    // its descriptor's check failed (its value the event_t)
   output logic                           result_page_misses, // its page isn't mapped (its value the linear address)
-  output logic                           result_supervisor   // ... its privilege: supervisor (else CPL's)
+  output logic                           result_supervisor,  // ... its privilege: supervisor (else CPL's)
+  output logic                           result_page_writes  // ... its walk a write's
 );
   // the retry, as the read stage holds it
   logic             r_retry;
@@ -241,6 +254,8 @@ module load_port
   logic [31:0]      a_address, a_next, a_previous;   // a retry's address as it was, and 4 after and before it
   logic [31:0]      a_displacement;                // with the segment's base (address_unit.sv), and for the
   logic [31:0]      a_displacement_next, a_displacement_previous;   // dwords after and before
+  logic             issue_touches, a_touches;                       // a touch (LOAD_TOUCHES)
+  assign issue_touches = issue_uop.function_code[LOAD_TOUCHES];
   logic [1:0]       a_size;
   logic [2:0][PRODUCERS-1:0]     a_bypass;         // [source][from producer]
   register_t        a_merged;
@@ -274,8 +289,9 @@ module load_port
     a_address <= r_retry_address;
     a_next <= r_retry_address + 32'd4;
     a_previous <= r_retry_address - 32'd4;
-    a_displacement <= read_segment_base + issue_uop.immediate;
-    a_displacement_next <= read_segment_base + issue_uop.immediate + 32'd4;
+    // (a touch's first byte at its base, its last its index on)
+    a_displacement <= read_segment_base + (issue_touches ? 32'd0 : issue_uop.immediate);
+    a_displacement_next <= read_segment_base + (issue_touches ? 32'd0 : issue_uop.immediate + 32'd4);
     a_displacement_previous <= read_segment_base + issue_uop.immediate - 32'd4;
     a_store <= r_retry ? r_retry_store : issue_store;
     a_load <= r_retry ? r_retry_load : issue_load;
@@ -303,12 +319,18 @@ module load_port
   logic [31:0] base, index, linear, linear_next, linear_previous, address, offset;
   assign base = bypassed(a_base, a_bypass[0], 1'b0, all_w_result);
   logic [31:0] index_read;               // (a descriptor's: the selector)
-  logic        null_selector;
+  logic [31:0] third_value;             // (a descriptor's: GDT_LIMIT)
+  assign third_value = bypassed(a_merge_base, a_bypass[2], 1'b0, all_w_result);
+  logic        outside, unread;          // (a descriptor's: its selector outside the GDT; none read, as the model
+                                         // reads none for a null selector or one outside: no line, no walk)
   assign index_read = bypassed(a_index, a_bypass[1], 1'b0, all_w_result);
-  assign null_selector = a_descriptor && index_read[15:2] == '0;
+  assign outside = index_read[2] || {16'd0, index_read[15:3], 3'b111} > third_value;
+  assign unread = a_descriptor && (index_read[15:2] == '0 || outside);
   assign index = a_descriptor ? index_read & 32'hFFF8 : index_read;
-  address_unit u_address (.base, .index, .scale(a_uop.scale), .displacement(a_displacement), .address(linear));
-  address_unit u_offset (.base, .index, .scale(a_uop.scale), .displacement(a_uop.immediate), .address(offset));
+  address_unit u_address (.base, .index(a_touches ? 32'd0 : index), .scale(a_uop.scale), .displacement(a_displacement),
+                          .address(linear));   // (a touch's first byte at its base)
+  address_unit u_offset (.base, .index, .scale(a_uop.scale), .displacement(a_touches ? 32'd0 : a_uop.immediate),
+                         .address(offset));
   address_unit u_next (.base, .index, .scale(a_uop.scale), .displacement(a_displacement_next),
                        .address(linear_next));
   address_unit u_previous (.base, .index, .scale(a_uop.scale), .displacement(a_displacement_previous),
@@ -318,7 +340,10 @@ module load_port
   assign data_read_next_dword = a_retry ? a_next[31:2] : linear_next[31:2];
   assign data_read_at_head = a_at_head;
   assign data_read_supervisor = a_supervisor;
-  logic m_at_head;
+  assign data_read_writes = a_function == LOAD_LOCKED;
+  logic m_at_head, m_touches, m_unread;
+  logic m_short_reach;                   // a touch's reach short of its image: a later unit's segment fault
+  assign a_touches = !a_retry && a_uop.function_code[LOAD_TOUCHES];
   load_function_t m_function;
   logic           m_data_pointer;
   logic [31:0]    m_segment_base;
@@ -332,15 +357,16 @@ module load_port
   descriptor_use_t m_purpose;
   logic [15:0]    m_selector;
   logic           m_outside, m_supervisor;
-  logic [31:0]    third_value;
-  assign third_value = bypassed(a_merge_base, a_bypass[2], 1'b0, all_w_result);
   always_ff @(posedge clk) begin
     m_valid <= !reset && !flush && a_valid;
     m_tag <= a_tag;
     m_address <= address;
+    m_touches <= a_touches;
+    m_short_reach <= a_touches && index_read != a_uop.immediate;
+    m_unread <= unread;
     m_next_dword <= data_read_next_dword;
     m_previous_dword <= a_retry ? a_previous[31:2] : linear_previous[31:2];
-    m_size <= null_selector ? 2'd2 : a_size;
+    m_size <= unread ? 2'd2 : a_size;
     m_store <= a_store;
     m_load <= a_load;
     m_at_head <= a_at_head;
@@ -357,7 +383,7 @@ module load_port
     m_merge_base <= third_value;
     m_purpose <= a_purpose;
     m_selector <= a_retry ? a_retry_selector : index_read[15:0];
-    m_outside <= a_retry ? a_retry_outside : index_read[2] || {16'd0, index_read[15:3], 3'b111} > third_value;
+    m_outside <= a_retry ? a_retry_outside : outside;
     m_supervisor <= a_supervisor;
   end
 
@@ -367,16 +393,17 @@ module load_port
   logic segment_faults, second_faults;
   segment_check u_check (.descriptor(descriptors[m_segment == SEGMENT_LINEAR ? SEGMENT_ES : m_segment]),
                          .offset(m_offset), .size(m_size), .write(1'b0), .faults(segment_faults), .second_faults);
-  assign faults = m_checked && (segment_faults || second_faults);
-  assign needs_next = m_size == 2'd3 || (m_size == 2'd2 ? m_address[1:0] != 2'd0 : m_size == 2'd1 && m_address[1:0] == 2'd3);
+  logic pages_missing;
+  assign pages_missing = !(data_read_mapped[0] && (data_read_mapped[1] || !needs_next));
+  assign faults = m_checked && !m_touches && (segment_faults || second_faults) || m_short_reach && !pages_missing;
+  assign needs_next = m_touches || m_size == 2'd3 || (m_size == 2'd2 ? m_address[1:0] != 2'd0 : m_size == 2'd1 && m_address[1:0] == 2'd3);
   assign missed = m_at_head ? !data_read_held
                             : m_function != LOAD_MEMORY || !forward && !(data_read_hit[0] && (data_read_hit[1] || !needs_next));
-  assign page_misses = !faults && (m_function == LOAD_MEMORY || m_function == LOAD_LOCKED)
-                    && !(data_read_mapped[0] && (data_read_mapped[1] || !needs_next));
-  assign stopped = (blocked || missed) && !faults && !page_misses;
+  assign page_misses = !faults && !m_unread && (m_function == LOAD_MEMORY || m_function == LOAD_LOCKED) && pages_missing;
+  assign stopped = (blocked || missed) && !faults && !page_misses && !m_touches && !m_unread;   // (neither reads)
   // ... into the write stage
   logic        w_faults;
-  logic        w_page_misses;
+  logic        w_page_misses, w_page_writes;   // (its walk a write's: the page readable, a locked load's)
   logic [31:0] w_page_linear;
   logic        w_forward;
   logic [63:0] w_memory;                         // the cache's two dwords
@@ -392,7 +419,8 @@ module load_port
     failed <= !reset && !flush && m_valid && stopped;
     w_faults <= faults;
     w_page_misses <= page_misses;
-    w_page_linear <= data_read_mapped[0] ? {m_next_dword, 2'd0} : m_address;   // (the next dword: the next page's)
+    w_page_linear <= data_read_mapped[0] ? {m_next_dword[31:12], 12'd0} : m_address;   // (the next page's first)
+    w_page_writes <= data_read_mapped[0] ? data_read_readable[1] : data_read_readable[0];
     w_missed <= !blocked && (m_function == LOAD_MEMORY || m_at_head);   // (IN, OUT, locked: first the head)
     w_missed_dword <= data_read_hit[0] && !m_at_head ? m_next_dword : m_address[31:2];
     w_at_head <= m_at_head;
@@ -551,5 +579,6 @@ module load_port
     result_raises <= w_raises && !w_page_misses;
     result_page_misses <= w_page_misses;
     result_supervisor <= w_supervisor;
+    result_page_writes <= w_page_writes;
   end
 endmodule

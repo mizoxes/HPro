@@ -15,9 +15,12 @@
 // ST(2q + 1)'s upper six bytes (X87_JOIN's cuts, into the x87 temporary).
 // FNSTENV then masks every exception (the host's), and FNSAVE initializes,
 // as FNINIT (its effect, x87_decode).
-// A load is checked first, whole (its offset, then PROTECTION_IMAGE: a unit
-// that would fault raises the event before any of it applies, as the model
-// reads it all first); it then loads CW as FLDCW does; the rest of the
+// A load is checked first, whole (its offset; PROTECTION_IMAGE, its first
+// unit checked, its reach the units before the first whose check fails; a
+// touch of their pages, then the later unit's fault: a unit that would fault,
+// by its segment or its page, raises the event before any of it applies, in
+// the model's order as it reads it all first: M6e); it then loads CW as
+// FLDCW does; the rest of the
 // header into the temporary, each word applied to the state as its load
 // commits (its x87_state); the registers into the fixed names, name i
 // ST(i)'s (FRSTOR's status word gives slot TOP + i that name): their 80
@@ -225,8 +228,11 @@ module x87_image
       header.x87_state = of.registers && w == 1 ? STATE_STATUS_RESTORED : x87_state_t'(w);
     end
   endfunction
-  // the image's check: its offset into the temporary, then its units checked (image_check_t)
-  localparam int CHECKS = 2;
+  // the image's check: its offset into the temporary, its reach (PROTECTION_IMAGE) into the second, the touch
+  localparam int CHECKS = 3;
+  function automatic logic [6:0] last_byte(input image_t of);   // the image's, from its first
+    last_byte = of.registers ? (of.words ? 7'd93 : 7'd107) : (of.words ? 7'd13 : 7'd27);
+  endfunction
   function automatic uop_t checked(input int n, input image_t of);
     checked = '0;
     if (n == 0) begin
@@ -237,15 +243,22 @@ module x87_image
       checked.source_b = of.address.source_b;
       checked.scale = of.address.scale;
       checked.immediate = of.address.immediate;
+    end else if (n == 2) begin
+      checked.kind = KIND_LOAD;
+      checked.function_code[LOAD_TOUCHES] = 1'b1;
+      checked.size = 2'd2;
+      checked.source_a = TEMPORARY_REGISTER;
+      checked.source_b = TEMPORARY2_REGISTER;
+      checked.segment = of.address.segment;
+      checked.immediate = 32'(last_byte(of));
     end else begin
       checked.kind = KIND_PROTECTION;
       checked.function_code = 4'(PROTECTION_IMAGE);
       checked.size = 2'd2;
       checked.source_a = TEMPORARY_REGISTER;
       checked.segment = of.address.segment;
-      checked.immediate = image_check_t'{dwords: !of.words, extent: of.registers ? (of.words ? 7'd93 : 7'd107)
-                                                                                 : (of.words ? 7'd13 : 7'd27),
-                                         default: '0};
+      checked.immediate = image_check_t'{dwords: !of.words, extent: last_byte(of), default: '0};
+      checked.destination = TEMPORARY2_REGISTER;
     end
   endfunction
   // a load's nth micro-op after its checks: FRSTOR's first window (0), the header (1 to 7), the rest of its

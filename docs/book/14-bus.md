@@ -52,7 +52,7 @@ On HSoC's board, the bus reaches its chipset: the memory controller, the
 interrupt controller, the timer, the display controller, the SD card and the
 keyboard controller. Programs print through a debug window of I/O ports. On
 the ZCU104 (M7), memory will be the processing system's DDR4 behind its AXI
-ports, and the ARM cores take the roles of disk and keyboard host (chapter 20).
+ports, and the ARM cores take the roles of disk and keyboard host (chapter 21).
 In the testbench, `tb/core/bus_slave.h` serves the bus from a copy of memory.
 It is cut from HSoC's, with waits, RDY# or BRDY#, KEN# and BOFF# chosen by
 each run's seed.

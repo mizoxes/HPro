@@ -76,6 +76,8 @@ module load_queue
   input  tag_t                           oldest_tag,
   input  logic                           stores_quiet,
   input  logic                           heads_held,       // no head access starts (above)
+  output logic                           head_waiting,     // the oldest's head access waits for the stores' quiet
+  output logic                           lines_waiting,    // a load waits for a line, or to retry once it came
   // the retry: taken this clock when retry_next was set at its start
   output logic                           retry_next,
   output load_index_t                    retry_load,
@@ -160,17 +162,21 @@ module load_queue
 
   // each waiting load's event: a fill's end (a miss: else, if the line came uncached, it goes to wait for the
   // head), the store's (a store), or being the oldest with every older store written
+  assign lines_waiting = |(waiting & missed) || |ready;
   logic [LOAD_ENTRIES-1:0] ready_next, to_head;
   logic                    block_to_head;
   always_comb begin
     ready_next = ready;
     to_head = '0;
+    head_waiting = 1'b0;
     if (retry_next) ready_next[chosen] = 1'b0;
     for (int i = 0; i < LOAD_ENTRIES; i++)
       if (waiting[i]) begin
-        if (waits_for_head[i])
+        if (waits_for_head[i]) begin
+          head_waiting = head_waiting || tag[i] == oldest_tag;
           ready_next[i] = tag[i] == oldest_tag && stores_quiet && !heads_held
                        && written_store == store[i] - store_position_t'(copies(size[i], format[i]));
+        end
         else if (missed[i] && fill_ended && fill_uncached && !at_head[i]) to_head[i] = 1'b1;
         else if (missed[i] ? fill_ended
                            : freed(waits_on[i], until_written[i], data_coming, coming_store, store_written,

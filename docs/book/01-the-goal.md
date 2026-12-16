@@ -20,7 +20,7 @@ HSoC's own decisions fix what Intel's manuals leave open, and HPro keeps them:
 - the undefined flags are as HSoC's model defines them.
 
 HSoC's C model (`model/`) is the reference. HPro is checked against it after
-every instruction it retires (chapter 18), and "the same as the model" is the
+every instruction it retires (chapter 19), and "the same as the model" is the
 definition of correct.
 
 **No instruction slower than on the Pentium Pro (D3, D21).** Every
@@ -38,7 +38,7 @@ a second check. HSoC, in order, takes 8.79 M clocks a frame (11.4 fps at
 100 MHz). The performance model puts HPro's machine at about 2.6 M on the
 assembly build. The core as built, measured on the C-only build with a
 memory that answers at once, takes 4.14 M (36 fps at 150 MHz); on the
-ZCU104's DDR4 about a third more, until the L2 (chapter 19.6).
+ZCU104's DDR4 about a third more, until the L2 (chapter 20.6).
 
 ## 1.2 The board
 
@@ -60,7 +60,7 @@ With it the clock goal became explicit: **200 MHz, with clocks per
 instruction the same as or fewer than the Pentium Pro's**, the paths
 counted in FO4 block by block. The UltraScale+ parts also have an ARM
 processing system that can serve the disk image and the keyboard. Chapter
-19 follows the area and timing story.
+20 follows the area and timing story.
 
 ## 1.3 Why out of order
 
@@ -78,5 +78,5 @@ before HPro) were dropped. Their scope was too big, they were too complex to
 verify, and progress was too slow (D7). HPro answers each:
 - it is one CPU with one fixed ISA (HSoC's, already verified);
 - it is built in milestones, each green against the model before the next
-  starts (chapter 18);
-- the whole core is synthesized and timed from its first module (chapter 19).
+  starts (chapter 19);
+- the whole core is synthesized and timed from its first module (chapter 20).

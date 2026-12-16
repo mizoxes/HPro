@@ -46,8 +46,8 @@ module opcode_form
             default: known = 1'b0;
           endcase
         8'h02, 8'h03: form = FORM_ROUTINE;                             // LAR, LSL
-        8'h01: if (!memory || reg_field[2]) known = 1'b0;              // SGDT, SIDT, LGDT, LIDT (LMSW, SMSW, a
-               else form = FORM_ROUTINE;                               // register form: #UD; INVLPG: M6e)
+        8'h01: if (!memory || reg_field[2] && reg_field != 3'd7) known = 1'b0;   // SGDT, SIDT, LGDT, LIDT, INVLPG
+               else form = FORM_ROUTINE;                               // (LMSW, SMSW, a register form: #UD)
         8'h06, 8'h08, 8'h09: ;                                         // CLTS, INVD, WBINVD
         8'hA0, 8'hA8: form = FORM_PUSH;                                // PUSH FS, PUSH GS
         8'hA1, 8'hA9: form = FORM_ROUTINE;                             // POP FS, POP GS (routine.sv)

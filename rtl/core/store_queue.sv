@@ -30,7 +30,18 @@
 // waiting; a position past the tail is never so).
 // Fetch's block is turned away while a store with its address writes the
 // block's line (M4d2), until the store is freed: its write has invalidated
-// the line in the code cache by then.
+// the line in the code cache by then. The block's line is physical (M6e);
+// an entry's lines are once its frames are written (before that, under
+// paging, its page offset alone matches: a clock's wait at most).
+// Paging (step4_plan.md M6e): an entry's address is linear, and its pages'
+// frames come a clock after it (the store address's done stage, which
+// checks them): the first byte's and the next page's. A store goes to the
+// cache physical; one crossing a page goes as two writes, its bytes in each
+// page with that page's frame (it is freed at the second's release), so
+// nothing past the queue sees an access across a page. Loads are searched
+// linear; under paging an older store whose dword matches a load's in its
+// page offset but not its page may be the same bytes through another
+// mapping (the P6's 4K aliasing): the load waits until it is written.
 // A flush drops every store not committed.
 module store_queue
   import hpro_pkg::*;
@@ -51,6 +62,11 @@ module store_queue
   input  logic [31:0]                  address,
   input  logic [1:0]                   address_size,
   input  logic                         address_unlocks,   // a locked instruction's store (the unlocking write)
+
+  input  logic                         frames_write,      // its pages' frames, a clock after its address
+  input  store_position_t              frames_store,
+  input  logic [1:0][31:12]            frames,            // ... its first byte's, the next page's
+  input  logic                         paging,            // CR0.PG (the 4K alias's wait)
   // the store-data micro-op: the data in the low bytes
   input  logic                         data_write,
   input  store_position_t              data_store,
@@ -90,21 +106,30 @@ module store_queue
   input  logic                         write_accepted,    // it is sent this clock
   input  logic                         release_head,      // the oldest store is written: it is freed
   // fetch's block: a store with its address writes its line
-  input  logic [31:4]                  code_line,
+  input  logic [31:4]                  code_line,         // (physical)
   output logic                         code_written
 );
   localparam int INDEX = $clog2(STORE_ENTRIES);
   logic [STORE_ENTRIES-1:0]   valid, wrap, address_known, data_known, unlocks, wide;
-  logic [31:2]                dword [STORE_ENTRIES];
-  logic [1:0]                 offset [STORE_ENTRIES];       // the address's byte in its dword
-  logic [7:0]                 lanes [STORE_ENTRIES];
-  logic [63:0]                store_data [STORE_ENTRIES];
-  store_position_t            committed;                    // past the newest committed store
+  // (the public ones: the bench's, a faulting instruction's stores given to the model, tb/core/tb.cpp)
+  logic [31:2]                dword [STORE_ENTRIES] /* verilator public_flat_rd */;
+  logic [1:0]                 offset [STORE_ENTRIES] /* verilator public_flat_rd */;   // the address's byte in its dword
+  logic [7:0]                 lanes [STORE_ENTRIES] /* verilator public_flat_rd */;
+  logic [63:0]                store_data [STORE_ENTRIES] /* verilator public_flat_rd */;
+  logic [1:0][31:12]          frame [STORE_ENTRIES] /* verilator public_flat_rd */;
+  logic [STORE_ENTRIES-1:0]   crosses /* verilator public_flat_rd */;   // its bytes reach the next page (two writes)
+  logic [STORE_ENTRIES-1:0]   framed;                       // its frames are written
+  logic                       second_sent, second_released; // the store sending, the head: its first write's done
+  store_position_t            committed /* verilator public_flat_rd */;   // past the newest committed store
   store_position_t            sending;                      // the oldest store not sent (head <= sending <= committed)
 
   // the lanes an access of a size covers from a byte of its dword
   function automatic logic [7:0] lanes_of(input logic [1:0] low, input logic [1:0] size);
     lanes_of = (size == 2'd0 ? 8'h01 : size == 2'd1 ? 8'h03 : size == 2'd2 ? 8'h0F : 8'hFF) << low;
+  endfunction
+  // a store's dword and a load's are the same (under paging: in their page offset)
+  function automatic logic same_dword(input logic [31:2] store, input logic [31:2] load);
+    same_dword = store[11:2] == load[11:2] && (paging || store[31:12] == load[31:12]);
   endfunction
   function automatic logic [INDEX-1:0] index(input store_position_t p);
     index = p[INDEX-1:0];
@@ -113,12 +138,12 @@ module store_queue
   // the entries in use after this clock, for next clock's room
   store_position_t tail_next, head_next;
   assign tail_next = flush ? committed + store_position_t'(commit_count) : tail + store_position_t'(allocate_count);
-  assign head_next = head + store_position_t'(release_head);
+  assign head_next = head + store_position_t'(release_head && !(crosses[index(head)] && !second_released));
   // the entries in order from the head, and from the tail (the next allocations)
   logic [STORE_ENTRIES-1:0][INDEX-1:0] from_head;
   store_position_t [WIDTH-1:0]         allocating;
   logic [WIDTH-1:0][INDEX-1:0]         allocating_entry;
-  logic [INDEX-1:0]                    address_entry, data_entry, copy_entry;
+  logic [INDEX-1:0]                    address_entry, frames_entry, data_entry, copy_entry;
   always_comb begin
     for (int k = 0; k < STORE_ENTRIES; k++) from_head[k] = index(head + store_position_t'(k));
     for (int k = 0; k < WIDTH; k++) begin
@@ -126,6 +151,7 @@ module store_queue
       allocating_entry[k] = index(allocating[k]);
     end
     address_entry = index(address_store);
+    frames_entry = index(frames_store);
     data_entry = index(data_store);
     copy_entry = index(copy_store);
   end
@@ -148,16 +174,25 @@ module store_queue
   store_position_t [STORE_ENTRIES-1:0] age;            // an entry's distance from the head
   logic [STORE_ENTRIES-1:0][STORE_ENTRIES-1:0] younger;   // [s][t]: entry t is younger than entry s
   logic [STORE_ENTRIES-1:0][7:0] in_load;        // a store's lanes, placed in the load's two dwords
-  logic [STORE_ENTRIES-1:0]      older, overlaps, covers, youngest;
-  logic [7:0]                    load_lanes;
+  logic [STORE_ENTRIES-1:0]      older, overlaps, covers, youngest, aliased;
+  logic [7:0]                    load_lanes, address_lanes;
+  assign address_lanes = lanes_of(address[1:0], address_size);
   assign load_lanes = lanes_of(load_address[1:0], load_size);
+  // (a copy load's own store, the one just before its position, is the element's after it: never searched, so
+  // under paging no alias of it holds the load)
+  store_position_t searched_end;
+  assign searched_end = load_store - store_position_t'(copies(load_size, load_format));
   always_comb
     for (int s = 0; s < STORE_ENTRIES; s++) begin
       age[s] = distance({wrap[s], INDEX'(s)}, head);
-      older[s] = valid[s] && age[s] < distance(load_store, head);
-      in_load[s] = dword[s] == load_address[31:2] ? lanes[s]
-                 : dword[s] == load_next_dword ? {lanes[s][3:0], 4'd0}
-                 : dword[s] == load_previous_dword ? {4'd0, lanes[s][7:4]} : 8'd0;
+      older[s] = valid[s] && age[s] < distance(searched_end, head);
+      // (under paging the page offset alone places them: a match in another page is an alias)
+      in_load[s] = same_dword(dword[s], load_address[31:2]) ? lanes[s]
+                 : same_dword(dword[s], load_next_dword) ? {lanes[s][3:0], 4'd0}
+                 : same_dword(dword[s], load_previous_dword) ? {4'd0, lanes[s][7:4]} : 8'd0;
+      aliased[s] = paging && (same_dword(dword[s], load_address[31:2]) ? dword[s][31:12] != load_address[31:12]
+                            : same_dword(dword[s], load_next_dword) ? dword[s][31:12] != load_next_dword[31:12]
+                            : dword[s][31:12] != load_previous_dword[31:12]);
       overlaps[s] = older[s] && address_known[s] && |(in_load[s] & load_lanes);
       covers[s] = (load_lanes & ~in_load[s]) == 8'd0;
     end
@@ -175,10 +210,10 @@ module store_queue
     forward_shift = '0;
     for (int s = 0; s < STORE_ENTRIES; s++)
       if (youngest[s]) forward_shift = forward_shift | load_address[1:0] - offset[s];
-    forward = |(youngest & covers & data_known & (load_size == 2'd3 ? wide : ~wide))
+    forward = |(youngest & covers & data_known & ~aliased & (load_size == 2'd3 ? wide : ~wide))
            && !copies(load_size, load_format);
     blocked = |overlaps && !forward;
-    blocked_until_written = |(youngest & data_known);
+    blocked_until_written = |(youngest & (data_known | aliased));
   end
 
   // the forwarded bytes (a covering store's bytes start at or before the load's)
@@ -193,21 +228,32 @@ module store_queue
   logic [INDEX-1:0] next_sent, oldest;
   assign next_sent = index(sending);
   assign oldest = index(head);
+  // (a store crossing a page: its first page's dword, then the next page's first with the lanes past it)
+  logic [63:0] placed;
+  assign placed = store_data[next_sent] << {offset[next_sent], 3'd0};
   assign write = sending != committed;
-  assign write_dword = dword[next_sent];
-  assign write_lanes = lanes[next_sent];
-  assign write_data = store_data[next_sent] << {offset[next_sent], 3'd0};
-  assign write_unlocks = unlocks[next_sent];
+  assign write_dword = second_sent ? {frame[next_sent][1], 10'd0} : {frame[next_sent][0], dword[next_sent][11:2]};
+  assign write_lanes = !crosses[next_sent] ? lanes[next_sent]
+                     : {4'd0, second_sent ? lanes[next_sent][7:4] : lanes[next_sent][3:0]};
+  assign write_data = second_sent ? placed >> 32 : placed;
+  assign write_unlocks = unlocks[next_sent] && (!crosses[next_sent] || second_sent);
 
-  // a store's bytes in its dword's line, or in the next line (its next dword's lanes, its dword the line's last)
-  logic [31:4] code_line_before;
-  assign code_line_before = code_line - 28'd1;
+  // a store's bytes in its dword's line, or in the next line (its next dword's lanes, its dword the line's last,
+  // maybe the next page's first)
   always_comb begin
     code_written = 1'b0;
-    for (int s = 0; s < STORE_ENTRIES; s++)
+    for (int s = 0; s < STORE_ENTRIES; s++) begin
+      automatic logic [11:4]  next_offset = dword[s][11:4] + 8'd1;
+      automatic logic [31:12] first_page = framed[s] ? frame[s][0] : dword[s][31:12];
+      automatic logic [31:12] next_page = framed[s] ? (next_offset == '0 ? frame[s][1] : frame[s][0])
+                                                    : dword[s][31:12] + 20'(next_offset == '0);
+      automatic logic         unframed = paging && !framed[s];   // (the page offset alone)
       code_written |= valid[s] && address_known[s]
-                    && (dword[s][31:4] == code_line && lanes[s][3:0] != '0
-                        || dword[s][31:4] == code_line_before && dword[s][3:2] == 2'd3 && lanes[s][7:4] != '0);
+                    && (lanes[s][3:0] != '0 && dword[s][11:4] == code_line[11:4]
+                        && (unframed || first_page == code_line[31:12])
+                        || dword[s][3:2] == 2'd3 && lanes[s][7:4] != '0 && next_offset == code_line[11:4]
+                           && (unframed || next_page == code_line[31:12]));
+    end
   end
 
   always_ff @(posedge clk) begin
@@ -218,15 +264,19 @@ module store_queue
       tail <= '0;
       committed <= '0;
       sending <= '0;
+      second_sent <= 1'b0;
+      second_released <= 1'b0;
     end else begin
       if (address_write) begin
         address_known[address_entry] <= 1'b1;
         dword[address_entry] <= address[31:2];
         offset[address_entry] <= address[1:0];
-        lanes[address_entry] <= lanes_of(address[1:0], address_size);
+        lanes[address_entry] <= address_lanes;
         wide[address_entry] <= address_size == 2'd3;
         unlocks[address_entry] <= address_unlocks;
+        crosses[address_entry] <= address[11:2] == 10'h3FF && address_lanes[7:4] != '0;
       end
+      if (frames_write) {framed[frames_entry], frame[frames_entry]} <= {1'b1, frames};
       if (data_write) begin
         data_known[data_entry] <= 1'b1;
         store_data[data_entry] <= data;
@@ -235,8 +285,14 @@ module store_queue
         data_known[copy_entry] <= 1'b1;
         store_data[copy_entry] <= copy_data;
       end
-      if (write && write_accepted) sending <= sending + store_position_t'(1);
-      if (release_head) valid[oldest] <= 1'b0;
+      if (write && write_accepted) begin
+        second_sent <= crosses[next_sent] && !second_sent;
+        if (!crosses[next_sent] || second_sent) sending <= sending + store_position_t'(1);
+      end
+      if (release_head) begin
+        second_released <= crosses[oldest] && !second_released;
+        if (!crosses[oldest] || second_released) valid[oldest] <= 1'b0;
+      end
       head <= head_next;
       committed <= committed + store_position_t'(commit_count);
       if (flush) begin
@@ -250,6 +306,7 @@ module store_queue
             valid[allocating_entry[k]] <= 1'b1;
             wrap[allocating_entry[k]] <= allocating[k][INDEX];
             address_known[allocating_entry[k]] <= 1'b0;
+            framed[allocating_entry[k]] <= 1'b0;
             data_known[allocating_entry[k]] <= 1'b0;
           end
         tail <= tail_next;

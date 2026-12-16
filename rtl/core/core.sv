@@ -106,7 +106,8 @@ module core
   logic                   head_started;      // the head's access is on the bus (until a retirement, or a flush)
   logic                   passed, shadowing, returned;
   logic [31:0]            resting_eip;
-  logic                   special_request, special_accepted;
+  logic                   special_request, special_accepted, special_done;
+  logic                   special_ending;   // a special cycle asked for, not ended: the core not yet at rest
   logic [3:0]             special_bytes;
 
   // ---- commit: the clock after retirement, its results go into the architectural file and the map ----
@@ -122,7 +123,9 @@ module core
   logic [WIDTH-1:0]       commit_taken;           // a branch taken (a relative one that didn't fall through)
   logic [WIDTH-1:0]       commit_redirect, commit_refetch;
   flags_t [WIDTH-1:0]     commit_flags;
-  logic [1:0]             loads_committing, stores_committing;   // (the load queue frees, the store queue commits)
+  logic [1:0]             loads_committing;   // the load queue frees
+  logic [1:0]             stores_committing /* verilator public_flat_rd */;   // the store queue commits (the bench
+                                                                            // keeps a faulting instruction's)
   // a redirect committing: everything after it is dropped, and fetch starts again at its target (flush_fetch)
   // unless the redirect resteered it
   logic                   flush, flush_fetch;
@@ -365,10 +368,12 @@ module core
   tag_t         steered;
   logic [31:0]  resteer_target;
   front_state_t resteer_state;
-  // fetch's reads of the code cache, and the code lines the bus brings it
+  // fetch's reads of the code cache, and the code lines the bus brings it (below: the code TLB)
   logic         fetch_request, fetch_hit, fetch_miss;
   logic [31:4]  fetch_block, fetch_miss_block;
   logic [127:0] fetch_bytes;
+  logic [31:12] fetch_frame, arrived_frame;         // the asked block's frame; the arriving block's
+  logic         fetch_mapped, arrived_faulted;      // the asked block's page is in the code TLB; the arriving faulted
   logic         code_last_valid, code_install;
   logic [31:4]  code_last_line, code_install_line;
   logic [127:0] code_last_bytes, code_install_bytes;
@@ -382,13 +387,15 @@ module core
   logic             store_writes_code;
   front_end #(.READS(WIDTH)) u_front_end (
     .clk, .reset, .flush(flush_fetch), .flush_target, .fetch_base, .flush_assist(commit_assist),
-    .flush_form(commit_assist_form), .cpl(architectural[SELECTOR + int'(SEGMENT_CS)][1:0]), .flush_event(commit_event),
+    .flush_form(commit_assist_form), .cpl(architectural[SELECTOR + int'(SEGMENT_CS)][1:0]),
+    .paging(architectural[CR0][CR0_PG]), .flush_event(commit_event),
     .flush_delivery(commit_delivery), .flush_flags(committed_decoded_flags),
     .flush_returns(committed_returns),
     .flush_return_top(committed_return_top), .flush_stack(committed_stack), .stack_settles(flush || image_settles), .train, .train_set, .train_way, .train_entry, .train_install,
     .victim_way, .flush_history(committed_history), .gshare_write, .gshare_write_row, .gshare_write_column,
     .gshare_write_counter, .resteer, .resteer_target, .resteer_state,
-    .fetch_request, .fetch_block, .fetch_bytes, .fetch_hit, .fetch_miss, .fetch_miss_block,
+    .fetch_request, .fetch_block, .fetch_bytes, .fetch_hit, .fetch_faulted(arrived_faulted), .fetch_frame(arrived_frame),
+    .fetch_miss, .fetch_miss_block,
     .retiring(|committing), .retiring_tail(committed_tail), .store_lines(done_lines),
     .store_writes_code,
     .string_setup(|w_string_setup),
@@ -679,6 +686,8 @@ module core
   x87_value_t       load_result_x87_value;
   x87_raised_t      load_result_raised;
   logic             load_result_assists, load_result_faults, load_result_raises, load_result_page_misses;
+  logic             load_result_page_writes, data_read_writes;
+  logic [1:0]       data_read_readable;
   descriptor_use_t  retry_purpose, load_w_purpose;
   logic [15:0]      retry_selector, load_w_selector;
   logic             retry_outside, load_w_outside;
@@ -720,7 +729,8 @@ module core
     .result_valid(load_result_valid), .result_tag(load_result_tag), .result_value(load_result_value),
     .result_x87(load_result_x87), .result_x87_value(load_result_x87_value), .result_raised(load_result_raised),
     .result_assists(load_result_assists), .result_faults(load_result_faults), .result_raises(load_result_raises),
-    .result_page_misses(load_result_page_misses), .result_supervisor(load_result_supervisor), .data_read_mapped);
+    .result_page_misses(load_result_page_misses), .result_supervisor(load_result_supervisor),
+    .result_page_writes(load_result_page_writes), .data_read_mapped, .data_read_readable, .data_read_writes);
   // (the integer queue's speculative grants that a failure cancels wake nobody: its request masks them)
   assign wakeup = '{granted: integer_granted, speculative: integer_granted_speculative, entry_tag: integer_entry_tag,
                     entry_one_clock: integer_entry_one_clock,
@@ -757,9 +767,13 @@ module core
     .a_segment(address_segment));
   // its done a clock later (M4d2), with whether its lines are code lines in flight (compared from flops), and
   // whether its segment's check fails (segment_check.sv: a write); an eight-byte store whose second dword alone
-  // fails takes the assist, as one not 4-aligned does: its long form's dword stores keep the first (D84)
+  // fails takes the assist, as one not 4-aligned does: its long form's dword stores keep the first (D84). Under
+  // paging (M6e) its pages are checked there too (data_memory's write check): the frames go to its store queue
+  // entry, and a page not mapped for the write (when its segment's check passes) is its page miss, at the first
+  // byte not mapped (its own, or the next page's first)
   logic             address_done;
   tag_t             address_done_tag;
+  store_position_t  done_store;
   logic [31:0]      done_address;
   logic             done_data_pointer;           // an x87 store's: its offset, FDP's
   logic [31:0]      done_segment_base;
@@ -770,9 +784,15 @@ module core
   segment_t         done_segment;
   logic             done_segment_faults, done_second_faults, done_faults;
   logic [4:0]       done_last;   // the store's last byte from its line's start (16 or more: the next line)
+  logic             done_crosses;                // its last byte is in the next page
+  logic [1:0][31:12] done_pages, done_frames;
+  logic [1:0]       done_mapped;
+  logic             done_supervisor, done_page_misses;
+  logic [31:0]      done_miss_linear;
   always_ff @(posedge clk) begin
     address_done <= !reset && !flush && address_valid;
     address_done_tag <= address_tag;
+    done_store <= address_store;
     done_address <= store_address;
     done_data_pointer <= !reset && !flush && address_valid && address_data_pointer;
     done_segment_base <= address_segment_base;
@@ -787,8 +807,22 @@ module core
   assign done_faults = done_segment != SEGMENT_LINEAR && done_segment_faults;
   assign done_assists = done_misaligned || done_segment != SEGMENT_LINEAR && done_second_faults;
   assign done_last = {1'b0, done_address[3:0]} + (5'd1 << done_size) - 5'd1;
-  assign done_lines[0] = done_address[31:4];
-  assign done_lines[1] = done_address[31:4] + 28'(done_last[4]);
+  assign done_crosses = done_address[11:4] == 8'hFF && done_last[4];
+  assign done_lines[0] = {done_frames[0], done_address[11:4]};   // (physical, as the code lines in flight)
+  assign done_lines[1] = {done_crosses ? done_frames[1] : done_frames[0], done_address[11:4] + 8'(done_last[4])};
+  assign done_pages = {done_address[31:12] + 20'd1, done_address[31:12]};
+  assign done_supervisor = done_segment == SEGMENT_LINEAR;
+  assign done_page_misses = !done_faults && !done_assists && !(done_mapped[0] && (done_mapped[1] || !done_crosses));
+  assign done_miss_linear = done_mapped[0] ? {done_pages[1], 12'd0} : done_address;
+  // the oldest store address with a page miss (its address for the walk; a flush drops it, as the ROB's entries)
+  logic             store_miss_kept;
+  tag_t             store_miss_tag;
+  logic [31:0]      store_miss_linear;
+  always_ff @(posedge clk)
+    if (reset || flush) store_miss_kept <= 1'b0;
+    else if (address_done && done_page_misses
+             && (!store_miss_kept || tag_t'(address_done_tag - retire_tag[0]) < tag_t'(store_miss_tag - retire_tag[0])))
+      {store_miss_kept, store_miss_tag, store_miss_linear} <= {1'b1, address_done_tag, done_miss_linear};
   always_comb begin
     committed_tail = commit_code_tail[0];
     for (int k = 1; k < WIDTH; k++) if (committing[k]) committed_tail = commit_code_tail[k];
@@ -855,7 +889,8 @@ module core
   store_queue #(.WIDTH(WIDTH), .RETIRES(WIDTH)) u_store_queue (
     .clk, .reset, .flush, .allocate_count(stores_allocated), .tail(store_tail), .room(store_room),
     .address_write(address_valid), .address_store, .address(store_address), .address_size(store_size),
-    .address_unlocks(store_unlocks),
+    .address_unlocks(store_unlocks), .frames_write(address_done), .frames_store(done_store), .frames(done_frames),
+    .paging(architectural[CR0][31]),
     .data_write(data_valid), .data_store, .data(store_data),
     .copy(load_w_valid && copies(load_w_size, load_w_format)), .copy_store(load_w_store - store_position_t'(1)),
     .copy_data(load_w_bytes),
@@ -865,7 +900,7 @@ module core
     .blocked, .blocked_on, .blocked_until_written,
     .write(store_write), .write_dword(store_write_dword), .write_lanes(store_write_lanes),
     .write_data(store_write_bytes), .write_unlocks(store_write_unlocks), .write_accepted(store_accepted),
-    .release_head(store_released), .code_line(fetch_block), .code_written(fetch_stored));
+    .release_head(store_released), .code_line({fetch_frame, fetch_block[11:4]}), .code_written(fetch_stored));
 
   load_queue #(.WIDTH(WIDTH), .RETIRES(WIDTH)) u_load_queue (
     .clk, .reset, .flush, .allocate_count(loads_allocated), .allocated(allocated_load), .room(load_room),
@@ -879,20 +914,47 @@ module core
     .data_coming(data_granted), .coming_store(data_granted_store), .data_reading(memory_issue_valid[2]),
     .reading_store(memory_issue_store[2]), .data_arrived(data_valid),
     .data_store, .store_written(store_released), .written_store(store_head),
-    .fill_ended, .fill_uncached, .oldest_tag(retire_tag[0]), .stores_quiet(data_quiet), .heads_held,
+    .fill_ended, .fill_uncached, .oldest_tag(retire_tag[0]), .stores_quiet(data_quiet), .heads_held, .head_waiting, .lines_waiting,
     .retry_next, .retry_load, .retry_tag, .retry_address, .retry_size, .retry_store, .retry_at_head, .retry_function, .retry_format,
     .retry_merged, .retry_merged_in_rob, .retry_merged_source, .retry_purpose, .retry_selector, .retry_outside,
     .retry_supervisor);
 
   // ---- the data cache, the write buffer and the bus ----
   logic        store_write, store_write_unlocks, store_accepted, store_released, fill_ended, fill_uncached, data_quiet;
+  logic        head_waiting;                   // the oldest load's head access waits for the stores' quiet
+  logic        lines_waiting;                  // a load waits for a line, or to retry once it came
   logic [31:2] store_write_dword;
   logic [7:0]  store_write_lanes;
   logic [63:0] store_write_bytes;
-  // ---- the code cache (M4d1: its misses read over the bus by data_memory) ----
+  // ---- the code TLB and the code cache (M4d1: its misses read over the bus by data_memory) ----
+  // Under paging (M6e) fetch's block is translated by the code TLB in its asking clock, and the code cache is
+  // physical. A page the code TLB lacks is turned away while the main TLB's plain lookup, the same clock, fills
+  // it; a page neither has (or a user's without U) is answered as a faulted block: NOPs, no bus read (fetch's
+  // page miss is its instruction's, decoder.sv). INVLPG drops its page; a CR3 or CR0 write empties it.
+  logic         fetch_user, code_tlb_mapped, code_page_hit, code_page_u, code_refill, fetch_faults, code_hit;
+  logic [31:12] code_tlb_frame, code_page_frame;
+  logic [127:0] code_bytes;
+  assign fetch_user = architectural[SELECTOR + int'(SEGMENT_CS)][1:0] == 2'd3;
+  code_tlb u_code_tlb (.clk, .reset, .page(fetch_block[31:12]), .user(fetch_user), .mapped(code_tlb_mapped),
+    .frame(code_tlb_frame), .used(fetch_request && code_tlb_mapped), .fill(code_refill), .fill_page(fetch_block[31:12]),
+    .fill_frame(code_page_frame), .fill_u(code_page_u), .drop(tlb_drop), .drop_page(tlb_drop_page),
+    .flush(|(committing & (cr3_written | cr0_written))));
+  assign fetch_mapped = !architectural[CR0][31] || code_tlb_mapped;
+  assign fetch_frame = architectural[CR0][31] ? code_tlb_frame : fetch_block[31:12];
+  assign code_refill = architectural[CR0][31] && fetch_request && !code_tlb_mapped && code_page_hit
+                    && (!fetch_user || code_page_u);
+  assign fetch_faults = architectural[CR0][31] && fetch_request && !code_tlb_mapped
+                     && !(code_page_hit && (!fetch_user || code_page_u));
+  always_ff @(posedge clk) begin
+    arrived_frame <= fetch_frame;
+    arrived_faulted <= !reset && fetch_faults;
+  end
+  assign fetch_hit = code_hit || arrived_faulted;
+  assign fetch_bytes = arrived_faulted ? {16{8'h90}} : code_bytes;
   code_cache u_code_cache (
-    .clk, .reset, .read(fetch_request), .read_block(fetch_block), .bytes(fetch_bytes), .hit(fetch_hit),
-    .turned_away(fetch_turned_away), .stored(fetch_stored), .invalidate(code_store), .invalidate_lines(code_store_lines),
+    .clk, .reset, .read(fetch_request), .read_block({fetch_frame, fetch_block[11:4]}), .bytes(code_bytes), .hit(code_hit),
+    .turned_away(fetch_turned_away), .stored(fetch_stored || !fetch_mapped), .invalidate(code_store),
+    .invalidate_lines(code_store_lines),
     .last_valid(code_last_valid), .last_line(code_last_line), .last_bytes(code_last_bytes),
     .install(code_install), .install_line(code_install_line), .install_bytes(code_install_bytes));
 
@@ -901,30 +963,49 @@ module core
     write_back = 1'b0;
     for (int k = 0; k < WIDTH; k++) write_back |= committing[k] && commit_action[k].kind == COMMIT_WRITE_BACK;
   end
-  logic [WIDTH-1:0] cr3_written;           // a write of CR3 commits: the TLB empties
-  always_comb
+  logic [WIDTH-1:0] cr3_written, cr0_written;   // a write of CR3 commits: the TLBs empty (CR0: the code TLB)
+  logic             tlb_drop;                   // an INVLPG commits: its page leaves both TLBs
+  logic [31:12]     tlb_drop_page;
+  always_comb begin
+    tlb_drop = 1'b0;
+    tlb_drop_page = '0;
     for (int k = 0; k < WIDTH; k++)
+      if (committing[k] && commit_action[k].kind == COMMIT_INVLPG) begin
+        tlb_drop = 1'b1;
+        tlb_drop_page = 20'((commit_value[k] + segment_base[commit_action[k].segment]) >> 12);
+      end
+  end
+  always_comb
+    for (int k = 0; k < WIDTH; k++) begin
       cr3_written[k] = !commit_kept[k] && commit_destination[k].valid
                     && commit_destination[k].number == register_number_t'(CR3);
+      cr0_written[k] = !commit_kept[k] && commit_destination[k].valid
+                    && commit_destination[k].number == register_number_t'(CR0);
+    end
   data_memory u_data_memory (
     .clk, .reset, .read_dword(data_read_dword), .read_next_dword(data_read_next_dword),
     .read_at_head(data_read_at_head),
     .read_user(architectural[SELECTOR + int'(SEGMENT_CS)][1:0] == 2'd3 && !data_read_supervisor),
+    .read_writes(data_read_writes), .read_readable(data_read_readable),
     .read_bytes(data_read_bytes), .read_hit(data_read_hit), .read_mapped(data_read_mapped), .read_held(data_read_held),
+    .write_pages(done_pages), .write_user(architectural[SELECTOR + int'(SEGMENT_CS)][1:0] == 2'd3 && !done_supervisor),
+    .write_frames(done_frames), .write_mapped(done_mapped),
+    .code_page(fetch_block[31:12]), .code_page_hit, .code_page_frame, .code_page_u,
     .paging(architectural[CR0][31]), .write_protect(architectural[CR0][16]), .page_directory(architectural[CR3]),
-    .tlb_flush(|(committing & cr3_written)), .walk(walking && stores_written), .walk_linear,
-    .walk_write(1'b0), .walk_user(architectural[SELECTOR + int'(SEGMENT_CS)][1:0] == 2'd3 && !walk_supervisor),
+    .tlb_flush(|(committing & cr3_written)), .tlb_drop, .tlb_drop_page, .walk(walking && stores_written), .walk_linear,
+    .walk_write, .walk_user(architectural[SELECTOR + int'(SEGMENT_CS)][1:0] == 2'd3 && !walk_supervisor),
     .walk_done, .walk_faults, .walk_fault_code,
-    .miss(load_w_blocked && load_w_missed), .miss_dword(load_w_missed_dword), .miss_at_head(load_w_at_head),
+    .miss(load_w_blocked && load_w_missed), .miss_dword(load_w_missed_dword), .miss_at_head(load_w_at_head), .head_waiting, .walk_waiting(walking), .lines_waiting,
     .miss_function(load_w_function), .miss_offset(load_w_address[1:0]), .miss_size(load_w_size),
     .miss_data(architectural[TEMPORARY]), .fill_ended, .fill_uncached,   // (OUT's data: its move committed)
     .store(store_write), .store_dword(store_write_dword), .store_lanes(store_write_lanes),
     .store_data(store_write_bytes), .store_unlocks(store_write_unlocks), .store_accepted, .store_released, .quiet(data_quiet),
-    .write_back(write_back), .code_miss(fetch_miss && !fetch_turned_away), .code_miss_line(fetch_miss_block),
+    .write_back(write_back), .code_miss(fetch_miss && !fetch_turned_away),
+    .code_miss_line({arrived_frame, fetch_miss_block[11:4]}),
     .code_last_valid,
     .code_last_line, .code_last_bytes, .code_install, .code_install_line, .code_install_bytes, .code_store,
     .code_store_lines,
-    .special_request, .special_bytes, .special_accepted, .inta_request, .inta_accepted, .inta_done, .inta_vector,
+    .special_request, .special_bytes, .special_accepted, .special_done, .inta_request, .inta_accepted, .inta_done, .inta_vector,
     .bus_a, .bus_be_n, .bus_ads_n, .bus_m_io, .bus_d_c, .bus_w_r, .bus_blast_n, .bus_lock_n, .bus_pcd, .bus_d_out, .bus_d_drive,
     .bus_rdy_n, .bus_brdy_n, .bus_ken_n, .bus_d_in, .bus_boff_n);
   assign stores_written = store_head == store_tail && data_quiet;
@@ -933,7 +1014,8 @@ module core
   logic [WIDTH-1:0]       retire, retire_writes_flags, retire_writes_decoded_flags, retire_redirect, retire_last;
   commit_action_t [WIDTH-1:0] allocate_commit_action, retire_commit_action;
   logic [WIDTH-1:0]       retire_refetch;
-  logic [WIDTH-1:0]       retire_load, retire_store;
+  logic [WIDTH-1:0]       retire_load;
+  logic [WIDTH-1:0]       retire_store /* verilator public_flat_rd */;
   register_t [WIDTH-1:0]  retire_destination;
   logic [WIDTH-1:0][31:0] retire_target;
   logic [WIDTH-1:0]       retire_fell_through;
@@ -986,7 +1068,7 @@ module core
   end
   // ---- the external events (interrupts.sv, step4_plan.md M6d): taken at the ROB head's boundary, or while the
   // core rests (an HLT retired, or a shutdown: the ROB empty, at the address kept as it came to rest), once its
-  // special cycle has gone out; then delivered as the ROB's own events are ----
+  // special cycle has ended; then delivered as the ROB's own events are ----
   always_comb begin
     {passed, shadowing, returned} = '0;
     for (int k = 0; k < WIDTH; k++)
@@ -999,7 +1081,7 @@ module core
   always_ff @(posedge clk)
     head_started <= !(reset || flush || |retire) && (head_started || retry_next && retry_at_head);
   interrupts u_interrupts (.clk, .reset, .intr, .nmi, .boundary(boundary && !flush),
-    .resting((halted || shutdown) && !special_request), .shut_down(shutdown), .delivering,
+    .resting((halted || shutdown) && !special_ending), .shut_down(shutdown), .delivering,
     .interrupts_enabled(architectural_decoded_flags.interrupts),
     .flags_settling(|(committing & commit_writes_decoded_flags)),
     .head_access(head_started || retry_next && retry_at_head), .passed, .shadowing, .returned,
@@ -1013,24 +1095,27 @@ module core
   assign event_eip = walk_done && walk_faults ? walk_eip
                    : !external_taken ? rob_event_eip : halted || shutdown ? resting_eip : retire_eip[0];
   // the core at rest: from an HLT's commit (its special cycle, halt's, asked for then) or a shutdown (its own),
-  // to the event that ends it
+  // to the event that ends it; an event is taken at rest once that cycle has ended (`special_ending`: not in
+  // the clock its ADS# goes out)
   always_ff @(posedge clk) begin
     if (reset || external_taken) halted <= 1'b0;
     else for (int k = 0; k < WIDTH; k++)
       if (committing[k] && commit_last[k] && commit_after[k] == AFTER_HLT) begin
         halted <= 1'b1;
         resting_eip <= commit_fall_through[k];
-        {special_request, special_bytes} <= {1'b1, 4'b0100};
+        {special_request, special_ending, special_bytes} <= {2'b11, 4'b0100};
       end
-    if (shuts_down) {resting_eip, special_request, special_bytes} <= {rob_event_eip, 1'b1, 4'b0001};
+    if (shuts_down) {resting_eip, special_request, special_ending, special_bytes} <= {rob_event_eip, 2'b11, 4'b0001};
     if (reset || special_accepted) special_request <= 1'b0;
+    if (reset || special_done) special_ending <= 1'b0;
   end
   x87_effect_t [WIDTH-1:0] allocate_x87, retire_x87;
   x87_value_t [WIDTH-1:0] retire_x87_value;
   x87_raised_t [WIDTH-1:0] retire_raised;
   logic [WIDTH-1:0]       allocate_data_pointer, retire_data_pointer, allocate_raises, allocate_assists;
+  logic [WIDTH-1:0]       allocate_page_misses;
   segment_t [WIDTH-1:0]   allocate_segment, retire_segment;
-  logic [WIDTH-1:0]       retire_kept;
+  logic [WIDTH-1:0]       retire_kept /* verilator public_flat_rd */;
   logic [WIDTH-1:0][31:0] retire_offset;
   logic [WIDTH-1:0][31:0] allocate_eip, retire_value, retire_eip;
   flags_t [WIDTH-1:0]     retire_flags;
@@ -1057,19 +1142,20 @@ module core
       allocate_segment[k] = renamed[k].segment;
       allocate_raises[k] = raises_x87(renamed[k]);
       allocate_assists[k] = renamed[k].assists;
+      allocate_page_misses[k] = renamed[k].fetch_misses;
       allocate_after[k] = renamed[k].after;
       allocate_store[k] = renamed[k].kind == KIND_STORE_DATA
                        || renamed[k].kind == KIND_LOAD && copies(renamed[k].size, renamed[k].x87_format);
     end
   rob #(.WIDTH(WIDTH), .RETIRES(WIDTH), .PORTS(PORTS), .DONES(2), .READS(READS), .X87_READS(3), .X87_WRITES(2),
         .RAISE_WRITES(3), .OFFSET_WRITES(2)) u_rob (
-    .clk, .reset, .flush, .hold(flush || retirement_held),
+    .clk, .reset, .flush, .hold(flush || retirement_held), .cr0(architectural[CR0]),
     .allocate(dispatch), .allocate_destination, .allocate_writes_flags, .allocate_writes_decoded_flags, .allocate_eip,
     .allocate_last, .allocate_exits, .allocate_commit_action,
     .allocate_load, .allocate_store, .allocate_branch, .allocate_length, .allocate_fetched_last, .code_bound,
     .allocate_btb, .allocate_code_tail,
     .allocate_done(born_done), .allocate_state_made, .allocate_x87_state, .allocate_x87, .allocate_data_pointer, .allocate_segment, .allocate_raises,
-    .allocate_assists, .allocate_after, .retire_kept,
+    .allocate_assists, .allocate_page_misses, .fetch_base, .allocate_after, .retire_kept,
     .new_tag,
     .room(rob_room),
     .complete(w_valid), .complete_tag(w_tag), .complete_value(w_result), .complete_flags(w_flags),
@@ -1079,9 +1165,11 @@ module core
     .load_complete_assists(load_result_assists), .load_complete_faults(load_result_faults),
     .load_complete_raises(load_result_raises),
     .load_complete_page_misses(load_result_page_misses), .load_complete_supervisor(load_result_supervisor),
+    .load_complete_page_writes(load_result_page_writes),
     .done_complete({data_valid, address_done}), .done_complete_tag({data_tag, address_done_tag}),
     .done_writes_code({1'b0, store_writes_code}), .done_assists({1'b0, done_assists}),
     .done_faults({1'b0, done_faults}),
+    .done_page_misses({1'b0, done_page_misses}), .done_supervisor({1'b0, done_supervisor}), .store_miss_linear,
     .x87_complete({load_result_valid && load_result_x87, x87_w_valid}),
     .x87_complete_tag({load_result_tag, x87_w_tag}), .x87_complete_value({load_result_x87_value, x87_w_result}),
     .raise({data_valid && data_x87_store, load_result_valid && load_result_x87, x87_w_valid}),
@@ -1098,20 +1186,22 @@ module core
     .retire_data_pointer, .retire_segment, .retire_offset, .retire_state_made, .retire_x87_state, .retire_after,
     .boundary, .assist, .assist_eip, .assist_form, .event_raised(rob_event_raised), .event_value(rob_event_value),
     .event_eip(rob_event_eip), .event_length,
-    .page_walk, .page_walk_linear, .page_walk_supervisor, .page_walk_eip);
+    .page_walk, .page_walk_linear, .page_walk_supervisor, .page_walk_write, .page_walk_eip);
 
   // ---- a page walk (step4_plan.md M6e): from a load that missed its page at the ROB's head (flushed behind
   // it, its instruction fetched again, rename held), once the committed stores are written; it fills the TLB
   // and rename goes on, or it faults: #PF raised for that instruction, CR2 the linear address ----
-  logic        page_walk, page_walk_supervisor, walking, walk_done, walk_faults;
+  logic        page_walk, page_walk_supervisor, page_walk_write, walking, walk_done, walk_faults;
   logic [31:0] page_walk_linear, page_walk_eip, walk_linear, walk_eip;
-  logic        walk_supervisor;
+  logic        walk_supervisor, walk_write;
   logic [2:0]  walk_fault_code;
   always_ff @(posedge clk) begin
     if (reset) walking <= 1'b0;
     else if (page_walk) walking <= 1'b1;
     else if (walk_done) walking <= 1'b0;
-    if (page_walk) {walk_linear, walk_supervisor, walk_eip} <= {page_walk_linear, page_walk_supervisor, page_walk_eip};
+    if (page_walk)
+      {walk_linear, walk_supervisor, walk_write, walk_eip} <= {page_walk_linear, page_walk_supervisor, page_walk_write,
+                                                               page_walk_eip};
   end
 
   logic [1:0] loads_retiring, stores_retiring;
@@ -1159,13 +1249,17 @@ module core
     commit_assist <= assist;
     commit_assist_eip <= assist_eip;
     commit_assist_form <= assist_form;
-    commit_event <= event_raised && !shuts_down;
+    // (a page walk in a delivery delivers it again, as it was: none of it has retired, and the walk's instruction
+    // is the event's; M6e)
+    commit_event <= event_raised && !shuts_down || page_walk && delivering;
     commit_shutdown <= shuts_down;
-    commit_event_eip <= event_eip;
-    commit_delivery <= '{vector_number: delivered_value.vector_number, has_code: delivered_value.has_code,
-                         code: delivered_value.code, fault: !delivered_value.trap && !delivered_value.external,
-                         software: delivered_value.software,
-                         eip: event_eip + (delivered_value.trap ? 32'(event_length) : 32'd0) - fetch_base};
+    if (event_raised) begin
+      commit_event_eip <= event_eip;
+      commit_delivery <= '{vector_number: delivered_value.vector_number, has_code: delivered_value.has_code,
+                           code: delivered_value.code, fault: !delivered_value.trap && !delivered_value.external,
+                           software: delivered_value.software,
+                           eip: event_eip + (delivered_value.trap ? 32'(event_length) : 32'd0) - fetch_base};
+    end
     commit_redirect <= retire & retire_redirect;
     commit_refetch <= retire & retire_refetch;
     // (a refetch's target: the next instruction, the taken target of a branch it ends with)
