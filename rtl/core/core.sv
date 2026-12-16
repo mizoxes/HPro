@@ -931,7 +931,8 @@ module core
   // physical. A page the code TLB lacks is turned away while the main TLB's plain lookup, the same clock, fills
   // it; a page neither has (or a user's without U) is answered as a faulted block: NOPs, no bus read (fetch's
   // page miss is its instruction's, decoder.sv). INVLPG drops its page; a CR3 or CR0 write empties it.
-  logic         fetch_user, code_tlb_mapped, code_page_hit, code_page_u, code_refill, fetch_faults, code_hit;
+  logic         fetch_user, code_tlb_mapped, code_page_hit, code_page_u, fetch_faults, code_hit;
+  logic         code_refill /* verilator public_flat_rd */;   // (counted by tb/quake)
   logic [31:12] code_tlb_frame, code_page_frame;
   logic [127:0] code_bytes;
   assign fetch_user = architectural[SELECTOR + int'(SEGMENT_CS)][1:0] == 2'd3;
@@ -1191,7 +1192,8 @@ module core
   // ---- a page walk (step4_plan.md M6e): from a load that missed its page at the ROB's head (flushed behind
   // it, its instruction fetched again, rename held), once the committed stores are written; it fills the TLB
   // and rename goes on, or it faults: #PF raised for that instruction, CR2 the linear address ----
-  logic        page_walk, page_walk_supervisor, page_walk_write, walking, walk_done, walk_faults;
+  logic        page_walk, page_walk_supervisor, page_walk_write, walking, walk_faults;
+  logic        walk_done /* verilator public_flat_rd */;   // (counted by tb/quake)
   logic [31:0] page_walk_linear, page_walk_eip, walk_linear, walk_eip;
   logic        walk_supervisor, walk_write;
   logic [2:0]  walk_fault_code;

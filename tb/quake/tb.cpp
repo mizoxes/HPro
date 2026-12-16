@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <vector>
 #include "Vcore.h"
+#include "Vcore___024root.h"
 #include "../core/bus_slave.h"
 extern "C" {
 #include "../../model/model.h"
@@ -103,6 +104,8 @@ int main(int argc, char **argv) {
     unsigned long clocks = 0, instructions = 0, frame_clocks = 0, frame_instructions = 0, since_retirement = 0;
     // (for perf's figures: the model's steps, a REP's each element as its trace's; the micro-ops retired)
     unsigned long steps = 0, micro_ops = 0, frame_steps = 0, frame_micro_ops = 0, frame_lines = 0, frame_writes = 0;
+    // (paged: the page walks, and the code TLB's fills from the main TLB)
+    unsigned long walks = 0, code_fills = 0, frame_walks = 0, frame_code_fills = 0;
     while (frame < frames) {
         core.clk = 0;
         core.eval();
@@ -112,6 +115,8 @@ int main(int argc, char **argv) {
         }
         bus.written.clear();
         core.eval();
+        walks += core.rootp->core__DOT__walk_done;
+        code_fills += core.rootp->core__DOT__code_refill;
         if (bus.io_wrote) {
             uint16_t port = (uint16_t)(bus.io_dword * 4);
             if (port == CONSOLE_PORT) putchar((int)(bus.io_value & 0xFF));
@@ -130,6 +135,11 @@ int main(int argc, char **argv) {
                         "writes\n", steps - frame_steps, (double)(clocks - frame_clocks) / frame_step_count,
                         (double)(micro_ops - frame_micro_ops) / frame_step_count, bus.lines - frame_lines,
                         bus.memory_writes - frame_writes);
+                if (walks > frame_walks || code_fills > frame_code_fills)
+                    fprintf(stderr, "  %lu page walks, %lu code TLB fills\n", walks - frame_walks,
+                            code_fills - frame_code_fills);
+                frame_walks = walks;
+                frame_code_fills = code_fills;
                 frame_instructions = instructions;
                 frame_clocks = clocks;
                 frame_steps = steps;

@@ -128,6 +128,13 @@ a read's fault before a push's, a read-only page, a push across into a page
 not present, POPAD and FLDENV past a segment's limit with a page not present
 beyond it, and the reverse.
 
+Quake runs paged as HSoC runs it on its board (`make quake_core_paged`:
+its own page tables, the malloc area on shuffled frames), every screen the
+model's. Paging costs it 3.1% a frame (frame 3: 6.358M clocks against
+6.165M unpaged): about 5,450 page walks a frame at some 35 clocks each, as
+a walk reads each table entry as a head access after flushing its line from
+the data cache, and the main TLB keeps the i486's 32 entries (the P6's data
+TLB has 64, and its walks read through the cache). Both are chapter 21's.
+
 Still to come (chapter 21): the PCD and PWT pins on the data side (D88) and
-CR0.CD, the debug registers HSoC's `paging_code.asm` needs, and Quake run
-paged, as HSoC runs it on its board.
+CR0.CD, and the debug registers HSoC's `paging_code.asm` needs.

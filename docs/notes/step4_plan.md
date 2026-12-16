@@ -1990,6 +1990,13 @@ programs in core_random, D21's rows, mutants.
       And the testbench, with external events, compares memory at testlib's verdict at once (its OUT waited for
       every store) rather than after the stores drain, when an interrupt taken after the end could store (stage D
       seed 119: an NMI's handler counted once more during a WBINVD's sweep).
+      (12) *Quake paged (run 2026-12-16, `make quake_core_paged`, HSoC's quake_paged.asm and its page tables):*
+      5 frames, every screen the model's. Frame 3 6.358M clocks against 6.165M unpaged (+3.1%); tb/quake now
+      prints each frame's page walks and code TLB fills: 5,466 and 774 (frame 3), so a walk costs some 35
+      clocks (each table read a head access after its line's flush from the data cache, then the locked A/D
+      write). *Decided: not now.* D21 counts instructions, the board's Quake runs flat, and the paged frame
+      loses 3%; queued for step 5: walks that read through the data cache (the P6's page miss handler does) and
+      the P6's 64 data TLB entries (ours the i486's 32), each measured on this run.
       *The ablation table, measured (build/perf/ablation: run.sh, split.sh, settings.sh; perf's new `p6_ports`,
       the PPro's binding of multiplies, divides and the x87 to port 0).* Quake's frames 5-40, clocks a frame, C
       build and assembly build, every row on the board's DDR4 (30 clocks to a line's first dword), HPro's

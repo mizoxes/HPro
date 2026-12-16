@@ -142,8 +142,10 @@ Still to come:
 - **The write-back cache's system side**: a snoop of a dirty line (HITM#),
   PCD and PWT (D88) and CR0.CD. The data cache's flush operation (chapter 13)
   serves the snoop.
-- **Quake paged**, as HSoC runs it on its board, model-checked for some
-  frames.
+- **Cheaper page walks**: Quake paged (done, chapter 17) spends 3.1% of a
+  frame on about 5,450 walks of some 35 clocks. Walks that read their table
+  entries through the data cache, as the P6's do, and the P6's 64 data TLB
+  entries (the i486's 32 now).
 - **Verification**: h86's system programs.
 
 ## 21.3 M4c2: recovery at the branch
