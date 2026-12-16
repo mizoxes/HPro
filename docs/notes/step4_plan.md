@@ -2035,7 +2035,52 @@ programs in core_random, D21's rows, mutants.
       bank (address bit 4 flipped: the same set, the cache's two banks already even and odd), as a second burst
       the fill buffer asks for once the first ends; a load waiting on either takes its line when it is in.
 - **M6f: debug**: TF's single step, DR0 to DR7, #DB, RF, the instruction and data breakpoints, the test
-  registers.
+  registers (HSoC's D66, the model's rules: exec.c's model_step, mem.c's breakpoints). **Decided (2026-12-16),
+  the design:**
+  (1) *The registers.* DR0-DR3, DR6, DR7 and TR3-TR7 are renamed system registers, as CR0-CR3 are: MOV to and
+      from them are the moves MOV CRn's are (DR4 and DR5 name DR6 and DR7; TR0-TR2 #UD after the CPL's #GP; a
+      DR6 write masked to E00Fh, a DR7 write to FFFF23FFh, by an AND that writes no flags). Why: no new
+      mechanism, and reads take a write in flight from its writer. The hardware reads the committed DR0-DR3
+      and DR7 (the breakpoints), so a write to one of them refetches what follows (rob.sv, as a CR3 write).
+  (2) *GD* at decode, from the committed DR7 (its writes refetch): MOV DRn with GD set is one micro-op raising
+      #DB, a fault, BD set (the event's code carries DR6's bits), after the CPL's #GP; the core clears GD as it
+      takes it, as it writes CR2 on a #PF.
+  (3) *TF* becomes a decoded flag (with DF, IF, IOPL, RF, ID): PUSHF's image has it, POPF and IRET load it
+      (a change redirects, as theirs do), a delivery clears it with RF.
+  (4) *One micro-op a clock while debugging.* While TF is set or DR7 enables a breakpoint, retirement takes one
+      micro-op a clock (rob.sv's `one_at_a_time`), and a REP string one element a batch (the setup's): every
+      instruction (and element, the model's steps) then starts at the head, at a boundary, and ends alone in
+      its clock. Why: each breakpoint and trap is then decided where the model decides it, by one comparator set
+      and one accumulator, not per slot; and D21's clocks are measured with no debugging on.
+  (5) *The debug trap* (single step's BS, the data breakpoints' B0-B3): an instruction's or a batch's end, as
+      it commits, sets it pending when TF was set at its start (not MOV SS's or POP SS's, not HLT's) or when an
+      enabled data breakpoint matched one of its accesses; it is taken at the next boundary, before NMI and
+      INTR, as they are (interrupts.sv: its pushed EIP the head's, RF as it stands), so a branch's, a far
+      transfer's and a REP's next EIP come for free. A delivery (the front end's) is no instruction: neither
+      stepped nor watched (the model's deliver).
+  (6) *An instruction breakpoint* is taken at the head's boundary (interrupts.sv), after NMI and INTR (the
+      model's order), unless RF is set or the boundary is MOV SS's or POP SS's shadow: #DB, a fault (RF in its
+      frame), B0-B3 every execute breakpoint at the head's first byte, enabled or not. Why there, not at
+      decode: RF and the stack's shadow are then the committed ones, with no decoder state to keep in order.
+  (7) *Data breakpoints* are matched where the access's linear address is (the load port's write stage, the
+      store address's done stage), through a segment only (the model's mem_read and mem_write: no system
+      table's, port's or touch's), against byte lanes of DR0-DR3's dwords; the matches ride in the ROB's offset
+      RAM (FDP's) to retirement, and gather to the instruction's end there.
+  (8) *The shadow* of MOV SS and POP SS is kept apart from STI's (after_t's AFTER_STACK_SHADOW), and a delivery
+      taken at a boundary leaves the shadows as they stood (the model clears them at an instruction's start, and
+      a trap's delivery comes before the next).
+  (9) *RF* clears as a REP batch ends too (the model's step per element), not only as an instruction does.
+  **M6f built (2026-12-16).** HSoC's debug, debug_more, tf_steps, tf_shadow and paging_code and bp_cross_store
+  pass on 8 buses (core_system); random_system.py's `debug` option on stages C, D (with HLT and the injected
+  NMI and INTR) and E, 200 seeds each (core_random_system, CORE_DEBUG_STAGES). The bench's fixes the stages
+  found, none the core's: (a) the model's step delivers a trap with its instruction, the core in two
+  retirements, so the bench pairs them (`trap_owed`), counts a #DB's delivery from the clock after, reads no
+  RDTSC's value from a delivery at its address, and checks no memory at the head while it is owed (its walks
+  at the head: a MOV CR3 before it empties the TLB); an NMI's or INTR's step leaves the model's debug_trap as
+  it was, so only an instruction's step owes one; (b) a line evicted past the bench's 16 MB (a wrong path's
+  fill, aliased by the bus) clears no byte of the bench's memory; (c) a page walk's flush is no fault: its
+  instruction is fetched again and ends, a whole step of the model's, so the stores it retired before the walk
+  aren't given to the model (a far call's accessed bit given so left the model's page clean of D).
 - **M6g: the x87's events and the cache's system side**: #MF, #NM (CR0's EM, MP, TS, WAIT), the snoop of a dirty
   line (HITM#), PCD and PWT on the bus. Then HSoC's remaining directed programs and h86's (muldiv, ud, ucode).
 - **The x87 microcoded, as the Pentium Pro's (the user's decision, 2026-12-16; after the tasks before it).** The

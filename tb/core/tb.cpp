@@ -32,7 +32,8 @@
 // copies them so).
 // An instruction that faults keeps the stores its micro-ops committed before the fault, as on x86 (its registers
 // are as before it; a restart writes them again): the model, whose log drops them, is given them before it steps
-// the fault (`unfinished`, read from the store queue as they retire). A REP string's elements are the model's
+// the fault (`unfinished`, read from the store queue as they retire). A page walk's restart is no fault: the
+// instruction ends, the model's step. A REP string's elements are the model's
 // steps: their stores its own.
 //
 // usage: Vcore PROGRAM.bin [BUS_SEED [TSC]]   (exit 0 when the core reaches the end in step with the model; the
@@ -55,7 +56,7 @@ extern "C" {
 
 // hpro_pkg's register numbers the bench reads
 enum { CONTROL = 10, CR0 = 11, CR2 = 12, CR3 = 13, GDT_BASE = 14, GDT_LIMIT = 15, IDT_BASE = 16, IDT_LIMIT = 17,
-       SELECTOR = 18, TASK_SELECTOR = 25, X87_NAME = 28 };
+       SELECTOR = 18, TASK_SELECTOR = 25, DR0 = 28, DR6 = 32, DR7 = 33, TR3 = 34, X87_NAME = 39 };
 static const size_t MEMORY_BYTES = 1 << 24;   // (HSoC's CPU bench's: stage B's segments reach 202000h, E's window 600000h)
 static std::vector<uint8_t> core_memory(MEMORY_BYTES), model_memory(MEMORY_BYTES);
 static std::vector<int> cached(MEMORY_BYTES, -1);   // a byte stored into the data cache, its line there, not on the bus since
@@ -208,10 +209,10 @@ static unsigned model_flags(uint32_t eflags) {
            ((eflags >> 4 & 1) << 2) | ((eflags >> 2 & 1) << 1) | (eflags & 1);
 }
 
-// ... and its decoded flags in the core's decoded_flags_t, {RF, ID, IOPL, IF, DF}
+// ... and its decoded flags in the core's decoded_flags_t, {RF, ID, IOPL, IF, TF, DF}
 static unsigned model_decoded_flags(uint32_t eflags) {
-    return ((eflags >> 16 & 1) << 5) | ((eflags >> 21 & 1) << 4) | ((eflags >> 12 & 3) << 2) | ((eflags >> 9 & 1) << 1)
-         | (eflags >> 10 & 1);
+    return ((eflags >> 16 & 1) << 6) | ((eflags >> 21 & 1) << 5) | ((eflags >> 12 & 3) << 3) | ((eflags >> 9 & 1) << 2)
+         | ((eflags >> 8 & 1) << 1) | (eflags >> 10 & 1);
 }
 
 // a segment register's hidden part on the core (core.sv's descriptors: descriptor_t, ES first)
@@ -353,6 +354,8 @@ int main(int argc, char **argv) {
     unsigned long refetches = 0;                   // ... that start fetch again (not resteered when they executed)
     std::vector<size_t> stored;                    // the bytes stored since the model's last step
     Bytes unfinished;                              // the stores of an instruction not ended, as they retire ...
+    bool trap_owed = false, trap_taken = false;   // a debug trap the model delivered and the core is yet to;
+    bool debug_taken_before = false;               // the core took one since the bench's last step (M6f)
     Bytes kept_stores;                             // ... and of one that faulted: the model's before its step
     unsigned retiring_stores = 0;                  // the core's retiring micro-ops that are stores
     uint64_t rdtsc_value = 0, last_tsc = 0;        // the retiring RDTSC's EDX:EAX; the last one's
@@ -391,10 +394,10 @@ int main(int argc, char **argv) {
         }
         bus.written.clear();
         auto *root = core.rootp;
-        if (root->core__DOT__u_data_memory__DOT__u_cache__DOT__evicted)
-            for (int k = 0; k < 16; k++)
-                cached[((size_t)root->core__DOT__u_data_memory__DOT__u_cache__DOT__evicted_line * 16 + k)
-                       & (MEMORY_BYTES - 1)] = -1;
+        // (a line past memory, which the bus aliases, is a wrong path's fill: its leaving is no byte's here)
+        if (size_t line = root->core__DOT__u_data_memory__DOT__u_cache__DOT__evicted_line;
+            root->core__DOT__u_data_memory__DOT__u_cache__DOT__evicted && line * 16 < MEMORY_BYTES)
+            for (int k = 0; k < 16; k++) cached[line * 16 + k] = -1;
         if (root->core__DOT__u_data_memory__DOT__u_cache__DOT__cached)
             for (int k = 0; k < 8; k++)
                 if (root->core__DOT__u_data_memory__DOT__u_cache__DOT__cached_lanes >> k & 1) {
@@ -404,8 +407,10 @@ int main(int argc, char **argv) {
                     stored.push_back(a);
                 }
         // (the model has run exactly the instructions older than the one at the head; that one's own stores
-        // may be in memory too, when its micro-ops retire over more than a clock)
-        if (long a = bus.head_access ? disagreement(stored) : -1; a >= 0) {
+        // may be in memory too, when its micro-ops retire over more than a clock. A debug trap's delivery the
+        // model has made and the core is making, its page walks at the head, isn't checked: its stores are in
+        // the model's memory already)
+        if (long a = bus.head_access && !trap_owed ? disagreement(stored) : -1; a >= 0) {
             fprintf(stderr, "%s: an access at the head at clock %lu without the older stores in memory (model EIP "
                     "%08X; at %05lX: core %02X, model %02X)\n", argv[1], clocks, m.eip, a, core_view()[a],
                     model_memory[a]);
@@ -429,6 +434,8 @@ int main(int argc, char **argv) {
         }
         if (bus.inta_answered) events.inta_done();
         if (bus.io_wrote && bus.io_dword == ExternalEvents::IRQ_PORT / 4) events.ask(clocks, bus.io_value);
+        trap_taken = trap_taken || debug_taken_before;   // (a #DB taken last clock: this clock's commit can be
+        debug_taken_before = root->core__DOT__debug_taken;   // the instruction before it)
         if (root->core__DOT__external_taken) {
             int kind = root->core__DOT__inta_done ? ExternalEvents::INTR : ExternalEvents::NMI;
             if (!(kind == ExternalEvents::INTR ? events.intr_raised && events.acknowledged : events.nmi_raised)) {
@@ -451,6 +458,9 @@ int main(int argc, char **argv) {
         unsigned commit_kept = root->core__DOT__commit_kept;
         unsigned store_entry = root->core__DOT__u_store_queue__DOT__committed;   // (`retired`'s stores commit now)
         bool flushing = root->core__DOT__flush;
+        // (a page walk's flush is no fault: its instruction is fetched again and ends, a whole step of the
+        // model's, which makes its stores and their walks' dirty bits itself)
+        bool faulting = flushing && !root->core__DOT__commit_page_walk;
         flushes += flushing;
         refetches += root->core__DOT__flush_fetch;
         walk_locks += root->core__DOT__u_data_memory__DOT__table_push;
@@ -516,7 +526,7 @@ int main(int argc, char **argv) {
             kept_stores.clear();
         };
         if (!retired) {
-            if (flushing) keep_unfinished();
+            if (faulting) keep_unfinished();
             if (core.shutdown && !model_shut_down) {   // a shutdown, as the model's at its instruction
                 give_kept();
                 if (model_step(&m) != STEP_SHUTDOWN) {
@@ -543,6 +553,7 @@ int main(int argc, char **argv) {
         model_shut_down = false;
         uint32_t eip = 0;
         bool whole = false;                        // the clock's last micro-op ends its instruction
+        bool compares = true;                      // ... and the core's state is the model's step's
         for (int k = 0; k < 3 && (retired >> k & 1); k++) {
             if ((retired_stores >> k & 1) && !(commit_kept >> k & 1)) {
                 if (!is_repeated_string(m.eip)) store_bytes(root, store_entry % 16, unfinished);
@@ -551,7 +562,8 @@ int main(int argc, char **argv) {
             if (trace)
                 fprintf(stderr, "  %08X: register %u value %08X\n", eips[k], destinations >> (8 * k + 1) & 63,
                         values[k]);
-            if (is_rdtsc(eips[k])) {                   // an RDTSC's half: EAX's micro-op, then EDX's
+            if (is_rdtsc(eips[k]) && !trap_taken) {    // an RDTSC's half: EAX's micro-op, then EDX's (not a
+                                                       // #DB's delivery at its address: M6f)
                 unsigned number = destinations >> (8 * k + 1) & 63;
                 if (number == 0) rdtsc_value = (rdtsc_value & ~0xFFFFFFFFull) | values[k];
                 if (number == 2) rdtsc_value = (rdtsc_value & 0xFFFFFFFFull) | (uint64_t)values[k] << 32;
@@ -571,6 +583,12 @@ int main(int argc, char **argv) {
             if (!whole) continue;
             eip = eips[k];
             if (trace) fprintf(stderr, "clock %lu: %08X\n", clocks, eip);
+            if (trap_owed) {                           // (the model's step delivered it with the instruction before)
+                trap_owed = trap_taken = false;
+                stored.clear();
+                unfinished.clear();
+                continue;
+            }
             if (eip != m.eip) {
                 fprintf(stderr, "%s: instruction %lu retired at %08X, the model is at %08X\n", argv[1],
                         instructions, eip, m.eip);
@@ -581,7 +599,7 @@ int main(int argc, char **argv) {
             // the core's pseudo instruction delivers the external event it took (at the EIP it pushes, not the
             // instruction there): the model takes it there too
             bool owed = !owed_events.empty() && clocks - 1 > owed_events.front().at;
-            if (is_rdtsc(eip) && !owed) {
+            if (is_rdtsc(eip) && !owed && !trap_taken) {
                 uint64_t now = root->core__DOT__tsc;
                 if (rdtsc_value < last_tsc || rdtsc_value > now) {
                     fprintf(stderr, "%s: RDTSC at %08X gave %016llX, not between the last %016llX and the counter "
@@ -624,6 +642,12 @@ int main(int argc, char **argv) {
                 }
             while (repeated && m.eip == eip && step == STEP_OK);
             m.intr = 0;
+            // a debug trap after the instruction (M6f): the model delivers it in the instruction's step, the core
+            // after it, at its next boundary (unless the core took it already: a REP's batch, which the bench
+            // doesn't see end); the core's state is the step's after that delivery. (An external event's step
+            // leaves the model's debug_trap as it was: it delivers before the model clears it)
+            if (step == STEP_EVENT && m.debug_trap && !trap_taken && !owed) trap_owed = true, compares = false;
+            trap_taken = false;
             if (owed && step != STEP_EVENT) {
                 fprintf(stderr, "%s: the core delivered an external event at %08X, the model didn't take it\n",
                         argv[1], eip);
@@ -706,8 +730,8 @@ int main(int argc, char **argv) {
             results.clear();
             c1 = kept = faulted = underflow = false;
         }
-        if (flushing) keep_unfinished();
-        if (!whole) continue;
+        if (faulting) keep_unfinished();
+        if (!whole || !compares) continue;
         bool same = model_flags(m.eflags) == core.flags && model_decoded_flags(m.eflags) == core.decoded_flags;
         for (int r = 0; r < 8; r++) same = same && core.registers[r] == m.reg[r];
         X87State x87 = core_x87(root);
@@ -719,14 +743,22 @@ int main(int argc, char **argv) {
             return 1;
         }
         const uint32_t *file = root->core__DOT__architectural.data();
-        uint32_t system[7] = {file[CR0], file[CR2], file[CR3], file[GDT_BASE], file[GDT_LIMIT], file[IDT_BASE],
-                              file[IDT_LIMIT]};
-        uint32_t model_system[7] = {m.cr0, m.cr2, m.cr3, m.gdt_base, m.gdt_limit, m.idt_base, m.idt_limit};
+        enum { SYSTEM_REGISTERS = 18 };
+        uint32_t system[SYSTEM_REGISTERS] = {file[CR0], file[CR2], file[CR3], file[GDT_BASE], file[GDT_LIMIT],
+                                             file[IDT_BASE], file[IDT_LIMIT], file[DR0], file[DR0 + 1], file[DR0 + 2],
+                                             file[DR0 + 3], file[DR6], file[DR7]};
+        uint32_t model_system[SYSTEM_REGISTERS] = {m.cr0, m.cr2, m.cr3, m.gdt_base, m.gdt_limit, m.idt_base,
+                                                   m.idt_limit, m.dr[0], m.dr[1], m.dr[2], m.dr[3], m.dr6, m.dr7};
+        for (int t = 0; t < 5; t++) {
+            system[13 + t] = file[TR3 + t];
+            model_system[13 + t] = m.testreg[3 + t];
+        }
         if (memcmp(system, model_system, sizeof system)) {
-            fprintf(stderr, "%s: after instruction %lu at %08X, CR0 CR2 CR3 GDTR IDTR:\n", argv[1], instructions, eip);
+            fprintf(stderr, "%s: after instruction %lu at %08X, CR0 CR2 CR3 GDTR IDTR DR0-DR3 DR6 DR7 TR3-TR7:\n",
+                    argv[1], instructions, eip);
             for (const uint32_t *v : {system, model_system}) {
                 fprintf(stderr, "  %s", v == system ? "core " : "model");
-                for (int r = 0; r < 7; r++) fprintf(stderr, " %08X", v[r]);
+                for (int r = 0; r < SYSTEM_REGISTERS; r++) fprintf(stderr, " %08X", v[r]);
                 fprintf(stderr, "\n");
             }
             return 1;

@@ -119,6 +119,7 @@ module load_port
   input  logic [PRODUCERS-1:0][31:0]     all_w_result,
   input  logic [SEGMENTS:0][31:0]        segment_base,   // (SEGMENT_LINEAR's 0)
   input  descriptor_t [SEGMENTS-1:0]     descriptors,    // the hidden parts, as committed (the checks')
+  input  breakpoints_t                   breakpoints,    // DR0-DR3 and DR7's, as committed (M6f)
   // the address stage: the early wakeup
   output logic                           a_valid,
   output tag_t                           a_tag,
@@ -160,8 +161,9 @@ module load_port
   output tag_t                           w_tag,
   output logic [63:0]                    w_bytes,          // a copy load's (hpro_pkg's copies), for its store
   output x87_format_t                    w_format,
-  output logic                           w_offset_write,   // an x87 memory micro-op's first pass (blocked or
-  output logic [31:0]                    w_offset,         // not): its operand's offset, for FDP
+  output logic                           w_offset_write,   // an access's first pass through a segment (blocked
+  output logic [35:0]                    w_offset,         // or not): the data breakpoints it matches (M6f),
+                                                           // and its operand's offset (FDP's)
   output logic                           w_blocked,
   output logic                           w_failed,         // w_blocked again, for its consumers (hpro_pkg's wakeup)
   output logic [31:0]                    w_address,
@@ -245,7 +247,6 @@ module load_port
   logic             a_retry, a_at_head;
   load_function_t   a_function;
   x87_format_t      a_format;
-  logic             a_data_pointer;
   uop_t             a_uop;
   logic [31:0]      a_segment_base;                // (a port's: none)
   logic             a_checked;                     // through a segment (not a port's, the linear space's, a retry's)
@@ -280,7 +281,6 @@ module load_port
     a_uop <= issue_uop;
     a_function <= r_retry ? r_retry_function : load_function_t'(issue_uop.function_code[1:0]);
     a_format <= r_retry ? r_retry_format : issue_uop.x87_format;
-    a_data_pointer <= !r_retry && issue_uop.data_pointer;
     a_segment_base <= read_segment_base;
     a_checked <= !r_retry && !is_port(load_function_t'(issue_uop.function_code[1:0]))
               && issue_uop.segment != SEGMENT_LINEAR;
@@ -345,7 +345,6 @@ module load_port
   logic m_short_reach;                   // a touch's reach short of its image: a later unit's segment fault
   assign a_touches = !a_retry && a_uop.function_code[LOAD_TOUCHES];
   load_function_t m_function;
-  logic           m_data_pointer;
   logic [31:0]    m_segment_base;
   logic           m_checked;
   segment_t       m_segment;
@@ -372,7 +371,6 @@ module load_port
     m_at_head <= a_at_head;
     m_function <= a_function;
     m_format <= a_format;
-    m_data_pointer <= a_data_pointer;
     m_segment_base <= a_segment_base;
     m_checked <= a_checked;
     m_segment <= a_segment;
@@ -408,7 +406,8 @@ module load_port
   logic        w_forward;
   logic [63:0] w_memory;                         // the cache's two dwords
   logic [31:0] w_merge_base;
-  logic        w_data_pointer;
+  logic        w_checked;                        // through a segment, its first pass: its offset and matches
+  logic [3:0]  w_matches;
   logic [31:0] w_segment_base;
   // (the failure fans out to every queue and port: a flop of its own, so w_blocked stays by the search)
   (* dont_merge *) logic failed;
@@ -426,7 +425,8 @@ module load_port
     w_at_head <= m_at_head;
     w_function <= m_function;
     w_format <= m_format;
-    w_data_pointer <= !reset && !flush && m_valid && m_data_pointer;
+    w_checked <= !reset && !flush && m_valid && m_checked;
+    w_matches <= m_touches ? 4'd0 : data_matches(breakpoints, m_address, m_size, 1'b0);
     w_segment_base <= m_segment_base;
     w_forward <= forward;
     w_forward_store <= forward_store;
@@ -506,8 +506,8 @@ module load_port
   descriptor_check u_descriptor (.purpose(w_purpose), .selector(w_selector), .outside(w_outside), .high, .cpl,
                                  .faults(descriptor_faults), .raised);
   assign w_raises = descriptor_faults && !(w_size == 2'd3 && w_address[1:0] != 2'd0);
-  assign w_offset_write = w_data_pointer;
-  assign w_offset = w_address - w_segment_base;
+  assign w_offset_write = w_checked;
+  assign w_offset = {w_matches, w_address - w_segment_base};
 
   // an x87 load (a single, size 2, or a double, size 3) into the register format, exactly: a normal number's
   // exponent rebiased, its integer bit made explicit; a denormal normalized (DE), by its fraction's leading

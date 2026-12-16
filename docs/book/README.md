@@ -52,5 +52,6 @@ prediction with resteer at the branch, the write-back data cache on the i486
 bus, the code cache and self-modifying code, and paging with its faults
 exact. Every instruction built is at or under the Pentium Pro's clocks. The
 core runs its test programs on a test board in simulation, ready for the
-ZCU104 (chapter 19). The rest of the system (M6f and M6g: debug, the cache's
-system side) comes next, then Quake on the ZCU104 (M7).
+ZCU104 (chapter 19), and debug is built (M6f: the debug registers, single
+step and breakpoints, 15.7). The cache's system side (M6g) comes next, then
+Quake on the ZCU104 (M7).

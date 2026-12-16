@@ -125,7 +125,7 @@ retired:
   is passed over, as on the i486.
 - **Never during a delivery**: from an event's flush until its jump retires.
 - **Never in a head access**: an IN, OUT, uncached or locked read under way
-  at the head is finished first (the bus cycle can't be taken back, 15.7).
+  at the head is finished first (the bus cycle can't be taken back, 15.8).
   While an event waits, `heads_held` lets no new one start.
 
 INTR's two INTA cycles (a locked pair; the vector in the second's low byte)
@@ -144,7 +144,44 @@ instruction's retirement; in a REP string it first runs to the element where
 the core's ECX stands. Any event the model could take must be taken within
 16 instructions.
 
-## 15.7 What never needs undoing
+## 15.7 Debug
+
+The debug registers (M6f, HSoC's D66) are DR0-DR3, DR6, DR7 and TR3-TR7,
+renamed as the control registers are, so MOV to and from them is a move
+(DR4 and DR5 name DR6 and DR7; a write to DR6 or DR7 keeps the model's bits).
+The hardware reads the committed DR0-DR3 and DR7, so a write to one of them
+refetches what follows. MOV DRn while DR7's GD is set is one micro-op raising
+#DB at decode, after CPL's #GP.
+
+TF is a decoded flag, as IF is. While TF is set or DR7 enables a
+breakpoint, **retirement takes one micro-op a clock** and a REP string one
+element a batch. Every instruction, and every element (the model's step),
+then starts at the head at a boundary and ends alone in its clock, so one
+set of comparators and one accumulator decide what the model decides:
+- **An instruction breakpoint** is an event at the head's boundary, after
+  NMI and INTR (the model's order), unless RF is set or the boundary is MOV
+  SS's or POP SS's shadow. It is a fault: RF is set in its frame, and B0-B3
+  are every execute breakpoint at the head's first byte, enabled or not.
+- **Data breakpoints** are matched where an access's linear address is (the
+  load port's write stage, the store address's done stage), through a
+  segment only: no system table's, port's or touch's access, as the model's.
+  The matches travel beside the operand's offset in the ROB and gather to
+  the instruction's end.
+- **The debug trap.** An instruction (or batch) that started with TF (but
+  MOV SS, POP SS and HLT), or whose accesses matched an enabled data
+  breakpoint, leaves a trap pending as it ends. It is taken at the next
+  boundary before anything else, pushing the next instruction's EIP with RF
+  as it stands, so a branch's, a far transfer's and a REP's next EIP come for
+  free. Its delivery leaves the shadows as they were: the model delivers the
+  trap within the instruction's step.
+
+The core writes DR6's status (B0-B3, BD, BS) as a #DB's delivery starts, and
+clears GD for GD's handler. A delivery is no instruction: it is neither
+stepped nor watched. RF also clears as a REP batch ends, as it does after
+each of the model's element steps. The bench pairs the model's step, which
+delivers a trap with its instruction, with the core's two retirements.
+
+## 15.8 What never needs undoing
 
 Stores, uncached and I/O accesses and locked sequences happen only after
 retirement or at the ROB's head (chapter 13). Training happens at commit. So

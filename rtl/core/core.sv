@@ -86,7 +86,7 @@ module core
   output logic [2:0][31:0] retired_eip,
   output logic [7:0][31:0] registers,
   output flags_t           flags,
-  output decoded_flags_t   decoded_flags,    // DF, IF, IOPL, ID (hpro_pkg)
+  output decoded_flags_t   decoded_flags,    // DF, TF, IF, IOPL, RF, ID (hpro_pkg)
   output logic             halted,           // an HLT retired: the core rests until an external event
   output logic             shutdown          // ... or a shutdown (a fault delivering #DF): until reset or NMI
 );
@@ -104,7 +104,9 @@ module core
   logic                   inta_request, inta_accepted, inta_done /* verilator public_flat_rd */;
   logic [7:0]             external_vector, inta_vector;
   logic                   head_started;      // the head's access is on the bus (until a retirement, or a flush)
-  logic                   passed, shadowing, returned;
+  logic                   passed, shadowing, stack_shadowing, returned;
+  logic                   debug_taken /* verilator public_flat_rd */;   // a #DB taken at a boundary (M6f: the
+  logic                   breakpoint_taken;                             // bench), an instruction breakpoint's
   logic [31:0]            resting_eip;
   logic                   special_request, special_accepted, special_done;
   logic                   special_ending;   // a special cycle asked for, not ended: the core not yet at rest
@@ -143,6 +145,7 @@ module core
   // return stack as committed calls and returns leave it
   decoded_flags_t         architectural_decoded_flags, committed_decoded_flags;
   logic                   decoded_written, committed_decoded_written;   // ... by the instruction committing
+  logic                   stepping, committed_stepping;   // TF as the head instruction started (M6f: below)
   branch_t [WIDTH-1:0]    commit_branch;
   logic [WIDTH-1:0][3:0]  commit_length;
   code_position_t [WIDTH-1:0] commit_code_tail;
@@ -281,14 +284,17 @@ module core
     if (commit_assist) flush_target = commit_assist_eip;   // (an assist's: past every retirement in its clock)
     if (commit_page_walk) flush_target = walk_eip;         // (a page walk's: the same)
     if (commit_event || commit_shutdown) flush_target = commit_event_eip;   // (an event's: the same)
-    // (RF with them; else RF clears as an instruction ends)
+    // (RF with them; else RF clears as an instruction, or a REP's batch, ends; TF as one ends is the next's at
+    // its start: M6f)
     {committed_decoded_flags, committed_decoded_written} = {architectural_decoded_flags, decoded_written};
+    committed_stepping = stepping;
     for (int k = 0; k < WIDTH; k++) begin
       if (committing[k] && commit_writes_decoded_flags[k])
         {committed_decoded_flags, committed_decoded_written} = {decoded_of(commit_value[k]), 1'b1};
-      if (committing[k] && commit_last[k]) begin
+      if (committing[k] && (commit_last[k] || commit_after[k] == AFTER_BATCH)) begin
         if (!committed_decoded_written) committed_decoded_flags.resume = 1'b0;
         committed_decoded_written = 1'b0;
+        committed_stepping = committed_decoded_flags.trap;
       end
     end
     {committed_returns, committed_return_top} = {architectural_returns, architectural_return_top};
@@ -388,7 +394,8 @@ module core
   front_end #(.READS(WIDTH)) u_front_end (
     .clk, .reset, .flush(flush_fetch), .flush_target, .fetch_base, .flush_assist(commit_assist),
     .flush_form(commit_assist_form), .cpl(architectural[SELECTOR + int'(SEGMENT_CS)][1:0]),
-    .paging(architectural[CR0][CR0_PG]), .flush_event(commit_event),
+    .paging(architectural[CR0][CR0_PG]), .general_detect(architectural[DR7][DR7_GD]),
+    .breaking(breakpoints.enabled != '0), .flush_event(commit_event),
     .flush_delivery(commit_delivery), .flush_flags(committed_decoded_flags),
     .flush_returns(committed_returns),
     .flush_return_top(committed_return_top), .flush_stack(committed_stack), .stack_settles(flush || image_settles), .train, .train_set, .train_way, .train_entry, .train_install,
@@ -691,7 +698,7 @@ module core
   descriptor_use_t  retry_purpose, load_w_purpose;
   logic [15:0]      retry_selector, load_w_selector;
   logic             retry_outside, load_w_outside;
-  logic [31:0]      load_w_offset;
+  logic [35:0]      load_w_offset;
   load_index_t      load_w_load;
   logic [31:2]      m_next_dword, m_previous_dword;
   logic [63:0]      forward_data;
@@ -712,7 +719,7 @@ module core
     .read_hit(read_hit[LOAD_READ +: 3]), .read_value(read_value[LOAD_READ +: 3]), .architectural,
     .all_finishing_valid(producer_finishing_valid), .all_finishing_tag(producer_finishing_tag), .all_w_valid(producer_w_valid), .all_w_tag(producer_w_tag),
     .all_w_result(producer_w_result),
-    .segment_base, .descriptors, .a_valid(load_a_valid), .a_tag(load_a_tag),
+    .segment_base, .descriptors, .breakpoints, .a_valid(load_a_valid), .a_tag(load_a_tag),
     .data_read_dword, .data_read_supervisor, .data_read_next_dword, .data_read_at_head, .data_read_bytes, .data_read_hit, .data_read_held,
     .m_valid, .m_tag, .m_address, .m_next_dword, .m_previous_dword, .m_size, .m_format, .m_store, .m_load, .forward, .forward_store, .forward_shift, .w_forward_store(forwarding_store),
     .w_forward_shift(forwarding_shift),
@@ -746,7 +753,6 @@ module core
   logic [31:0]      store_address;
   logic [1:0]       store_size;
   logic             store_unlocks;
-  logic             address_data_pointer;
   logic [31:0]      address_segment_base;
   logic             address_assists;
   logic [31:0]      address_offset;
@@ -762,7 +768,7 @@ module core
     .all_w_result(producer_w_result),
     .load_failed(load_w_failed),
     .segment_base, .a_valid(address_valid), .a_tag(address_tag), .a_store(address_store), .address(store_address),
-    .a_size(store_size), .a_unlocks(store_unlocks), .a_data_pointer(address_data_pointer),
+    .a_size(store_size), .a_unlocks(store_unlocks),
     .a_segment_base(address_segment_base), .a_assists(address_assists), .a_offset(address_offset),
     .a_segment(address_segment));
   // its done a clock later (M4d2), with whether its lines are code lines in flight (compared from flops), and
@@ -775,7 +781,6 @@ module core
   tag_t             address_done_tag;
   store_position_t  done_store;
   logic [31:0]      done_address;
-  logic             done_data_pointer;           // an x87 store's: its offset, FDP's
   logic [31:0]      done_segment_base;
   logic             done_misaligned;             // eight bytes not 4-aligned
   logic             done_assists;
@@ -788,13 +793,13 @@ module core
   logic [1:0][31:12] done_pages, done_frames;
   logic [1:0]       done_mapped;
   logic             done_supervisor, done_page_misses;
+  logic [3:0]       done_matches;                // the data breakpoints it matches (M6f: its offset's beside)
   logic [31:0]      done_miss_linear;
   always_ff @(posedge clk) begin
     address_done <= !reset && !flush && address_valid;
     address_done_tag <= address_tag;
     done_store <= address_store;
     done_address <= store_address;
-    done_data_pointer <= !reset && !flush && address_valid && address_data_pointer;
     done_segment_base <= address_segment_base;
     done_misaligned <= address_assists;
     done_size <= store_size;
@@ -805,6 +810,7 @@ module core
                                .offset(done_offset), .size(done_size), .write(1'b1), .faults(done_segment_faults),
                                .second_faults(done_second_faults));
   assign done_faults = done_segment != SEGMENT_LINEAR && done_segment_faults;
+  assign done_matches = done_segment != SEGMENT_LINEAR ? data_matches(breakpoints, done_address, done_size, 1'b1) : '0;
   assign done_assists = done_misaligned || done_segment != SEGMENT_LINEAR && done_second_faults;
   assign done_last = {1'b0, done_address[3:0]} + (5'd1 << done_size) - 5'd1;
   assign done_crosses = done_address[11:4] == 8'hFF && done_last[4];
@@ -1067,15 +1073,49 @@ module core
     else if (|(retire & retire_last)) delivering <= 1'b0;
     shutdown <= !reset && (shutdown && !external_taken || shuts_down);
   end
-  // ---- the external events (interrupts.sv, step4_plan.md M6d): taken at the ROB head's boundary, or while the
-  // core rests (an HLT retired, or a shutdown: the ROB empty, at the address kept as it came to rest), once its
-  // special cycle has ended; then delivered as the ROB's own events are ----
+  // ---- debug (step4_plan.md M6f): the breakpoints as DR0-DR3 and DR7 commit (a write to one refetches, so a
+  // clock late is in time); TF as the head instruction started (`stepping`, as the instruction before ended:
+  // TF changes only by one that redirects, so it is current by the next retirement). While debugging,
+  // retirement takes one micro-op a clock (rob.sv), so an instruction (or a REP's batch) ends alone, slot 0's:
+  // its accesses' data breakpoint matches gather to its end, where a debug trap is left pending for the next
+  // boundary (interrupts.sv), BS when it started with TF (but MOV SS and POP SS, and HLT), B0-B3 when an enabled
+  // one matched. A delivery (the front end's) is no instruction: neither stepped nor watched (the model's).
+  // The head's first byte is compared with the instruction breakpoints, taken at its boundary unless RF is
+  // set ----
+  breakpoints_t breakpoints;
+  logic         debugging, ending, stepped, trap_pending, breakpoint;
+  logic [3:0]   matched, gathered, code_hits;
+  logic [31:0]  head_eip;
+  logic [15:0]  trap_status;
+  always_ff @(posedge clk) breakpoints <= breakpoints_of(architectural[DR0 + 3:DR0], architectural[DR7]);
+  assign debugging = stepping || breakpoints.enabled != '0;
+  assign gathered = matched | retire_matches[0];
+  assign ending = retire[0] && (retire_last[0] || retire_after[0] == AFTER_BATCH) && !delivering;
+  assign stepped = stepping && retire_after[0] != AFTER_STACK_SHADOW && retire_after[0] != AFTER_HLT;
+  assign code_hits = code_matches(breakpoints, head_eip);
+  assign breakpoint = (code_hits & breakpoints.enabled) != '0 && !committed_decoded_flags.resume;
+  always_ff @(posedge clk) begin
+    stepping <= !reset && committed_stepping;
+    if (reset || flush || ending) matched <= '0;
+    else if (retire[0]) matched <= gathered;
+    if (reset || debug_taken && !breakpoint_taken) trap_pending <= 1'b0;
+    else if (ending && (stepped || (gathered & breakpoints.enabled) != '0)) begin
+      trap_pending <= 1'b1;
+      trap_status <= 16'(stepped) << DR6_BS | 16'((gathered & breakpoints.enabled) != '0 ? gathered : 4'd0);
+    end
+  end
+
+  // ---- the events at a boundary (interrupts.sv, step4_plan.md M6d, M6f): a debug trap, NMI, INTR, an
+  // instruction breakpoint, taken at the ROB head's boundary (the external events also while the core rests:
+  // an HLT retired, or a shutdown, the ROB empty, at the address kept as it came to rest, once its special
+  // cycle has ended); then delivered as the ROB's own events are ----
   always_comb begin
-    {passed, shadowing, returned} = '0;
+    {passed, shadowing, stack_shadowing, returned} = '0;
     for (int k = 0; k < WIDTH; k++)
       if (retire[k] && (retire_last[k] || retire_after[k] == AFTER_BATCH)) begin
         passed = 1'b1;
-        shadowing = retire_last[k] && retire_after[k] == AFTER_SHADOW;
+        stack_shadowing = retire_last[k] && retire_after[k] == AFTER_STACK_SHADOW;
+        shadowing = stack_shadowing || retire_last[k] && retire_after[k] == AFTER_SHADOW;
         if (retire_last[k] && retire_after[k] == AFTER_IRET) returned = 1'b1;
       end
   end
@@ -1085,16 +1125,19 @@ module core
     .resting((halted || shutdown) && !special_ending), .shut_down(shutdown), .delivering,
     .interrupts_enabled(architectural_decoded_flags.interrupts),
     .flags_settling(|(committing & commit_writes_decoded_flags)),
-    .head_access(head_started || retry_next && retry_at_head), .passed, .shadowing, .returned,
-    .inta_request, .inta_accepted, .inta_done, .inta_vector, .heads_held, .holding(retirement_held),
-    .taken(external_taken), .vector(external_vector));
-  assign event_raised = rob_event_raised || external_taken || walk_done && walk_faults;
+    .head_access(head_started || retry_next && retry_at_head), .passed, .shadowing, .stack_shadowing, .returned,
+    .trap_pending, .breakpoint, .inta_request, .inta_accepted, .inta_done, .inta_vector, .heads_held,
+    .holding(retirement_held), .taken(external_taken), .vector(external_vector), .debug_taken, .breakpoint_taken);
+  assign event_raised = rob_event_raised || external_taken || debug_taken || walk_done && walk_faults;
   assign event_value = walk_done && walk_faults ? '{vector_number: VECTOR_PF, has_code: 1'b1,
                                                    code: 16'(walk_fault_code), default: '0}
-                     : external_taken ? '{vector_number: external_vector, external: 1'b1, default: '0}
-                                      : rob_event_value;
+                     : external_taken ? '{vector_number: external_vector, at_boundary: 1'b1, default: '0}
+                     : debug_taken ? '{vector_number: VECTOR_DB, at_boundary: !breakpoint_taken,
+                                       code: breakpoint_taken ? 16'(code_hits) : trap_status, default: '0}
+                                   : rob_event_value;
   assign event_eip = walk_done && walk_faults ? walk_eip
-                   : !external_taken ? rob_event_eip : halted || shutdown ? resting_eip : retire_eip[0];
+                   : !(external_taken || debug_taken) ? rob_event_eip
+                   : halted || shutdown ? resting_eip : retire_eip[0];
   // the core at rest: from an HLT's commit (its special cycle, halt's, asked for then) or a shutdown (its own),
   // to the event that ends it; an event is taken at rest once that cycle has ended (`special_ending`: not in
   // the clock its ADS# goes out)
@@ -1116,6 +1159,8 @@ module core
   logic [WIDTH-1:0]       allocate_data_pointer, retire_data_pointer, allocate_raises, allocate_assists;
   logic [WIDTH-1:0]       allocate_page_misses;
   segment_t [WIDTH-1:0]   allocate_segment, retire_segment;
+  logic [WIDTH-1:0]       allocate_watched;
+  logic [WIDTH-1:0][3:0]  retire_matches;
   logic [WIDTH-1:0]       retire_kept /* verilator public_flat_rd */;
   logic [WIDTH-1:0][31:0] retire_offset;
   logic [WIDTH-1:0][31:0] allocate_eip, retire_value, retire_eip;
@@ -1141,6 +1186,10 @@ module core
       allocate_x87[k] = renamed[k].x87;
       allocate_data_pointer[k] = renamed[k].data_pointer;
       allocate_segment[k] = renamed[k].segment;
+      allocate_watched[k] = renamed[k].segment != SEGMENT_LINEAR
+                         && (renamed[k].kind == KIND_STORE_ADDRESS
+                             || renamed[k].kind == KIND_LOAD && !renamed[k].function_code[LOAD_TOUCHES]
+                                && !is_port(load_function_t'(renamed[k].function_code[1:0])));
       allocate_raises[k] = raises_x87(renamed[k]);
       allocate_assists[k] = renamed[k].assists;
       allocate_page_misses[k] = renamed[k].fetch_misses;
@@ -1150,12 +1199,12 @@ module core
     end
   rob #(.WIDTH(WIDTH), .RETIRES(WIDTH), .PORTS(PORTS), .DONES(2), .READS(READS), .X87_READS(3), .X87_WRITES(2),
         .RAISE_WRITES(3), .OFFSET_WRITES(2)) u_rob (
-    .clk, .reset, .flush, .hold(flush || retirement_held), .cr0(architectural[CR0]),
+    .clk, .reset, .flush, .hold(flush || retirement_held), .cr0(architectural[CR0]), .one_at_a_time(debugging),
     .allocate(dispatch), .allocate_destination, .allocate_writes_flags, .allocate_writes_decoded_flags, .allocate_eip,
     .allocate_last, .allocate_exits, .allocate_commit_action,
     .allocate_load, .allocate_store, .allocate_branch, .allocate_length, .allocate_fetched_last, .code_bound,
     .allocate_btb, .allocate_code_tail,
-    .allocate_done(born_done), .allocate_state_made, .allocate_x87_state, .allocate_x87, .allocate_data_pointer, .allocate_segment, .allocate_raises,
+    .allocate_done(born_done), .allocate_state_made, .allocate_x87_state, .allocate_x87, .allocate_data_pointer, .allocate_segment, .allocate_watched, .allocate_raises,
     .allocate_assists, .allocate_page_misses, .fetch_base, .allocate_after, .retire_kept,
     .new_tag,
     .room(rob_room),
@@ -1175,8 +1224,8 @@ module core
     .x87_complete_tag({load_result_tag, x87_w_tag}), .x87_complete_value({load_result_x87_value, x87_w_result}),
     .raise({data_valid && data_x87_store, load_result_valid && load_result_x87, x87_w_valid}),
     .raise_tag({data_tag, load_result_tag, x87_w_tag}), .raised({data_raised, load_result_raised, x87_w_raised}),
-    .offset_write({done_data_pointer, load_w_offset_write}), .offset_tag({address_done_tag, load_w_tag}),
-    .offset({done_address - done_segment_base, load_w_offset}),
+    .offset_write({address_done, load_w_offset_write}), .offset_tag({address_done_tag, load_w_tag}),
+    .offset({done_matches, done_address - done_segment_base, load_w_offset}),
     .read_tag, .read_hit, .read_value, .read_flags,
     .x87_read_tag({memory_grant_source[2][0], x87_grant_source[1:0]}), .x87_read_hit, .x87_read_value,
     .retire, .retire_tag, .retire_destination, .retire_writes_flags, .retire_writes_decoded_flags, .retire_commit_action,
@@ -1184,7 +1233,7 @@ module core
     .retire_flags,
     .retire_eip, .retire_redirect, .retire_refetch, .retire_target, .retire_fell_through, .retire_last, .retire_load, .retire_store, .retire_branch,
     .retire_length, .retire_btb, .retire_code_tail, .retire_x87_value, .retire_x87, .retire_raised,
-    .retire_data_pointer, .retire_segment, .retire_offset, .retire_state_made, .retire_x87_state, .retire_after,
+    .retire_data_pointer, .retire_segment, .retire_offset, .retire_matches, .head_eip, .retire_state_made, .retire_x87_state, .retire_after,
     .boundary, .assist, .assist_eip, .assist_form, .event_raised(rob_event_raised), .event_value(rob_event_value),
     .event_eip(rob_event_eip), .event_length,
     .page_walk, .page_walk_linear, .page_walk_supervisor, .page_walk_write, .page_walk_eip);
@@ -1258,7 +1307,7 @@ module core
     if (event_raised) begin
       commit_event_eip <= event_eip;
       commit_delivery <= '{vector_number: delivered_value.vector_number, has_code: delivered_value.has_code,
-                           code: delivered_value.code, fault: !delivered_value.trap && !delivered_value.external,
+                           code: delivered_value.code, fault: !delivered_value.trap && !delivered_value.at_boundary,
                            software: delivered_value.software,
                            eip: event_eip + (delivered_value.trap ? 32'(event_length) : 32'd0) - fetch_base};
     end
@@ -1325,6 +1374,11 @@ module core
       end
       for (int n = 0; n < SEGMENTS; n++) if (nulled[n]) architectural[SELECTOR + n] <= '0;
       if (walk_done && walk_faults) architectural[CR2] <= walk_linear;
+      // a #DB as its delivery starts (M6f; nothing commits with it): DR6's status, and GD cleared with BD
+      if (commit_event && commit_delivery.vector_number == VECTOR_DB && !commit_delivery.software) begin
+        architectural[DR6] <= debug_status(architectural[DR6], commit_delivery.code);
+        if (commit_delivery.code[DR6_BD]) architectural[DR7][DR7_GD] <= 1'b0;
+      end
       {architectural_decoded_flags, decoded_written} <= {committed_decoded_flags, committed_decoded_written};
       {architectural_returns, architectural_return_top} <= {committed_returns, committed_return_top};
       architectural_history <= committed_history;

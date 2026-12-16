@@ -16,7 +16,7 @@ package hpro_pkg;
                                          // clocks, the P6's 9)
   localparam int MEMORY_ENTRIES = 16;    // the memory queue (a load waits there for older stores' addresses: 8
                                          // held a load and a store a clock to one access a clock together)
-  localparam int REGISTERS = 37;         // renamed registers (register_t's numbers), in two domains: the integer
+  localparam int REGISTERS = 48;         // renamed registers (register_t's numbers), in two domains: the integer
                                          // one, 32-bit values (the GPRs, the temporaries, the x87 control word,
                                          // the system registers), and the x87 one above it, 80-bit values (its
                                          // value names and its temporary)
@@ -44,9 +44,56 @@ package hpro_pkg;
                                          // hidden part kept as it commits (core.sv's task_descriptor)
   localparam int TEMPORARY4 = 26;        // a fourth and a fifth, for a ring change's values (IRET's offset, CS,
   localparam int TEMPORARY5 = 27;        // EFLAGS, outer ESP and SS at once: step4_plan.md M6c4)
-  localparam int X87_NAME = 28;          // the x87's eight value names, 28 to 35 (the stack's slots hold names:
+  // the debug registers (step4_plan.md M6f): DR0-DR3, DR6, DR7 (MOV's DR4 and DR5 name DR6 and DR7), renamed as
+  // the system registers are. The hardware reads the committed DR0-DR3 and DR7 (the breakpoints, GD), so a
+  // write to one of them refetches what follows (rob.sv); the core writes DR6's status, and clears DR7's GD, as
+  // it takes a #DB (core.sv)
+  localparam int DR0 = 28, DR6 = 32, DR7 = 33;   // (DR0 to DR3: 28 to 31)
+  localparam int DR6_BD = 13, DR6_BS = 14;       // DR6's status: B0-B3 at 3:0, BD (GD's), BS (single step's)
+  localparam int DR7_GD = 13;
+  // DR0-DR3 and DR7 as the hardware compares them (core.sv makes it from the committed registers; the model's
+  // breakpoints, mem.c): each breakpoint's enable (L or G), kind (R/W: 00 an instruction's first byte, 01 a
+  // data write, 11 a data read or write, 10 none) and range (LEN 00, 01, 11: one, two, four bytes, the address
+  // aligned by masking; 10 taken as four)
+  typedef struct packed {
+    logic [3:0]       enabled;
+    logic [3:0]       executes;          // R/W 00
+    logic [3:0]       writes;            // R/W 01 or 11
+    logic [3:0]       reads;             // R/W 11
+    logic [3:0][31:0] address;           // DRn aligned by its length
+    logic [3:0][3:0]  lanes;             // its bytes in its dword
+  } breakpoints_t;
+  function automatic breakpoints_t breakpoints_of(input logic [3:0][31:0] dr, input logic [31:0] dr7);
+    for (int n = 0; n < 4; n++) begin
+      automatic logic [1:0] kind = dr7[16 + 4 * n +: 2], length = dr7[18 + 4 * n +: 2];
+      automatic logic [1:0] low = length == 2'd0 ? dr[n][1:0] : length == 2'd1 ? {dr[n][1], 1'b0} : 2'd0;
+      breakpoints_of.enabled[n] = dr7[2 * n +: 2] != 2'd0;
+      breakpoints_of.executes[n] = kind == 2'd0;
+      breakpoints_of.writes[n] = kind[0];
+      breakpoints_of.reads[n] = kind == 2'd3;
+      breakpoints_of.address[n] = {dr[n][31:2], low};
+      breakpoints_of.lanes[n] = (length == 2'd0 ? 4'b0001 : length == 2'd1 ? 4'b0011 : 4'b1111) << low;
+    end
+  endfunction
+  // the breakpoints (B0-B3, enabled or not) an access through a segment matches: its 2^size bytes at a linear
+  // address (eight only 4-aligned: two dwords at most), a write's or a read's
+  function automatic logic [3:0] data_matches(input breakpoints_t b, input logic [31:0] linear, input logic [1:0] size,
+                                              input logic write);
+    automatic logic [7:0] lanes = 8'(8'hFF >> (8 - (1 << size))) << linear[1:0];
+    for (int n = 0; n < 4; n++)
+      data_matches[n] = (write ? b.writes[n] : b.reads[n])
+                     && (linear[31:2] == b.address[n][31:2] && (lanes[3:0] & b.lanes[n]) != '0
+                         || linear[31:2] != '1 && linear[31:2] + 30'd1 == b.address[n][31:2]
+                            && (lanes[7:4] & b.lanes[n]) != '0);
+  endfunction
+  // ... and the instruction breakpoints an instruction's first byte matches
+  function automatic logic [3:0] code_matches(input breakpoints_t b, input logic [31:0] linear);
+    for (int n = 0; n < 4; n++) code_matches[n] = b.executes[n] && linear == b.address[n];
+  endfunction
+  localparam int TR3 = 34;               // the test registers TR3-TR7, 34 to 38: they hold what is written
+  localparam int X87_NAME = 39;          // the x87's eight value names, 39 to 46 (the stack's slots hold names:
                                          // x87_stack_t)
-  localparam int X87_TEMPORARY = 36;     // a memory operand on its way to an x87 operation
+  localparam int X87_TEMPORARY = 47;     // a memory operand on its way to an x87 operation
   localparam int UOPS_PER_INSTRUCTION = 4;   // the most a decoder gives a clock (an instruction past four takes
                                              // more clocks, alone: the sequencer's)
   localparam int STORE_ENTRIES = 16;     // the store queue
@@ -107,29 +154,31 @@ package hpro_pkg;
   } kind_t;
   typedef enum logic [3:0] {CONVERT_CBW, CONVERT_CWDE, CONVERT_CWD, CONVERT_CDQ, CONVERT_ZERO8, CONVERT_ZERO16,
                             CONVERT_SIGN8, CONVERT_SIGN16, CONVERT_BSWAP} convert_t;
-  // The decoded flags, EFLAGS's DF, IF, IOPL, RF and ID, are not renamed: the decoders keep them in order and
+  // The decoded flags, EFLAGS's DF, IF, TF, IOPL, RF and ID, are not renamed: the decoders keep them in order and
   // put them in the micro-ops that need them, as PUSHF's immediate. CLD, STD, CLI, STI, POPF, IRET and a
   // delivery carry them in their value's image to the architectural flags at commit. POPF carries the
   // decoders' in its immediate: when the popped ones differ, it redirects to the next instruction, so the
-  // decoders start again from the committed ones. (DF steps the strings; IF lets INTR in at retirement; IOPL
-  // is IN's, OUT's, CLI's and STI's privilege; RF, which POPF and IRET load and every other instruction clears
-  // as it ends, is in an event's frame (and M6f: holds a code breakpoint off); ID is CPUID's detection, the
-  // i486's.)
-  localparam int DF = 10, IF = 9, IOPL = 12, RF = 16, ID = 21;   // their bits in the flags image (IOPL two)
+  // decoders start again from the committed ones. (DF steps the strings; IF lets INTR in at retirement; TF
+  // single-steps (M6f: a trap after each instruction that starts with it, core.sv; a REP string one element a
+  // batch); IOPL is IN's, OUT's, CLI's and STI's privilege; RF, which POPF and IRET load and every other
+  // instruction (and a REP's batch) clears as it ends, is in an event's frame and holds an instruction
+  // breakpoint off (M6f); ID is CPUID's detection, the i486's.)
+  localparam int DF = 10, IF = 9, TF = 8, IOPL = 12, RF = 16, ID = 21;   // their bits in the image (IOPL two)
   typedef struct packed {
     logic       resume;                  // RF
     logic       identification;          // ID
     logic [1:0] privilege;               // IOPL
     logic       interrupts;              // IF
+    logic       trap;                    // TF
     logic       direction;               // DF
   } decoded_flags_t;
   function automatic logic [31:0] image_of(decoded_flags_t f);
     return 32'(f.resume) << RF | 32'(f.identification) << ID | 32'(f.privilege) << IOPL | 32'(f.interrupts) << IF
-         | 32'(f.direction) << DF;
+         | 32'(f.trap) << TF | 32'(f.direction) << DF;
   endfunction
   function automatic decoded_flags_t decoded_of(logic [31:0] image);
     return '{resume: image[RF], identification: image[ID], privilege: image[IOPL+1:IOPL], interrupts: image[IF],
-             direction: image[DF]};
+             trap: image[TF], direction: image[DF]};
   endfunction
   typedef enum logic [3:0] {FLAGS_CLC, FLAGS_STC, FLAGS_CMC, FLAGS_LAHF, FLAGS_SAHF,
                             FLAGS_DECODED,                        // CLD, STD, CLI, STI: the decoded flags after
@@ -142,9 +191,9 @@ package hpro_pkg;
                             FLAGS_LOAD,                           // IRET's: POPF's but for the redirect (its far
                                                                   // jump's)
                             FLAGS_HANDLER                         // a delivery's: the decoded flags of a (the
-                                                                  // pushed image) on to commit, RF cleared, and IF
-                                                                  // unless b's bit 24 (the selector from its gate,
-                                                                  // the gate's type above it: a trap gate's)
+                                                                  // pushed image) on to commit, TF and RF cleared,
+                                                                  // and IF unless b's bit 24 (the selector from its
+                                                                  // gate, the gate's type above it: a trap gate's)
                            } flags_function_t;
   typedef enum logic [3:0] {BIT_TEST, BIT_SET, BIT_RESET, BIT_COMPLEMENT, BIT_SCAN_FORWARD, BIT_SCAN_REVERSE
                            } bit_function_t;                      // (HSoC's bit unit's operations)
@@ -157,7 +206,8 @@ package hpro_pkg;
                                                                   // when it isn't the one predicted (immediate)
                             SYSTEM_CR0,                           // CR0 as MOV CR0, r writes it: a's bits it has
                                                                   // (PG, CD, NW, WP, TS, EM, MP), PE, ET, NE set
-                            SYSTEM_CR3,                           // CR3 as MOV CR3, r writes it (PCD, PWT, the base)
+                            SYSTEM_MASK,                          // a's bits b keeps (the immediate: MOV's to CR3,
+                                                                  // DR6, DR7: those the model keeps)
                             SYSTEM_CLTS,                          // CR0 (a) with TS clear
                             SYSTEM_DESCRIPTOR_OFFSET,             // a selector's (a) offset in the GDT (FFF8h)
                             SYSTEM_DESCRIPTOR_ACCESSED,           // a high dword (a) with its accessed bit set
@@ -223,16 +273,21 @@ package hpro_pkg;
   // front end's delivery takes it: its vector and error code; a trap's pushed EIP is its instruction's next one
   typedef struct packed {
     logic [3:0]  unused;
-    logic        external;               // INTR's or NMI's (interrupts.sv): its own EIP pushed, as a fault's, but
-                                         // with RF as it stands
+    logic        at_boundary;            // taken at a boundary (interrupts.sv: INTR's, NMI's, a debug trap's):
+                                         // its own EIP pushed, as a fault's, but with RF as it stands
     logic        software;               // INTO's (as INT n's: no EXT in its delivery's error codes)
     logic        trap;                   // (INTO's)
     logic        has_code;
     logic [7:0]  vector_number;
-    logic [15:0] code;
+    logic [15:0] code;                   // (a #DB's, which has none: DR6's status, debug_status's)
   } event_t;
+  // DR6 as a #DB leaves it (the model's): its B0-B3 the event's when it has any (a breakpoint's), BD and BS set
+  // by it (GD's, the single step's)
+  function automatic logic [31:0] debug_status(input logic [31:0] dr6, input logic [15:0] code);
+    debug_status = (code[3:0] != '0 ? {dr6[31:4], code[3:0]} : dr6) | 32'(code) & (32'd1 << DR6_BD | 32'd1 << DR6_BS);
+  endfunction
   localparam int EVENT_ON_OVERFLOW = 0;  // KIND_EVENT's function bit 0: only when OF is set (INTO)
-  localparam logic [7:0] VECTOR_DE = 8'd0, VECTOR_BP = 8'd3, VECTOR_OF = 8'd4, VECTOR_UD = 8'd6, VECTOR_DF = 8'd8,
+  localparam logic [7:0] VECTOR_DE = 8'd0, VECTOR_DB = 8'd1, VECTOR_BP = 8'd3, VECTOR_OF = 8'd4, VECTOR_UD = 8'd6, VECTOR_DF = 8'd8,
                          VECTOR_TS = 8'd10, VECTOR_NP = 8'd11, VECTOR_SS = 8'd12, VECTOR_GP = 8'd13,
                          VECTOR_PF = 8'd14;
   // an event's delivery through the IDT (routine.sv): INT n's and INT 3's, or the front end's after an event's
@@ -622,6 +677,7 @@ package hpro_pkg;
   } string_batch_t;
   // the setup's and the check's immediate: what the batch is made of, and the check's prediction
   typedef struct packed {
+    logic          single;               // one element a batch (while debugging: M6f, the model's step an element)
     logic          moves_ecx;            // the setup moves ECX past the batch (MOVS, STOS, LODS, INS, OUTS, without
                                          // paging; under it, a micro-op after the elements: string_sequencer.sv)
     logic          pairs_wanted;         // MOVS or STOS, DF clear
@@ -637,9 +693,9 @@ package hpro_pkg;
   } string_setup_t;
   function automatic string_batch_t batch_of(input logic [31:0] ecx, input logic [31:0] esi, input logic [31:0] edi,
                                              input string_setup_t setup);
-    batch_of.more = ecx > 32'(STRING_BATCH);
-    batch_of.count = batch_of.more ? 13'(STRING_BATCH) : ecx[12:0];
-    batch_of.pairs = setup.pairs_wanted && ((setup.pairs_read ? esi : 32'd0) | edi) % 8 == 0
+    batch_of.more = ecx > (setup.single ? 32'd1 : 32'(STRING_BATCH));
+    batch_of.count = batch_of.more ? (setup.single ? 13'd1 : 13'(STRING_BATCH)) : ecx[12:0];
+    batch_of.pairs = !setup.single && setup.pairs_wanted && ((setup.pairs_read ? esi : 32'd0) | edi) % 8 == 0
                   && !(setup.pairs_read && esi == edi);
   endfunction
 
@@ -822,8 +878,9 @@ package hpro_pkg;
   // standing between two elements)
   typedef enum logic [2:0] {AFTER_NOTHING,         // (an instruction's end: a boundary)
                             AFTER_BATCH,           // a REP string's batch ended, another follows: a boundary
-                            AFTER_SHADOW,          // the next boundary takes no event (STI from IF clear, MOV SS,
-                                                   // POP SS)
+                            AFTER_SHADOW,          // the next boundary takes no event (STI from IF clear)
+                            AFTER_STACK_SHADOW,    // ... nor an instruction breakpoint, and no single-step trap
+                                                   // follows (MOV SS, POP SS: M6f)
                             AFTER_IRET,            // IRET: NMI no longer blocked
                             AFTER_HLT              // HLT: the core rests until an event (rename stops after it)
                            } after_t;

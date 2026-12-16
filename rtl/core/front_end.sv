@@ -63,6 +63,9 @@ module front_end
   input  transfer_form_t                 flush_form,        // ... a far transfer's form (step4_plan.md M6c4)
   input  logic [1:0]                     cpl,               // the committed CS selector's RPL (the decoders')
   input  logic                           paging,            // CR0.PG, committed (the string sequencer's)
+  input  logic                           general_detect,    // DR7.GD, committed (the decoders': M6f)
+  input  logic                           breaking,          // DR7 enables a breakpoint, committed (M6f: a REP
+                                                            // string then goes one element a batch, as with TF)
   input  logic                           flush_event,       // ... an event's: its delivery (flush_target its
   input  delivery_t                      flush_delivery,    // instruction's address)
   input  decoded_flags_t                 flush_flags,       // the committed decoded flags
@@ -384,7 +387,7 @@ module front_end
       .window(aligned_window[d]), .length(aligned_length[d]), .eip(aligned_eip[d]), .shape(aligned_shape[d]),
       .long_form(d == 0 && aligned_long_form), .transfer_form(d == 0 ? aligned_form : '0),
       .inward_expected(d == 0 && inward_expected), .delivers(d == 0 && aligned_delivers), .delivery,
-      .flags(d == 0 ? flags : flags_after[0]), .cpl,
+      .flags(d == 0 ? flags : flags_after[0]), .cpl, .general_detect,
       .x87_stack(d == 0 ? x87_stack : x87_stack_after[0]), .x87_stack_after(x87_stack_after[d]), .x87(x87[d]),
       .x87_stack_unknown(stack_unknown[d]),
       .prefixes(d == 0 ? prefixes : '0),
@@ -431,6 +434,7 @@ module front_end
   string_sequencer u_strings (.clk, .reset, .flush(refetch), .instruction(string_first), .advance, .setup(string_setup),
                               .batch(string_batch), .miss(string_miss), .miss_eip(string_miss_eip), .known(known_now),
                               .known_value(known_value_now), .followed(aligned[1]), .paging,
+                              .single(flags.trap || breaking),
                               .uops(string_uops), .count(string_count), .more(string_more));
   always_comb begin
     decoding = decoder_uops;

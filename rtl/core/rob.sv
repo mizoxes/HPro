@@ -26,7 +26,8 @@
 // A store-address micro-op found writing a code line in flight (M4d2: its
 // done says so), and what changes how memory is reached (M6e: what comes
 // after is translated as they leave): an INVLPG, a CR3 write under paging, a
-// CR0 write that changes PG, CD, NW or WP; make their instruction refetch:
+// CR0 write that changes PG, CD, NW or WP), and a write to what the
+// breakpoints and GD read (M6f: DR0-DR3, DR7), make their instruction refetch:
 // retirement stops after the
 // instruction's last micro-op (`retire_refetch`), as after a redirect, and
 // fetch starts again at the next instruction (core.sv). (A load of CS that
@@ -73,8 +74,12 @@
 // The x87's results (80 bits, step4_plan.md M5) are kept beside the others
 // in a RAM of their own, written by the x87 port and the load port, read by
 // the x87 port's operands and by retirement; and, read by retirement, the
-// flags each raised (x87_raised_t), and an x87 memory micro-op's operand
-// offset (FDP's: its `data_pointer`), written by the port that finds it.
+// flags each raised (x87_raised_t), and an access's operand offset (an x87
+// memory micro-op's, FDP's: its `data_pointer`) with the data breakpoints it
+// matched (M6f: an access through a segment's, `watched`), written by the
+// port that finds them. While debugging (M6f: TF, or a breakpoint enabled)
+// retirement takes one micro-op a clock (`one_at_a_time`), so that every
+// instruction starts at the head and ends alone in its clock (core.sv).
 // A micro-op with no work for a port is done as it is allocated
 // (hpro_pkg's done_at_allocation); an x87 state word's (KIND_X87_STATE),
 // whose value commit makes from the architectural state, retires only
@@ -104,6 +109,7 @@ module rob
   input  logic                         hold,          // no retirement this clock (a redirect is under way)
   input  logic [31:0]                  cr0,           // the committed CR0 (its memory bits: a write that changes
                                                       // them refetches)
+  input  logic                         one_at_a_time, // retire one micro-op a clock (while debugging: M6f)
   // allocation (allocate[k] only with allocate[k - 1])
   input  logic [WIDTH-1:0]             allocate,
   input  register_t [WIDTH-1:0]        allocate_destination,
@@ -128,6 +134,9 @@ module rob
   input  x87_effect_t [WIDTH-1:0]      allocate_x87,           // an x87 instruction's effect (uop_t)
   input  logic [WIDTH-1:0]             allocate_data_pointer,  // FDP takes its offset (uop_t)
   input  segment_t [WIDTH-1:0]         allocate_segment,       // ... and FDS its segment's selector
+  input  logic [WIDTH-1:0]             allocate_watched,       // an access through a segment: its matches written
+                                                               // (M6f: a load's, not a port's or a touch's; a
+                                                               // store address's)
   input  logic [WIDTH-1:0]             allocate_raises,        // its port writes the flags it raises (raises_x87)
   input  logic [WIDTH-1:0]             allocate_assists,       // it takes the assist (a stack fault's, uop_t)
   input  logic [WIDTH-1:0]             allocate_page_misses,   // its fetch's page miss (uop_t's fetch_misses)
@@ -170,9 +179,9 @@ module rob
   input  logic [RAISE_WRITES-1:0]      raise,                  // the flags a micro-op raised (raises_x87)
   input  tag_t [RAISE_WRITES-1:0]      raise_tag,
   input  x87_raised_t [RAISE_WRITES-1:0] raised,
-  input  logic [OFFSET_WRITES-1:0]     offset_write,           // an x87 memory micro-op's operand offset
-  input  tag_t [OFFSET_WRITES-1:0]     offset_tag,
-  input  logic [OFFSET_WRITES-1:0][31:0] offset,
+  input  logic [OFFSET_WRITES-1:0]     offset_write,           // an access's operand offset (FDP's), and above it
+  input  tag_t [OFFSET_WRITES-1:0]     offset_tag,             // the data breakpoints it matched (M6f)
+  input  logic [OFFSET_WRITES-1:0][35:0] offset,
   // operand reads, a clock ahead: a hit is the value in the ROB, else it is in the architectural file
   input  tag_t [READS-1:0]             read_tag,      // the tags read next clock
   output logic [READS-1:0]             read_hit,
@@ -210,6 +219,9 @@ module rob
   output logic [RETIRES-1:0]           retire_data_pointer,
   output segment_t [RETIRES-1:0]       retire_segment,
   output logic [RETIRES-1:0][31:0]     retire_offset,
+  output logic [RETIRES-1:0][3:0]      retire_matches,         // the data breakpoints its access matched (M6f)
+  output logic [31:0]                  head_eip,               // the head's instruction's first byte (retirement's
+                                                               // choice apart: an instruction breakpoint's, M6f)
   output logic [RETIRES-1:0]           retire_state_made,
   output x87_state_t [RETIRES-1:0]     retire_x87_state,
   output after_t [RETIRES-1:0]         retire_after,
@@ -267,7 +279,7 @@ module rob
     code_position_t code_tail;
     logic        state_made;
     x87_state_t  x87_state;
-    logic        data_pointer, raises;
+    logic        data_pointer, raises, watched;
     segment_t    segment;
     x87_effect_t x87;
     after_t      after;
@@ -315,6 +327,7 @@ module rob
       allocated_written[k].x87_state = allocate_x87_state[k];
       allocated_written[k].data_pointer = allocate_data_pointer[k];
       allocated_written[k].segment = allocate_segment[k];
+      allocated_written[k].watched = allocate_watched[k];
       allocated_written[k].raises = allocate_raises[k];
       allocated_written[k].x87 = allocate_x87[k];
       allocated_written[k].after = allocate_after[k];
@@ -351,9 +364,11 @@ module rob
   current_ram #(.WORDS(ROB_ENTRIES), .WIDTH($bits(x87_raised_t)), .WRITES(RAISE_WRITES), .READS(RETIRES)) u_raised (
     .clk, .reset, .write(raise), .write_address(raise_entry), .write_data(raised),
     .read_address(next_oldest), .read_data(raised_read));
-  current_ram #(.WORDS(ROB_ENTRIES), .WIDTH(32), .WRITES(OFFSET_WRITES), .READS(RETIRES)) u_offsets (
+  logic [RETIRES-1:0][35:0] offset_read;
+  assign head_eip = allocated_read[0].eip;
+  current_ram #(.WORDS(ROB_ENTRIES), .WIDTH(36), .WRITES(OFFSET_WRITES), .READS(RETIRES)) u_offsets (
     .clk, .reset, .write(offset_write), .write_address(offset_entry), .write_data(offset),
-    .read_address(next_oldest), .read_data(retire_offset));
+    .read_address(next_oldest), .read_data(offset_read));
 
   // last clock's result writes, which the reads of their entries now missed
   logic [PORTS:0]                passed;
@@ -437,8 +452,13 @@ module rob
   function automatic logic writes(input register_t destination, input int number);
     writes = destination.valid && destination.number == register_number_t'(number);
   endfunction
+  function automatic logic breakpoints_written(input register_t destination);   // DR0-DR3, DR7 (M6f)
+    breakpoints_written = destination.valid && (destination.number >= register_number_t'(DR0)
+                                                && destination.number < register_number_t'(DR0 + 4)
+                                                || destination.number == register_number_t'(DR7));
+  endfunction
   always_comb begin
-    logic       going, written, keeps, translates;
+    logic       going, written, keeps, translates, watches;
     logic [31:0] modes;                              // CR0 as the retirements before leave it (its memory bits)
     logic       ended;                               // an instruction ended before, this clock
     logic [5:0] masks, unmasked;
@@ -448,6 +468,7 @@ module rob
     between_next = between;
     written = code_written;
     translates = 1'b0;
+    watches = 1'b0;
     modes = cr0;
     code_written_next = code_written;
     keeps = keeping;
@@ -522,6 +543,7 @@ module rob
       translates = translates || allocated_read[k].commit_action.kind == COMMIT_INVLPG
                    || writes(allocated_read[k].destination, CR3) && modes[CR0_PG]
                    || writes(allocated_read[k].destination, CR0) && (result.value & CR0_MEMORY) != (modes & CR0_MEMORY);
+      watches = watches || breakpoints_written(allocated_read[k].destination);
       retire_raised[k] = allocated_read[k].raises ? slot_raised[k] : '0;
       unmasked = retire_raised[k].exceptions & ~masks;
       before_result = !allocated_read[k].store && !allocated_read[k].load
@@ -536,13 +558,13 @@ module rob
         retire_raised[k].round_up = 1'b0;
       end
       retire_kept[k] = keeps;
-      retire_refetch[k] = (written || keeps || translates) && retire_last[k];   // (its flush clears both)
+      retire_refetch[k] = (written || keeps || translates || watches) && retire_last[k];   // (its flush clears both)
       if (going) {code_written_next, keeping_next} = {written, keeps};
       if (going && writes(allocated_read[k].destination, CONTROL))
         masks = result.value[5:0];
       if (going && loads_code) code_settling_next = 1'b1;
       if (going && writes(allocated_read[k].destination, CR0)) modes = result.value;
-      going = going && !redirect[oldest[k]] && !retire_refetch[k] && !loads_code;
+      going = going && !redirect[oldest[k]] && !retire_refetch[k] && !loads_code && !one_at_a_time;
       retire_destination[k] = allocated_read[k].destination;
       retire_writes_flags[k] = allocated_read[k].writes_flags;
       retire_writes_decoded_flags[k] = allocated_read[k].writes_decoded_flags;
@@ -562,6 +584,8 @@ module rob
       retire_x87_value[k] = slot_loading[k] && x87_complete[1] ? x87_complete_value[1] : x87_read[X87_READS + k];
       retire_x87[k] = allocated_read[k].x87;
       retire_data_pointer[k] = allocated_read[k].data_pointer;
+      retire_offset[k] = offset_read[k][31:0];
+      retire_matches[k] = allocated_read[k].watched ? offset_read[k][35:32] : 4'd0;
       retire_segment[k] = allocated_read[k].segment;
       retire_state_made[k] = allocated_read[k].state_made;
       retire_x87_state[k] = allocated_read[k].x87_state;

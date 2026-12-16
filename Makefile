@@ -244,6 +244,18 @@ quake_core_paged: $(BUILD)/quake_core/Vcore quake_files $(BUILD)/hasm
 	  $(BUILD)/quake_core/quake_paged.bin
 	$(BUILD)/quake_core/Vcore $(BUILD)/quake_core/quake_paged.bin $(BUILD)/quake/id1/pak0.pak \
 	  $(BUILD)/quake/args.txt $(QUAKE_PAGED_FRAMES) $(BUILD)/quake_core/paged
+# quake_core_asm and quake_core_asm_paged: the same two runs of the build with id's assembly (QUAKE_ASM_FILES),
+# QUAKE_CORE_FRAMES frames each, the screens as build/quake_core/asm_NNN.ppm and asm_paged_NNN.ppm
+.PHONY: quake_core_asm quake_core_asm_paged
+quake_core_asm: $(BUILD)/quake_core/Vcore $(BUILD)/quake_asm/quake.bin quake_files
+	$(BUILD)/quake_core/Vcore $(BUILD)/quake_asm/quake.bin $(BUILD)/quake/id1/pak0.pak $(BUILD)/quake/args.txt \
+	  $(QUAKE_CORE_FRAMES) $(BUILD)/quake_core/asm
+quake_core_asm_paged: $(BUILD)/quake_core/Vcore $(BUILD)/quake_asm/quake.bin quake_files $(BUILD)/hasm
+	$(BUILD)/hasm $(HSOC)/tests/board/quake_paged.asm -o $(BUILD)/quake_core/paged_start.bin
+	python3 $(HSOC)/tools/quake_paged.py $(BUILD)/quake_asm/quake.bin $(BUILD)/quake_core/paged_start.bin \
+	  $(BUILD)/quake_core/quake_asm_paged.bin
+	$(BUILD)/quake_core/Vcore $(BUILD)/quake_core/quake_asm_paged.bin $(BUILD)/quake/id1/pak0.pak \
+	  $(BUILD)/quake/args.txt $(QUAKE_CORE_FRAMES) $(BUILD)/quake_core/asm_paged
 
 # ---- the Quake board in simulation (tb/quake_board, M7b): the core on rtl/bringup/quake_board.sv, a C++ DDR4
 # answering QUAKE_DDR_LATENCY clocks after each address, stopped at QUAKE_BOARD_FRAME and its screen read through
@@ -281,8 +293,10 @@ board_timer: $(BUILD)/quake_board/Vquake_system $(BUILD)/board/timer.bin
 
 # core_random_system: CORE_SEEDS of HSoC's random system programs (its tools/random_system.py, read, never
 # written) in each stage the milestones have reached (M6a: A; M6b: B; M6c: C; M6d: D, with HLTs and the random
-# events of HPRO_IRQ; M6e: E, paging), each run to its end
+# events of HPRO_IRQ; M6e: E, paging), each run to its end; and in the stages from C with its breakpoints and
+# single-stepping (M6f: `debug`)
 CORE_SYSTEM_STAGES ?= A B C D E
+CORE_DEBUG_STAGES ?= C D E
 .PHONY: core_random_system
 core_random_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@mkdir -p $(BUILD)/core_random_system
@@ -292,7 +306,14 @@ core_random_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	  $(BUILD)/hasm $(BUILD)/core_random_system/p.asm -o $(BUILD)/core_random_system/p.bin > /dev/null && \
 	  HPRO_VERDICT=1 env $$( [ $$t = D ] && echo HPRO_IRQ=$$s ) $(BUILD)/core_tb/Vcore $(BUILD)/core_random_system/p.bin $$s > /dev/null || \
 	    { echo "core_random_system: stage $$t seed $$s failed"; exit 1; }; \
-	done; done; echo "core_random_system: $(CORE_SEEDS) programs passed in each stage ($(CORE_SYSTEM_STAGES))"
+	done; done
+	@for t in $(CORE_DEBUG_STAGES); do for s in $$(seq 1 $(CORE_SEEDS)); do \
+	  python3 $(HSOC)/tools/random_system.py $$s 300 $$t $$( [ $$t = D ] && echo hlt ) debug > $(BUILD)/core_random_system/p.asm && \
+	  $(BUILD)/hasm $(BUILD)/core_random_system/p.asm -o $(BUILD)/core_random_system/p.bin > /dev/null && \
+	  HPRO_VERDICT=1 env $$( [ $$t = D ] && echo HPRO_IRQ=$$s ) $(BUILD)/core_tb/Vcore $(BUILD)/core_random_system/p.bin $$s > /dev/null || \
+	    { echo "core_random_system: stage $$t seed $$s with debug failed"; exit 1; }; \
+	done; done; echo "core_random_system: $(CORE_SEEDS) programs passed in each stage ($(CORE_SYSTEM_STAGES)), and \
+	with debug in $(CORE_DEBUG_STAGES)"
 # core_system: tb/core/cpuid.asm (every leaf), tb/core/rdtsc_wrap.asm with the counter started at each of
 # the 40 values below a wrap of its low half; tb/core/system_flags.asm, tb/core/system_registers.asm,
 # tb/core/write_back.asm (M6a), tb/core/segments.asm, tb/core/far_transfers.asm and tb/core/protection.asm
@@ -300,7 +321,8 @@ core_random_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 # tb/core/string_faults.asm, tb/core/multiple_stores.asm, tb/core/image_loads.asm, tb/core/rings.asm,
 # tb/core/cpl_checks.asm and tb/core/frames.asm (M6c, through HSoC's testlib), and HSoC's own int_soft.asm,
 # system.asm, int_fault.asm (its end a shutdown), paging.asm and paging_data.asm, with tb/core/frame_pages.asm
-# (M6e), on 8 buses
+# (M6e), and its debug programs (M6f: debug.asm, debug_more.asm, tf_steps.asm, tf_shadow.asm, paging_code.asm,
+# tests/cpu's bp_cross_store.asm), on 8 buses
 .PHONY: core_system
 core_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@mkdir -p $(BUILD)/core_system
@@ -311,7 +333,7 @@ core_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	  $(BUILD)/core_tb/Vcore $(BUILD)/core_system/rdtsc_wrap.bin 0 $$((0x100000000 - d)) > /dev/null || \
 	    { echo "core_system: RDTSC with the counter at 2^32 - $$d failed"; exit 1; }; \
 	done
-	@for p in system_flags system_registers write_back segments far_transfers protection events faults descriptors code_limit string_faults multiple_stores image_loads rings cpl_checks frames $(HSOC)/tests/programs/int_soft $(HSOC)/tests/programs/system $(HSOC)/tests/programs/int_fault $(HSOC)/tests/programs/paging $(HSOC)/tests/programs/paging_data frame_pages; do \
+	@for p in system_flags system_registers write_back segments far_transfers protection events faults descriptors code_limit string_faults multiple_stores image_loads rings cpl_checks frames $(HSOC)/tests/programs/int_soft $(HSOC)/tests/programs/system $(HSOC)/tests/programs/int_fault $(HSOC)/tests/programs/paging $(HSOC)/tests/programs/paging_data frame_pages $(HSOC)/tests/programs/debug $(HSOC)/tests/programs/debug_more $(HSOC)/tests/programs/tf_steps $(HSOC)/tests/programs/tf_shadow $(HSOC)/tests/programs/paging_code $(HSOC)/tests/cpu/bp_cross_store; do \
 	  source=$$( [ -f $$p.asm ] && echo $$p.asm || echo tb/core/$$p.asm ); p=$$(basename $$p); \
 	  $(BUILD)/hasm $$source -I $(HSOC)/tests/programs -o $(BUILD)/core_system/$$p.bin && \
 	  for s in 0 1 2 3 4 5 6 7; do HPRO_VERDICT=1 $(BUILD)/core_tb/Vcore $(BUILD)/core_system/$$p.bin $$s > /dev/null || \
@@ -319,7 +341,7 @@ core_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	done; done; echo "core_system: CPUID passed; RDTSC passed at the 40 counters below a wrap; system_flags, \
 	system_registers, write_back, segments, far_transfers, protection, events, faults, descriptors, code_limit, \
 	string_faults, multiple_stores, image_loads, rings, cpl_checks, frames, int_soft, system, int_fault, paging, \
-	paging_data and frame_pages on 8 buses"
+	paging_data, frame_pages, debug, debug_more, tf_steps, tf_shadow, paging_code and bp_cross_store on 8 buses"
 # core_interrupts (M6d): tb/core/interrupts.asm (through HSoC's testlib) and HSoC's directed programs that ask
 # for their own events (tests/cpu: sti_rep_irq, ext_converted), on 8 buses
 .PHONY: core_interrupts

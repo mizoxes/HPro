@@ -6,8 +6,8 @@
 //           finishing stage at read takes its result from its write stage),
 //           written with the size (and whether it is a locked
 //           instruction's, the unlocking write) into the store's queue
-//           entry; the micro-op is done. An x87 store's (data_pointer)
-//           gives its segment's base too, for its offset (FDP's); an
+//           entry; the micro-op is done. It gives its segment's base
+//           too, for its offset (an x87 store's FDP; core.sv); an
 //           eight-byte one not 4-aligned (a fast string's are aligned) is
 //           done to take the assist (its long form stores dwords:
 //           decoder.sv). Its offset (its own adder) and segment go to the
@@ -45,7 +45,6 @@ module store_address_port
   output logic [31:0]                    address,
   output logic [1:0]                     a_size,
   output logic                           a_unlocks,        // a locked instruction's store
-  output logic                           a_data_pointer,
   output logic [31:0]                    a_segment_base,
   output logic [31:0]                    a_offset,         // the address before the segment's base
   output segment_t                       a_segment,
@@ -72,7 +71,6 @@ module store_address_port
   end
   assign a_size = a_uop.size;
   assign a_unlocks = a_uop.function_code[STORE_UNLOCKS];
-  assign a_data_pointer = a_uop.data_pointer;
   assign a_assists = a_uop.size == 2'd3 && address[1:0] != 2'd0;
   assign a_segment = a_uop.segment;
   logic [31:0] base, index;

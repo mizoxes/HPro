@@ -94,7 +94,7 @@ module integer_unit
   // a POPF whose decoded flags are not the ones it was decoded with (its immediate's): to the next instruction.
   // POPFW pops no ID: it keeps the decoders'; IOPL changes only at CPL 0, IF only at CPL <= IOPL (the model's
   // privilege rules: kept, the decoders'). FLAGS_LOAD (IRET's, at the level it ran at) is POPF's image without
-  // the redirect; FLAGS_HANDLER (a delivery's) the image pushed, RF cleared, IF too by an interrupt gate
+  // the redirect; FLAGS_HANDLER (a delivery's) the image pushed, TF and RF cleared, IF too by an interrupt gate
   logic        popf, flags_load, handler, popf_redirect;
   logic [31:0] popped, unwritable;       // (unwritable: the bits the decoders' image keeps)
   assign popf = uop.kind == KIND_FLAGS && uop.function_code == 4'(FLAGS_POPF);
@@ -102,7 +102,8 @@ module integer_unit
   assign handler = uop.kind == KIND_FLAGS && uop.function_code == 4'(FLAGS_HANDLER);
   assign unwritable = (uop.size == 2'd2 ? 32'd0 : 32'hFFFF_0000) | (cpl != 2'd0 ? 32'h3000 : 32'd0)
                     | (cpl > uop.immediate[IOPL+1:IOPL] ? 32'h0200 : 32'd0);
-  assign popped = (a & ~unwritable | uop.immediate & unwritable) & ~(32'(handler && !b[24]) << IF | 32'(handler) << RF);
+  assign popped = (a & ~unwritable | uop.immediate & unwritable)
+                & ~(32'(handler && !b[24]) << IF | 32'(handler) << RF | 32'(handler) << TF);
   assign popf_redirect = popf && decoded_of(popped) != decoded_of(uop.immediate);
   // a branch redirects when it goes where fetch didn't: a relative one taken or not against its prediction, an
   // indirect one to a target other than the one predicted (its immediate); to where it goes, or a relative one
@@ -160,7 +161,7 @@ module integer_unit
           4'(FLAGS_SAHF): flags = {flags_in[OF], a[7], a[6], a[4], a[2], a[0]};
           4'(FLAGS_DECODED): result = uop.immediate;
           4'(FLAGS_PUSHF): result = uop.immediate | {20'd0, flags_in[OF], 3'd0, flags_in[SF], flags_in[ZF], 1'b0,
-                                    flags_in[AF], 1'b0, flags_in[PF], 1'b1, flags_in[CF]};   // (TF clear: M6f)
+                                    flags_in[AF], 1'b0, flags_in[PF], 1'b1, flags_in[CF]};
           4'(FLAGS_WITH_COUNT): result = {18'd0, flags_in, a[7:0]};
           default:        begin                                                          // POPF, FLAGS_LOAD, FLAGS_HANDLER: the image's
                             flags = {a[11], a[7], a[6], a[4], a[2], a[0]};               // flags, and its decoded ones

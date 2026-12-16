@@ -65,6 +65,8 @@ module string_sequencer
   input  logic [2:0][31:0] known_value,   // ... their values
   input  logic          followed,     // the next instruction goes in the last clock (one micro-op at most)
   input  logic          paging,       // CR0.PG, committed (a write that changes it refetches: rob.sv)
+  input  logic          single,       // one element a batch: TF before the instruction, or a breakpoint enabled
+                                      // (M6f: every element then ends at a boundary, the model's step)
   output uop_t [UOPS_PER_INSTRUCTION-1:0] uops,
   output logic [2:0]    count,
   output logic          more          // another clock follows (the instruction stays)
@@ -116,7 +118,7 @@ module string_sequencer
   assign mine = prediction_of(s.eip);
   prediction_index_t missed;             // a missing check's
   assign missed = prediction_of(miss_eip);
-  assign made = '{moves_ecx: !steps && !paging, pairs_wanted: (s.operation == STRING_MOVS || s.operation == STRING_STOS)
+  assign made = '{single: single, moves_ecx: !steps && !paging, pairs_wanted: (s.operation == STRING_MOVS || s.operation == STRING_STOS)
                                                    && !s.direction,
                   pairs_read: s.operation == STRING_MOVS, size: s.size, direction: s.direction,
                   sourced: reads_source, source_segment: s.segment, destined: writes_destination,

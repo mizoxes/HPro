@@ -177,8 +177,8 @@ module integer_check
                          code: {task_faults ? u_b[15:2] : u_a[15:2], 1'b0, stack_check.external}, default: '0};
 
   // KIND_SYSTEM's value: CPUID's register for the leaf (leaf 0: the highest leaf, 1, and "HSoC-486-CPU" in EBX,
-  // EDX, ECX; leaf 1: family 4 model 8, an FPU and the TSC; others 0), a half of the counter, or CR0 or CR3 as
-  // a write leaves it (the model's), or a segment load's piece (step4_plan.md M6b)
+  // EDX, ECX; leaf 1: family 4 model 8, an FPU and the TSC; others 0), a half of the counter, or CR0, CR3, DR6
+  // or DR7 as a write leaves it (the model's), or a segment load's piece (step4_plan.md M6b)
   function automatic logic [31:0] system_value(input system_function_t which,
                                                input logic [31:0] operand,   // a: CPUID's leaf, TSC_HIGH's low
                                                                              // half, a control register's value,
@@ -195,7 +195,7 @@ module integer_check
       SYSTEM_TSC_LOW:   system_value = counter[31:0];
       SYSTEM_TSC_HIGH:  system_value = counter[63:32] - 32'(counter[31:0] < operand);
       SYSTEM_CR0:       system_value = operand & 32'hE001000E | 32'h31;   // (M6c4: NW without CD, #GP)
-      SYSTEM_CR3:       system_value = operand & 32'hFFFFF018;
+      SYSTEM_MASK:      system_value = operand & second;
       SYSTEM_CLTS:      system_value = operand & ~32'h8;
       SYSTEM_DESCRIPTOR_OFFSET: system_value = operand & 32'hFFF8;
       SYSTEM_DESCRIPTOR_ACCESSED: system_value = operand | 32'h100;

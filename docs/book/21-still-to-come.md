@@ -137,8 +137,6 @@ And M6b's segment loads:
   HSoC's paging programs and its stage E random programs run.
 
 Still to come:
-- **#DB**, the DR registers, debug breakpoints, and the test registers
-  (HSoC's `paging_code.asm` needs them).
 - **The write-back cache's system side**: a snoop of a dirty line (HITM#),
   PCD and PWT (D88) and CR0.CD. The data cache's flush operation (chapter 13)
   serves the snoop.

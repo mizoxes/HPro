@@ -74,6 +74,7 @@ module decoder
   input  delivery_t        delivery,     // ... (its vector, error code and pushed EIP)
   input  decoded_flags_t   flags,        // the decoded flags before it
   input  logic [1:0]       cpl,          // the committed CS selector's RPL (a change of it refetches: rob.sv)
+  input  logic             general_detect,   // DR7.GD, committed (a write to DR7 refetches: rob.sv)
   input  x87_stack_t       x87_stack,    // the x87 stack before it (x87_decode.sv)
   input  prefixes_t        prefixes,     // the prefixes before its own
   input  logic [4:0]       step,         // the sequencer's clock within the instruction (0: its first)
@@ -207,6 +208,9 @@ module decoder
   localparam register_t CR0_REGISTER = full_register(CR0);
   function automatic register_t control_register(input logic [2:0] n);   // CR0, CR2, CR3 (opcode_form's set)
     control_register = full_register(n == 3'd0 ? CR0 : n == 3'd2 ? CR2 : CR3);
+  endfunction
+  function automatic register_t debug_register(input logic [2:0] n);     // DR0-DR3, DR6, DR7 (DR4, DR5: DR6's
+    debug_register = full_register(!n[2] ? DR0 + int'(n) : n[0] ? DR7 : DR6);   // and DR7's names)
   endfunction
   function automatic register_t selector_register(input logic [2:0] segment);   // ES ... GS (segment_t's)
     selector_register = full_register(SELECTOR + int'(segment));
@@ -490,11 +494,40 @@ module decoder
             operation.source_b = gpr(rm, 2'd2);
           end else begin
             operation.kind = KIND_SYSTEM;
-            operation.function_code = reg_field == 3'd0 ? 4'(SYSTEM_CR0) : 4'(SYSTEM_CR3);
+            operation.function_code = reg_field == 3'd0 ? 4'(SYSTEM_CR0) : 4'(SYSTEM_MASK);
             operation.size = 2'd2;
             operation.destination = control_register(reg_field);
             operation.source_a = gpr(rm, 2'd2);
+            operation.use_immediate = 1'b1;
+            operation.immediate = 32'hFFFFF018;
           end
+        8'h21, 8'h24: begin               // MOV r32, DRn; MOV r32, TRn (TR3-TR7: opcode_form's set)
+          operation.kind = KIND_MOVE;
+          operation.size = 2'd2;
+          operation.destination = gpr(rm, 2'd2);
+          operation.source_b = opcode[0] ? debug_register(reg_field) : full_register(TR3 - 3 + int'(reg_field));
+        end
+        8'h23:                            // MOV DRn, r32: DR6's and DR7's bits as the model keeps them
+          if (!reg_field[2]) begin
+            operation.kind = KIND_MOVE;
+            operation.size = 2'd2;
+            operation.destination = debug_register(reg_field);
+            operation.source_b = gpr(rm, 2'd2);
+          end else begin
+            operation.kind = KIND_SYSTEM;
+            operation.function_code = 4'(SYSTEM_MASK);
+            operation.size = 2'd2;
+            operation.destination = debug_register(reg_field);
+            operation.source_a = gpr(rm, 2'd2);
+            operation.use_immediate = 1'b1;
+            operation.immediate = reg_field[0] ? 32'hFFFF23FF : 32'h0000E00F;
+          end
+        8'h26: begin                      // MOV TRn, r32
+          operation.kind = KIND_MOVE;
+          operation.size = 2'd2;
+          operation.destination = full_register(TR3 - 3 + int'(reg_field));
+          operation.source_b = gpr(rm, 2'd2);
+        end
         default: begin                    // BSWAP r32 (66h, undefined: the low word cleared, the model's:
           operation.kind = KIND_CONVERT;  // nothing's bytes swapped, merged)
           operation.function_code = 4'(CONVERT_BSWAP);
@@ -1062,9 +1095,11 @@ module decoder
     unknown_uop.size = 2'd2;
     unknown_uop.use_immediate = 1'b1;
     unknown_uop.immediate = event_t'{vector_number: VECTOR_UD, default: '0};
-    // an instruction refused at this CPL: one micro-op that raises #GP(0)
+    // an instruction refused at this CPL: one micro-op that raises #GP(0); at CPL 0, MOV DRn by GD: #DB, BD
     refused_uop = unknown_uop;
-    refused_uop.immediate = event_t'{vector_number: VECTOR_GP, has_code: 1'b1, default: '0};
+    refused_uop.immediate = detected && cpl == 2'd0 ? event_t'{vector_number: VECTOR_DB, code: 16'd1 << DR6_BD,
+                                                               default: '0}
+                                                    : event_t'{vector_number: VECTOR_GP, has_code: 1'b1, default: '0};
     // an x87 instruction with a stack fault, before its long form: one micro-op that takes the assist
     assist_uop = '0;
     assist_uop.assists = 1'b1;
@@ -1148,8 +1183,9 @@ module decoder
   // refused at this CPL (step4_plan.md M6c4, the model's need_cpl0 and need_iopl, before anything else the
   // instruction does, a register form's #UD after it but LGDT's, LIDT's and INVLPG's): CPL 0's (HLT, LTR, LGDT,
   // LIDT, INVLPG, CLTS, INVD, WBINVD, MOV to and from CRn, DRn and TRn), IOPL's (IN, OUT, CLI, STI, and INS and
-  // OUTS without REP: REP's is its setup's, when ECX isn't 0)
-  logic privileged, input_output, refused;
+  // OUTS without REP: REP's is its setup's, when ECX isn't 0); and, after CPL 0's, MOV to or from DRn while
+  // DR7's GD is set (M6f: GD's #DB, a fault)
+  logic privileged, input_output, detected, refused;
   assign privileged = one_byte_map && opcode == 8'hF4
                    || two_byte && (opcode == 8'h06 || opcode == 8'h08 || opcode == 8'h09 || opcode[7:2] == 6'b001000
                                    || opcode == 8'h24 || opcode == 8'h26 || opcode == 8'h00 && reg_field == 3'd3
@@ -1158,8 +1194,9 @@ module decoder
   assign input_output = one_byte_map && (opcode[7:2] == 6'b111001 || opcode[7:2] == 6'b111011 || opcode == 8'hFA
                                          || opcode == 8'hFB
                                          || opcode[7:2] == 6'b011011 && own.repeat_prefix == REPEAT_NONE);
+  assign detected = two_byte && (opcode == 8'h21 || opcode == 8'h23) && general_detect;
   assign refused = !delivers && shape.opcode.form != FORM_PREFIX
-                && (privileged && cpl != 2'd0 || input_output && cpl > flags.privilege);
+                && (privileged && cpl != 2'd0 || input_output && cpl > flags.privilege || detected);
   assign count = missed || !known || stack_faults || refused ? 3'd1 : routine ? routine_count : form_count;
   assign more = !missed && known && !stack_faults && !refused && (routine ? routine_more : beyond_four && !step[0]);
 
@@ -1207,9 +1244,10 @@ module decoder
   assign head = refused ? whole : known ? (reads_before_immediate ? whole - immediate_bytes : whole)
               : shape.opcode.known_opcode ? whole - 4'(two_byte && opcode == 8'hBA)
               : 4'(eip - own.eip) + at + 4'd1;
-  // the boundary after a routine's instruction (M6d): MOV SS and POP SS take no event at the next; IRET unblocks NMI
+  // the boundary after a routine's instruction (M6d): MOV SS and POP SS take no event at the next (M6f: nor an
+  // instruction breakpoint, and they take no single-step trap); IRET unblocks NMI
   after_t routine_after;
-  assign routine_after = !two_byte && (opcode == 8'h8E && reg_field == 3'd2 || opcode == 8'h17) ? AFTER_SHADOW
+  assign routine_after = !two_byte && (opcode == 8'h8E && reg_field == 3'd2 || opcode == 8'h17) ? AFTER_STACK_SHADOW
                        : !two_byte && opcode == 8'hCF ? AFTER_IRET : AFTER_NOTHING;
   always_comb
     for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) begin

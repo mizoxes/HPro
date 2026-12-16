@@ -368,7 +368,7 @@ module routine
     pushed_flags.immediate = image;
   endfunction
   // ... the handler's flags from the pushed (a): an interrupt gate's IF cleared (its type's bit 0 at the gate's
-  // dword's bit 24, in the third temporary); RF cleared (M6f: TF)
+  // dword's bit 24, in the third temporary); TF and RF cleared
   function automatic uop_t handler_flags(input register_t pushed, input logic [31:0] image);
     handler_flags = '0;
     handler_flags.kind = KIND_FLAGS;

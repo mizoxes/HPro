@@ -137,4 +137,5 @@ the data cache, and the main TLB keeps the i486's 32 entries (the P6's data
 TLB has 64, and its walks read through the cache). Both are chapter 21's.
 
 Still to come (chapter 21): the PCD and PWT pins on the data side (D88) and
-CR0.CD, and the debug registers HSoC's `paging_code.asm` needs.
+CR0.CD. HSoC's `paging_code.asm`, which needs the debug registers, runs since
+M6f (15.7).

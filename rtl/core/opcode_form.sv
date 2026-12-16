@@ -54,6 +54,8 @@ module opcode_form
         8'hB2, 8'hB4, 8'hB5: if (memory) form = FORM_ROUTINE; else known = 1'b0;   // LSS, LFS, LGS
         8'h20, 8'h22: known = reg_field == 3'd0 || reg_field == 3'd2 || reg_field == 3'd3;   // MOV r, CRn and
                                                                        // MOV CRn, r (a register form at any mod)
+        8'h21, 8'h23: ;                                                // MOV r, DRn and MOV DRn, r (any mod)
+        8'h24, 8'h26: known = reg_field >= 3'd3;                       // MOV r, TRn and MOV TRn, r: TR3-TR7
         8'hBA:                                                         // BT, BTS, BTR, BTC r/m, imm8
           if (!reg_field[2]) known = 1'b0;
           else if (memory) form = reg_field == 3'd4 ? FORM_LOAD_OPERATION : FORM_READ_MODIFY_WRITE;
