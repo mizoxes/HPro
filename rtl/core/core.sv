@@ -105,12 +105,25 @@ module core
   logic [7:0]             external_vector, inta_vector;
   logic                   head_started;      // the head's access is on the bus (until a retirement, or a flush)
   logic                   passed, shadowing, stack_shadowing, returned;
+  logic                   restarted;         // the head's instruction fetched again after its page walk, not ended
   logic                   debug_taken /* verilator public_flat_rd */;   // a #DB taken at a boundary (M6f: the
   logic                   breakpoint_taken;                             // bench), an instruction breakpoint's
   logic [31:0]            resting_eip;
   logic                   special_request, special_accepted, special_done;
   logic                   special_ending;   // a special cycle asked for, not ended: the core not yet at rest
   logic [3:0]             special_bytes;
+
+  // the nets one section uses before the section that makes them (each made where its comment says)
+  logic [REGISTERS-1:0][31:0] architectural;          // the architectural file (commit's)
+  logic        page_walk, page_walk_supervisor, page_walk_write, walking, walk_faults;   // a page walk's (after
+  logic        walk_done /* verilator public_flat_rd */;   // the ROB that starts it; walk_done counted by tb/quake)
+  logic [31:0] page_walk_linear, page_walk_eip, walk_linear, walk_eip;
+  logic        walk_supervisor, walk_write;
+  logic [2:0]  walk_fault_code;
+  logic        delivering, shuts_down, commit_shutdown;   // an exception's delivery in flight (the ROB's section)
+  breakpoints_t breakpoints;                              // DR0-DR3 and DR7 as they commit (debug's)
+  logic [WIDTH-1:0][3:0]  retire_matches;                 // retirement's (the ROB's)
+  logic [WIDTH-1:0][31:0] allocate_eip, retire_value, retire_eip;
 
   // ---- commit: the clock after retirement, its results go into the architectural file and the map ----
   logic [WIDTH-1:0]       committing, commit_writes_flags, commit_writes_decoded_flags, commit_last;
@@ -395,6 +408,8 @@ module core
     .clk, .reset, .flush(flush_fetch), .flush_target, .fetch_base, .flush_assist(commit_assist),
     .flush_form(commit_assist_form), .cpl(architectural[SELECTOR + int'(SEGMENT_CS)][1:0]),
     .paging(architectural[CR0][CR0_PG]), .general_detect(architectural[DR7][DR7_GD]),
+    .escape_unavailable(architectural[CR0][CR0_EM] || architectural[CR0][CR0_TS]),
+    .wait_unavailable(architectural[CR0][CR0_TS] && architectural[CR0][CR0_MP]),
     .breaking(breakpoints.enabled != '0), .flush_event(commit_event),
     .flush_delivery(commit_delivery), .flush_flags(committed_decoded_flags),
     .flush_returns(committed_returns),
@@ -495,6 +510,10 @@ module core
 
   wakeup_t                  wakeup;
   spec_t [WIDTH-1:0][2:0]   woken_spec;
+  // the load port's write stage and its result (declared here: the load is a producer every port reads)
+  tag_t             load_w_tag, load_result_tag;
+  logic             load_w_valid, load_w_blocked, load_w_failed, load_result_valid;
+  logic [31:0]      load_result_value;
   rename #(.WIDTH(WIDTH), .RETIRES(WIDTH)) u_rename (
     .clk, .reset, .flush, .allocate(dispatch), .uop(renamed), .new_tag, .in_rob, .source_tag, .woken, .woken_now,
     .woken_spec, .wakeup, .load_failed(load_w_failed),
@@ -510,6 +529,7 @@ module core
   uop_t [PORTS-1:0]      issue_uop;
   logic [PORTS-1:0][2:0] issue_in_rob;
   tag_t [PORTS-1:0][2:0] issue_source, grant_source;
+  logic [PORTS-1:0]         port_long_wake;   // each port's long wakeup this clock (integer_port.sv's)
   integer_queue #(.WIDTH(WIDTH)) u_integer_queue (
     .clk, .reset, .flush, .write(dispatch & ~memory_uop & ~x87_uop & ~born_done), .write_uop(renamed),
     .write_tag(new_tag),
@@ -547,7 +567,6 @@ module core
     .issue_load(memory_issue_load), .issue_speculative(memory_issue_speculative));
 
   // ---- the ports: read, then execute or address, ... (each reads the ROB by tag: [port][source]) ----
-  logic [REGISTERS-1:0][31:0] architectural;
   flags_t                     architectural_flags;
   tag_t [READS-1:0]           read_tag;
   logic [READS-1:0]           read_hit;
@@ -610,10 +629,6 @@ module core
     else code_bound <= &limit_of(committed_descriptors[SEGMENT_CS]) ? '1
                      : {1'b0, limit_of(committed_descriptors[SEGMENT_CS])};
 
-  // the load port's write stage and its result (declared here: the load is a producer every port reads)
-  tag_t             load_w_tag, load_result_tag;
-  logic             load_w_valid, load_w_blocked, load_w_failed, load_result_valid;
-  logic [31:0]      load_result_value;
 
   // the time-stamp counter: clocks since reset (RDTSC's halves, read by the integer ports)
   logic [63:0] tsc /* verilator public_flat_rw */;   // (the testbench may set it after reset)
@@ -624,7 +639,7 @@ module core
   logic [PORTS-1:0]         w_fell_through, w_resteer;
   logic [PORTS-1:0][31:0]   w_resteer_target;
   front_state_t [PORTS-1:0] w_resteer_state;
-  logic [PORTS-1:0]         finishing_valid, w_valid, w_redirect, w_raises, port_long_wake, divider_busy_of,
+  logic [PORTS-1:0]         finishing_valid, w_valid, w_redirect, w_raises, divider_busy_of,
                             writes_in_6_of;
   tag_t [PORTS-1:0]         finishing_tag, w_tag, port_long_tag;
   logic                     divider_busy, divider_writes_in_6;
@@ -738,6 +753,18 @@ module core
     .result_assists(load_result_assists), .result_faults(load_result_faults), .result_raises(load_result_raises),
     .result_page_misses(load_result_page_misses), .result_supervisor(load_result_supervisor),
     .result_page_writes(load_result_page_writes), .data_read_mapped, .data_read_readable, .data_read_writes);
+  // the x87 port's signals (the store data port reads its results too; the wakeup, next, its grants)
+  logic             x87_granted, x87_granted_speculative, x87_issue_valid, x87_issue_speculative, x87_w_valid;
+  tag_t             x87_granted_tag, x87_issue_tag, x87_finishing_tag, x87_long_wake_tag, x87_w_tag;
+  logic             x87_finishing_valid, x87_long_wake, x87_granted_long;
+  logic             x87_iterative_busy, x87_iterative_claim;
+  x87_raised_t      x87_w_raised;
+  tag_t [2:0]       x87_grant_source, x87_issue_source;
+  uop_t             x87_issue_uop;
+  logic [2:0]       x87_issue_in_rob;
+  logic [2:0]       x87_read_hit;              // (the x87 port's a and b, the store data's a)
+  x87_value_t [2:0] x87_read_value;
+  x87_value_t       x87_w_result;
   // (the integer queue's speculative grants that a failure cancels wake nobody: its request masks them)
   assign wakeup = '{granted: integer_granted, speculative: integer_granted_speculative, entry_tag: integer_entry_tag,
                     entry_one_clock: integer_entry_one_clock,
@@ -834,18 +861,6 @@ module core
     for (int k = 1; k < WIDTH; k++) if (committing[k]) committed_tail = commit_code_tail[k];
   end
 
-  // the x87 port's signals (the store data port reads its results too)
-  logic             x87_granted, x87_granted_speculative, x87_issue_valid, x87_issue_speculative, x87_w_valid;
-  tag_t             x87_granted_tag, x87_issue_tag, x87_finishing_tag, x87_long_wake_tag, x87_w_tag;
-  logic             x87_finishing_valid, x87_long_wake, x87_granted_long;
-  logic             x87_iterative_busy, x87_iterative_claim;
-  x87_raised_t      x87_w_raised;
-  tag_t [2:0]       x87_grant_source, x87_issue_source;
-  uop_t             x87_issue_uop;
-  logic [2:0]       x87_issue_in_rob;
-  logic [2:0]       x87_read_hit;              // (the x87 port's a and b, the store data's a)
-  x87_value_t [2:0] x87_read_value;
-  x87_value_t       x87_w_result;
   // the store-data port
   logic             data_valid;
   tag_t             data_tag;
@@ -891,6 +906,13 @@ module core
     .finishing_tag(x87_finishing_tag), .w_valid(x87_w_valid), .w_tag(x87_w_tag), .w_result(x87_w_result),
     .w_raised(x87_w_raised));
 
+  // between the store and load queues and the data side (data_memory, below)
+  logic        store_write, store_write_unlocks, store_accepted, store_released, fill_ended, fill_uncached, data_quiet;
+  logic        head_waiting;                   // the oldest load's head access waits for the stores' quiet
+  logic        lines_waiting;                  // a load waits for a line, or to retry once it came
+  logic [31:2] store_write_dword;
+  logic [7:0]  store_write_lanes;
+  logic [63:0] store_write_bytes;
   // ---- the store queue and the load queue ----
   store_queue #(.WIDTH(WIDTH), .RETIRES(WIDTH)) u_store_queue (
     .clk, .reset, .flush, .allocate_count(stores_allocated), .tail(store_tail), .room(store_room),
@@ -926,12 +948,6 @@ module core
     .retry_supervisor);
 
   // ---- the data cache, the write buffer and the bus ----
-  logic        store_write, store_write_unlocks, store_accepted, store_released, fill_ended, fill_uncached, data_quiet;
-  logic        head_waiting;                   // the oldest load's head access waits for the stores' quiet
-  logic        lines_waiting;                  // a load waits for a line, or to retry once it came
-  logic [31:2] store_write_dword;
-  logic [7:0]  store_write_lanes;
-  logic [63:0] store_write_bytes;
   // ---- the code TLB and the code cache (M4d1: its misses read over the bus by data_memory) ----
   // Under paging (M6e) fetch's block is translated by the code TLB in its asking clock, and the code cache is
   // physical. A page the code TLB lacks is turned away while the main TLB's plain lookup, the same clock, fills
@@ -942,6 +958,9 @@ module core
   logic [31:12] code_tlb_frame, code_page_frame;
   logic [127:0] code_bytes;
   assign fetch_user = architectural[SELECTOR + int'(SEGMENT_CS)][1:0] == 2'd3;
+  logic [WIDTH-1:0] cr3_written, cr0_written;   // a write of CR3 commits: the TLBs empty (CR0: the code TLB)
+  logic             tlb_drop;                   // an INVLPG commits: its page leaves both TLBs
+  logic [31:12]     tlb_drop_page;
   code_tlb u_code_tlb (.clk, .reset, .page(fetch_block[31:12]), .user(fetch_user), .mapped(code_tlb_mapped),
     .frame(code_tlb_frame), .used(fetch_request && code_tlb_mapped), .fill(code_refill), .fill_page(fetch_block[31:12]),
     .fill_frame(code_page_frame), .fill_u(code_page_u), .drop(tlb_drop), .drop_page(tlb_drop_page),
@@ -970,9 +989,6 @@ module core
     write_back = 1'b0;
     for (int k = 0; k < WIDTH; k++) write_back |= committing[k] && commit_action[k].kind == COMMIT_WRITE_BACK;
   end
-  logic [WIDTH-1:0] cr3_written, cr0_written;   // a write of CR3 commits: the TLBs empty (CR0: the code TLB)
-  logic             tlb_drop;                   // an INVLPG commits: its page leaves both TLBs
-  logic [31:12]     tlb_drop_page;
   always_comb begin
     tlb_drop = 1'b0;
     tlb_drop_page = '0;
@@ -1049,7 +1065,6 @@ module core
   // and then either, make #DF (code 0), and one raised delivering #DF shuts down: nothing is delivered, and
   // rename holds (step4_plan.md M6c4; M6d: until NMI). The delivery ends at the first instruction to retire whole
   // (its own: its jump always redirects, so nothing of the handler's retires in its clock)
-  logic       delivering, shuts_down, commit_shutdown;
   logic [7:0] delivered_vector;
   event_t     delivered_value;           // the event raised, or #DF
   function automatic logic [1:0] event_class(input logic [7:0] vector);   // 0 benign, 1 contributory, 2 #PF
@@ -1082,7 +1097,6 @@ module core
   // one matched. A delivery (the front end's) is no instruction: neither stepped nor watched (the model's).
   // The head's first byte is compared with the instruction breakpoints, taken at its boundary unless RF is
   // set ----
-  breakpoints_t breakpoints;
   logic         debugging, ending, stepped, trap_pending, breakpoint;
   logic [3:0]   matched, gathered, code_hits;
   logic [31:0]  head_eip;
@@ -1126,6 +1140,7 @@ module core
     .interrupts_enabled(architectural_decoded_flags.interrupts),
     .flags_settling(|(committing & commit_writes_decoded_flags)),
     .head_access(head_started || retry_next && retry_at_head), .passed, .shadowing, .stack_shadowing, .returned,
+    .restarted,
     .trap_pending, .breakpoint, .inta_request, .inta_accepted, .inta_done, .inta_vector, .heads_held,
     .holding(retirement_held), .taken(external_taken), .vector(external_vector), .debug_taken, .breakpoint_taken);
   assign event_raised = rob_event_raised || external_taken || debug_taken || walk_done && walk_faults;
@@ -1157,13 +1172,11 @@ module core
   x87_value_t [WIDTH-1:0] retire_x87_value;
   x87_raised_t [WIDTH-1:0] retire_raised;
   logic [WIDTH-1:0]       allocate_data_pointer, retire_data_pointer, allocate_raises, allocate_assists;
-  logic [WIDTH-1:0]       allocate_page_misses;
+  logic [WIDTH-1:0]       allocate_page_misses, allocate_waits;
   segment_t [WIDTH-1:0]   allocate_segment, retire_segment;
   logic [WIDTH-1:0]       allocate_watched;
-  logic [WIDTH-1:0][3:0]  retire_matches;
   logic [WIDTH-1:0]       retire_kept /* verilator public_flat_rd */;
   logic [WIDTH-1:0][31:0] retire_offset;
-  logic [WIDTH-1:0][31:0] allocate_eip, retire_value, retire_eip;
   flags_t [WIDTH-1:0]     retire_flags;
   always_comb
     for (int k = 0; k < WIDTH; k++) begin
@@ -1193,6 +1206,7 @@ module core
       allocate_raises[k] = raises_x87(renamed[k]);
       allocate_assists[k] = renamed[k].assists;
       allocate_page_misses[k] = renamed[k].fetch_misses;
+      allocate_waits[k] = renamed[k].waits;
       allocate_after[k] = renamed[k].after;
       allocate_store[k] = renamed[k].kind == KIND_STORE_DATA
                        || renamed[k].kind == KIND_LOAD && copies(renamed[k].size, renamed[k].x87_format);
@@ -1205,7 +1219,8 @@ module core
     .allocate_load, .allocate_store, .allocate_branch, .allocate_length, .allocate_fetched_last, .code_bound,
     .allocate_btb, .allocate_code_tail,
     .allocate_done(born_done), .allocate_state_made, .allocate_x87_state, .allocate_x87, .allocate_data_pointer, .allocate_segment, .allocate_watched, .allocate_raises,
-    .allocate_assists, .allocate_page_misses, .fetch_base, .allocate_after, .retire_kept,
+    .allocate_assists, .allocate_page_misses, .allocate_waits, .x87_pending(unmasked), .fetch_base,
+    .allocate_after, .retire_kept,
     .new_tag,
     .room(rob_room),
     .complete(w_valid), .complete_tag(w_tag), .complete_value(w_result), .complete_flags(w_flags),
@@ -1241,11 +1256,6 @@ module core
   // ---- a page walk (step4_plan.md M6e): from a load that missed its page at the ROB's head (flushed behind
   // it, its instruction fetched again, rename held), once the committed stores are written; it fills the TLB
   // and rename goes on, or it faults: #PF raised for that instruction, CR2 the linear address ----
-  logic        page_walk, page_walk_supervisor, page_walk_write, walking, walk_faults;
-  logic        walk_done /* verilator public_flat_rd */;   // (counted by tb/quake)
-  logic [31:0] page_walk_linear, page_walk_eip, walk_linear, walk_eip;
-  logic        walk_supervisor, walk_write;
-  logic [2:0]  walk_fault_code;
   always_ff @(posedge clk) begin
     if (reset) walking <= 1'b0;
     else if (page_walk) walking <= 1'b1;
@@ -1254,6 +1264,12 @@ module core
       {walk_linear, walk_supervisor, walk_write, walk_eip} <= {page_walk_linear, page_walk_supervisor, page_walk_write,
                                                                page_walk_eip};
   end
+  // an instruction's walk (not a delivery's) can't be cut: NMI and INTR wait for the instruction it fetches again
+  // to end, as on HSoC's CPU (interrupts.sv; its tests/cpu/tlb_miss_irq.asm), or for its fault
+  always_ff @(posedge clk)
+    if (reset) restarted <= 1'b0;
+    else if (page_walk && !delivering) restarted <= 1'b1;
+    else if (passed || event_raised) restarted <= 1'b0;
 
   logic [1:0] loads_retiring, stores_retiring;
   always_comb begin

@@ -139,6 +139,8 @@ module x87_trigonometric
   started_t s;
   always_ff @(posedge clk) if (start) s <= '{sine, tangent, x.sign, x.significand, exponent};
 
+  // x times 1/P (the reduction's, below)
+  logic [135:0] x_by_reciprocal;
   // ---- the unit's shifter: |x| in the reduction's fixed point (from 1: m 2^(e-63), its lsb 2^-65; e from -1),
   // q (from M: x times 1/P's bits from 2^72, by 2^(e-63)), |x| in a's (given every other clock: from REDUCED-1)
   // ----
@@ -153,8 +155,7 @@ module x87_trigonometric
   // q from |x| times 1/P (its 72 bits, truncated: x m 2^(e-63), the product's lsb 2^(e-135)), truncated: below
   // 2^63 the product is short of x/P by under 2^-9, so q is x/P's floor or one less; then r = |x| - q P in fixed
   // point (its lsb 2^-65: |x| from P/2 on has none below it, nor P), in [0, P (1 + 2^-9)), and one step down to
-  // |r| <= P/2
-  logic [135:0] x_by_reciprocal;
+  // |r| <= P/2 (x_by_reciprocal declared above)
   x87_fixed_multiply #(.A_BITS(64), .B_BITS(72), .STAGES(M)) u_quotient (.clk, .a(x.significand),
     .b(HALF_PI_RECIPROCAL), .product(x_by_reciprocal));
   logic [63:0] q_estimate;                           // (the product's bits below the binary point: 135 - e)
@@ -221,6 +222,10 @@ module x87_trigonometric
       table_cosine <= fixed_t'(COSINE_TABLE[k]);
     end
 
+  // the tangent's N and D, 1/D's seed and their steps (its iteration below)
+  fixed_t             numerator, denominator, seed, n_step, d_step, quotient;
+  logic [13:0]        seed_entry;            // (a block RAM's word: read alone, as a block RAM reads)
+  assign seed = fixed_t'(seed_entry) <<< 68;
   // ---- the series: the bank's four multiplies, their inputs by the step ----
   fixed_t       u, x_lead, y_lead, xu, yu, q_sine, q_cosine, sine_value, cosine_value;
   always_comb begin
@@ -280,10 +285,7 @@ module x87_trigonometric
   assign to_normalize[1] = 100'(quadrant[0] ? sine_sum : cosine_sum);
 
   // ---- the tangent: N and D normalized to [1, 2) (the quotient's exponent their difference), 1/D seeded, then
-  // N and D times F = 2 - D: D goes to 1, N to N / D ----
-  fixed_t             numerator, denominator, seed, n_step, d_step, quotient;
-  logic [13:0]        seed_entry;            // (a block RAM's word: read alone, as a block RAM reads)
-  assign seed = fixed_t'(seed_entry) <<< 68;
+  // N and D times F = 2 - D: D goes to 1, N to N / D (N, D, the seed and the steps declared above) ----
   logic signed [17:0] quotient_scale;
   always_ff @(posedge clk) begin
     if (elapsed == 6'(NORMALIZED)) begin

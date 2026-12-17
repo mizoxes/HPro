@@ -5,9 +5,10 @@
 // model's IN does), so a port read twice, or read early, shows in the
 // ports' compare. Each transfer waits 0 to
 // max_wait clocks; a read transfer ends with BRDY# (burst_percent) or RDY#;
-// KEN# makes every read a line, except in the uncached window (E000h to
+// KEN# makes every data read a line, except in the uncached window (E000h to
 // FFFFh, for odd seeds: the board's VRAM, M2c) and a read with PCD (the core caches
-// nothing of it: the data book, 6.2.12); BOFF# comes at random (boff_rate per
+// nothing of it: the data book, 6.2.12); a code read is a line whatever KEN# (it decides
+// only the line's install, as on HSoC's tb/cpu); BOFF# comes at random (boff_rate per
 // 1000 clocks), abandoning the cycle under way. The protocol is checked as it
 // goes (the data book's chapter 7, HSoC's board/bus/bus.h): one cycle at a
 // time, the burst order, BLAST# on a cycle's last transfer and only there,
@@ -45,7 +46,8 @@ struct BusSlave {
     uint32_t io_dword = 0, io_value = 0;
     uint32_t dword = 0, first = 0;   // the transfer's address >> 2, and the burst order's first
     int wait = 0;
-    bool line_reading = false;       // a read KEN# made a line: its transfers so far
+    bool code = false;               // the cycle is a code read
+    bool line_reading = false;       // a line read (a code read's, or a data read's KEN# made one): its transfers so far
     int line_count = 0;
     bool continuing = false;         // a line ended early by RDY#: the next cycle goes on with it
     uint32_t continue_line = 0, continue_first = 0;
@@ -128,6 +130,7 @@ struct BusSlave {
             inta = own && !core.bus_w_r;
             write = core.bus_w_r && !special;
             io = !core.bus_m_io && !own;
+            code = core.bus_m_io && !core.bus_d_c && !core.bus_w_r;
             if (special) {
                 unsigned enabled = ~core.bus_be_n & 15;
                 if (dword != 0 || (enabled != 4 && enabled != 1)) return error("a special cycle not HLT's or a shutdown's");
@@ -204,8 +207,8 @@ struct BusSlave {
         }
         for (int k = 0; k < 4; k++) value |= (uint32_t)memory[place(dword * 4 + k, mask)] << (8 * k);
         core.bus_d_in = value;
-        // the line: KEN# active at the edge before its first transfer
-        if (!line_reading && ken_before && !pcd) { line_reading = true; line_count = 0; lines++; }
+        // the line: a code read, or KEN# active at the edge before its first transfer
+        if (!line_reading && (code || ken_before && !pcd)) { line_reading = true; line_count = 0; lines++; }
         if (line_reading) {
             bool line_last = ++line_count == 4;
             if (last != line_last) return error(last ? "BLAST# before a line's last transfer" : "no BLAST# on a line's last transfer");

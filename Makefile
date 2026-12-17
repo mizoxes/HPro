@@ -183,6 +183,18 @@ quake_asm_trace: $(BUILD)/qtrace $(BUILD)/quake_asm/quake.bin $(BUILD)/quake/id1
 	$(BUILD)/qtrace $(BUILD)/quake_asm/quake.bin $(BUILD)/quake/id1/pak0.pak $(BUILD)/quake/args.txt \
 	  $(BUILD)/quake_asm/trace.bin > $(BUILD)/quake_asm/trace.log 2>&1
 	@tail -3 $(BUILD)/quake_asm/trace.log
+# the assembly build timed by the board's HIT, as quake_real_time: build/quake_asm_real_time
+$(BUILD)/quake_asm_real_time/quake.bin: $(QUAKE_ASM_OBJS) $(QUAKE_PORT) tests/quake/quake.ld \
+                                        $(wildcard tests/quake/include/*.h)
+	@mkdir -p $(@D)
+	$(QUAKE_ASM_CC) -DQUAKE_REAL_TIME=1 -nostdlib -static -Wl,-m,elf_i386 -Wl,-T,tests/quake/quake.ld \
+	  -Wl,--build-id=none -Wl,--no-warn-rwx-segments -o $(BUILD)/quake_asm_real_time/quake.elf $(QUAKE_PORT) \
+	  $(QUAKE_ASM_OBJS)
+	objcopy -O binary $(BUILD)/quake_asm_real_time/quake.elf $@
+.PHONY: quake_asm_real_time
+quake_asm_real_time: $(BUILD)/quake_asm_real_time/quake.bin quake_files
+	ln -sfn ../quake/id1 $(BUILD)/quake_asm_real_time/id1
+	ln -sf ../quake/args.txt $(BUILD)/quake_asm_real_time/args.txt
 
 # ---- the core alone against the model (tb/core; step 4's milestones, docs/notes/step4_plan.md) ----
 # core_random: CORE_SEEDS random programs in each of the milestones' modes so far, each run to its `jmp $`
@@ -347,12 +359,12 @@ core_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 .PHONY: core_interrupts
 core_interrupts: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@mkdir -p $(BUILD)/core_interrupts
-	@for p in interrupts $(HSOC)/tests/cpu/sti_rep_irq $(HSOC)/tests/cpu/ext_converted; do \
+	@for p in interrupts $(HSOC)/tests/cpu/sti_rep_irq $(HSOC)/tests/cpu/ext_converted $(HSOC)/tests/cpu/tlb_miss_irq; do \
 	  source=$$( [ -f $$p.asm ] && echo $$p.asm || echo tb/core/$$p.asm ); p=$$(basename $$p); \
 	  $(BUILD)/hasm $$source -I $(HSOC)/tests/programs -o $(BUILD)/core_interrupts/$$p.bin && \
 	  for s in 0 1 2 3 4 5 6 7; do HPRO_VERDICT=1 $(BUILD)/core_tb/Vcore $(BUILD)/core_interrupts/$$p.bin $$s > /dev/null || \
 	    { echo "core_interrupts: $$p failed on bus seed $$s"; exit 1; }; \
-	done; done; echo "core_interrupts: interrupts, sti_rep_irq and ext_converted on 8 buses"
+	done; done; echo "core_interrupts: interrupts, sti_rep_irq, ext_converted and tlb_miss_irq on 8 buses"
 # core_lock: tb/core/lock.asm (the locked forms on lines held and not, crossing, uncached) on 16 buses
 .PHONY: core_lock
 core_lock: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
@@ -495,25 +507,32 @@ core_x87_exponent: rtl/core/x87_exponent.sv $(X87_ROUNDING) rtl/core/hpro_pkg.sv
 	  || { cat $(BUILD)/core_x87_exponent.log; exit 1; }
 	@$(BUILD)/core_x87_exponent/Vx87_exponent 1000000 > $(BUILD)/core_x87_exponent.out; status=$$?; \
 	  sed 's/^/core_x87_exponent: /' $(BUILD)/core_x87_exponent.out; exit $$status
-# core_directed: HSoC's directed programs in the integer set, each against the model to its end (`jmp $` or
-# HLT) on 4 buses: its tests/cpu ones and h86's (H86_REF's tests/programs, edited by HSoC's tests/h86/adapt.sed
-# as HSoC's cpu_h86 does; both trees read, never written), the x87's among them (M5d5). The rest need M6
-# (system: h86's stack, its IOPL and IF; muldiv, ud: #DE, #UD with no handler; ucode: CLI; and the x87 ones
-# that use it: cross_fill and fld_m64 LGDT and CR0.CD, ext_converted interrupts, x87_reserved #UD and #NM).
+# core_directed: HSoC's directed programs, each against the model to its end (`jmp $` or HLT) on 4 buses: its
+# tests/cpu ones and h86's (H86_REF's tests/programs, edited by HSoC's tests/h86/adapt.sed as HSoC's cpu_h86
+# does; both trees read, never written), the x87's among them (M5d5); h86's DIRECTED_H86_SHUTDOWN run to the
+# shutdown they end in (a fault with no handler: HSoC's H86_LOCKSTEP), in step with the model's. Still to come
+# (M6g, step4_plan.md): x87_reserved and h86's fpu (#NM); the pins cache_disable and code_pcd check on HSoC's
+# bench (PCD, PWT), which this one doesn't see. (tlb_miss_irq is core_interrupts'.)
 HSOC ?= $(HOME)/HSoC
 H86_REF ?= $(HOME)/hcore/ref/h86
-DIRECTED_HSOC := fill_race flags_store io lock smc store_under_install x87 x87_images16 x87_pending x87_tininess
-DIRECTED_H86  := agi alu atomic bits branch loop mdtime mem memstress misc shifts string
+DIRECTED_HSOC := fill_race flags_store io lock smc store_under_install x87 x87_images16 x87_pending x87_tininess \
+                 call_far_m code_tlb_order cs_base cs_limit fresh_code near16 cross_fill fld_m64 cache_disable code_pcd
+DIRECTED_H86  := agi alu atomic bits branch loop mdtime mem memstress misc shifts string \
+                 cs far interrupts misspen nt paging seg segld stack segtime ud87img cache ucode
+DIRECTED_H86_SHUTDOWN := muldiv ud ud87
 .PHONY: core_directed
 core_directed: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@mkdir -p $(BUILD)/core_directed
 	@cp $(H86_REF)/tests/programs/pm.inc $(BUILD)/core_directed/
 	@for p in $(DIRECTED_HSOC); do $(BUILD)/hasm $(HSOC)/tests/cpu/$$p.asm -o $(BUILD)/core_directed/$$p.bin > /dev/null || exit 1; done
-	@for p in $(DIRECTED_H86); do sed -f $(HSOC)/tests/h86/adapt.sed $(H86_REF)/tests/programs/$$p.asm > $(BUILD)/core_directed/$$p.asm; \
+	@for p in $(DIRECTED_H86) $(DIRECTED_H86_SHUTDOWN); do \
+	  sed -f $(HSOC)/tests/h86/adapt.sed $(H86_REF)/tests/programs/$$p.asm > $(BUILD)/core_directed/$$p.asm; \
 	  $(BUILD)/hasm $(BUILD)/core_directed/$$p.asm -o $(BUILD)/core_directed/$$p.bin > /dev/null || exit 1; done
-	@for p in $(DIRECTED_HSOC) $(DIRECTED_H86); do for s in 0 1 2 3; do \
-	  $(BUILD)/core_tb/Vcore $(BUILD)/core_directed/$$p.bin $$s > /dev/null || { echo "core_directed: $$p failed on bus seed $$s"; exit 1; }; \
-	done; done; echo "core_directed: $(words $(DIRECTED_HSOC) $(DIRECTED_H86)) programs passed on 4 buses"
+	@for p in $(DIRECTED_HSOC) $(DIRECTED_H86) $(DIRECTED_H86_SHUTDOWN); do for s in 0 1 2 3; do \
+	  env $$(echo " $(DIRECTED_H86_SHUTDOWN) " | grep -q " $$p " && echo HPRO_TO_SHUTDOWN=1) \
+	    $(BUILD)/core_tb/Vcore $(BUILD)/core_directed/$$p.bin $$s > /dev/null \
+	    || { echo "core_directed: $$p failed on bus seed $$s"; exit 1; }; \
+	done; done; echo "core_directed: $(words $(DIRECTED_HSOC) $(DIRECTED_H86) $(DIRECTED_H86_SHUTDOWN)) programs passed on 4 buses"
 # core_fo4: the whole core in FO4 (spec §3 rule 1, D4): sv2v first (Yosys reads too little SystemVerilog; then
 # tools/split_literals.py, as the x87's tables are numbers too long for Yosys's scanner), the
 # block RAMs and the DSP multipliers as black boxes timed as flops (rtl/lib/fo4). ABC's figure is the authority;

@@ -70,17 +70,18 @@
 //                          read locked, its busy bit set (staged too) and
 //                          written, the low dword read (staged), then TR's
 //                          selector, whose commit takes the staged descriptor;
-//   an event's delivery    the dword at the gate's byte 2 (its selector, the
-//     (18, 20 with an      gate's type above it), the gate checked
-//     error code; the      (PROTECTION_GATE), the handler's code
-//                          descriptor (as a far transfer's, or its long
-//     i486's 44): INT n,   form), the gate's offset as two words, the
-//     INT 3, the front     handler's linear address, EFLAGS (RF set by a
-//     end's pseudo         fault), then CS, EIP and the error code pushed,
-//     instruction          the
-//                          flags (IF cleared by an interrupt gate), CS's
-//                          selector, ESP, and a jump that always redirects
-//                          (step4_plan.md M6c1);
+//   an event's delivery    the gate's first dword read, the dword at its
+//     (20, 22 with an      byte 2 (its selector, the gate's type above it),
+//     error code; the      its second dword (the two values unused: a #PF's
+//     i486's 44): INT n,   CR2 the model's), the gate checked
+//     INT 3, the front     (PROTECTION_GATE), the handler's code descriptor
+//     end's pseudo         (as a far transfer's, or its long form), the
+//     instruction          gate's offset (its second dword, the word at its
+//                          byte 0 merged), the handler's linear address,
+//                          EFLAGS (RF set by a fault), then CS, EIP and the
+//                          error code pushed, the flags (IF cleared by an
+//                          interrupt gate), CS's selector, ESP, and a jump
+//                          that always redirects (step4_plan.md M6c1);
 //   IRET (10; 20)          CS's selector and EIP popped, EFLAGS's read
 //                          checked, CS's descriptor, the linear address,
 //                          EFLAGS popped (POPF's: FLAGS_LOAD), CS, ESP, the
@@ -344,18 +345,23 @@ module routine
     gate_checked.immediate = gate_check_t'{software: of.software, external: !of.software,
                                            vector_number: of.vector_number, default: '0};
   endfunction
-  // ... its offset into the temporary: its high word, shifted, its low word merged
-  function automatic uop_t [2:0] gate_offset(input logic [7:0] vector);
-    gate_offset[0] = load_into(gate_access(vector, 32'd6, 2'd1), TEMPORARY_REGISTER, 1'b0);
-    gate_offset[1] = '0;
-    gate_offset[1].kind = KIND_SHIFT;
-    gate_offset[1].function_code = 4'd4;   // (SHL's; the flags untouched)
-    gate_offset[1].size = 2'd2;
-    gate_offset[1].destination = TEMPORARY_REGISTER;
-    gate_offset[1].source_a = TEMPORARY_REGISTER;
-    gate_offset[1].use_immediate = 1'b1;
-    gate_offset[1].immediate = 32'd16;
-    gate_offset[2] = load_into(gate_access(vector, 32'd0, 2'd1), TEMPORARY_REGISTER, 1'b1);
+  // the gate read as the model reads it, its two dwords in order before its check, so the delivery's first
+  // access to a gate byte not present is the model's (a #PF's CR2 the model's, wherever the gate's pages part):
+  // its first dword, the dword at byte 2 (the gate's: below), its second dword, each faulting only on bytes past
+  // those before it; the two dwords' values unused. The first's index is a zero made by the micro-op before
+  // (`gate_pace`), so the dword at byte 2, which the delivery waits on, takes the load port first
+  function automatic uop_t gate_pace();
+    gate_pace = move(TEMPORARY2_REGISTER, NO_REGISTER, 32'd0, 2'd2);
+  endfunction
+  function automatic uop_t [1:0] gate_read(input logic [7:0] vector);
+    for (int i = 0; i < 2; i++) gate_read[i] = load_into(gate_access(vector, 32'(4 * i), 2'd2), NO_REGISTER, 1'b0);
+    gate_read[0].source_b = TEMPORARY2_REGISTER;
+  endfunction
+  // ... its offset into the temporary: its second dword (the offset's high word above the type), its low word
+  // merged
+  function automatic uop_t [1:0] gate_offset(input logic [7:0] vector);
+    gate_offset[0] = load_into(gate_access(vector, 32'd4, 2'd2), TEMPORARY_REGISTER, 1'b0);
+    gate_offset[1] = load_into(gate_access(vector, 32'd0, 2'd1), TEMPORARY_REGISTER, 1'b1);
   endfunction
   // ... EFLAGS to push (`image`: RF set by a fault's) into `destination`, read in flight
   function automatic uop_t pushed_flags(input register_t destination, input logic [31:0] image);
@@ -450,9 +456,10 @@ module routine
     logic          has_code;           // a delivery's error code pushed
   } segment_form_t;
   typedef enum logic [5:0] {
-    SEG_NONE, SEG_POPPED_SELECTOR, SEG_STACK_SELECTOR, SEG_MODRM_SELECTOR, SEG_DIRECT_SELECTOR, SEG_GATE,
+    SEG_NONE, SEG_POPPED_SELECTOR, SEG_STACK_SELECTOR, SEG_MODRM_SELECTOR, SEG_DIRECT_SELECTOR, SEG_GATE_PACE,
+    SEG_GATE_READ[2], SEG_GATE,
     SEG_GATE_CHECKED, SEG_OFFSET, SEG_EFLAGS_CHECKED, SEG_WHOLE, SEG_HIGH_CHECKED, SEG_SET[5], SEG_LOW, SEG_HIGH,
-    SEG_BASE, SEG_GATE_OFFSET[3], SEG_HANDLER_ADDRESS, SEG_PUSHED_FLAGS, SEG_FRAME[8],
+    SEG_BASE, SEG_GATE_OFFSET[2], SEG_HANDLER_ADDRESS, SEG_PUSHED_FLAGS, SEG_FRAME[8],
     SEG_POPPED_EFLAGS, SEG_FLAGS, SEG_DIRECT_OFFSET, SEG_CALL[4], SEG_SELECTOR_REGISTER,
     SEG_STACK_MOVE, SEG_POINTER_REGISTER, SEG_HANDLER_JUMP, SEG_FAR_JUMP, SEG_ITEMS
   } segment_item_t;
@@ -476,8 +483,11 @@ module routine
     if (by_return) segment_order.items[n++] = SEG_STACK_SELECTOR;
     if (of.kind == BY_MOVE_FROM_MEMORY || pointer_read) segment_order.items[n++] = SEG_MODRM_SELECTOR;
     if (by_direct) segment_order.items[n++] = SEG_DIRECT_SELECTOR;
-    if (by_delivery) begin             // (the dword at the gate's byte 2: the selector, the gate's type above it)
+    if (by_delivery) begin             // (the gate read, the dword at its byte 2 the selector, the gate's type
+      segment_order.items[n++] = SEG_GATE_PACE;    // above it)
+      segment_order.items[n++] = SEG_GATE_READ0;
       segment_order.items[n++] = SEG_GATE;
+      segment_order.items[n++] = SEG_GATE_READ1;
       segment_order.items[n++] = SEG_GATE_CHECKED;
     end
     if (by_iret) segment_order.items[n++] = SEG_STACK_SELECTOR;
@@ -493,7 +503,7 @@ module routine
       segment_order.items[n++] = SEG_BASE;
     end
     if (offset_read && of.long_form) segment_order.items[n++] = SEG_OFFSET;
-    if (by_delivery) for (int i = 0; i < 3; i++) segment_order.items[n++] = segment_item_t'(int'(SEG_GATE_OFFSET0) + i);
+    if (by_delivery) for (int i = 0; i < 2; i++) segment_order.items[n++] = segment_item_t'(int'(SEG_GATE_OFFSET0) + i);
     if (to_handler) segment_order.items[n++] = SEG_HANDLER_ADDRESS;
     if (by_delivery) begin             // EFLAGS (RF set by a fault), CS and EIP pushed, and the error code
       segment_order.items[n++] = SEG_PUSHED_FLAGS;
@@ -530,7 +540,8 @@ module routine
   always_comb begin
     automatic uop_t [4:0] sets = accessed_set(selector, TEMPORARY2_REGISTER, TEMPORARY_REGISTER);
     automatic uop_t [1:0] read = halves(TEMPORARY2_REGISTER, TEMPORARY_REGISTER);
-    automatic uop_t [2:0] offset_of_gate = gate_offset(delivery.vector_number);
+    automatic uop_t [1:0] offset_of_gate = gate_offset(delivery.vector_number);
+    automatic uop_t [1:0] read_of_gate = gate_read(delivery.vector_number);
     automatic uop_t       modrm_selector = load_into(modrm_address, TEMPORARY3_REGISTER, 1'b0);
     automatic logic [31:0] stack_move;  // the stack's move: a pop's, a far CALL's, a delivery's, IRET's, RETF's
     modrm_selector.kind = KIND_LOAD;
@@ -550,6 +561,8 @@ module routine
                                                   1'b0);
     segment_items[SEG_MODRM_SELECTOR] = modrm_selector;
     segment_items[SEG_DIRECT_SELECTOR] = move(TEMPORARY3_REGISTER, NO_REGISTER, 32'(last_word), 2'd2);
+    segment_items[SEG_GATE_PACE] = gate_pace();
+    for (int i = 0; i < 2; i++) segment_items[int'(SEG_GATE_READ0) + i] = read_of_gate[i];
     segment_items[SEG_GATE] = load_into(gate_access(delivery.vector_number, 32'd2, 2'd2), TEMPORARY3_REGISTER, 1'b0);
     segment_items[SEG_GATE_CHECKED] = gate_checked(delivery);
     segment_items[SEG_OFFSET] = offset_load;
@@ -563,7 +576,7 @@ module routine
     segment_items[SEG_HIGH].destination = TEMPORARY2_REGISTER;
     segment_items[SEG_BASE] = system(SYSTEM_DESCRIPTOR_BASE, TEMPORARY2_REGISTER, TEMPORARY_REGISTER);
     segment_items[SEG_BASE].source_b = TEMPORARY2_REGISTER;
-    for (int i = 0; i < 3; i++) segment_items[int'(SEG_GATE_OFFSET0) + i] = offset_of_gate[i];
+    for (int i = 0; i < 2; i++) segment_items[int'(SEG_GATE_OFFSET0) + i] = offset_of_gate[i];
     // the handler's (the return's) linear address
     segment_items[SEG_HANDLER_ADDRESS] = lea(TEMPORARY_REGISTER, TEMPORARY_REGISTER, TEMPORARY2_REGISTER, 2'd0,
                                              32'd0, 2'd2);
@@ -682,16 +695,17 @@ module routine
     RING_NONE, RING_OFFSET, RING_SELECTOR, RING_EFLAGS, RING_CODE_WHOLE, RING_CODE_HIGH, RING_CODE_SET[5],
     RING_SECOND_LOW, RING_SECOND_HIGH, RING_DESCRIPTOR_BASE, RING_LINEAR, RING_OUTER_ESP, RING_OUTER_SELECTOR,
     RING_OUTER_LEVEL, RING_OUTER_WHOLE, RING_OUTER_HIGH, RING_OUTER_SET[5], RING_FIFTH_LOW, RING_FIFTH_HIGH,
-    RING_RETURNED_FLAGS, RING_OUTER_SS, RING_OUTER_ESP_MOVE, RING_CODE_STAGED, RING_CODE_OFFSET, RING_GATE,
+    RING_RETURNED_FLAGS, RING_OUTER_SS, RING_OUTER_ESP_MOVE, RING_CODE_STAGED, RING_CODE_OFFSET, RING_GATE_PACE,
+    RING_GATE_READ[2], RING_GATE,
     RING_GATE_CHECKED, RING_HANDLER_WHOLE, RING_HANDLER_HIGH, RING_HANDLER_CHECKED, RING_HANDLER_SELECTOR,
     RING_TASK_STACK, RING_INNER_ESP, RING_INNER_SELECTOR, RING_INNER_LEVEL, RING_INNER_WHOLE, RING_INNER_HIGH,
     RING_INNER_SET[5], RING_STACK_OFFSET, RING_ROOM, RING_DIFFERENCE, RING_DIFFERENCE_LEVEL, RING_STACK_BASE,
     RING_FRAME_TOP, RING_PUSHED_FLAGS, RING_FRAME[12], RING_HANDLER_FLAGS, RING_INNER_SS, RING_INNER_ESP_MOVE,
-    RING_HANDLER_BASE, RING_HANDLER_OFFSET, RING_GATE_OFFSET[3], RING_HANDLER_LINEAR, RING_CS, RING_JUMP, RING_ITEMS
+    RING_HANDLER_BASE, RING_HANDLER_OFFSET, RING_GATE_OFFSET[2], RING_HANDLER_LINEAR, RING_CS, RING_JUMP, RING_ITEMS
   } ring_item_t;
   typedef struct packed {
     logic [5:0]        count;
-    ring_item_t [55:0] items;          // (fourteen clocks of four)
+    ring_item_t [59:0] items;          // (fifteen clocks of four)
   } ring_order_t;
   function automatic ring_order_t ring_order(input ring_form_t of);
     automatic logic iret = of.kind == OUTWARD_IRET;
@@ -738,7 +752,10 @@ module routine
     end else begin
       // the gate; the handler's descriptor checked (as a handler's), its high dword into the temporary; the
       // gate's selector made the handler's level (its DPL)
+      ring_order.items[n++] = RING_GATE_PACE;
+      ring_order.items[n++] = RING_GATE_READ0;
       ring_order.items[n++] = RING_GATE;
+      ring_order.items[n++] = RING_GATE_READ1;
       ring_order.items[n++] = RING_GATE_CHECKED;
       if (!of.code_long) begin
         ring_order.items[n++] = RING_HANDLER_WHOLE;
@@ -787,7 +804,7 @@ module routine
         ring_order.items[n++] = RING_SECOND_HIGH;
         ring_order.items[n++] = RING_DESCRIPTOR_BASE;
       end
-      for (int i = 0; i < 3; i++) ring_order.items[n++] = ring_item_t'(int'(RING_GATE_OFFSET0) + i);
+      for (int i = 0; i < 2; i++) ring_order.items[n++] = ring_item_t'(int'(RING_GATE_OFFSET0) + i);
       ring_order.items[n++] = RING_HANDLER_LINEAR;
     end
     ring_order.items[n++] = RING_CS;
@@ -812,7 +829,8 @@ module routine
     automatic uop_t [4:0] inner_sets = accessed_set(TEMPORARY5_REGISTER, TEMPORARY2_REGISTER, TEMPORARY_REGISTER);
     automatic uop_t [1:0] at_second = halves(TEMPORARY2_REGISTER, TEMPORARY_REGISTER);
     automatic uop_t [1:0] at_fifth = halves(TEMPORARY5_REGISTER, TEMPORARY_REGISTER);
-    automatic uop_t [2:0] offset_of_gate = gate_offset(delivery.vector_number);
+    automatic uop_t [1:0] offset_of_gate = gate_offset(delivery.vector_number);
+    automatic uop_t [1:0] read_of_gate = gate_read(delivery.vector_number);
     ring_items[RING_NONE] = '0;
     ring_items[RING_OFFSET] = load_into(stack_access(KIND_LOAD, ESP, 32'd0, size), TEMPORARY4_REGISTER, 1'b0);
     ring_items[RING_SELECTOR] = load_into(stack_access(KIND_LOAD, ESP, bytes, 2'd1), TEMPORARY3_REGISTER, 1'b0);
@@ -843,6 +861,8 @@ module routine
     ring_items[RING_OUTER_ESP_MOVE] = lea(ESP, TEMPORARY_REGISTER, NO_REGISTER, 2'd0, popped_bytes, 2'd2);
     ring_items[RING_CODE_STAGED] = whole(TEMPORARY3_REGISTER, USE_NONE, NO_REGISTER);
     ring_items[RING_CODE_OFFSET] = system(SYSTEM_DESCRIPTOR_OFFSET, TEMPORARY5_REGISTER, TEMPORARY3_REGISTER);
+    ring_items[RING_GATE_PACE] = gate_pace();
+    for (int i = 0; i < 2; i++) ring_items[int'(RING_GATE_READ0) + i] = read_of_gate[i];
     ring_items[RING_GATE] = load_into(gate_access(delivery.vector_number, 32'd2, 2'd2), TEMPORARY3_REGISTER, 1'b0);
     ring_items[RING_GATE_CHECKED] = gate_checked(delivery);
     ring_items[RING_HANDLER_WHOLE] = whole(TEMPORARY3_REGISTER, inner_handler, NO_REGISTER);
@@ -894,7 +914,7 @@ module routine
     ring_items[RING_INNER_ESP_MOVE] = lea(ESP, TEMPORARY4_REGISTER, NO_REGISTER, 2'd0, -inner_frame, 2'd2);
     ring_items[RING_HANDLER_BASE] = whole(TEMPORARY3_REGISTER, USE_NONE, TEMPORARY2_REGISTER);
     ring_items[RING_HANDLER_OFFSET] = system(SYSTEM_DESCRIPTOR_OFFSET, TEMPORARY2_REGISTER, TEMPORARY3_REGISTER);
-    for (int i = 0; i < 3; i++) ring_items[int'(RING_GATE_OFFSET0) + i] = offset_of_gate[i];
+    for (int i = 0; i < 2; i++) ring_items[int'(RING_GATE_OFFSET0) + i] = offset_of_gate[i];
     ring_items[RING_HANDLER_LINEAR] = lea(TEMPORARY4_REGISTER, TEMPORARY_REGISTER, TEMPORARY2_REGISTER, 2'd0, 32'd0,
                                           2'd2);
     ring_items[RING_CS] = move(CS_SELECTOR, TEMPORARY3_REGISTER, 32'd0, 2'd1);

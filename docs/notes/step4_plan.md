@@ -1997,6 +1997,13 @@ programs in core_random, D21's rows, mutants.
       write). *Decided: not now.* D21 counts instructions, the board's Quake runs flat, and the paged frame
       loses 3%; queued for step 5: walks that read through the data cache (the P6's page miss handler does) and
       the P6's 64 data TLB entries (ours the i486's 32), each measured on this run.
+      *The assembly build on the core (run 2026-12-16, `make quake_core_asm`, `make quake_core_asm_paged`: id's
+      x86 renderer, build/quake_asm, 227M instructions to the C build's 344M):* all 80 frames, every screen the
+      model's, both runs. Frames 5-80: **3.151M clocks a frame** unpaged (0.79 instructions a clock; the C
+      build's 4.144M at 0.94), **3.367M paged** (+6.9%: some 12,000-13,000 walks a frame, the C build's 5,500;
+      the renderer's spans and surfaces reach more pages). With memory at its best: 47.6 fps at 150 MHz, 63.5
+      at 200 unpaged; 44.5 and 59.4 paged. Perf had 0.70 of the C build's clocks, the core 0.76: why the
+      assembly retires fewer instructions a clock is not yet known, and is for step 5, with the paged walks.
       *The ablation table, measured (build/perf/ablation: run.sh, split.sh, settings.sh; perf's new `p6_ports`,
       the PPro's binding of multiplies, divides and the x87 to port 0).* Quake's frames 5-40, clocks a frame, C
       build and assembly build, every row on the board's DDR4 (30 clocks to a line's first dword), HPro's
@@ -2083,6 +2090,118 @@ programs in core_random, D21's rows, mutants.
   aren't given to the model (a far call's accessed bit given so left the model's page clean of D).
 - **M6g: the x87's events and the cache's system side**: #MF, #NM (CR0's EM, MP, TS, WAIT), the snoop of a dirty
   line (HITM#), PCD and PWT on the bus. Then HSoC's remaining directed programs and h86's (muldiv, ud, ucode).
+  **Surveyed (2026-12-16, each run once on bus 0 by the M6f core):** of HSoC's tests/cpu not yet in a target,
+  call_far_m, code_tlb_order, cs_base, cs_limit, fresh_code, near16, cross_fill, fld_m64 pass, and cache_disable
+  and code_pcd pass as far as the bench sees (it checks no pin: PCD and PWT on the bus are M6g's); of h86's
+  (HSoC's H86_CPU and H86_LOCKSTEP), cs, far, interrupts, misspen, paging, seg, segld, stack, segtime, ud87img,
+  cache and ucode pass. To fix: (1) *tlb_miss_irq*: after a page walk the core takes NMI or INTR at the boundary
+  before the walked instruction's restart, the model (and HSoC's CPU: "the walk can't be cut") after it, so the
+  walk's A bit is the core's alone. Decided: NMI and INTR wait while a walked instruction is unfinished (as a
+  shadow does), as HSoC's CPU. (2) *nt*: an INT's gate on a page not present gives CR2 gate+2, the model's
+  gate+0: the delivery's first gate access is the dword at byte 2 (the check's). Decided: the gate's two dwords read first
+  (their values unused), as the model reads them, so the first byte not present is the model's in every
+  straddle; reordering the reads in place would leave the check between them, or cost a temporary the ring
+  change's sequence holds. (3) *fpu*, *x87_reserved*: #NM (M6g's). (4) *muldiv*, *ud*, *ud87*: they end in a shutdown the
+  model shares (HSoC runs them in lockstep to it); the bench takes a shutdown as the end only after OUT 86h,
+  5Dh: it is to take the model's shutdown in step as an end too (h86's programs have no OUT 86h).
+  **Found on the buses (2026-12-16), core_directed's new programs on 4 buses:** (5) *near16* on the odd buses
+  (the uncached window E000h-FFFFh): the bench wanted a code read there to be a single transfer; HSoC's bench
+  reads every code read as a line, KEN# deciding only its install, as the core does: the bench's bug, fixed
+  (bus_slave.h's `code`). (6) *h86's paging* on 5 buses of 24: IRET to ring 3 took CS's hidden part as zeros.
+  The core's bug: IRET's second read of CS's descriptor (X87_FORMAT_DESCRIPTOR, no descriptor_use) is a
+  descriptor's load to load_port, which tests its selector against the GDT limit (its third source), but
+  rename looked up no third source for it (reads_gdt_limit counted checked loads only), so the "limit" was
+  EAX as committed, and when EAX happened to be small the load read nothing and gave zeros. Fixed: one rule,
+  reads_gdt_limit, for both (every descriptor's load reads the limit).
+  **Built (2026-12-16): (1) and (2).** (1) core.sv's `restarted` (set by an instruction's page walk, cleared at
+  an instruction's or batch's end or an event) holds NMI and INTR as a shadow does (interrupts.sv);
+  tlb_miss_irq passes on 8 buses (core_interrupts). (2) Every delivery reads the gate's two dwords first
+  (routine.sv's gate_read, values unused): two micro-ops more (20, 22 with an error code; INT n and IRET
+  measured 25.2 clocks against D21's 32), the ring order's room 60 items; nt passes on 8 buses
+  (core_directed).
+  **(3) Decided (2026-12-16): #NM at decode, #MF at retirement.** The model raises #NM after an escape's
+  opcode is fetched and before its ModRM (fpu_exec), WAIT's after its byte (fpu_wait); #MF after the whole
+  instruction's bytes and its #UD, before its operand. *#NM:* the decoders take CR0's EM, TS and MP committed,
+  as they take DR7.GD, and a CR0 write that changes them refetches what follows (rob.sv's `presence`, as
+  CR0's memory bits do); under them an escape (or WAIT) is refused, one micro-op raising #NM whose bytes
+  checked are those through its opcode, so a later byte's page miss or CS limit comes after it, as in the
+  model. Only MOV CR0 and CLTS change those bits (LMSW is #UD in HSoC; there's no task switch), so nothing
+  else pays: D21's CLTS and MOV CR0 measure writes that change nothing. A check at retirement instead would
+  need the opcode's place beside `fetched` in every entry, for those two faults' order. *#MF:* ES isn't
+  known at decode; an instruction that waits (an x87 one in the set, but a control one: the model's
+  is_control, x87_decode's `pointers`; and WAIT) marks its first micro-op `waits`, and retirement raises #MF
+  there while ES as commit leaves it (core.sv's `unmasked`) is set: done or not, after a fetch's fault, before
+  its own fault, assist or page walk. Commit is two clocks behind retirement, so an instruction that may
+  change ES refetches what follows (rob.sv's `moving`): one raising an exception unmasked while ES is clear,
+  changing the masks, or writing the status flags (FNCLEX, FNINIT, FNSAVE, an image's load) to another ES.
+  All are rare (Quake's FLDCW changes only the rounding; D21's x87 entries raise none unmasked), so ES at
+  commit is exact whenever a waiting instruction retires. Per-slot ES at retirement was the alternative: it
+  would copy core.sv's status rules (raised flags applied at the instruction's end, dropped by an event) into
+  the ROB.
+- **The board's first day (2026-12-16/17).** First light's bitstream (2026-12-15) on the ZCU104: reg's 20
+  programs as the model's; memory's and io's hang (the core stops retiring at a load behind a store: memory_2 at
+  29 instructions, every time, a freshly programmed FPGA too). The Quake board's bitstream runs Quake's start
+  (its banner printed, its data wrong: "Quakee", a wrong argument count, Sys_Error). Found so far: the board's
+  logic is not it (an ILA, the free license's five probes, shows every bus cycle answered and the bus idle after
+  the hang); simulation of the same RTL (Verilator, random X too) runs it to the model's end; board and
+  simulation agree clock for clock to sample 130, then the board reads 1FF4 (ESP before a PUSH) where the
+  simulation fetches and reads 12C8. So the synthesized logic differs from the RTL's meaning.
+  *Found (2026-12-17):* the front end's placement indexed the second instruction's micro-ops with
+  `2'(i - int'(count))`. A size cast keeps its operand's signedness, so that index is signed: 2 and 3 read as -2
+  and -1, out of range, and Vivado (rightly, by the LRM) dropped `decoded[1][2]` and `[1][3]`; Verilator reads
+  the bits unsigned. After a one-micro-op instruction a push's third micro-op (its ESP update) became its first
+  again, so the next POP read the old ESP. Found by simulating Vivado's netlist of one module at a time in place
+  of its RTL (build/netsim: gates.py, exact primitive models; xsim's free license takes 50,000 instances, and
+  its elaborator crashes on the core) until the front end's reproduced the board, then diffing the micro-ops it
+  gives; a ten-line module reproduces it (the whole story: docs/notes/board_hang.md). The same mistake in x87_logarithm's table index (k + 128, entries
+  256 to 384 lost). *Decided:* no narrowing cast of a signed value where its sign counts (an index, a signed
+  compare or extension): unsigned arithmetic, or the value named in an unsigned variable. Vivado's elaborator
+  also refused 50 uses of a net before its declaration (legal to Verilator, warned by synthesis): each now
+  declared first. A synthesis audit with every message kept (build/netsim/audit) checks for more of either.
+  *Confirmed on the board (2026-12-17):* first light rebuilt with both fixes (150 MHz, slack +0.032 ns): all 76
+  programs as the model's (reg, memory, io, full, fastx87). Two full programs had differed at first for the
+  bench's own fault: expect.c took the first instruction that keeps EIP for the end (`jmp $`), and a REP
+  string's step keeps it too; the end is now the `jmp $` itself (EB FE).
+  *The Quake board with M7c's L2, built for the first time (2026-12-17), overflowed the chip* (340,197 LUTs of
+  230,400; 349,874 flops): Vivado makes an array of packed structs flops, not RAM (Synth 8-11357), and the L2's
+  tags (4 ways of 8,192 9-bit tags) were one. *Decided:* a RAM's words are plain vectors (`logic
+  [$bits(tag_t)-1:0]`), the struct applied as they are read; the L2 alone is then 8 block RAMs, 32 UltraRAMs and
+  233 flops.
+  **Quake on the board (2026-12-17):** the Quake board rebuilt (150 MHz, slack +0.049 ns, 153,106 LUTs, 66%) runs
+  the C build: frame 70's screen as demo1's (build/quake_board/fix_frame70/screen.png), and the whole timedemo
+  timed by the HIT (build/quake_timedemo: `quake +timedemo demo1`, its line NUL-ended as args.txt must be):
+  **969 frames, 28.5 seconds, 34.0 fps**, about 4.41M clocks a frame over all of demo1. The same build with
+  memory at its best is 4.144M a frame (36.2 fps) and with DDR4's latency and no L2 was about 27 fps: the L2
+  brings the board within 6% of a perfect memory. The assembly build (id's x86 renderer), so timed (`make quake_asm_real_time`,
+  build/quake_asm_timedemo): **969 frames, 21.4 seconds, 45.4 fps**, about 3.31M clocks a frame over all of demo1
+  (frames 5-80 in simulation, paged, at a perfect memory: 3.367M).
+  *The suite (2026-12-17) stopped at core_random_system stage D seed 162* (memory at 101DDh, IDT gate 29h's type
+  byte: core 00, model EEh). The bench's fault, not the core's: at a verdict's HLT with external events it
+  compares at once (an event taken later would store), and the gate's dirty line had left the cache 8 clocks
+  before, its write-back still on its way (drained, it is written 3 clocks later and the run passes). *Decided:*
+  the bench keeps a leaving line's dirty bytes (`leaving`) until the bus writes them; a verdict's end counts them
+  as memory's, any other end, after the drain, reports one still leaving as a lost write-back.
+  *core_latency then failed one case:* `retf out; int in` at 12.78 clocks to the P6's 12.56 (D21). The gate's two
+  probe reads (M6g's, so a #PF on a gate has the model's CR2) cost every delivery a clock: INT n; IRET 24.69 to
+  25.69. *Decided:* the gate's offset is its second dword with the word at byte 0 merged (two loads, the shift
+  gone): same-level deliveries take back half a clock (25.19), the inward one nothing. *Tried and dropped:* the
+  gate read as one eight-byte load (all eight bytes in the model's order, its value the dword at byte 2, an IDT
+  not 4-aligned keeping the probes): an eight-byte load with no format is already a fast string's copy, which
+  the core counts as a store, so the delivery committed a store it never allocated (a younger instruction's
+  store written early: core_random_system stage D seed 4, caught by the bench). *Measured* (experiment trees):
+  the probes after the gate's dword, or none, give 12.56: the clock is their place on the one load port, older
+  and ready with the dword the delivery waits on. *Decided:* the gate read as its first dword, the dword at byte
+  2, its second dword, then the check (each read faults only on bytes past those before it, so CR2 is still the
+  model's first byte not present); the first's index a zero a move makes the micro-op before (`gate_pace`), so
+  the dword at byte 2 takes the port first. core_latency passes: retf out; int in 12.56, INT n; IRET 25.69. *The user's order (2026-12-17): fix it, then Quake on the board, screenshots
+  and the real fps by the HIT's timer, then on with the microcoded x87 and the rest.*
+- **M7d: the chip, generic (the user, 2026-12-16: "why are calling it quake board though? it should be generic
+  no? like HSoC, a simplified PC chip that we can run an NT4 like OS later").** Decided: after M6g, before the
+  board's bring-up, so the board starts on the chip and not on a Quake rig. rtl/bringup's quake_board, quake_system
+  and quake_top become the SoC (its chipset and its top, named as HSoC's board_top and chipset are), with HSoC's
+  remaining devices at HSoC's maps (rtl/board: dc, the display controller, of which VRAM and the palette are part
+  already; kbc; sdc, the SD card, the disk; sysc), each checked by HSoC's own device tests; HIC and HIT stay. Quake
+  is then one program on it, and tools/quake_board.* become the chip's loader and runner (Quake one use of it).
 - **The x87 microcoded, as the Pentium Pro's (the user's decision, 2026-12-16; after the tasks before it).** The
   long units (the transcendental unit, FBLD/FBSTP's, the divider's iterative slot where it applies) become flows of
   micro-ops from the sequencer on shared hardware, the Pentium Pro's way, with no instruction's clocks worse than
@@ -2090,3 +2209,25 @@ programs in core_random, D21's rows, mutants.
   micro-ops alone (each rounds and normalizes: a Horner step is 8 clocks, M5d3), so the micro-op set grows the
   internal operations the P6's microcode has: wide fixed-point multiplies and sums without rounding (the 84-bit
   bank's), table and constant reads, and independent multiplies issued together; its design comes when it starts.
+- **The display on the user's laptop, as a monitor sees it (the user's wish, 2026-12-17; after M7d).** Not the
+  VRAM's contents copied by software: HSoC's display controller (dc.sv, its VRAM, palette and timing, brought in
+  by M7d's generic chip) scans out as on a VGA cable, and a bridge in the fabric sends each active line (DE, the
+  syncs) as UDP packets: a virtual cable (640x400 at 70 Hz, 24-bit: about 54 MB/s of the gigabit link), so the
+  laptop's viewer sees what a monitor would, at the display's own refresh, tearing and palette changes included.
+  The ZCU104's gigabit PHY is the processing system's (GEM3 on MIO), so the PS sets up the MAC and PHY once; the
+  bridge then writes the packets and their descriptors into DDR and starts each transmission itself (S_AXI_LPD),
+  no software a frame. The viewer may send the keyboard back (HSoC's kbc.sv): Quake playable.
+  *The user's decision (2026-12-17): the chip gets its own network controller* (over driving the board's GEM
+  from x86 code, or the virtual cable alone): a new device in the generic chip's chipset (M7d), HSoC's style
+  (its registers in I/O space as HSoC's devices', descriptor rings in the core's memory, its own DMA on the
+  board's bus, an interrupt line on the HIC), whose back end hands each frame to the ZCU104's GEM3 (the PHY is
+  the PS's), the fabric driving the GEM itself (its rings in DDR, its registers through S_AXI_LPD) once the PS
+  has set up the MAC and PHY. Then a driver in C, and Quake's port sending each frame (a separate build: D12's
+  binary and the timedemo's stay as they are), and later Quake's own UDP. Its register and ring design, as
+  HSoC's devices' are specified (board/chipset.md's form), comes when it starts: after M7d.
+  *Decided (2026-12-17): DMA beside the core, snooped.* A device is its own bus master (first-party DMA, as
+  HSoC's SD controller and a PCI NIC; no central 8237-style controller), but on this board it reaches DDR4
+  through its own port of the interconnect, at the same time as the core, not by HOLD/HLDA on the core's bus
+  (HSoC's 486 board's way, which stalls the core's misses for each line): the P6's way, other agents beside the
+  CPU. The core only snoops: EADS# drops a line a device wrote, HITM# writes back a dirty line a device reads
+  (M6g's remaining item, now the first step: the SD controller's DMA in M7d and the NIC need it).

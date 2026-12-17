@@ -185,7 +185,7 @@ their age. The model gives about 1.6% of a frame for it.
   each against 5.9M with no waits: DDR4's latency costs about a third, which
   an L2 in UltraRAM is to win back.
 - **The L2** (M7c, rtl/bringup/l2_cache.sv, checked alone by `make
-  l2_cache` and on the board's simulation; not yet in a bitstream). On the board's side of the bus, as a 486
+  l2_cache` and on the board's simulation, and on the board). On the board's side of the bus, as a 486
   motherboard's external cache: 1 MB in 4 ways of 32-byte lines, the data in
   UltraRAM and the tags in block RAM. A hit is there three clocks after the
   board asks. A miss asks DDR4 for the line as one burst, the asked-for half
@@ -193,3 +193,10 @@ their age. The model gives about 1.6% of a frame for it.
   DDR4 is always current and nothing is written back. With it, and a data
   miss in the core bringing 32 bytes (chapter 13.3), frames 2-5 take 6.5 M to
   6.7 M clocks on the board's DDR4, 7% over memory that answers at once.
+- **On the board** (2026-12-17, 150 MHz). First light's 76 programs all end
+  as the model's, after the board's first hang was found in a signed index
+  (rule 8 in chapter 3; docs/notes/board_hang.md tells how). Quake renders
+  demo1's screens, and its timedemo, timed by the HIT, runs demo1's 969
+  frames at **34.0 fps** with the C renderer (`make quake_real_time`) and
+  **45.4 fps** with id's assembly renderer (`make quake_asm_real_time`):
+  about 4.41 M and 3.31 M clocks a frame.

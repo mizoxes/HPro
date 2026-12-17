@@ -37,6 +37,14 @@ out-of-order core needs (spec §3).
    cleared when it completes or is abandoned. Every block is tested against a
    bus that answers late, backs off (BOFF#) and retries.
 7. **No logic hidden from synthesis**, and no undriven wire.
+8. **The language's meaning, not one tool's.** Every net is declared before
+   its first use, and no size cast narrows a signed value where its sign
+   counts (an index, a signed compare or extension): `2'(i - int'(n))` keeps
+   its operand's signedness, so 2 and 3 read as -2 and -1. Verilator read
+   such an index's bits unsigned and Vivado, rightly, dropped the registers
+   no in-range index selects: the board's first hang
+   (docs/notes/board_hang.md). A RAM's words are plain vectors, never
+   structs, which Vivado builds as flops.
 
 ## 3.3 Method
 

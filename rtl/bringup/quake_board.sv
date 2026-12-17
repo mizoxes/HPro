@@ -104,6 +104,10 @@ module quake_board #(
   logic [29:0] dword, first, next_dword;
   logic [127:0] line;
   logic        aw_done, w_done;                     // the write's address and data taken
+  // (from the memory's section, below: the write taken, its address and data both by this clock's end; the
+  // L2's half for a line read)
+  logic         write_taken, l2_idle, l2_read_done;
+  logic [127:0] l2_read_data;
   always_comb begin
     automatic logic [1:0] d = dword[1:0], f = first[1:0];
     next_dword = {dword[29:2], d == f ? f ^ 2'd1 : d == (f ^ 2'd1) ? f ^ 2'd2 : f ^ 2'd3};
@@ -163,7 +167,7 @@ module quake_board #(
   localparam int POSTED_BITS = $clog2(POSTED);
   logic [POSTED_BITS-1:0]      posted_oldest;
   logic [POSTED_BITS:0]        posted_count;
-  logic                        posted_full, line_posted, write_taken;
+  logic                        posted_full, line_posted;
   always_comb begin
     line_posted = 1'b0;
     for (int k = 0; k < POSTED; k++)
@@ -180,8 +184,6 @@ module quake_board #(
       if (m_axi_bvalid) posted_oldest <= posted_oldest + 1'd1;
       posted_count <= posted_count + (POSTED_BITS + 1)'(write_taken) - (POSTED_BITS + 1)'(m_axi_bvalid);
     end
-  logic         l2_idle, l2_read_done;
-  logic [127:0] l2_read_data;
   l2_cache #(.DDR_BASE(DDR_BASE)) u_l2 (.clk, .reset(core_reset), .idle(l2_idle), .read(cycle == LINE_ASK),
     .read_line(line_number), .read_allowed(!line_posted), .read_done(l2_read_done), .read_data(l2_read_data),
     .write(write_taken), .write_dword(dword[23:0]), .write_data(bus_d_out), .write_lanes,

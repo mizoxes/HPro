@@ -12,9 +12,11 @@
 // it. The data cache is write-back (D22): memory as the program sees it is
 // the bus's with the bytes stored into the cache, in lines still there, and
 // not written on the bus since (`cached` and `evicted`, from the cache's
-// write pipeline: a dirty byte lost when its line leaves is caught). When the core reaches
-// the end, the bench runs on until every store is in the cache or written
-// and compares the two memories, so seen, and the two port spaces.
+// write pipeline), and those of lines that have left, until the bus writes
+// them (`leaving`: a dirty byte lost when its line leaves is caught at the
+// end). When the core reaches the end, the bench runs on until every store
+// is in the cache or written and compares the two memories, so seen, and
+// the two port spaces.
 // RDTSC reads the caller's counter in the model: it is given the value the
 // core's RDTSC retired with (EAX's and EDX's micro-ops, as they retire),
 // checked to be a sample of the core's counter taken since the previous one
@@ -60,6 +62,7 @@ enum { CONTROL = 10, CR0 = 11, CR2 = 12, CR3 = 13, GDT_BASE = 14, GDT_LIMIT = 15
 static const size_t MEMORY_BYTES = 1 << 24;   // (HSoC's CPU bench's: stage B's segments reach 202000h, E's window 600000h)
 static std::vector<uint8_t> core_memory(MEMORY_BYTES), model_memory(MEMORY_BYTES);
 static std::vector<int> cached(MEMORY_BYTES, -1);   // a byte stored into the data cache, its line there, not on the bus since
+static std::vector<int> leaving(MEMORY_BYTES, -1);  // such a byte whose line has left the cache, on its way to the bus
 static const size_t PORT_BYTES = 1 << 16;
 static std::vector<uint8_t> core_ports(PORT_BYTES), model_ports(PORT_BYTES);
 
@@ -316,6 +319,8 @@ static long disagreement(const std::vector<size_t> &stored) {
 
 int main(int argc, char **argv) {
     const bool trace = getenv("HPRO_TRACE") != nullptr;   // each instruction's clock and address as it retires
+    const bool to_shutdown = getenv("HPRO_TO_SHUTDOWN") != nullptr;   // a shutdown in step with the model's ends
+                                                                       // the program (h86's lockstep ones)
     const bool verdict_kept = getenv("HPRO_VERDICT") != nullptr;   // a self-checking program's OUT 84h (HSoC's
                                                                      // testlib): 0 when it passed
     if (argc < 2 || argc > 4) { fprintf(stderr, "usage: %s PROGRAM.bin [BUS_SEED [TSC]]\n", argv[0]); return 2; }
@@ -390,6 +395,7 @@ int main(int argc, char **argv) {
         // the cache; and a line leaving the cache (its dirty bytes on their way to the bus, or lost)
         for (size_t a : bus.written) {
             if (cached[a] == core_memory[a]) cached[a] = -1;
+            if (leaving[a] == core_memory[a]) leaving[a] = -1;
             stored.push_back(a);
         }
         bus.written.clear();
@@ -397,7 +403,8 @@ int main(int argc, char **argv) {
         // (a line past memory, which the bus aliases, is a wrong path's fill: its leaving is no byte's here)
         if (size_t line = root->core__DOT__u_data_memory__DOT__u_cache__DOT__evicted_line;
             root->core__DOT__u_data_memory__DOT__u_cache__DOT__evicted && line * 16 < MEMORY_BYTES)
-            for (int k = 0; k < 16; k++) cached[line * 16 + k] = -1;
+            for (int k = 0; k < 16; k++)
+                if (int &byte = cached[line * 16 + k]; byte >= 0) { leaving[line * 16 + k] = byte; byte = -1; }
         if (root->core__DOT__u_data_memory__DOT__u_cache__DOT__cached)
             for (int k = 0; k < 8; k++)
                 if (root->core__DOT__u_data_memory__DOT__u_cache__DOT__cached_lanes >> k & 1) {
@@ -477,7 +484,15 @@ int main(int argc, char **argv) {
                 }
                 continue;
             }
+            // (a verdict's end compares at once: a line's write-back may still be on its way, its bytes the
+            // memory's; otherwise every one has been written, or was lost)
             std::vector<uint8_t> view = core_view();
+            for (size_t a = 0; a < MEMORY_BYTES; a++)
+                if (leaving[a] >= 0 && verdict_end) view[a] = (uint8_t)leaving[a];
+                else if (leaving[a] >= 0) {
+                    fprintf(stderr, "%s: the write-back of %05zX lost\n", argv[1], a);
+                    return 1;
+                }
             for (size_t a = 0; a < MEMORY_BYTES; a++)
                 if (view[a] != model_memory[a]) {
                     fprintf(stderr, "%s: memory at %05zX: core %02X, model %02X\n", argv[1], a, view[a],
@@ -499,8 +514,10 @@ int main(int argc, char **argv) {
                 verdict |= (uint32_t)model_ports[0x84 + k] << (8 * k);
                 untouched |= (uint32_t)(uint8_t)((0x84 + k) * 37 + 11) << (8 * k);
             }
-            // (a program whose end is a shutdown says so first: OUT 86h, EAX 5Dh, as HSoC's runner takes it)
-            if (shut_down != (model_ports[0x86] == 0x5D)) {
+            // (a program whose end is a shutdown says so first: OUT 86h, EAX 5Dh, as HSoC's runner takes it; or
+            // it is run to its HLT or shutdown, in step with the model's, as HSoC's H86_LOCKSTEP are)
+            bool shutdown_said = model_ports[0x86] == 0x5D;
+            if (shut_down ? !(shutdown_said || to_shutdown) : shutdown_said) {
                 fprintf(stderr, "%s: %s\n", argv[1], shut_down ? "an unexpected shutdown" : "no shutdown, expected");
                 return 1;
             }

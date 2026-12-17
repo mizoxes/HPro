@@ -195,6 +195,9 @@ module data_memory (
         CODE_FLUSHING: if (flush_ended) code_state <= CODE_READ;
         default: if (code_last_valid && code_last_line == code_wanted) code_state <= CODE_IDLE;   // CODE_READ
       endcase
+  // the page tables' walk's state (its walk below)
+  typedef enum logic [2:0] {TABLE_IDLE, TABLE_FLUSH, TABLE_FLUSHING, TABLE_READ, TABLE_WAIT} table_state_t;
+  table_state_t table_state;
   // the sweep: each way of each line (address bits 11:4) in turn, a flush of that way; started over at the first
   // when another WBINVD or INVD commits, once a flush of its own under way has ended
   logic        sweeping, sweep_flushing, sweep_restart;
@@ -309,8 +312,6 @@ module data_memory (
   // then read by the fill buffer as a head access (uncached; LOCK# for a locked read), its dword taken from
   // the held buffer; its locked write to the write buffer, the unlocking entry. The tables' PCD and PWT
   // go with the reads and the write
-  typedef enum logic [2:0] {TABLE_IDLE, TABLE_FLUSH, TABLE_FLUSHING, TABLE_READ, TABLE_WAIT} table_state_t;
-  table_state_t table_state;
   logic         table_read, table_locked, table_taken, table_flushes, table_owns, table_miss, table_push;
   logic [31:2]  table_read_dword, table_dword, table_write_dword;
   logic [31:0]  table_write_data;
@@ -340,6 +341,7 @@ module data_memory (
   assign table_flushes = table_state == TABLE_FLUSH && !held && !sweep_flushing
                       && code_state != CODE_FLUSH && code_state != CODE_FLUSHING;
   assign table_owns = table_flushes || table_state == TABLE_FLUSHING;
+  logic         store_miss;               // (the parked store's line taken: below)
   assign table_miss = table_state == TABLE_READ && fill_free && !miss && !store_miss;
   assign table_taken = table_state == TABLE_WAIT && held;
   assign table_push = table_write && !push && !tight;   // (a locked read-modify-write's write: the testbench counts it)
@@ -355,7 +357,6 @@ module data_memory (
     .busy(cache_busy));
 
   // the parked store's line, taken by the fill buffer when it is idle and no load misses
-  logic         store_miss;
   assign store_miss = asking && !miss && fill_free;
   assign quiet = !cache_busy && empty;
 

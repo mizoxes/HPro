@@ -26,8 +26,10 @@
 // A store-address micro-op found writing a code line in flight (M4d2: its
 // done says so), and what changes how memory is reached (M6e: what comes
 // after is translated as they leave): an INVLPG, a CR3 write under paging, a
-// CR0 write that changes PG, CD, NW or WP), and a write to what the
-// breakpoints and GD read (M6f: DR0-DR3, DR7), make their instruction refetch:
+// CR0 write that changes PG, CD, NW or WP), a write to what the
+// breakpoints and GD read (M6f: DR0-DR3, DR7), a CR0 write that changes MP,
+// EM or TS (the decoders' #NM, M6g), and an instruction that may change ES
+// (below), make their instruction refetch:
 // retirement stops after the
 // instruction's last micro-op (`retire_refetch`), as after a redirect, and
 // fetch starts again at the next instruction (core.sv). (A load of CS that
@@ -140,6 +142,8 @@ module rob
   input  logic [WIDTH-1:0]             allocate_raises,        // its port writes the flags it raises (raises_x87)
   input  logic [WIDTH-1:0]             allocate_assists,       // it takes the assist (a stack fault's, uop_t)
   input  logic [WIDTH-1:0]             allocate_page_misses,   // its fetch's page miss (uop_t's fetch_misses)
+  input  logic [WIDTH-1:0]             allocate_waits,         // its instruction waits (uop_t's): #MF ...
+  input  logic                         x87_pending,            // ... while ES, as commit leaves it, is set
   input  logic [31:0]                  fetch_base,             // CS's base (a fetch's page miss's address)
   input  after_t [WIDTH-1:0]           allocate_after,         // the boundary after it (uop_t's)
   output tag_t [WIDTH-1:0]             new_tag,       // the tags the allocations take
@@ -245,6 +249,7 @@ module rob
   logic                         code_written;   // a micro-op retired of the instruction retiring wrote code
   logic                         code_written_next;
   logic                         keeping, keeping_next;   // ... kept its instruction's destination
+  logic                         moving, moving_next;     // ... may have changed ES (#MF's: M6g)
   logic [5:0]                   retired_masks, retired_masks_next;   // the control word's exception masks
   tag_t                         head, tail;   // positions with the wrap bit
   tag_t                         head_next;    // ... head's next clock
@@ -279,7 +284,7 @@ module rob
     code_position_t code_tail;
     logic        state_made;
     x87_state_t  x87_state;
-    logic        data_pointer, raises, watched;
+    logic        data_pointer, raises, watched, waits;
     segment_t    segment;
     x87_effect_t x87;
     after_t      after;
@@ -328,11 +333,17 @@ module rob
       allocated_written[k].data_pointer = allocate_data_pointer[k];
       allocated_written[k].segment = allocate_segment[k];
       allocated_written[k].watched = allocate_watched[k];
+      allocated_written[k].waits = allocate_waits[k];
       allocated_written[k].raises = allocate_raises[k];
       allocated_written[k].x87 = allocate_x87[k];
       allocated_written[k].after = allocate_after[k];
     end
   end
+  // the entries written this clock
+  logic [PORTS-1:0][ROB_INDEX-1:0] completing;
+  logic [DONES-1:0][ROB_INDEX-1:0] finishing;
+  logic [ROB_INDEX-1:0]            loading, load_finishing;   // the load's result's entry, its write stage's
+  logic [WIDTH-1:0][ROB_INDEX-1:0] allocating;
   multiport_ram #(.WORDS(ROB_ENTRIES), .WIDTH($bits(result_t)), .WRITES(PORTS + 1), .READS(RESULT_READS)) u_results (
     .clk, .write(result_write), .write_address(result_entry), .write_data(result_written),
     .read_address(result_address), .read_data(result_read));
@@ -458,7 +469,7 @@ module rob
                                                 || destination.number == register_number_t'(DR7));
   endfunction
   always_comb begin
-    logic       going, written, keeps, translates, watches;
+    logic       going, written, keeps, translates, watches, moves, presence;
     logic [31:0] modes;                              // CR0 as the retirements before leave it (its memory bits)
     logic       ended;                               // an instruction ended before, this clock
     logic [5:0] masks, unmasked;
@@ -473,6 +484,9 @@ module rob
     code_written_next = code_written;
     keeps = keeping;
     keeping_next = keeping;
+    moves = moving;
+    moving_next = moving;
+    presence = 1'b0;
     masks = retired_masks;
     assist = 1'b0;
     assist_eip = '0;
@@ -489,7 +503,7 @@ module rob
     ended = 1'b0;
     for (int k = 0; k < RETIRES; k++) begin
       automatic result_t result;
-      automatic logic past_limit, loads_code;
+      automatic logic past_limit, loads_code, waiting, loads_status, clears_status;
       automatic int   n = (k + 1) % RETIRES;
       automatic logic converts, suppressed, faulting, deferred;
       retire_tag[k] = head + tag_t'(k);
@@ -498,6 +512,9 @@ module rob
       past_limit = allocated_read[k].fetched_last > code_bound && !newborn(oldest[k]);
       loads_code = allocated_read[k].commit_action.kind == COMMIT_SEGMENT
                 && allocated_read[k].commit_action.segment == SEGMENT_CS;
+      // #MF (M6g): an instruction that waits, while ES is set, faults as its first micro-op retires, done or not,
+      // after a fetch's fault and before its own (the model's: after its bytes, before its operand)
+      waiting = allocated_read[k].waits && x87_pending && !newborn(oldest[k]);
       // a store's fault and its data: an x87 store's data, the micro-op after its address, converts and raises;
       // its own unmasked exception suppresses the store, and with it the fault (the model checks no store it
       // suppresses), as one earlier in the instruction does (`keeps`); the fault waits for that data, seen done
@@ -508,15 +525,16 @@ module rob
       deferred = faulting && !allocated_read[k].last
               && (k + 1 == RETIRES || converts && !(valid[oldest[n]] && done[oldest[n]]));
       if (going && valid[oldest[k]] && done[oldest[k]] && slot_assists[k] && !slot_faults[k]
-          && !slot_events[k] && !past_limit) begin
+          && !slot_events[k] && !past_limit && !waiting) begin
         assist = 1'b1;
         assist_eip = allocated_read[k].eip;
         if (allocated_read[k].load) assist_form = transfer_form_t'(result.value);
       end
-      if (going && valid[oldest[k]] && (past_limit || done[oldest[k]] && (slot_events[k] || faulting && !deferred)))
-      begin
+      if (going && valid[oldest[k]]
+          && (past_limit || waiting || done[oldest[k]] && (slot_events[k] || faulting && !deferred))) begin
         event_raised = 1'b1;
-        event_value = past_limit || faulting
+        event_value = waiting && !past_limit ? '{vector_number: VECTOR_MF, default: '0}
+                    : past_limit || faulting
                     ? '{vector_number: !past_limit && allocated_read[k].segment == SEGMENT_SS ? VECTOR_SS
                                                                                             : VECTOR_GP,
                         has_code: 1'b1, default: '0}
@@ -524,7 +542,7 @@ module rob
         event_eip = allocated_read[k].eip;
         event_length = allocated_read[k].length;
       end
-      if (going && valid[oldest[k]] && done[oldest[k]] && slot_page_misses[k] && !past_limit) begin
+      if (going && valid[oldest[k]] && done[oldest[k]] && slot_page_misses[k] && !past_limit && !waiting) begin
         page_walk = 1'b1;
         page_walk_linear = allocated_read[k].load ? result.value
                          : slot_page_writes[k] ? store_miss_linear : allocated_read[k].fetched_last[31:0] + fetch_base;
@@ -533,7 +551,7 @@ module rob
         page_walk_eip = allocated_read[k].eip;
       end
       going = going && valid[oldest[k]] && done[oldest[k]] && !(slot_assists[k] && !slot_faults[k])
-           && !slot_events[k] && !faulting && !past_limit && !slot_page_misses[k]
+           && !slot_events[k] && !faulting && !past_limit && !waiting && !slot_page_misses[k]
            && !((ended || k > 1) && allocated_read[k].state_made);
       ended = ended || allocated_read[k].last;
       retire[k] = going;
@@ -544,6 +562,7 @@ module rob
                    || writes(allocated_read[k].destination, CR3) && modes[CR0_PG]
                    || writes(allocated_read[k].destination, CR0) && (result.value & CR0_MEMORY) != (modes & CR0_MEMORY);
       watches = watches || breakpoints_written(allocated_read[k].destination);
+      presence = presence || writes(allocated_read[k].destination, CR0) && (result.value & CR0_X87) != (modes & CR0_X87);
       retire_raised[k] = allocated_read[k].raises ? slot_raised[k] : '0;
       unmasked = retire_raised[k].exceptions & ~masks;
       before_result = !allocated_read[k].store && !allocated_read[k].load
@@ -557,9 +576,19 @@ module rob
         retire_raised[k].exceptions[X87_PE] = 1'b0;
         retire_raised[k].round_up = 1'b0;
       end
+      // ES as commit leaves it is what #MF reads, so an instruction that may change it refetches what follows (as
+      // rare as unmasked exceptions are): one raising an exception unmasked while ES is clear, changing the
+      // masks, or writing the status word's flags (FNCLEX, FNINIT, an image's load) to another ES
+      loads_status = !allocated_read[k].state_made
+                  && (allocated_read[k].x87_state == STATE_STATUS || allocated_read[k].x87_state == STATE_STATUS_RESTORED);
+      clears_status = allocated_read[k].x87.valid && allocated_read[k].x87.action != STATUS_KEEP;
+      moves = moves || unmasked != '0 && !x87_pending
+                    || writes(allocated_read[k].destination, CONTROL) && result.value[5:0] != masks
+                    || clears_status && x87_pending
+                    || loads_status && |(result.value[5:0] & ~masks) != x87_pending;
       retire_kept[k] = keeps;
-      retire_refetch[k] = (written || keeps || translates || watches) && retire_last[k];   // (its flush clears both)
-      if (going) {code_written_next, keeping_next} = {written, keeps};
+      retire_refetch[k] = (written || keeps || translates || watches || presence || moves) && retire_last[k];
+      if (going) {code_written_next, keeping_next, moving_next} = {written, keeps, moves};   // (its flush clears them)
       if (going && writes(allocated_read[k].destination, CONTROL))
         masks = result.value[5:0];
       if (going && loads_code) code_settling_next = 1'b1;
@@ -599,11 +628,7 @@ module rob
     for (int k = 0; k < 8; k++) count = count + tag_t'(bits[k]);
   endfunction
 
-  // the entries written this clock
-  logic [PORTS-1:0][ROB_INDEX-1:0] completing;
-  logic [DONES-1:0][ROB_INDEX-1:0] finishing;
-  logic [ROB_INDEX-1:0]            loading, load_finishing;   // the load's result's entry, its write stage's
-  logic [WIDTH-1:0][ROB_INDEX-1:0] allocating;
+  // (the entries written this clock, declared above)
   always_comb begin
     for (int p = 0; p < PORTS; p++) completing[p] = entry(complete_tag[p]);
     for (int p = 0; p < DONES; p++) finishing[p] = entry(done_complete_tag[p]);
@@ -629,6 +654,7 @@ module rob
     room <= reset || flush || used_at_most[room_limit];
     code_written <= !(reset || flush) && code_written_next;
     keeping <= !(reset || flush) && keeping_next;
+    moving <= !(reset || flush) && moving_next;
     retired_masks <= reset ? 6'h3F : retired_masks_next;
     born <= reset || flush ? '0 : allocate;
     born_done <= reset || flush ? '0 : allocate & allocate_done;

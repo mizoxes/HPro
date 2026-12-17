@@ -76,7 +76,7 @@ proc save_hex {path words} {
 
 # the order: a pattern into memory, read back as each order would give it
 set pattern {}
-for {set k 0} {$k < 16} {incr k} { lappend pattern [expr {0x11110000 * ($k + 1) + $k}] }
+for {set k 0} {$k < 16} {incr k} { lappend pattern [expr {(0x11110000 * ($k + 1) + $k) & 0xFFFFFFFF}] }
 write_burst 0 $pattern
 if {[read_burst 0 16] ne $pattern} {
   set reversed 0

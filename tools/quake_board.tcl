@@ -28,6 +28,7 @@ psu_ps_pl_isolation_removal
 psu_ps_pl_reset_config
 targets -set -nocase -filter {name =~ "*A53*#0"}
 rst -processor
+memmap -addr $board -size 0x20000 -flags 3   ;# (the Quake board's map, which xsdb blocks until it is named)
 dow -data $quake/quake.bin $ddr_base
 dow -data $quake/args.txt [expr {$ddr_base + 0x013FF000}]
 dow -data $quake/id1/pak0.pak [expr {$ddr_base + 0x01400000}]

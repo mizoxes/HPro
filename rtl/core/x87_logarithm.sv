@@ -134,6 +134,8 @@ module x87_logarithm
   assign reciprocal = fixed_t'(reciprocal_entry) <<< 69;
   assign table_log = fixed_t'(log_entry) - ONE;
   logic signed [9:0]  k;                                 // (-128 to 256)
+  logic [8:0]         entry;                             // the tables' entry, k + 128 (unsigned: an index
+  assign entry = 9'(k + 10'sd128);                       // cast from a signed value is signed, so negative)
   // the unit's shifter: |x| 2^e (from UNPACKED), x 2^e (from ARGUED: truncated)
   wide_t x_lead;
   assign x_lead = wide_t'(x_normal.significand) <<< 19;               // (in [1, 2))
@@ -169,8 +171,8 @@ module x87_logarithm
     end
     if (elapsed == 6'(POINTED)) k <= 10'((m - ONE + (fixed_t'(1) <<< 72)) >>> 73);
     if (elapsed == 6'(LOOKED_UP)) begin
-      reciprocal_entry <= LOG_RECIPROCAL_TABLE[9'(k + 10'sd128)];
-      log_entry <= LOG_TABLE[9'(k + 10'sd128)];
+      reciprocal_entry <= LOG_RECIPROCAL_TABLE[entry];
+      log_entry <= LOG_TABLE[entry];
     end
   end
 

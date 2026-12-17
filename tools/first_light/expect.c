@@ -88,7 +88,8 @@ int main(int argc, char **argv) {
         step_t step = model_step(&m);
         if (step == STEP_SHUTDOWN) { unusable = "it shuts down"; break; }
         if (step == STEP_OK) instructions++;
-        if (step == STEP_OK && m.seg[1].base + m.eip == at) { end = at; break; }
+        if (step == STEP_OK && m.seg[1].base + m.eip == at && ram[at % RAM_SIZE] == 0xEB
+            && ram[(at + 1) % RAM_SIZE] == 0xFE) { end = at; break; }   /* (`jmp $`: a REP's step stays too) */
         if (instructions >= LIMIT) { unusable = "it doesn't end within 10 million instructions"; break; }
     }
     if (unusable) { printf("%s: %s\n", argv[1], unusable); return 3; }

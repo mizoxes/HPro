@@ -118,9 +118,18 @@ path asks for one; the device figures are Vivado's.
 ## 20.6 Fps
 
 The perf model's studies gave 3.3 to 3.7 M clocks a frame on the C build
-and about 2.6 M on the assembly build. The core itself, measured on the C
-build over demo1's frames 5 to 80 with a memory that answers at once
-(tb/quake, 2026-12-15), takes 4.14 M: 36 fps at 150 MHz, 48 at 200. On the
-ZCU104's DDR4 it takes about a third more (tb/quake_board's first frames),
-until the L2 (M7c) takes that back. A Pentium Pro 200 gives 42 to 45 fps on
-demo1, about 4.5 M clocks a frame.
+and about 2.6 M on the assembly build (id's x86 renderer). The core itself,
+measured over demo1's frames 5 to 80 with a memory that answers at once
+(tb/quake), every screen the model's:
+
+| build | unpaged | paged | fps at 150 MHz | fps at 200 MHz |
+|---|---|---|---|---|
+| C | 4.14 M | (+3% on its first frames) | 36 | 48 |
+| assembly | 3.15 M | 3.37 M | 47.6 (44.5 paged) | 63.5 (59.4 paged) |
+
+On the ZCU104's DDR4 a frame took about a third more (tb/quake_board's
+first frames); with the L2 (M7c) about 6.5% more. On the board itself, over
+all of demo1 and timed by the HIT: 34.0 fps (C) and 45.4 fps (assembly) at
+150 MHz (chapter 21.4). A Pentium Pro 200 gives
+42 to 45 fps on demo1 with the assembly renderer, about 4.5 M clocks a
+frame.

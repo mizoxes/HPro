@@ -80,7 +80,7 @@ module l2_cache #(
   genvar w;
   generate
   for (w = 0; w < WAYS; w++) begin : g_tags
-    tag_t tags [SETS];
+    logic [$bits(tag_t)-1:0] tags [SETS];   // (plain words: Vivado makes an array of structs flops, not RAM)
     always_ff @(posedge clk) begin
       if (tag_write && (state == CLEARING || victim == 2'(w))) tags[tag_write_set] <= tag_write_value;
       tags_out[w] <= tags[tag_read_set];

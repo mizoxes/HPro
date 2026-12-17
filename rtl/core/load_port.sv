@@ -309,7 +309,7 @@ module load_port
     a_merge_base <= register_value(third, merged_in_rob, read_hit[2], read_value[2], architectural[third.number],
                                    producer_in(merged_in_rob, merged_source, all_w_valid, all_w_tag), all_w_result);
     a_purpose <= r_retry ? r_retry_purpose : issue_uop.descriptor_use;
-    a_descriptor <= !r_retry && (issue_uop.x87_format == X87_FORMAT_DESCRIPTOR || issue_uop.descriptor_use != USE_NONE);
+    a_descriptor <= !r_retry && reads_gdt_limit(issue_uop);
     a_retry_selector <= r_retry_selector;
     a_retry_outside <= r_retry_outside;
     a_supervisor <= r_retry ? r_retry_supervisor : issue_uop.segment == SEGMENT_LINEAR;
@@ -487,6 +487,9 @@ module load_port
   assign form = '{level_kept: keeps_level, stack_long: long_descriptor && (stacks || w_address[1:0] != 2'd0),
                   code_long: long_descriptor && !stacks,
                   ring_change: changes_ring};   // (a GDT not 4-aligned: both long, from CS's assist)
+  // the descriptor check's (below)
+  logic   descriptor_faults;
+  event_t raised;
   always_comb
     if (w_page_misses) w_value = w_page_linear;
     else case (w_size)
@@ -501,8 +504,6 @@ module load_port
     endcase
   // a descriptor's check (its high dword: the eight bytes' upper half, or a long form's dword), but for eight
   // bytes not 4-aligned (their bytes not all read: the assist's)
-  logic   descriptor_faults;
-  event_t raised;
   descriptor_check u_descriptor (.purpose(w_purpose), .selector(w_selector), .outside(w_outside), .high, .cpl,
                                  .faults(descriptor_faults), .raised);
   assign w_raises = descriptor_faults && !(w_size == 2'd3 && w_address[1:0] != 2'd0);

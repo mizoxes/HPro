@@ -21,7 +21,7 @@
 // reads_destination: a merge's base, a divide's dividend; an x87 load's
 // low dword, the temporary's: merged_register), the x87 control word for
 // an x87 micro-op that rounds (reads_control), or the GDT's limit for a
-// checked descriptor's load (reads_gdt_limit). The x87's
+// descriptor's load (reads_gdt_limit). The x87's
 // value names and temporary are renamed as the GPRs are.
 module rename
   import hpro_pkg::*;

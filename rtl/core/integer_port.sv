@@ -134,24 +134,6 @@ module integer_port
     x_destination_part <= descriptors[issue_image ? issue_uop.segment : SEGMENT_ES];
     // (a producer executing now: its result is in the write stage when this micro-op executes)
     for (int j = 0; j < 3; j++) x_bypass[j] <= producer_in(issue_in_rob[j], issue_source[j], all_finishing_valid, all_finishing_tag);
-    w_valid <= !reset && !flush && finishing_valid;
-    w_tag <= finishing_tag;
-    w_result <= m3_valid ? m3_value : c3_valid ? check_value
-              : divider_finishing ? (divider_overflows ? 32'd0 : quotient) : taking_remainder ? remainder : result;
-    w_raises <= x_one_clock && raises || c3_valid && check_raises || divider_finishing && divider_overflows;
-    w_flags <= m3_valid ? m3_flags : c3_valid ? check_flags : result_flags;
-    w_redirect <= x_one_clock && redirect || c3_valid && check_redirect;
-    w_string_setup <= !reset && !flush && c3_valid && c3_setup;
-    w_string_miss <= !reset && !flush && c3_valid && c3_check && check_redirect;
-    w_string_eip <= check_target;
-    w_string_batch <= check_batch;
-    w_target <= c3_valid ? check_target : target;
-    w_fell_through <= x_one_clock && fell_through;
-    // (a far transfer's never resteers: the instructions after it may be in another frame, step4_plan.md M6b3)
-    w_resteer <= !reset && !flush && x_one_clock && redirect && x_uop.branch != BRANCH_NONE
-              && !(x_uop.kind == KIND_JUMP && x_uop.function_code[JUMP_FAR]);
-    w_resteer_target <= fell_through ? x_uop.eip + 32'(x_uop.length) : target;
-    w_resteer_state <= front_after(x_uop.front, x_uop, !fell_through);
   end
 
   // execute
@@ -168,6 +150,8 @@ module integer_port
     x_one_clock = x_valid && !long_latency(x_uop);
     taking_remainder = x_valid && x_uop.kind == KIND_DIVIDE && x_uop.function_code[DIVIDE_REMAINDER];
   end
+  logic [6:0]                  shifter_amount;   // a shift's count and its none, decoded (below)
+  logic                        shifter_nothing;
   integer_unit #(.SHIFTER(SHIFTER)) u_unit (.uop(x_uop), .a, .b, .base, .c, .shift_amount(shifter_amount),
     .shift_nothing(shifter_nothing), .flags_in(flags_operand), .cpl(architectural[SELECTOR + int'(SEGMENT_CS)][1:0]),
     .fetch_base, .value(result), .flags(result_flags), .redirect, .target, .fell_through, .raises);
@@ -197,8 +181,6 @@ module integer_port
   // a shift's count: as read (or the immediate), else from the write stage the bypass names, each decoded
   logic [PRODUCERS:0][6:0]     amounts;
   logic [PRODUCERS:0]          nothings;
-  logic [6:0]                  shifter_amount;
-  logic                        shifter_nothing;
   genvar                       from;             // (Quartus Lite: genvars declared apart)
   generate
     if (SHIFTER) begin : g_count
@@ -299,4 +281,26 @@ module integer_port
   assign finishing_tag = m3_valid ? m3_tag : c3_valid ? c3_tag : divider_finishing ? divider_tag : x_tag;
   assign long_wake = m1_valid || c1_valid || divider_wake;
   assign long_tag = m1_valid ? m1_tag : c1_valid ? c1_tag : divider_tag;
+
+  // the write stage: the finishing result, after the units it is taken from
+  always_ff @(posedge clk) begin
+    w_valid <= !reset && !flush && finishing_valid;
+    w_tag <= finishing_tag;
+    w_result <= m3_valid ? m3_value : c3_valid ? check_value
+              : divider_finishing ? (divider_overflows ? 32'd0 : quotient) : taking_remainder ? remainder : result;
+    w_raises <= x_one_clock && raises || c3_valid && check_raises || divider_finishing && divider_overflows;
+    w_flags <= m3_valid ? m3_flags : c3_valid ? check_flags : result_flags;
+    w_redirect <= x_one_clock && redirect || c3_valid && check_redirect;
+    w_string_setup <= !reset && !flush && c3_valid && c3_setup;
+    w_string_miss <= !reset && !flush && c3_valid && c3_check && check_redirect;
+    w_string_eip <= check_target;
+    w_string_batch <= check_batch;
+    w_target <= c3_valid ? check_target : target;
+    w_fell_through <= x_one_clock && fell_through;
+    // (a far transfer's never resteers: the instructions after it may be in another frame, step4_plan.md M6b3)
+    w_resteer <= !reset && !flush && x_one_clock && redirect && x_uop.branch != BRANCH_NONE
+              && !(x_uop.kind == KIND_JUMP && x_uop.function_code[JUMP_FAR]);
+    w_resteer_target <= fell_through ? x_uop.eip + 32'(x_uop.length) : target;
+    w_resteer_state <= front_after(x_uop.front, x_uop, !fell_through);
+  end
 endmodule

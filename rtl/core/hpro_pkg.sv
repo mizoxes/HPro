@@ -27,12 +27,13 @@ package hpro_pkg;
                                          // read it as their third source)
   // the system registers (M6a): renamed as the control word is, so an instruction that reads one (MOV r, CRn,
   // SGDT, a descriptor's load) takes it from its writer in order. The hardware that reads CR0 or CR3 itself
-  // takes the committed value where its effect is in order (#NM at retirement: M6g); a write that changes how
-  // memory is reached (CR3 under paging, CR0's memory bits) refetches what follows it (rob.sv: M6e), and no
-  // other serializes
+  // takes the committed value; a write that changes how memory is reached (CR3 under paging, CR0's memory bits)
+  // or whether the x87 is there (CR0's MP, EM, TS: the decoders' #NM, M6g) refetches what follows it (rob.sv),
+  // and no other serializes
   localparam int CR0 = 11, CR2 = 12, CR3 = 13;
-  localparam int CR0_PG = 31;
+  localparam int CR0_MP = 1, CR0_EM = 2, CR0_TS = 3, CR0_PG = 31;
   localparam logic [31:0] CR0_MEMORY = 32'hE001_0000;   // PG, CD, NW, WP: how memory is reached
+  localparam logic [31:0] CR0_X87 = 32'h0000_000E;      // MP, EM, TS: whether the x87 is there
   localparam int GDT_BASE = 14, GDT_LIMIT = 15;   // GDTR (the limit a word, zero-extended)
   localparam int IDT_BASE = 16, IDT_LIMIT = 17;   // IDTR
   // the segment registers' selectors (M6b), 18 to 23 in segment_t's order: renamed, so MOV r, Sreg and PUSH
@@ -287,9 +288,10 @@ package hpro_pkg;
     debug_status = (code[3:0] != '0 ? {dr6[31:4], code[3:0]} : dr6) | 32'(code) & (32'd1 << DR6_BD | 32'd1 << DR6_BS);
   endfunction
   localparam int EVENT_ON_OVERFLOW = 0;  // KIND_EVENT's function bit 0: only when OF is set (INTO)
-  localparam logic [7:0] VECTOR_DE = 8'd0, VECTOR_DB = 8'd1, VECTOR_BP = 8'd3, VECTOR_OF = 8'd4, VECTOR_UD = 8'd6, VECTOR_DF = 8'd8,
+  localparam logic [7:0] VECTOR_DE = 8'd0, VECTOR_DB = 8'd1, VECTOR_BP = 8'd3, VECTOR_OF = 8'd4, VECTOR_UD = 8'd6, VECTOR_NM = 8'd7,
+                         VECTOR_DF = 8'd8,
                          VECTOR_TS = 8'd10, VECTOR_NP = 8'd11, VECTOR_SS = 8'd12, VECTOR_GP = 8'd13,
-                         VECTOR_PF = 8'd14;
+                         VECTOR_PF = 8'd14, VECTOR_MF = 8'd16;
   // an event's delivery through the IDT (routine.sv): INT n's and INT 3's, or the front end's after an event's
   // flush (its pseudo instruction, at the event's instruction's EIP)
   typedef struct packed {
@@ -940,6 +942,8 @@ package hpro_pkg;
                                          // takes its operand's offset as it commits, FDS its segment's selector
     x87_state_t   x87_state;             // an x87 state micro-op's word, or an image's load's (x87_state_t)
     x87_effect_t  x87;                   // an x87 instruction's effect at retirement (its last micro-op's)
+    logic         waits;                 // its instruction waits (an x87 one but a control one, or WAIT: its
+                                         // first micro-op): #MF as it retires while ES is set (rob.sv: M6g)
   } uop_t;
 
   // a micro-op with no work for a port (NOP, FXCH, FINCSTP ...; an x87 state word comes at commit): done as it is
@@ -978,9 +982,10 @@ package hpro_pkg;
   function automatic logic reads_control(input uop_t uop);
     reads_control = uop.kind == KIND_X87 && uop.function_code == 4'(X87_CONSTANT) || x87_long(uop);
   endfunction
-  // a checked descriptor's load, which reads the GDT's limit (its third source: step4_plan.md M6c2b)
+  // a descriptor's load (X87_FORMAT_DESCRIPTOR's, or a checked one's), which reads the GDT's limit (its third
+  // source: step4_plan.md M6c2b), for its selector's test (load_port.sv: none read outside the GDT)
   function automatic logic reads_gdt_limit(input uop_t uop);
-    reads_gdt_limit = uop.kind == KIND_LOAD && uop.descriptor_use != USE_NONE;
+    reads_gdt_limit = uop.kind == KIND_LOAD && (uop.x87_format == X87_FORMAT_DESCRIPTOR || uop.descriptor_use != USE_NONE);
   endfunction
 
   // the front end's state after a micro-op from the state before it: a branch's, taken or not (a conditional fetch

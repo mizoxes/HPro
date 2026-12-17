@@ -5,8 +5,10 @@
 // held pending, blocked from its delivery to an IRET); INTR while IF is set;
 // an instruction breakpoint at the head's first byte (core.sv: enabled, RF
 // clear). NMI and INTR not in a shadow (the boundary after STI from IF
-// clear, MOV SS or POP SS), the breakpoint not in MOV SS's or POP SS's; none
-// while an exception's delivery is in flight. A debug trap's delivery
+// clear, MOV SS or POP SS), nor before the end of an instruction fetched
+// again after its page walk (`restarted`: the walk can't be cut, as on
+// HSoC's CPU), the breakpoint not in MOV SS's or POP SS's; none while an
+// exception's delivery is in flight. A debug trap's delivery
 // leaves the shadows as the instruction before left them (the model clears
 // them as an instruction starts, and delivers the trap before the next).
 // NMI or INTR wakes the core from HLT; NMI ends a shutdown.
@@ -34,6 +36,7 @@ module interrupts (
   // retirement's boundaries this clock: one passed (an instruction's or a batch's end); the youngest's
   // shadowing the next (after_t's AFTER_SHADOW or AFTER_STACK_SHADOW), the latter's; an IRET's
   input  logic       passed, shadowing, stack_shadowing, returned,
+  input  logic       restarted,           // the head's instruction fetched again after its page walk (core.sv)
   // the debug events (core.sv)
   input  logic       trap_pending,        // a debug trap after the instruction before
   input  logic       breakpoint,          // the head's first byte: an enabled instruction breakpoint, RF clear
@@ -58,7 +61,8 @@ module interrupts (
   assign nmi_ready = nmi_pending && !nmi_blocked;
   assign intr_ready = intr_pin && interrupts_enabled && !flags_settling && !shut_down;
   assign at_head = boundary && !delivering && !acknowledging && !head_access;
-  assign waiting = resting || boundary && !delivering && !shadow;   // (resting: the last instruction ended it)
+  assign waiting = resting || boundary && !delivering && !shadow && !restarted;   // (resting: the last instruction
+                                                                                  // ended it)
   assign usable = waiting && !acknowledging && (resting || !head_access);
   assign takes_trap = at_head && trap_pending;
   assign takes_nmi = usable && !trap_pending && nmi_ready;

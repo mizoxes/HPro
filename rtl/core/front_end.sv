@@ -64,6 +64,8 @@ module front_end
   input  logic [1:0]                     cpl,               // the committed CS selector's RPL (the decoders')
   input  logic                           paging,            // CR0.PG, committed (the string sequencer's)
   input  logic                           general_detect,    // DR7.GD, committed (the decoders': M6f)
+  input  logic                           escape_unavailable, // CR0's EM or TS, committed (the decoders' #NM: M6g)
+  input  logic                           wait_unavailable,  // ... TS and MP (WAIT's)
   input  logic                           breaking,          // DR7 enables a breakpoint, committed (M6f: a REP
                                                             // string then goes one element a batch, as with TF)
   input  logic                           flush_event,       // ... an event's: its delivery (flush_target its
@@ -387,7 +389,7 @@ module front_end
       .window(aligned_window[d]), .length(aligned_length[d]), .eip(aligned_eip[d]), .shape(aligned_shape[d]),
       .long_form(d == 0 && aligned_long_form), .transfer_form(d == 0 ? aligned_form : '0),
       .inward_expected(d == 0 && inward_expected), .delivers(d == 0 && aligned_delivers), .delivery,
-      .flags(d == 0 ? flags : flags_after[0]), .cpl, .general_detect,
+      .flags(d == 0 ? flags : flags_after[0]), .cpl, .general_detect, .escape_unavailable, .wait_unavailable,
       .x87_stack(d == 0 ? x87_stack : x87_stack_after[0]), .x87_stack_after(x87_stack_after[d]), .x87(x87[d]),
       .x87_stack_unknown(stack_unknown[d]),
       .prefixes(d == 0 ? prefixes : '0),
@@ -688,18 +690,24 @@ module front_end
     else if (resteer) history <= resteer_state.history;
     else if (redirecting) history <= order_after.history;
     else if (arriving) history <= history << history_shift | history_t'(history_taken);
+  // the two instructions' micro-ops side by side (the aligner pairs instructions of four micro-ops at most):
+  // slot i the first's micro-op i, or past its count the second's micro-op i - that count. (Unsigned: a size
+  // cast keeps its operand's signedness, so 2'(i - int'(count)) indexed micro-ops 2 and 3 as -2 and -1, out of
+  // range, and synthesis dropped them: the board's first-light hang, a push's ESP update lost)
   uop_t [SLOTS-1:0]      placed;
   logic [SLOTS-1:0]      placed_valid;
+  logic [SLOTS-1:0][2:0] second_at;   // slot i's micro-op of the second instruction
   always_comb
-    for (int i = 0; i < SLOTS; i++)
-      // (the aligner pairs instructions of four micro-ops at most)
-      if (i < int'(decoded_count[0])) begin
+    for (int i = 0; i < SLOTS; i++) begin
+      second_at[i] = 3'(i) - decoded_count[0];
+      if (3'(i) < decoded_count[0]) begin
         placed_valid[i] = decoded_valid[0];
         placed[i] = decoded[0][i];
       end else begin
-        placed_valid[i] = decoded_valid[1] && i - int'(decoded_count[0]) < int'(decoded_count[1]);
-        placed[i] = decoded[1][2'(i - int'(decoded_count[0]))];
+        placed_valid[i] = decoded_valid[1] && second_at[i] < decoded_count[1];
+        placed[i] = decoded[1][second_at[i][1:0]];
       end
+    end
   uop_queue #(.WRITES(SLOTS), .READS(READS)) u_uops (
     .clk, .reset, .flush(restart), .write(drains ? placed_valid : '0), .write_uop(placed),
     .room, .head_valid, .head_uop, .read_count);

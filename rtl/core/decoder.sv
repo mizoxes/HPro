@@ -75,6 +75,8 @@ module decoder
   input  decoded_flags_t   flags,        // the decoded flags before it
   input  logic [1:0]       cpl,          // the committed CS selector's RPL (a change of it refetches: rob.sv)
   input  logic             general_detect,   // DR7.GD, committed (a write to DR7 refetches: rob.sv)
+  input  logic             escape_unavailable,   // CR0's EM or TS, committed: an escape's #NM (a change of EM,
+  input  logic             wait_unavailable,     // TS or MP refetches: rob.sv); TS and MP: WAIT's
   input  x87_stack_t       x87_stack,    // the x87 stack before it (x87_decode.sv)
   input  prefixes_t        prefixes,     // the prefixes before its own
   input  logic [4:0]       step,         // the sequencer's clock within the instruction (0: its first)
@@ -168,7 +170,17 @@ module decoder
   logic        x87_memory_stores;
   logic        x87_data_pointer;
   logic        x87_image_loads;
-  assign x87 = !missed && !two_byte && opcode[7:3] == 5'b11011;
+  // unavailable (M6g): an escape while CR0's EM or TS is set, WAIT while TS and MP are; its #NM the model's,
+  // after its opcode's fetch and before its ModRM's (refused, below), so before a later byte's page miss
+  logic       escape, unavailable;
+  logic [3:0] through_opcode, missed_at; // its bytes through its opcode; its first faulted byte's place (both
+                                         // from its first prefix)
+  assign escape = !two_byte && opcode[7:3] == 5'b11011;
+  assign through_opcode = 4'(eip - own.eip) + at + 4'd1;
+  assign missed_at = (missed_first ? eip[3:0] : 4'd0) - own.eip[3:0];
+  assign unavailable = !delivers && (!missed || through_opcode <= missed_at)
+                    && (escape ? escape_unavailable : !two_byte && opcode == 8'h9B && wait_unavailable);
+  assign x87 = !missed && escape && !unavailable;
   logic m80;                             // an m80 (FLD, FSTP, FBLD, FBSTP: the significand's format first)
   assign m80 = x87_memory_format == X87_FORMAT_SIGNIFICAND;
   x87_decode u_x87_decode (.escape(opcode[2:0]), .modrm, .stack_before(x87_stack), .known(x87_known),
@@ -940,6 +952,23 @@ module decoder
                : opcode == 8'hC2 ? stack_step + immediate16 : stack_step;
   end
 
+  // refused, before anything else the instruction does: unavailable (above); at this CPL (step4_plan.md M6c4,
+  // the model's need_cpl0 and need_iopl, a register form's #UD after it but LGDT's, LIDT's and INVLPG's): CPL 0's (HLT, LTR, LGDT,
+  // LIDT, INVLPG, CLTS, INVD, WBINVD, MOV to and from CRn, DRn and TRn), IOPL's (IN, OUT, CLI, STI, and INS and
+  // OUTS without REP: REP's is its setup's, when ECX isn't 0); and, after CPL 0's, MOV to or from DRn while
+  // DR7's GD is set (M6f: GD's #DB, a fault)
+  logic privileged, input_output, detected, refused;
+  assign privileged = one_byte_map && opcode == 8'hF4
+                   || two_byte && (opcode == 8'h06 || opcode == 8'h08 || opcode == 8'h09 || opcode[7:2] == 6'b001000
+                                   || opcode == 8'h24 || opcode == 8'h26 || opcode == 8'h00 && reg_field == 3'd3
+                                   || opcode == 8'h01 && memory && (reg_field == 3'd2 || reg_field == 3'd3
+                                                                    || reg_field == 3'd7));
+  assign input_output = one_byte_map && (opcode[7:2] == 6'b111001 || opcode[7:2] == 6'b111011 || opcode == 8'hFA
+                                         || opcode == 8'hFB
+                                         || opcode[7:2] == 6'b011011 && own.repeat_prefix == REPEAT_NONE);
+  assign detected = two_byte && (opcode == 8'h21 || opcode == 8'h23) && general_detect;
+  assign refused = !delivers && shape.opcode.form != FORM_PREFIX
+                && (privileged && cpl != 2'd0 || input_output && cpl > flags.privilege || detected) || unavailable;
   // each role's micro-op whole
   uop_t load_uop, store_address_uop, store_data_uop, adjust_uop, branch_uop, unknown_uop, refused_uop, assist_uop;
   uop_t exponent_load, exponent_store_address, exponent_store_data, pre_uop, post_uop;
@@ -1095,11 +1124,13 @@ module decoder
     unknown_uop.size = 2'd2;
     unknown_uop.use_immediate = 1'b1;
     unknown_uop.immediate = event_t'{vector_number: VECTOR_UD, default: '0};
-    // an instruction refused at this CPL: one micro-op that raises #GP(0); at CPL 0, MOV DRn by GD: #DB, BD
+    // an instruction refused: one micro-op that raises #NM (the x87 unavailable), or at this CPL #GP(0) (at CPL
+    // 0, MOV DRn by GD: #DB, BD)
     refused_uop = unknown_uop;
-    refused_uop.immediate = detected && cpl == 2'd0 ? event_t'{vector_number: VECTOR_DB, code: 16'd1 << DR6_BD,
+    refused_uop.immediate = unavailable ? event_t'{vector_number: VECTOR_NM, default: '0}
+                          : detected && cpl == 2'd0 ? event_t'{vector_number: VECTOR_DB, code: 16'd1 << DR6_BD,
                                                                default: '0}
-                                                    : event_t'{vector_number: VECTOR_GP, has_code: 1'b1, default: '0};
+                          : event_t'{vector_number: VECTOR_GP, has_code: 1'b1, default: '0};
     // an x87 instruction with a stack fault, before its long form: one micro-op that takes the assist
     assist_uop = '0;
     assist_uop.assists = 1'b1;
@@ -1180,23 +1211,6 @@ module decoder
   assign clock_roles = step[0] ? roles.second : roles.first;
   logic stack_faults;                    // an x87 instruction with a stack fault, before its long form: the assist
   assign stack_faults = x87 && x87_faults && !routine;
-  // refused at this CPL (step4_plan.md M6c4, the model's need_cpl0 and need_iopl, before anything else the
-  // instruction does, a register form's #UD after it but LGDT's, LIDT's and INVLPG's): CPL 0's (HLT, LTR, LGDT,
-  // LIDT, INVLPG, CLTS, INVD, WBINVD, MOV to and from CRn, DRn and TRn), IOPL's (IN, OUT, CLI, STI, and INS and
-  // OUTS without REP: REP's is its setup's, when ECX isn't 0); and, after CPL 0's, MOV to or from DRn while
-  // DR7's GD is set (M6f: GD's #DB, a fault)
-  logic privileged, input_output, detected, refused;
-  assign privileged = one_byte_map && opcode == 8'hF4
-                   || two_byte && (opcode == 8'h06 || opcode == 8'h08 || opcode == 8'h09 || opcode[7:2] == 6'b001000
-                                   || opcode == 8'h24 || opcode == 8'h26 || opcode == 8'h00 && reg_field == 3'd3
-                                   || opcode == 8'h01 && memory && (reg_field == 3'd2 || reg_field == 3'd3
-                                                                    || reg_field == 3'd7));
-  assign input_output = one_byte_map && (opcode[7:2] == 6'b111001 || opcode[7:2] == 6'b111011 || opcode == 8'hFA
-                                         || opcode == 8'hFB
-                                         || opcode[7:2] == 6'b011011 && own.repeat_prefix == REPEAT_NONE);
-  assign detected = two_byte && (opcode == 8'h21 || opcode == 8'h23) && general_detect;
-  assign refused = !delivers && shape.opcode.form != FORM_PREFIX
-                && (privileged && cpl != 2'd0 || input_output && cpl > flags.privilege || detected);
   assign count = missed || !known || stack_faults || refused ? 3'd1 : routine ? routine_count : form_count;
   assign more = !missed && known && !stack_faults && !refused && (routine ? routine_more : beyond_four && !step[0]);
 
@@ -1217,19 +1231,20 @@ module decoder
                          : call ? BRANCH_CALL : BRANCH_JUMP;
   endfunction
   uop_t [UOPS_PER_INSTRUCTION-1:0] placed;
-  // a page miss: the first faulted byte's place from the instruction's first (its first prefix's)
-  uop_t       missed_uop;
-  logic [3:0] missed_at;
+  // a page miss (at `missed_at`), unless the x87's #NM comes first
+  uop_t missed_uop;
+  logic misses;
   always_comb begin
     missed_uop = '0;
     missed_uop.kind = KIND_NOP;
     missed_uop.fetch_misses = 1'b1;
-    missed_at = (missed_first ? eip[3:0] : 4'd0) - own.eip[3:0];
   end
+  assign misses = missed && !unavailable;
   logic ordinary;                        // known, its form's roles
   assign ordinary = known && !routine && !stack_faults && !refused;
   // the bytes the model has fetched by the first micro-op, checked against CS's limit as it retires
-  // (step4_plan.md M6c2c): the whole instruction; an unknown one's through its opcode, or through its ModRM and
+  // (step4_plan.md M6c2c): the whole instruction (an unavailable one's through its opcode); an unknown one's
+  // through its opcode, or through its ModRM and
   // displacement when the opcode is known (BT's group's imm8 not yet); one that reads its memory operand before
   // it fetches its immediate (the ALU group's, IMUL's, a shift's and TEST's with an immediate: the model's order)
   // all but the immediate, which its second micro-op, after the load, checks. The front end's pseudo instruction
@@ -1241,9 +1256,15 @@ module decoder
                                && (opcode[7:2] == 6'b100000 || opcode == 8'h69 || opcode == 8'h6B
                                    || opcode[7:1] == 7'b1100000 || opcode[7:1] == 7'b1111011 && reg_field[2:1] == 2'd0);
   assign immediate_bytes = opcode == 8'h81 || opcode == 8'h69 || opcode == 8'hF7 ? (operand16 ? 4'd2 : 4'd4) : 4'd1;
-  assign head = refused ? whole : known ? (reads_before_immediate ? whole - immediate_bytes : whole)
+  assign head = refused ? (unavailable ? through_opcode : whole)
+              : known ? (reads_before_immediate ? whole - immediate_bytes : whole)
               : shape.opcode.known_opcode ? whole - 4'(two_byte && opcode == 8'hBA)
-              : 4'(eip - own.eip) + at + 4'd1;
+              : through_opcode;
+  // an instruction that waits (#MF as its first micro-op retires: rob.sv): an x87 one in the set but a control
+  // one (the model's fpu_exec, after the ModRM and its #UD), or WAIT (the model's fpu_wait)
+  logic waits;
+  assign waits = !delivers && !missed && !refused
+              && (x87 && known && x87_effect.pointers || one_byte_map && opcode == 8'h9B);
   // the boundary after a routine's instruction (M6d): MOV SS and POP SS take no event at the next (M6f: nor an
   // instruction breakpoint, and they take no single-step trap); IRET unblocks NMI
   after_t routine_after;
@@ -1251,7 +1272,7 @@ module decoder
                        : !two_byte && opcode == 8'hCF ? AFTER_IRET : AFTER_NOTHING;
   always_comb
     for (int k = 0; k < UOPS_PER_INSTRUCTION; k++) begin
-      placed[k] = missed ? when(k == 0, missed_uop) :
+      placed[k] = misses ? when(k == 0, missed_uop) :
                   when(refused && k == 0, refused_uop)
                 | when(!known && !refused && k == 0, unknown_uop)
                 | when(known && stack_faults && k == 0, assist_uop)
@@ -1269,9 +1290,10 @@ module decoder
       placed[k].eip = own.eip;
       placed[k].length = whole;
       placed[k].fetched = delivers || step != 5'd0 ? 4'd0
-                        : missed ? (k == 0 ? missed_at + 4'd1 : 4'd0)
+                        : misses ? (k == 0 ? missed_at + 4'd1 : 4'd0)
                         : k == 0 ? head : k == 1 && reads_before_immediate ? whole : 4'd0;
       placed[k].last = !more && 3'(k) == count - 3'd1;
+      placed[k].waits = waits && k == 0 && step == 5'd0;
       if (!missed && known && routine && !refused && placed[k].last) placed[k].after = routine_after;
       if (x87 && placed[k].last) placed[k].x87 = x87_effect;
       if (locked && placed[k].kind == KIND_LOAD) placed[k].function_code[1:0] = 2'(LOAD_LOCKED);
