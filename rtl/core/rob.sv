@@ -179,7 +179,7 @@ module rob
   input  logic [31:0]                  store_miss_linear,      // the oldest store's page miss: its address
   input  logic [X87_WRITES-1:0]        x87_complete,           // an x87 result (the load's done by load_complete)
   input  tag_t [X87_WRITES-1:0]        x87_complete_tag,
-  input  x87_value_t [X87_WRITES-1:0]  x87_complete_value,
+  input  x87_word_t [X87_WRITES-1:0]   x87_complete_value,
   input  logic [RAISE_WRITES-1:0]      raise,                  // the flags a micro-op raised (raises_x87)
   input  tag_t [RAISE_WRITES-1:0]      raise_tag,
   input  x87_raised_t [RAISE_WRITES-1:0] raised,
@@ -193,7 +193,7 @@ module rob
   output flags_t [READS-1:0]           read_flags,
   input  tag_t [X87_READS-1:0]         x87_read_tag,  // (x87 values: the same, a clock ahead)
   output logic [X87_READS-1:0]         x87_read_hit,
-  output x87_value_t [X87_READS-1:0]   x87_read_value,
+  output x87_word_t [X87_READS-1:0]    x87_read_value,
   // retirement: the oldest entries, once done, in order
   output logic [RETIRES-1:0]           retire,
   output tag_t [RETIRES-1:0]           retire_tag,
@@ -217,7 +217,7 @@ module rob
   output logic [RETIRES-1:0][3:0]      retire_length,
   output btb_note_t [RETIRES-1:0]      retire_btb,
   output code_position_t [RETIRES-1:0] retire_code_tail,
-  output x87_value_t [RETIRES-1:0]     retire_x87_value,
+  output x87_word_t [RETIRES-1:0]      retire_x87_value,
   output x87_effect_t [RETIRES-1:0]    retire_x87,
   output x87_raised_t [RETIRES-1:0]    retire_raised,
   output logic [RETIRES-1:0]           retire_data_pointer,
@@ -357,7 +357,7 @@ module rob
   // operand offsets, by retirement
   localparam int X87_RESULT_READS = X87_READS + RETIRES;
   logic [X87_RESULT_READS-1:0][ROB_INDEX-1:0] x87_address;
-  x87_value_t [X87_RESULT_READS-1:0]         x87_read;
+  x87_word_t [X87_RESULT_READS-1:0]          x87_read;
   logic [X87_WRITES-1:0][ROB_INDEX-1:0]      x87_completing;
   logic [RAISE_WRITES-1:0][ROB_INDEX-1:0]    raise_entry;
   logic [OFFSET_WRITES-1:0][ROB_INDEX-1:0]   offset_entry;
@@ -368,7 +368,7 @@ module rob
     for (int w = 0; w < RAISE_WRITES; w++) raise_entry[w] = entry(raise_tag[w]);
     for (int w = 0; w < OFFSET_WRITES; w++) offset_entry[w] = entry(offset_tag[w]);
   end
-  current_ram #(.WORDS(ROB_ENTRIES), .WIDTH($bits(x87_value_t)), .WRITES(X87_WRITES), .READS(X87_RESULT_READS))
+  current_ram #(.WORDS(ROB_ENTRIES), .WIDTH($bits(x87_word_t)), .WRITES(X87_WRITES), .READS(X87_RESULT_READS))
     u_x87 (.clk, .reset, .write(x87_complete), .write_address(x87_completing), .write_data(x87_complete_value),
            .read_address(x87_address), .read_data(x87_read));
   x87_raised_t [RETIRES-1:0] raised_read;

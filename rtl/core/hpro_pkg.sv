@@ -16,10 +16,10 @@ package hpro_pkg;
                                          // clocks, the P6's 9)
   localparam int MEMORY_ENTRIES = 16;    // the memory queue (a load waits there for older stores' addresses: 8
                                          // held a load and a store a clock to one access a clock together)
-  localparam int REGISTERS = 48;         // renamed registers (register_t's numbers), in two domains: the integer
+  localparam int REGISTERS = 64;         // renamed registers (register_t's numbers), in two domains: the integer
                                          // one, 32-bit values (the GPRs, the temporaries, the x87 control word,
-                                         // the system registers), and the x87 one above it, 80-bit values (its
-                                         // value names and its temporary)
+                                         // the system registers), and the x87 one above it, x87_word_t's (its
+                                         // value names, its temporary and its flows')
   localparam int TEMPORARY = 8;          // the register a value passes through between an instruction's micro-ops
   localparam int TEMPORARY2 = 9;         // a second, where two values pass at once (BT* m, r's address beside the
                                          // value, SHLD m, r, CL's count)
@@ -95,6 +95,8 @@ package hpro_pkg;
   localparam int X87_NAME = 39;          // the x87's eight value names, 39 to 46 (the stack's slots hold names:
                                          // x87_stack_t)
   localparam int X87_TEMPORARY = 47;     // a memory operand on its way to an x87 operation
+  localparam int X87_FLOW = 48;          // the x87 flows' temporaries, 48 to 63 (step4_plan.md M8)
+  localparam int X87_WORDS = REGISTERS - X87_NAME;   // the x87 domain's registers (its file's words)
   localparam int UOPS_PER_INSTRUCTION = 4;   // the most a decoder gives a clock (an instruction past four takes
                                              // more clocks, alone: the sequencer's)
   localparam int STORE_ENTRIES = 16;     // the store queue
@@ -712,7 +714,7 @@ package hpro_pkg;
   function automatic register_t full_register(input int n);   // register n's whole value
     full_register = '{valid: 1'b1, number: register_number_t'(n), high_byte: 1'b0};
   endfunction
-  function automatic logic is_x87_register(input register_t r);   // the x87 domain's (an 80-bit value)
+  function automatic logic is_x87_register(input register_t r);   // the x87 domain's (an x87_word_t)
     is_x87_register = r.valid && r.number >= register_number_t'(X87_NAME);
   endfunction
 
@@ -725,6 +727,22 @@ package hpro_pkg;
     logic [63:0] significand;
   } x87_value_t;
   typedef logic signed [83:0] x87_fixed_t;   // the transcendental unit's fixed point: its lsb 2^-82 (to +-2^1)
+  // a flow's intermediate (step4_plan.md M8, docs/notes/m8_flows.md): a fixed point times 2^scale, as the
+  // transcendental unit's, and the few bits a step passes on beside it
+  typedef struct packed {
+    logic [3:0]         notes;           // (the unit's private flags: the octant, the quadrant, a special's mark)
+    logic signed [17:0] scale;
+    logic signed [85:0] fixed;           // its lsb 2^-82 (to +-8: the unit's sums; a factor its low 84)
+  } x87_scaled_t;
+  // an x87 register's word (the ROB's, the bypass's, the file's): an x87 value, or a flow's intermediate, the
+  // whole word (x87_scaled_t'(word))
+  typedef struct packed {
+    logic [$bits(x87_scaled_t)-$bits(x87_value_t)-1:0] scaled_top;   // (a value's: 0)
+    x87_value_t                                         value;
+  } x87_word_t;
+  function automatic x87_word_t x87_word(input x87_value_t value);
+    x87_word = '{scaled_top: '0, value: value};
+  endfunction
   typedef logic signed [130:0] x87_shift_t;
   // a value for x87_normalize, and what it gives back: the divider and the transcendental unit share one (the x87
   // port's), as one micro-op at a time runs in the two

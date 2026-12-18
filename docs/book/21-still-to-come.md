@@ -200,3 +200,27 @@ their age. The model gives about 1.6% of a frame for it.
   frames at **34.0 fps** with the C renderer (`make quake_real_time`) and
   **45.4 fps** with id's assembly renderer (`make quake_asm_real_time`):
   about 4.41 M and 3.31 M clocks a frame.
+
+## 21.5 M8: the microcoded x87
+
+The transcendental unit (chapter 18.6) meets D21, but it is the x87's
+largest part. The Pentium Pro has no such unit: its microcode runs each
+function as micro-ops on its ordinary units. M8 does the same, the user's
+bound (2026-12-17) being D21 itself, each function at or under the Pentium
+Pro's clocks. The flows keep the unit's methods and widths, not its bits,
+and are checked as the unit is, against the host and the truth.
+
+- **The words** (M8a, built). An x87 register, in the ROB, the bypass and
+  the file, holds 108 bits: an x87 value, or a flow's intermediate, an 86-bit
+  fixed point (its lsb 2^-82) times 2^scale (18 bits), with four bits of
+  notes (an octant, a quadrant, a special's mark). Registers 48 to 63 are the
+  flows' temporaries, renamed and committed as the x87 temporary is.
+- **The fixed-point micro-ops** (M8b, `x87_flow.sv`): ADDX, SHIFTX, NORMX,
+  SELECTX and TABLEX in one clock; MULX, an 84 by 84 product with its forms
+  (2 - b for Goldschmidt's steps, a constant factor or addend), and FLOATX,
+  the rounding to an x87 value, in the adder's three. Checked alone against
+  a C model and the host's x87.
+- **The flows** (M8c), in the sequencer: FPATAN first, scheduled in 38
+  clocks against the Pentium Pro's 44; then the trigonometric ones, which
+  branch on their operand's class so a zero stays within its 22; then
+  F2XM1 and the logarithms. **M8d** removes the unit.

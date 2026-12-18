@@ -2209,6 +2209,79 @@ programs in core_random, D21's rows, mutants.
   micro-ops alone (each rounds and normalizes: a Horner step is 8 clocks, M5d3), so the micro-op set grows the
   internal operations the P6's microcode has: wide fixed-point multiplies and sums without rounding (the 84-bit
   bank's), table and constant reads, and independent multiplies issued together; its design comes when it starts.
+  *The user's decision (2026-12-17): the bound is D21's,* each instruction at or under the Pentium Pro's clocks
+  (core_latency as it is), not today's: a flow's dependent steps each pay the x87 queue's select, the read and
+  the bypass beside the multiply (FSIN about 30-35 clocks against the unit's 25 and the P6's 82). Quake's frame
+  barely uses them; the gain is the P6's structure and the area of the unit's private state.
+  *Design (2026-12-17, first draft; each step measured before the next):*
+  1. *The values.* A flow's intermediates are the unit's: fixed point, lsb 2^-82, 84 bits signed (x87_fixed_t:
+     the products' and sums' form) times 2^scale (18 bits: the unit's d, w's exponent, the sine's scale, which it
+     keeps beside its values and a flow can't keep elsewhere), not x87 values. The x87 domain's results widen to
+     carry one (102-bit words, hpro_pkg's x87_scaled_t, in the ROB's x87 results, the bypass and the file: an x87
+     value is the low 80), and the domain grows internal
+     temporaries, registers 48 to 63 (register_t's 6 bits already name them; REGISTERS 64), renamed as
+     X87_TEMPORARY is: the sine needs about ten live at once (q, r, a, t, u, S, C, X, Y, q_s, q_c).
+  2. *The internal micro-ops* (x87_operation_t's, function codes of a new X87_FIXED kind): MULX (an 84-bit
+     fixed product, the bank's multiply as a pipelined unit of the x87 port, a micro-op a clock), ADDX/SUBX
+     (fixed sums, one clock), TABLE (a table's entry by an index: S_k, C_k, the arctangent's, the logarithm's,
+     the reciprocal seed), FIX (an x87 value to fixed point at a given scale: the shifter) and FLOAT (fixed to an
+     x87 value: x87_normalize.sv and x87_round.sv, as the unit's last two clocks), with REDUCE's quotient and
+     the quadrant steps as their own small codes.
+  3. *The flows* from the sequencer (x87_decode.sv's long instructions, as the integer routines are), the
+     unit's schedules turned into dependence chains: FSIN, FCOS, FSINCOS, FPTAN first (x87_trigonometric's
+     method, unchanged in its arithmetic, so its checks hold: core_x87_transcendental's 1M against the host),
+     then FPATAN, F2XM1, FYL2X, FYL2XP1, then FBLD/FBSTP's. Each flow's clocks into core_latency (D21).
+  4. *Removed then:* x87_transcendental.sv and its functions' private state and schedule counters; the
+     tables and the multiply bank stay, as the port's.
+  The specials (an operand that is a NaN, infinite, zero, denormal, or out of range) stay a single micro-op's
+  decision up front (the unit's today), as the P6's microcode checks its operands first.
+  *Measured (2026-12-17, build/m8/flow_schedule.py: the flows renamed 3 a clock into the x87 queue's 6 slots,
+  the oldest ready granted one a clock, one write stage).* FPATAN, x87_arctangent's method as micro-ops (an
+  ORDER each for q and p, the seeds and A_k as TABLE reads, k a small one-clock product, the sums ADDX, the
+  normalizations NORM, MULX 3 clocks as the bank's stages, FLOAT 2): 31 micro-ops, critical path 34, but 44
+  scheduled (the single port takes the unit's pairs, c q and c p, N and D, a clock apart, and Goldschmidt's F =
+  2 - D is a micro-op of its own) - over D21's 44 with the loop's FLD. *Decided:* MULX's forms fuse what the
+  unit does in a multiply's clock: N and D times (2 - D) (b's form an immediate), P = v/5 - 1/3 and 1 + v P
+  as products with a constant factor and addend (a constant table by the immediate); the flow's order is its
+  critical path's (D before N, the specials' CLASS and the base late). Then 26 micro-ops, critical 33,
+  scheduled 38 (the queue's size changes nothing: 6, 8 or 12 alike): within 44 with the FLD and the pipe.
+  MULX at 4 clocks fails (50): the fixed multiply is 3, its operands bypassed.
+  *The specials' bounds* bind the trigonometric flows, not their general case (82): FSIN and FCOS of zero 22,
+  FSINCOS's 29, FPTAN's 13. A flow's whole chain (about 30 clocks) can't be the zero's, so those flows branch
+  on their operand's class: *decided,* the sequencer stops after the flow's CLASS until the x87 port sends
+  its class back (a wire, the micro-op's tag with it), then gives the special's short flow or the general one,
+  as the P6's microcode branches. The general case pays the front end's depth (decode to the x87 grant) once,
+  inside 82; FPTAN of zero's 13 is the tight one, to be measured on the first flow: if the depth misses it,
+  the sequencer predicts the class by the last one (a bit a flow) and a wrong guess restarts the instruction.
+  FPATAN, F2XM1, FYL2X and FYL2XP1's bounds bind every operand, so their specials ride the general flow (as in
+  the unit now), its FLOAT taking CLASS's result where it says so: no branch.
+  The branch's cost, from the pipe (chapter 4's stages: the sequencer's micro-op is queued, renamed and granted
+  three clocks on): CLASS granted at g gives its class at g+2, the special's micro-op is given at g+3 and
+  granted at g+6, its value at g+8; the next instruction's micro-ops, given behind it, wait in the queue
+  meanwhile. So FPTAN of zero about 10 with its FSTP (13), FSIN of zero about 9 (22), and FSIN's general case
+  about 30 (82). FSIN and FCOS are one flow: the quadrant swaps the table's pair (S, C for the sine; C, -S for
+  the cosine), sin a = S' + C' t + C' t u q_s + S' u q_c; about 20 micro-ops, FSINCOS about 30, FPTAN about 40
+  (the ROB's 32 hold the flow's oldest as its chain retires them).
+  *Decided: the steps (M8).* M8a, the domain: x87 words of 102 bits (a value in the low 80, or a scaled
+  fixed point whole: hpro_pkg's x87_word_t), registers 48 to 63 the flows' temporaries, renamed and committed as the x87 temporary is; no
+  behaviour changes (`make test`, core_latency, and the board's LUTs). M8b, the fixed micro-ops in the x87
+  port (KIND_X87_FIXED's codes, the bank's multiply as a pipelined MULX), checked alone against a C model (the
+  unit's arithmetic, build/m5/host/trig_model.c's). M8c, the sequencer's flows: FPATAN first (no branch), its
+  clocks against 44, the transcendental check's 1M against the host; then the class branch and FSIN, FCOS,
+  FSINCOS, FPTAN; then F2XM1, FYL2X, FYL2XP1; then FBLD and FBSTP's BCD. M8d, the unit removed: its LUTs
+  against M8a's.
+  *Decided (2026-12-17): the flows follow the unit's method, not its bits* (docs/notes/m8_flows.md, the words,
+  micro-ops and flows). Bit for bit would need the unit's private flags in the words (w's sign apart from its
+  magnitude, the octant beside the base) and three-source micro-ops; the flows keep the method and the widths, a
+  truncation where a micro-op ends (about 2^-82, against the unit's 2^-69.5 bound), and are checked as the unit
+  is, against the host and the truth (D78). The word's fixed point is the unit's widest kept value, 86 bits
+  (its sums to +-8), with 4 bits of notes (the unit's private flags: the octant, the quadrant, a special's
+  mark), so a word is 108 bits; wider ones (the reduction's 131, the log's 100) stay inside one micro-op.
+  *Checked (build/m8/atan_flow.c, the unit's model build/m5/host/atan_model.c with w's numerator kept signed
+  through Goldschmidt's steps, as ATAN_NORM gives it):* worst 0.0223 ulp before rounding over 2M operands, the
+  unit's own figure; the other truncations are the model's already (each product at 2^-82). M8a passed `make
+  test` and core_latency at 102 bits (suite_1217g); the 108-bit word (notes, scale, an 86-bit fixed point) is
+  in its suite.
 - **The display on the user's laptop, as a monitor sees it (the user's wish, 2026-12-17; after M7d).** Not the
   VRAM's contents copied by software: HSoC's display controller (dc.sv, its VRAM, palette and timing, brought in
   by M7d's generic chip) scans out as on a VGA cable, and a bridge in the fabric sends each active line (DE, the
@@ -2225,6 +2298,53 @@ programs in core_random, D21's rows, mutants.
   has set up the MAC and PHY. Then a driver in C, and Quake's port sending each frame (a separate build: D12's
   binary and the timedemo's stay as they are), and later Quake's own UDP. Its register and ring design, as
   HSoC's devices' are specified (board/chipset.md's form), comes when it starts: after M7d.
+  *The user's order (2026-12-17): build it now, with an ARM program that moves the Ethernet frames, so the chip
+  has networking and Quake streams its frames to the user's computer.* So the back end is the ARM's, not the
+  fabric's: a bare-metal program on an A53 (in the OCM, loaded by xsdb as everything else is) brings up GEM3 and
+  its PHY, and relays frames between the GEM and our NIC. *Decided: a shared-memory NIC, as the WD8003's*: its
+  64 KB of packet memory in the fabric (F0000000h, in HSoC's reserved device window F000_0000-FFEF_FFFF: first
+  put at E0010000h, inside the DC's 1 MB VRAM window, which M7d's display controller fills; uncached like the
+  VRAM: KEN# off), 16 transmit and 16 receive
+  slots of 2 KB (a length dword, then the frame), rings of slot positions in its registers (I/O 160h-17Fh, HIC
+  line 6: HSoC's free ones). The core copies a frame into a slot and moves the tail; the relay sees it through the
+  host window (20000h-3FFFFh), sends it, and moves the head. No DMA into the core's memory yet, so no snooping
+  is needed (M6g's HITM# not built): DMA, as decided above, comes with M6g. The driver and Quake's streaming are a
+  separate build (D12's binary and the timedemo's unchanged); the frames go as UDP broadcasts, so the user's
+  computer receives them on an ordinary socket.
+  *Decided: the relay built without a linker.* This machine's clang targets the A53 but has no aarch64 linker;
+  the relay is one C file whose state lives on its stack (no .data or .bss), compiled -mcmodel=tiny so every
+  reference is PC-relative and resolved by the assembler, and the object's .text is the image
+  (tools/relay/build.sh fails if a relocation or a data section is left). No toolchain to install; 2.4 KB in
+  the OCM, run with the MMU and caches off so every access reaches the GEM and the NIC as written.
+  *Decided: the GEM's speed clock from psu_init's own setting.* psu_init sets GEM3's reference to 125 MHz; the
+  relay keeps that word and divides by 5 more for 100 Mb/s and 50 for 10, so it needs no knowledge of the PLLs.
+  *Decided: the stream at the end of VID_Update, every frame, the core's own work* (45 broadcasts of 1456
+  bytes, about 66 KB a frame, through the uncached packet memory): the honest cost of networking on this
+  chip, seen in the HIT's fps; skipped while the link is down, so the timed runs without a cable are
+  unchanged. The viewer (tools/quake_stream.py) is the standard library's alone, so Windows's own Python runs
+  it at the cable's end. The relay's loopback mode (the GEM's local loopback, the link reported up) checks the
+  whole path on the board with no cable; tests/board/nic.S checks the NIC on the board's simulation, the
+  bench playing the relay (an echo, every byte inverted).
+  *The user's order (2026-12-18): no more long test runs in the way; Quake with the NIC and the keyboard soon.*
+  *Decided:* work outside the core (the board, the chipset's devices, the relay, Quake's port) is checked by
+  the board's simulation checks (board_nic, board_timer, the keyboard's: minutes) and lint, then goes to the
+  bitstream and the board; `make test` runs only when the core changes, in the background. M8b (the flow unit
+  in the x87 port) waits until Quake runs with the NIC and the keyboard, so the core stays as M8a left it.
+  *The user's wish (2026-12-18): the laptop's keyboard through our keyboard controller.* *Decided: a virtual
+  PS/2 cable*, as the display's: HSoC's kbc.sv (I/O E0h, HIC line 5, unchanged) goes into the Quake board, its
+  CLK and DATA driven by a PS/2 keyboard in the fabric (ps2_keyboard.sv: a device's side of the wire, set 2
+  scan codes clocked out at 12.5 kHz, the host's commands answered: FAh, AAh after a reset). The viewer
+  (tools/quake_stream.py) sends the browser's keys as scan codes in UDP broadcasts to port 5051; the relay hands
+  each such datagram's bytes to the fabric keyboard (a relay register), and every other frame to the NIC. So
+  the core sees a real keyboard on a real controller (its driver as kbd.asm's: the interrupt, set 2 decoded),
+  not a network protocol; the keys' latency is the network's, about a millisecond. Quake then runs a playable
+  build (a map, not the timedemo: Key_Event from the controller's interrupt). After the stream works on the
+  board.
+  *Decided: HSoC's pieces reused.* kbc.sv comes over unchanged (as hic.sv and hit.sv did), wired as HSoC's
+  chipset.sv wires it (the lines a wired AND of both sides' pull-downs, HIC line 5); the fabric keyboard follows
+  HSoC's keyboard model board/sim/ps2kbd (its timing, its 50 us idle rule, its inhibit abort, its answers: FA AA
+  after FF, FA FA for ED, EE, FA AB 83 for F2, FE on a parity error) and is checked against it. HSoC has no
+  mouse port: the mouse's is a second kbc.sv at HIC line 7 (the NIC has 6), with a mouse's answers.
   *Decided (2026-12-17): DMA beside the core, snooped.* A device is its own bus master (first-party DMA, as
   HSoC's SD controller and a PCI NIC; no central 8237-style controller), but on this board it reaches DDR4
   through its own port of the interconnect, at the same time as the core, not by HOLD/HLDA on the core's bus

@@ -45,8 +45,8 @@ module x87_port
   input  logic                           issue_speculative, // granted on a ready bit of age 1
   // the ROB's answers for a and b (x87) and c (integer), the files
   input  logic [1:0]                     x87_read_hit,
-  input  x87_value_t [1:0]               x87_read_value,
-  input  x87_value_t [8:0]               x87_file,         // the value names', then the temporary's
+  input  x87_word_t [1:0]                x87_read_value,
+  input  x87_word_t [X87_WORDS-1:0]      x87_file,         // the value names', the temporary's, the flows'
   input  logic                           read_hit,
   input  logic [31:0]                    read_value,
   input  logic [REGISTERS-1:0][31:0]     architectural,
@@ -75,14 +75,14 @@ module x87_port
   output tag_t                           finishing_tag,
   output logic                           w_valid,
   output tag_t                           w_tag,
-  output x87_value_t                     w_result,
+  output x87_word_t                      w_result,
   output x87_raised_t                    w_raised
 );
   // ---- read ----
   function automatic x87_value_t x87_operand(input register_t r, input logic in_rob, input logic hit,
-                                             input x87_value_t rob_value, input tag_t source);
-    x87_operand = in_rob && hit ? rob_value : x87_file[4'(r.number - register_number_t'(X87_NAME))];
-    if (in_rob && w_valid && w_tag == source) x87_operand = w_result;
+                                             input x87_word_t rob_word, input tag_t source);
+    x87_operand = in_rob && hit ? rob_word.value : x87_file[5'(r.number - register_number_t'(X87_NAME))].value;
+    if (in_rob && w_valid && w_tag == source) x87_operand = w_result.value;
     if (in_rob && load_result_valid && load_result_tag == source) x87_operand = load_result_x87_value;
   endfunction
   logic                     e_valid;
@@ -126,7 +126,7 @@ module x87_port
   logic [31:0]      control;
   always_comb begin
     for (int k = 0; k < 2; k++)
-      operand[k] = e_from_w[k] ? w_result : e_from_load[k] ? load_result_x87_value : e_operand[k];
+      operand[k] = e_from_w[k] ? w_result.value : e_from_load[k] ? load_result_x87_value : e_operand[k];
     control = bypassed(e_control, e_control_bypass, 1'b0, all_w_result);
   end
 
@@ -308,9 +308,9 @@ module x87_port
   always_ff @(posedge clk) begin
     w_valid <= !reset && !flush && finishing_valid;
     w_tag <= finishing_tag;
-    w_result <= sum_finishing ? sum : adjusted_finishing ? adjusted : product_finishing ? product
-              : quotient_finishing ? quotient : converted_finishing ? converted : evaluated_finishing ? evaluated
-              : result;
+    w_result <= x87_word(sum_finishing ? sum : adjusted_finishing ? adjusted : product_finishing ? product
+                       : quotient_finishing ? quotient : converted_finishing ? converted
+                       : evaluated_finishing ? evaluated : result);
     w_raised <= sum_finishing ? sum_raised : adjusted_finishing ? adjusted_raised : product_finishing ? product_raised
               : quotient_finishing ? quotient_raised : converted_finishing ? converted_raised
               : evaluated_finishing ? evaluated_raised : compares ? compared

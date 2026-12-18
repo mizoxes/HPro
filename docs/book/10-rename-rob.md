@@ -19,8 +19,9 @@ The map has one entry for each renamed register:
 - the eight GPRs;
 - the two temporaries;
 - the x87 control word (an integer register: FLDCW's load writes it);
-- the x87's eight value names and its temporary (80-bit values, kept in an
-  x87 result RAM beside the ROB's);
+- the x87's eight value names, its temporary, and the sixteen temporaries
+  of the microcoded x87's flows (108-bit words, kept in an x87 result RAM
+  beside the ROB's: chapter 18.3);
 - the status flags, as one register.
 
 Each entry says where the register's newest value is: the architectural

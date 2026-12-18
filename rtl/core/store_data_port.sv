@@ -47,13 +47,13 @@ module store_data_port
   input  x87_value_t                     load_result_x87_value,
   // FST's value: the ROB's answer for a, the x87 file, the x87 port's execute and write stages
   input  logic                           x87_read_hit,
-  input  x87_value_t                     x87_read_value,
-  input  x87_value_t [8:0]               x87_file,
+  input  x87_word_t                      x87_read_value,
+  input  x87_word_t [X87_WORDS-1:0]      x87_file,
   input  logic                           x87_finishing_valid,
   input  tag_t                           x87_finishing_tag,
   input  logic                           x87_w_valid,
   input  tag_t                           x87_w_tag,
-  input  x87_value_t                     x87_w_result,
+  input  x87_word_t                      x87_w_result,
   // the data stage: the store queue's write, and the ROB's completion
   output logic                           d_valid,
   output tag_t                           d_tag,
@@ -79,9 +79,9 @@ module store_data_port
   x87_value_t x87_read, d_x87;
   logic       d_x87_bypass, d_load_bypass;
   always_comb begin
-    x87_read = issue_in_rob[0] && x87_read_hit ? x87_read_value
-             : x87_file[4'(issue_uop.source_a.number - register_number_t'(X87_NAME))];
-    if (issue_in_rob[0] && x87_w_valid && x87_w_tag == issue_source[0]) x87_read = x87_w_result;
+    x87_read = issue_in_rob[0] && x87_read_hit ? x87_read_value.value
+             : x87_file[5'(issue_uop.source_a.number - register_number_t'(X87_NAME))].value;
+    if (issue_in_rob[0] && x87_w_valid && x87_w_tag == issue_source[0]) x87_read = x87_w_result.value;
     if (issue_in_rob[0] && load_result_valid && load_result_tag == issue_source[0]) x87_read = load_result_x87_value;
   end
   always_ff @(posedge clk) begin
@@ -106,7 +106,7 @@ module store_data_port
   x87_value_t  x87_value;
   logic [63:0] converted;
   x87_raised_t converted_raised;
-  assign x87_value = d_x87_bypass ? x87_w_result : d_load_bypass ? load_result_x87_value : d_x87;
+  assign x87_value = d_x87_bypass ? x87_w_result.value : d_load_bypass ? load_result_x87_value : d_x87;
   logic        double, converts;
   assign double = d_format == X87_FORMAT_DOUBLE || d_format == X87_FORMAT_DOUBLE_LOW
                || d_format == X87_FORMAT_DOUBLE_HIGH;

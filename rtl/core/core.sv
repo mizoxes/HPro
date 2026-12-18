@@ -163,7 +163,7 @@ module core
   logic [WIDTH-1:0][3:0]  commit_length;
   code_position_t [WIDTH-1:0] commit_code_tail;
   btb_note_t [WIDTH-1:0]  commit_btb;
-  x87_value_t [WIDTH-1:0]  commit_x87_value /* verilator public_flat_rd */;   // (the bench's: a transcendental's)
+  x87_word_t [WIDTH-1:0]   commit_x87_value /* verilator public_flat_rd */;   // (the bench's: a transcendental's)
   x87_effect_t [WIDTH-1:0] commit_x87;
   logic [WIDTH-1:0]        commit_state_made;
   x87_state_t [WIDTH-1:0]  commit_x87_state;
@@ -173,11 +173,11 @@ module core
   logic [WIDTH-1:0]        commit_data_pointer;
   segment_t [WIDTH-1:0]    commit_segment;     // ... its operand's segment
   logic [WIDTH-1:0][31:0]  commit_offset;
-  // the x87's architectural state (the testbench reads it): the values (the names', then the temporary's), the
-  // stack, the status word's kept bits (TOP is the stack's; ES and B are derived), FIP, FOP, FDP, FCS and FDS
-  // (the selectors: 0 until M6's segments, or an image's); the control word is the integer file's (CONTROL). And
-  // as the committing micro-ops leave it (the decoders take the stack at a flush)
-  x87_value_t [8:0] architectural_x87 /* verilator public_flat_rd */;
+  // the x87's architectural state (the testbench reads it): the words (the names', the temporary's, then the
+  // flows'), the stack, the status word's kept bits (TOP is the stack's; ES and B are derived), FIP, FOP, FDP,
+  // FCS and FDS (the selectors: 0 until M6's segments, or an image's); the control word is the integer file's
+  // (CONTROL). And as the committing micro-ops leave it (the decoders take the stack at a flush)
+  x87_word_t [X87_WORDS-1:0] architectural_x87 /* verilator public_flat_rd */;
   x87_stack_t       architectural_stack /* verilator public_flat_rd */, committed_stack;
   logic [15:0]      architectural_status /* verilator public_flat_rd */, committed_status;
   logic [31:0]      architectural_fip /* verilator public_flat_rd */, committed_fip;
@@ -212,7 +212,7 @@ module core
   logic [15:0] tag_word;
   always_comb
     for (int slot = 0; slot < 8; slot++) begin
-      automatic x87_value_t v = architectural_x87[architectural_stack.names[slot]];
+      automatic x87_value_t v = architectural_x87[architectural_stack.names[slot]].value;
       tag_word[2 * slot +: 2] = architectural_stack.empty[slot] ? 2'd3
                               : v.exponent == '0 && v.significand == '0 ? 2'd1
                               : v.exponent == '0 || v.exponent == 15'h7FFF || !v.significand[63] ? 2'd2 : 2'd0;
@@ -591,7 +591,7 @@ module core
     for (int k = 0; k < WIDTH; k++)
       if (committing[k])
         case (commit_action[k].kind)
-          COMMIT_DESCRIPTOR:      committed_staged = commit_x87_value[k].significand;
+          COMMIT_DESCRIPTOR:      committed_staged = commit_x87_value[k].value.significand;
           COMMIT_DESCRIPTOR_LOW:  committed_staged.low = commit_value[k];
           COMMIT_DESCRIPTOR_HIGH: committed_staged.high = commit_value[k];
           COMMIT_SEGMENT: begin
@@ -763,8 +763,8 @@ module core
   uop_t             x87_issue_uop;
   logic [2:0]       x87_issue_in_rob;
   logic [2:0]       x87_read_hit;              // (the x87 port's a and b, the store data's a)
-  x87_value_t [2:0] x87_read_value;
-  x87_value_t       x87_w_result;
+  x87_word_t [2:0]  x87_read_value;
+  x87_word_t        x87_w_result;
   // (the integer queue's speculative grants that a failure cancels wake nobody: its request masks them)
   assign wakeup = '{granted: integer_granted, speculative: integer_granted_speculative, entry_tag: integer_entry_tag,
                     entry_one_clock: integer_entry_one_clock,
@@ -1169,7 +1169,7 @@ module core
     if (reset || special_done) special_ending <= 1'b0;
   end
   x87_effect_t [WIDTH-1:0] allocate_x87, retire_x87;
-  x87_value_t [WIDTH-1:0] retire_x87_value;
+  x87_word_t [WIDTH-1:0]  retire_x87_value;
   x87_raised_t [WIDTH-1:0] retire_raised;
   logic [WIDTH-1:0]       allocate_data_pointer, retire_data_pointer, allocate_raises, allocate_assists;
   logic [WIDTH-1:0]       allocate_page_misses, allocate_waits;
@@ -1236,7 +1236,7 @@ module core
     .done_faults({1'b0, done_faults}),
     .done_page_misses({1'b0, done_page_misses}), .done_supervisor({1'b0, done_supervisor}), .store_miss_linear,
     .x87_complete({load_result_valid && load_result_x87, x87_w_valid}),
-    .x87_complete_tag({load_result_tag, x87_w_tag}), .x87_complete_value({load_result_x87_value, x87_w_result}),
+    .x87_complete_tag({load_result_tag, x87_w_tag}), .x87_complete_value({x87_word(load_result_x87_value), x87_w_result}),
     .raise({data_valid && data_x87_store, load_result_valid && load_result_x87, x87_w_valid}),
     .raise_tag({data_tag, load_result_tag, x87_w_tag}), .raised({data_raised, load_result_raised, x87_w_raised}),
     .offset_write({address_done, load_w_offset_write}), .offset_tag({address_done_tag, load_w_tag}),
@@ -1382,7 +1382,7 @@ module core
       {descriptors, task_descriptor, staged_descriptor} <= {committed_descriptors, committed_task, committed_staged};
       for (int k = 0; k < WIDTH; k++) begin
         if (committing[k] && !commit_kept[k] && is_x87_register(commit_destination[k]))
-          architectural_x87[4'(commit_destination[k].number - register_number_t'(X87_NAME))] <= commit_x87_value[k];
+          architectural_x87[5'(commit_destination[k].number - register_number_t'(X87_NAME))] <= commit_x87_value[k];
         else if (committing[k] && !commit_kept[k] && commit_destination[k].valid)   // (a state word's: made now)
           architectural[commit_destination[k].number] <= commit_state_made[k]
             ? state_made(commit_x87_state[k], commit_destination[k]) : commit_value[k];

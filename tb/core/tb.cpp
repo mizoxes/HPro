@@ -59,6 +59,7 @@ extern "C" {
 // hpro_pkg's register numbers the bench reads
 enum { CONTROL = 10, CR0 = 11, CR2 = 12, CR3 = 13, GDT_BASE = 14, GDT_LIMIT = 15, IDT_BASE = 16, IDT_LIMIT = 17,
        SELECTOR = 18, TASK_SELECTOR = 25, DR0 = 28, DR6 = 32, DR7 = 33, TR3 = 34, X87_NAME = 39 };
+enum { X87_WORD_BITS = 108 };   // hpro_pkg's x87_word_t: an x87 value in its low 80 bits
 static const size_t MEMORY_BYTES = 1 << 24;   // (HSoC's CPU bench's: stage B's segments reach 202000h, E's window 600000h)
 static std::vector<uint8_t> core_memory(MEMORY_BYTES), model_memory(MEMORY_BYTES);
 static std::vector<int> cached(MEMORY_BYTES, -1);   // a byte stored into the data cache, its line there, not on the bus since
@@ -243,7 +244,7 @@ static X87State core_x87(Vcore___024root *root) {
     X87State x;
     uint64_t stack = root->core__DOT__architectural_stack;   // {top, names[7:0], empty[7:0]}
     unsigned top = (unsigned)(stack >> 32 & 7), empty = (unsigned)(stack & 0xFF);
-    const uint32_t *file = root->core__DOT__architectural_x87.data();   // x87_value_t [8:0]: element n at 80n
+    const uint32_t *file = root->core__DOT__architectural_x87.data();   // x87_word_t [24:0], a value low
     x.control = (uint16_t)root->core__DOT__architectural[CONTROL];
     x.status = (uint16_t)root->core__DOT__status_word;              // (TOP, ES and B in it)
     x.fip = root->core__DOT__architectural_fip;
@@ -254,13 +255,13 @@ static X87State core_x87(Vcore___024root *root) {
     x.tag = 0;
     for (unsigned slot = 0; slot < 8; slot++) {
         unsigned name = (unsigned)(stack >> (8 + 3 * slot) & 7);
-        uint64_t significand = bits(file, 80 * (int)name, 64);
-        unsigned exponent = (unsigned)bits(file, 80 * (int)name + 64, 15);
+        uint64_t significand = bits(file, X87_WORD_BITS * (int)name, 64);
+        unsigned exponent = (unsigned)bits(file, X87_WORD_BITS * (int)name + 64, 15);
         unsigned tag = empty >> slot & 1 ? 3 : tag_of(significand, exponent);
         x.tag |= (uint16_t)(tag << (2 * slot));
         uint8_t *st = x.st[(slot - top) & 7];
         for (int k = 0; k < 8; k++) st[k] = (uint8_t)(significand >> (8 * k));
-        uint64_t high = bits(file, 80 * (int)name + 64, 16);
+        uint64_t high = bits(file, X87_WORD_BITS * (int)name + 64, 16);
         st[8] = (uint8_t)high;
         st[9] = (uint8_t)(high >> 8);
     }
@@ -459,7 +460,7 @@ int main(int argc, char **argv) {
         uint32_t values[3] = {root->core__DOT__commit_value[0], root->core__DOT__commit_value[1],
                               root->core__DOT__commit_value[2]};
         uint32_t destinations = root->core__DOT__commit_destination;   // three register_t: {valid, number[5:0], high_byte}
-        uint32_t x87_values[8];                                         // three x87_value_t, 80 bits each
+        uint32_t x87_values[(3 * X87_WORD_BITS + 31) / 32];             // three x87_word_t (a value low)
         memcpy(x87_values, root->core__DOT__commit_x87_value.data(), sizeof x87_values);
         uint64_t raised = root->core__DOT__commit_raised;              // three x87_raised_t, 14 bits each
         unsigned commit_kept = root->core__DOT__commit_kept;
@@ -589,7 +590,7 @@ int main(int argc, char **argv) {
             unsigned number = destination >> 1 & 63;
             if (destination >> 7 && number >= X87_NAME && number < X87_NAME + 8) {   // a value name's
                 std::vector<uint8_t> value(10);
-                for (int b = 0; b < 80; b++) value[b / 8] |= (uint8_t)((x87_values[(80 * k + b) / 32] >> ((80 * k + b) % 32) & 1) << (b % 8));
+                for (int b = 0; b < 80; b++) value[b / 8] |= (uint8_t)((x87_values[(X87_WORD_BITS * k + b) / 32] >> ((X87_WORD_BITS * k + b) % 32) & 1) << (b % 8));
                 results.push_back(value);
             }
             c1 = c1 || (raised >> (14 * k + 6) & 1) || (raised >> (14 * k + 8) & 1);   // (round_up, condition[1])
