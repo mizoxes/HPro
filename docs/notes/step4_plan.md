@@ -2372,7 +2372,14 @@ programs in core_random, D21's rows, mutants.
   clocks the core leaves it (each host word now asked, then taken, then presented), and the palette from a copy
   the board keeps by the controller's index rules (it holds its own inside, readable only by moving the
   core's index). Its pixel clock is the board's own until a monitor needs one; the scan-out waits for
-  DisplayPort.
+  DisplayPort. *Built (48d5024):* Quake's frame 2 in the board's simulation the reference's to the byte (6.73M clocks);
+  the bitstream at 150 MHz meets timing (slack +0.065 ns, hold +0.010), block RAM 216.5 of 312 tiles (69%),
+  LUTs 71%. `make quake_play` (in_board.c's IN_Init: its GDT, its IDT, the mouse enabled, interrupts on) runs on the
+  board's simulation to frame 3, the mouse's FAh taken (2026-12-18).
+  *Next, decided:* HSoC's SD controller (sdc.sv, the disk) is a bus master (DMA), so it waits for M6g's snoop
+  in the core, which waits with M8b for the keyboard's run on the board (the user's order). The ZCU104's SD slot
+  is the processing system's, so the card behind sdc.sv will be a device in the fabric that the ARM serves (as
+  the PS/2 devices), from a disk image in DDR4 first, the board's SD card later.
   *Decided (2026-12-17): DMA beside the core, snooped.* A device is its own bus master (first-party DMA, as
   HSoC's SD controller and a PCI NIC; no central 8237-style controller), but on this board it reaches DDR4
   through its own port of the interconnect, at the same time as the core, not by HOLD/HLDA on the core's bus
