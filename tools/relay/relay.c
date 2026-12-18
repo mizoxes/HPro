@@ -60,7 +60,7 @@ typedef unsigned long long u64;
 #define RELAY_LINK     0xA0030010u  /* 0 up, 5:4 speed */
 #define RELAY_KEYBOARD 0xA0030014u  /* write: a byte for the keyboard's PS/2 wire; read: its free entries */
 #define RELAY_MOUSE    0xA0030018u  /* ... the mouse's */
-#define INPUT_PORT     5051u        /* the laptop's keys and mouse (tools/quake_stream.py) */
+#define INPUT_PORT     29051u       /* the laptop's keys and mouse (tools/quake_stream.py) */
 #define BOARD_VRAM     0xA0000000u  /* the DC's VRAM (its first 64 KB): Quake's 320x200 at 0, a byte a pixel */
 #define BOARD_PALETTE  0xA0010000u  /* 256 words of 00RRGGBBh */
 #define BOARD_FRAME    0xA0018008u  /* the frame count */
@@ -68,7 +68,7 @@ typedef unsigned long long u64;
 /* the display's stream: UDP broadcasts from 169.254.77.2 to STREAM_PORT, each "HPRO", then little-endian the
  * frame's number, the piece's offset and the whole's size (768 bytes of palette, RGB, then the pixels), then
  * the piece */
-#define STREAM_PORT    5050u
+#define STREAM_PORT    29050u
 #define STREAM_MAGIC   0x4F525048u  /* "HPRO" */
 #define PALETTE_BYTES  768u
 #define WHOLE_BYTES    (PALETTE_BYTES + 320u * 200u)
