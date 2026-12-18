@@ -7,10 +7,10 @@
 // host's x87 (FLD m80, FADD or FSCALE under RC at 64 bits, FNSAVE: no wait, so no trap; its inexact form a bit
 // below the value): its result, PE, UE, OE and C1 compared. Built combinational (PIPELINED 0), or pipelined and
 // clocked: each result at its stage. Combinational, the whole flows run too (docs/notes/m8_flows.md: FPATAN's 29
-// micro-ops; FSIN's and FCOS's 21, a special's TRIG_CLASS alone), each on COUNT operands (x87_operands.h's, the
-// transcendental unit's check's) under each RC, OM and UM, checked as that check checks the unit: the result
-// within an ulp of the host's (a special's exact), the truth rounded by RC with C1 its direction, the flags the
-// host's, out of range C2 and `unchanged`.
+// micro-ops; FSIN's and FCOS's 21, a special's TRIG_CLASS alone; FSINCOS's, its sine's and cosine's), each on
+// COUNT operands (x87_operands.h's, the transcendental unit's check's) under each RC, OM and UM, checked as that
+// check checks the unit: the result within an ulp of the host's (a special's exact), the truth rounded by RC with
+// C1 its direction (FSINCOS's the cosine's), the flags the host's, out of range C2 and `unchanged`.
 // usage: Vx87_flow COUNT TABLES.svh [pipelined]
 #include "Vx87_flow.h"
 #include <cstdio>
@@ -30,7 +30,8 @@ enum { ATAN_CLASS, ATAN_P, ATAN_Q, ATAN_K, ATAN_NUM, ATAN_NORM, ATAN_BASE, ATAN_
        TRIG_CLASS, TRIG_X, TRIG_T, TRIG_LEAD, STEPS };
 enum { TABLE_RECIPROCAL, TABLE_ARCTANGENT, TABLE_TRIG_FIRST, TABLE_TRIG_SECOND };    // flow_table_t
 enum { SUBTRACTS = 0, AT_ZERO = 0, COMPLEMENT = 0, HALVED = 1, CONSTANT_B = 2, CONSTANT_ADDEND = 3, B_WHICH = 4,
-       B_NEGATED = 8, ADDEND_WHICH = 9, ADDEND_NEGATED = 13, INEXACT = 0, NOTED_SIGN = 1, FUNCTION_COSINE = 5 };
+       B_NEGATED = 8, ADDEND_WHICH = 9, ADDEND_NEGATED = 13, INEXACT = 0, NOTED_SIGN = 1, QUIET_C1 = 2,
+       FUNCTION_COSINE = 5 };
 enum { SPECIAL = 3, SWAPPED = 0, X_NEGATIVE = 1, Y_NEGATIVE = 2, W_NEGATIVE = 0, TAKEN = 0, ALONE = 1,   // notes
        USES_COSINE = 0, NEGATE = 1, REDUCED = 2 };
 enum { IE = 0, DE = 1, UE = 4, PE = 5, C2 = 9, UNCHANGED = 13 };                     // x87_raised_t's bits
@@ -457,7 +458,8 @@ static bool check(const trial &t, const VlWide<4> &result, int raised, bool spec
         else if (t.a.fixed != 0)
             host_float(t.a, t.imm >> INEXACT & 1, (t.imm >> NOTED_SIGN & t.a.notes >> NEGATE) & 1, t.rc, t.unmasked, want, sw);
         // PE UE OE (the status word's bits 5:3, the raised's exceptions alike), and C1 the round-up when inexact
-        want_raised = (sw & 0x38) | ((sw & 0x20) && (sw >> 9 & 1) ? 0x40 : 0);
+        // (quiet: none)
+        want_raised = (sw & 0x38) | ((sw & 0x20) && (sw >> 9 & 1) && !(t.imm >> QUIET_C1 & 1) ? 0x40 : 0);
         int got_raised = (raised & 0x38) | ((raised & 0x20) && (raised & 0x40) ? 0x40 : 0);
         if ((uint64_t)got == want.m && (uint16_t)(got >> 64) == want.se && got_raised == want_raised) return true;
         printf("FLOATX%s%s a (%x) %s scale %d, b's notes %x, rc %d, unmasked %02x: %04x %016llx raised %02x, the host's %04x %016llx %02x\n",
@@ -607,6 +609,53 @@ static long check_trig(long n, bool cosine_of) {
     return bad;
 }
 
+// the host's FSINCOS: the sine and the cosine (out of range: x, nothing pushed), its status word
+static void host_sincos(reg80 x, int rc, bool om, bool um, reg80 &sine, reg80 &cosine, int &sw) {
+    uint16_t s, cw = (uint16_t)(0x0367 | om << 3 | um << 4 | rc << 10);
+    __asm__ volatile("fninit; fldcw %4; fldt %3; fsincos; fnstsw %2; fnclex; fstpt %1; fstpt %0; fninit"
+                     : "=m"(sine), "=m"(cosine), "=m"(s) : "m"(x), "m"(cw));
+    sw = s;
+    if (sw >> 10 & 1) sine = x;
+}
+// COUNT operands through FSINCOS's two functions (its flow's sine and cosine, x87_flows.sv's), checked as
+// check_trig's: each within an ulp of the host's and the truth's rounding, C1 the cosine's direction, the flags
+// the two's together, the host's
+static long check_sincos(long n) {
+    long bad = 0, off = 0;
+    for (long i = 0; i < n; i++) {
+        int rc = rand() & 3, sw, sine_raised, cosine_raised;
+        bool om = rand() % 4 != 0, um = rand() % 4 != 0;
+        reg80 x = operand(), host_sine, host_cosine;
+        host_sincos(x, rc, om, um, host_sine, host_cosine, sw);
+        reg80 sine = trig_flow(x, false, rc, om, um, sine_raised), cosine = trig_flow(x, true, rc, om, um, cosine_raised);
+        int raised = (sine_raised | cosine_raised) & ~0x40 | (cosine_raised & 0x40);
+        int exponent = x.se & 0x7FFF;
+        bool out = sw >> 10 & 1;
+        bool special = out || exponent < 16383 - 68 || exponent == 0x7FFF || !(x.m >> 63);
+        uint64_t distance = ulps(sine, host_sine), cosine_distance = out ? 0 : ulps(cosine, host_cosine);
+        bool exact = special ? distance == 0 && cosine_distance == 0 : distance <= 1 && cosine_distance <= 1;
+        int flags = raised & 0x3F, host_flags = sw & 0x3F;
+        if (!special) {
+            bool up_known, up, ignored_known, ignored;
+            exact = exact && rounds_truth(sine, truth(x, TRUTH_SINE), rc, ignored_known, ignored, um, false)
+                          && rounds_truth(cosine, truth(x, TRUTH_COSINE), rc, up_known, up, um, false)
+                          && (!up_known || (raised >> 6 & 1) == up);
+            if ((distance != 0 && (tiny(sine, um) || tiny(host_sine, um)))
+                || (cosine_distance != 0 && (tiny(cosine, um) || tiny(host_cosine, um))))
+                host_flags = (host_flags & ~0x10) | (flags & 0x10);   // (UE: each one's own result's)
+        }
+        if (distance == 1 || cosine_distance == 1) off++;
+        if ((!exact || flags != host_flags || (raised >> C2 & 1) != out || (raised >> UNCHANGED & 1) != out)
+            && bad++ < 12)
+            printf("fsincos flow rc %d om %d um %d  %04X:%016llX  host %04X:%016llX %04X:%016llX %02X  flow %04X:%016llX "
+                   "%04X:%016llX %02X\n", rc, om, um, x.se, (unsigned long long)x.m, host_sine.se,
+                   (unsigned long long)host_sine.m, host_cosine.se, (unsigned long long)host_cosine.m, host_flags,
+                   sine.se, (unsigned long long)sine.m, cosine.se, (unsigned long long)cosine.m, flags);
+    }
+    printf("%ld FSINCOS flows: %ld differ (%ld an ulp from the host's)\n", n, bad, off);
+    return bad;
+}
+
 int main(int argc, char **argv) {
     // PIPELINED: the table's word a clock after its micro-op, MULX's and FLOATX's two (the unit built so)
     bool pipelined = argc == 4 && !strcmp(argv[3], "pipelined");
@@ -646,6 +695,7 @@ int main(int argc, char **argv) {
         bad += check_fpatan(n);
         bad += check_trig(n, false);
         bad += check_trig(n, true);
+        bad += check_sincos(n);
     }
     delete c;
     return bad != 0;

@@ -767,10 +767,11 @@ package hpro_pkg;
   localparam int FLOW_AT_ZERO = 0;              // NORMX: at scale 0
   localparam int FLOW_INEXACT = 0;              // FLOATX: a truncated (a bit below it), PE always, UE when denormal
   localparam int FLOW_NOTED_SIGN = 1;           // ... negated where a's note FLOW_NEGATE is set
+  localparam int FLOW_QUIET_C1 = 2;             // ... its round-up not raised (FSINCOS's sine: C1 the cosine's)
   localparam int FLOW_COSINE = 5;               // TRIG_CLASS, REDUCEX: the function the cosine (else the sine)
   localparam int FLOW_BRANCHES = 6;             // TRIG_CLASS: its class answers the sequencer (x87_port's `classed`)
   // the instructions the sequencer gives as flows (x87_flows.sv)
-  typedef enum logic [1:0] {FLOWS_FPATAN, FLOWS_FSIN, FLOWS_FCOS} x87_flows_t;
+  typedef enum logic [1:0] {FLOWS_FPATAN, FLOWS_FSIN, FLOWS_FCOS, FLOWS_FSINCOS} x87_flows_t;
   localparam int FLOW_COMPLEMENT = 0;           // MULX: b as 2 - b
   localparam int FLOW_HALVED = 1;               // ... both factors halved
   localparam int FLOW_CONSTANT_B = 2;           // ... b a constant (bits 7:4 which, 8 negated: flow_constant_t)

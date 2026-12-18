@@ -261,5 +261,8 @@ and are checked as the unit is, against the host and the truth.
   in MULX's multiplier) and the series by the unit's tables, branching on
   their operand's class. The front end waits for the x87 port's answer to the
   first TRIG_CLASS, and a special ends with a second, so a zero takes 9 clocks
-  against the Pentium Pro's 22, a general operand 33 against 82. Then FSINCOS
-  and FPTAN, F2XM1 and the logarithms. **M8d** removes the unit.
+  against the Pentium Pro's 22, a general operand 33 against 82. **FSINCOS**
+  shares one reduction between its two functions: 34 micro-ops, 46 clocks with
+  its FSTP against 82 (a zero 11 against 29), the sine's rounding quiet so that
+  C1 is the cosine's. Then FPTAN, F2XM1 and the logarithms. **M8d** removes the
+  unit.

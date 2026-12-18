@@ -2463,3 +2463,27 @@ programs in core_random, D21's rows, mutants.
   clocks against 22, FSIN 33 against 82 (the unit's 25), FCOS of zero with FSUB 12 against 25, FCOS 33 against
   82; no instruction slower than on the Pentium Pro. Checked: core_x87 (x87_trig.asm's FSIN and FCOS of every
   special under each RC), on 8 buses.
+  *Measured (step 4's bitstream, 2026-12-18):* worst slack -1.434 ns at 150 MHz, 80% LUTs, still 220 BRAM: in
+  the whole design, unlike out of context, Vivado made the arctangent's, sine's and cosine's tables of LUTs (the
+  flow unit 23.2K LUTs), giving no reason. *Fixed:* the table registers marked `rom_style = "block"`: the core
+  synthesized alone then maps all four to block RAM (26 RAMB36, the flow unit 15.5K LUTs against the
+  transcendental unit's 15.4K in the same synthesis; so M8d's removal frees the unit's 15K, the flows costing
+  about as much). The worst path is now a one-clock step's: the bypass, the shared magnitude (an 86-bit
+  negation, eleven carry chains), the leading one, the shift, into the port's write (30 levels). The one-clock
+  steps are timed input to output at 200 MHz out of context (vivado.sh's VIVADO_COMBINATIONAL), to find every
+  deep one and make it shallow, before the next bitstream.
+  *M8c step 5 (2026-12-18): FSINCOS as a flow.* 34 micro-ops (x87_flows.sv's sincos): |x|, q, t, u, q_s and
+  q_c once, the rest each function's (REDUCEX by its function: the notes differ), the cosine's FLOATX into the
+  pushed name (x87_decode's, below the top), then the sine's into ST(0). *Decided: FLOATX's FLOW_QUIET_C1* (the
+  sine's round-up not raised), so that C1 is the cosine's, as the host's FSINCOS gives it (checked against the
+  host's FSINCOS itself, a million operands: 0 differ). A special operand ends with two TRIG_CLASS (the cosine's,
+  then the sine's, its C2 last). core_latency: 46 clocks with its FSTP (the unit's 50), a zero 11 (16), against
+  82 and 29.
+  *The table registers marked `rom_style = "block"`* (step 4's bitstream: see above), in the same commit.
+  *Decided (2026-12-18, the user's wish: less time in testing, the machine kept safe): the suite runs six checks
+  at once* (`make -j6 -O test VERILATOR_JOBS=1`; the user allowed six for the suite, Vivado and Quartus stay at
+  four), *the random checks dealt into four parts each* (CORE_PARTS: part p the seeds p, p + 4, ...; 60 targets,
+  core_random_reg.1 and so on), so that no one check sets the suite's length (the debug stages D and E did, about
+  45 minutes each), *and each Verilator build's C++ cached by ccache* (OBJCACHE: a rebuild of unchanged sources
+  in seconds). Measured on the FSINCOS commit: 40 minutes (64 before), 223 job-minutes in all (so six jobs give
+  at best 37), the longest part 14 minutes, memory at most 4.7 GB of 15.

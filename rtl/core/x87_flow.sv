@@ -27,7 +27,8 @@
 //            b's value where b's note FLOW_SPECIAL is set (ATAN_CLASS's word: a special operand's result); zero +0.
 //            With FLOW_INEXACT, a is a truncation (a bit set below it: the transcendental unit's rounding), PE
 //            raised always and UE with a denormal result, as the host's; with FLOW_NOTED_SIGN, a negated where its
-//            note FLOW_NEGATE is set. Three clocks: normalize, round, the choice.
+//            note FLOW_NEGATE is set; with FLOW_QUIET_C1, its round-up not raised (FSINCOS's sine). Three clocks:
+//            normalize, round, the choice.
 //   REDUCEX  the sine's and cosine's reduction (x87_trigonometric.sv's), a an x87 value x (normal, below 2^63:
 //            TRIG_CLASS's general operand) and b q, x/P's floor or one less (an integer at scale 82: MULX by 2/P,
 //            SHIFTX), P pi/2 to 66 bits: r = |x| - q P (exact, its lsb 2^-65; q P in MULX's multiplier), one
@@ -275,10 +276,10 @@ module x87_flow
 
   // TABLEX: the block RAMs' reads (the arctangent's 4096 rows, A_4096 = atan 1 beside them; the sine's and
   // cosine's 403)
-  // (each table's word read alone into its own register, as a block RAM reads: packed with the others, the
-  // arctangent's was made of LUTs)
-  logic [13:0] reciprocal;
-  logic [83:0] arctangent, sine, cosine;
+  // (each table's word read alone into its own register, as a block RAM reads, and marked so: packed with the
+  // others, or in the whole design unmarked, the arctangent's, the sine's and the cosine's were made of LUTs)
+  (* rom_style = "block" *) logic [13:0] reciprocal;
+  (* rom_style = "block" *) logic [83:0] arctangent, sine, cosine;
   typedef struct packed {
     flow_table_t which;
     logic        at_one;
@@ -414,7 +415,7 @@ module x87_flow
   // ---- FLOATX ----
   // normalize: |a| as a 128-bit significand (its bit 85 at 127: exponent 3 + scale, biased); round at 64 bits
   typedef struct packed {
-    logic               special, zero, sign, inexact;
+    logic               special, zero, sign, inexact, quiet;
     x87_value_t         special_value;
     logic [127:0]       normalized;
     logic signed [17:0] exponent, unbounded;
@@ -429,6 +430,7 @@ module x87_flow
     floated.zero = a_magnitude == '0;
     floated.sign = (x.fixed < 0) ^ (immediate[FLOW_NOTED_SIGN] && x.notes[FLOW_NEGATE]);
     floated.inexact = immediate[FLOW_INEXACT];
+    floated.quiet = immediate[FLOW_QUIET_C1];
     floated.normalized = normalized | 128'(immediate[FLOW_INEXACT]);
     floated.rounding = rounding;
     floated.overflow_masked = overflow_masked;
@@ -480,6 +482,7 @@ module x87_flow
         long_raised.exceptions[X87_PE] = 1'b1;
         long_raised.exceptions[X87_UE] = rounded_raised_q.exceptions[X87_UE] || rounded_q.exponent == '0;
       end
+      if (floated_qq.quiet) long_raised.round_up = 1'b0;
       long_result = x87_word(floated_qq.special ? floated_qq.special_value
                              : floated_qq.zero ? '0 : rounded_q);
     end

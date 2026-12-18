@@ -157,6 +157,29 @@ the same flow, REDUCEX's immediate naming the function; FSINCOS both, sharing th
 cosine as N and D, then FPATAN's division. REDUCEX's last clock is deep (the 131-bit difference, the step down,
 the magnitude), as the unit's REDUCED clock: the bitstream measures it.
 
+## FSINCOS, FPTAN (decided 2026-12-18)
+
+Both push: FSINCOS the cosine over the sine (ST(0) becomes sin x, the cosine pushed), FPTAN 1.0 over tan x.
+x87_flows.sv names the pushed register as x87_decode's effect does (the name below the top), the effect
+itself (the push, C2's mask) staying x87_decode's on the last micro-op.
+
+- **The branch** is FSIN's: the branching TRIG_CLASS first. A special FSINCOS ends with TRIG_CLASS of the
+  cosine into the pushed register, then of the sine into ST(0) (its C2 last); a special FPTAN with 1.0 into
+  the pushed register (KIND_X87's constant, as FLD1's), then TRIG_CLASS of the sine (the tangent's specials
+  are the sine's: x87_trigonometric.sv) into ST(0). Out of range both raise `unchanged`, so the push is kept
+  from happening, as now. FPTAN of zero must stay within 13 clocks with its FSTP: FSIN of zero's 9 and one
+  micro-op more.
+- **FSINCOS's general flow** shares |x|, q, t, u, q_s and q_c, and runs the rest twice, the sine's and the
+  cosine's (REDUCEX by each function: their notes differ; the lead, the tables, the products, the sums,
+  FLOATX): 34 micro-ops; the two results' paths overlap, so about FSIN's 33 clocks and the second's few
+  more, against 82. Duplicating is simpler than a shared X and Y (the unit's) with the swap moved into the
+  sums, and costs only issue slots.
+- **FPTAN's general flow** makes N and D as FSINCOS's sums (before FLOATX): the sine's sum is sin a, or cos a
+  where the quadrant is odd, and the cosine's the other, so N / D is tan r or cot r as the unit's; the sign is
+  the two notes' FLOW_NEGATE combined (x's sign, the quadrant's low bit, r's: tan's). Then FPATAN's division
+  (N and D normalized, D's seed, Goldschmidt's three steps), FLOATX of the quotient, and 1.0 pushed: about
+  45 micro-ops and 50 clocks, against 82.
+
 ## F2XM1 (x87_exponential.sv's method)
 
 P6 bound 66 for every operand: no branch, the specials CLASS's value through

@@ -12,6 +12,10 @@
 //          into ST(0): the special's result, its flags (the same again) and C2 on the instruction's last
 //          micro-op, as commit takes them. A general x's flow goes on, 21 micro-ops in all, FLOATX's result into
 //          ST(0).
+//   FSINCOS (x ST(0); the cosine pushed, its name the one below the top, x87_decode's): FSIN's branch; a special
+//          ends with TRIG_CLASS of the cosine into the pushed name, then of the sine into ST(0). A general x's
+//          flow shares |x|, q, t, u, q_s and q_c, and runs the rest twice, each function's (REDUCEX's notes
+//          differ): 34 micro-ops, the sine's FLOATX quiet (C1 the cosine's).
 module x87_flows
   import hpro_pkg::*;
 (
@@ -24,7 +28,7 @@ module x87_flows
   output logic        more,
   output logic        waits           // this clock's micro-ops wait for the class
 );
-  localparam int FPATAN_UOPS = 29, TRIG_UOPS = 21;
+  localparam int FPATAN_UOPS = 29, TRIG_UOPS = 21, SINCOS_UOPS = 34;
   localparam register_t NO_REGISTER = '0;
   // MULX's forms (its immediate): Goldschmidt's 2 - b, both factors halved, P = v/5 - 1/3; times 2/P (x/P); the
   // sine's q_s = u/120 - 1/6 and q_c = u/24 - 1/2
@@ -119,27 +123,78 @@ module x87_flows
                             temporary(7));                                                         // rounded
     endcase
   endfunction
+  // FSINCOS's general micro-op n, of x into sine (ST(0)) and cosine (the pushed name): the shared ones, then
+  // each function's, the sine's in T2 to T6 and T10, the cosine's in T8 and T11 to T14
+  function automatic uop_t sincos(input int n, input register_t x, input register_t sine, input register_t cosine);
+    localparam logic [31:0] COSINE_BIT = 32'(1) << FLOW_COSINE;
+    case (n)
+      0:  sincos = micro(FLOW_STEP, 32'(STEP_TRIG_CLASS) | 32'(1) << FLOW_BRANCHES, temporary(7), x, NO_REGISTER);   // the class
+      1:  sincos = micro(FLOW_STEP, 32'(STEP_TRIG_X), temporary(0), x, NO_REGISTER);              // |x|
+      2:  sincos = micro(FLOW_MULX, BY_TWO_OVER_PI, temporary(1), temporary(0), NO_REGISTER);     // x/P
+      3:  sincos = micro(FLOW_SHIFTX, 32'd82, temporary(1), temporary(1), NO_REGISTER);           // q
+      4:  sincos = micro(FLOW_REDUCEX, '0, temporary(2), x, temporary(1));                        // the sine's a
+      5:  sincos = micro(FLOW_REDUCEX, COSINE_BIT, temporary(8), x, temporary(1));                // the cosine's a
+      6:  sincos = micro(FLOW_STEP, 32'(STEP_TRIG_T), temporary(3), temporary(2), NO_REGISTER);   // t
+      7:  sincos = micro(FLOW_STEP, 32'(STEP_TRIG_LEAD), temporary(4), temporary(2), temporary(0));     // the sine's lead
+      8:  sincos = micro(FLOW_TABLEX, 32'(FLOW_TRIG_FIRST), temporary(5), temporary(2), NO_REGISTER);   // its S'
+      9:  sincos = micro(FLOW_TABLEX, 32'(FLOW_TRIG_SECOND), temporary(6), temporary(2), NO_REGISTER);  // its C'
+      10: sincos = micro(FLOW_STEP, 32'(STEP_TRIG_LEAD), temporary(11), temporary(8), temporary(0));    // the cosine's lead
+      11: sincos = micro(FLOW_TABLEX, 32'(FLOW_TRIG_FIRST), temporary(12), temporary(8), NO_REGISTER);  // its S'
+      12: sincos = micro(FLOW_TABLEX, 32'(FLOW_TRIG_SECOND), temporary(13), temporary(8), NO_REGISTER); // its C'
+      13: sincos = micro(FLOW_MULX, '0, temporary(3), temporary(3), temporary(3));                // u
+      14: sincos = micro(FLOW_MULX, '0, temporary(4), temporary(6), temporary(4));                // the sine's X
+      15: sincos = micro(FLOW_MULX, '0, temporary(11), temporary(13), temporary(11));             // the cosine's X
+      16: sincos = micro(FLOW_MULX, SINE_SERIES, temporary(9), temporary(3), NO_REGISTER);        // q_s
+      17: sincos = micro(FLOW_MULX, COSINE_SERIES, temporary(1), temporary(3), NO_REGISTER);      // q_c
+      18: sincos = micro(FLOW_MULX, '0, temporary(10), temporary(5), temporary(3));               // the sine's S' u
+      19: sincos = micro(FLOW_MULX, '0, temporary(14), temporary(12), temporary(3));              // the cosine's
+      20: sincos = micro(FLOW_MULX, '0, temporary(6), temporary(4), temporary(3));                // the sine's X u
+      21: sincos = micro(FLOW_MULX, '0, temporary(13), temporary(11), temporary(3));              // the cosine's
+      22: sincos = micro(FLOW_ADDX, '0, temporary(5), temporary(5), temporary(4));                // the sine's S' + X
+      23: sincos = micro(FLOW_ADDX, '0, temporary(12), temporary(12), temporary(11));             // the cosine's
+      24: sincos = micro(FLOW_MULX, '0, temporary(4), temporary(6), temporary(9));                // the sine's X u q_s
+      25: sincos = micro(FLOW_MULX, '0, temporary(11), temporary(13), temporary(9));              // the cosine's
+      26: sincos = micro(FLOW_MULX, '0, temporary(10), temporary(10), temporary(1));              // the sine's S' u q_c
+      27: sincos = micro(FLOW_MULX, '0, temporary(14), temporary(14), temporary(1));              // the cosine's
+      28: sincos = micro(FLOW_ADDX, '0, temporary(10), temporary(10), temporary(4));              // the sine's two
+      29: sincos = micro(FLOW_ADDX, '0, temporary(14), temporary(14), temporary(11));             // the cosine's
+      30: sincos = micro(FLOW_ADDX, '0, temporary(10), temporary(5), temporary(10));              // sin a or cos a
+      31: sincos = micro(FLOW_ADDX, '0, temporary(14), temporary(12), temporary(14));             // the cosine's
+      32: sincos = micro(FLOW_FLOATX, 32'(1) << FLOW_INEXACT | 32'(1) << FLOW_NOTED_SIGN, cosine, temporary(14),
+                         temporary(7));                                                            // the cosine
+      default: sincos = micro(FLOW_FLOATX, 32'(1) << FLOW_INEXACT | 32'(1) << FLOW_NOTED_SIGN
+                                           | 32'(1) << FLOW_QUIET_C1, sine, temporary(10), temporary(7));   // the sine
+    endcase
+  endfunction
   function automatic register_t st(input logic [2:0] k, input x87_stack_t s);
     st = full_register(X87_NAME + int'(s.names[s.top + k]));
   endfunction
 
-  logic        ends;                  // FSIN's, FCOS's: a special x, its last micro-op now
-  logic [31:0] function_bit;
+  // a special x's end (FSIN's, FCOS's, FSINCOS's): TRIG_CLASS of the function into its register (FSINCOS's
+  // cosine first, into the pushed name)
+  function automatic uop_t special_end(input logic cosine, input register_t x, input register_t result);
+    special_end = micro(FLOW_STEP, 32'(STEP_TRIG_CLASS) | 32'(cosine) << FLOW_COSINE, result, x, NO_REGISTER);
+  endfunction
+
+  logic       ends;                   // a special x, its last micro-ops now
+  logic [5:0] total;                  // the flow's micro-ops (a general x's)
   assign waits = instruction != FLOWS_FPATAN && step != '0;
   assign ends = waits && special;
-  assign function_bit = 32'(instruction == FLOWS_FCOS) << FLOW_COSINE;
+  assign total = instruction == FLOWS_FPATAN ? 6'(FPATAN_UOPS) : instruction == FLOWS_FSINCOS ? 6'(SINCOS_UOPS)
+               : 6'(TRIG_UOPS);
   always_comb begin
-    if (instruction == FLOWS_FPATAN) begin
-      count = step == 5'(FPATAN_UOPS / 4) ? 3'(FPATAN_UOPS % 4) : 3'd4;
-      more = step < 5'(FPATAN_UOPS / 4);
-    end else begin
-      count = ends || step == 5'(TRIG_UOPS / 4) ? 3'd1 : 3'd4;
-      more = !ends && step < 5'(TRIG_UOPS / 4);
-    end
+    count = ends ? (instruction == FLOWS_FSINCOS ? 3'd2 : 3'd1)
+          : step == 5'(total / 4) ? 3'(total % 4) : 3'd4;
+    more = !ends && step < 5'(total / 4);
     for (int k = 0; k < UOPS_PER_INSTRUCTION; k++)
-      uops[k] = 3'(k) >= count ? '0
-              : instruction == FLOWS_FPATAN ? fpatan(4 * int'(step) + k, st(3'd1, stack), st(3'd0, stack), st(3'd1, stack))
-              : ends ? micro(FLOW_STEP, 32'(STEP_TRIG_CLASS) | function_bit, st(3'd0, stack), st(3'd0, stack), NO_REGISTER)
-              : trig(4 * int'(step) + k, st(3'd0, stack), st(3'd0, stack), function_bit);
+      if (3'(k) >= count) uops[k] = '0;
+      else case (instruction)
+        FLOWS_FPATAN:  uops[k] = fpatan(4 * int'(step) + k, st(3'd1, stack), st(3'd0, stack), st(3'd1, stack));
+        FLOWS_FSINCOS: uops[k] = ends ? special_end(k == 0, st(3'd0, stack), k == 0 ? st(3'd7, stack) : st(3'd0, stack))
+                                      : sincos(4 * int'(step) + k, st(3'd0, stack), st(3'd0, stack), st(3'd7, stack));
+        default:       uops[k] = ends ? special_end(instruction == FLOWS_FCOS, st(3'd0, stack), st(3'd0, stack))
+                                      : trig(4 * int'(step) + k, st(3'd0, stack), st(3'd0, stack),
+                                             32'(instruction == FLOWS_FCOS) << FLOW_COSINE);
+      endcase
   end
 endmodule
