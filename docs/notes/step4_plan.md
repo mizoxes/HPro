@@ -2330,6 +2330,17 @@ programs in core_random, D21's rows, mutants.
   the board's simulation checks (board_nic, board_timer, the keyboard's: minutes) and lint, then goes to the
   bitstream and the board; `make test` runs only when the core changes, in the background. M8b (the flow unit
   in the x87 port) waits until Quake runs with the NIC and the keyboard, so the core stays as M8a left it.
+  *Decided (2026-12-18), with the board off for the day:* M8b goes on in its own worktree (build/wt_m8b,
+  branch m8b), main's core untouched, merged only after the keyboard's run on the board. *Decided: the suite
+  runs four checks at once* (`make -j4 -O test VERILATOR_JOBS=1`): it had grown to about three hours, one
+  check at a time on one thread (core_random and core_random_system most of it, the 108-bit x87 about 15%
+  more). The checks are independent: each writes only its own files (the board checks' shared screen file was
+  the one exception, now one each), and the benches they share (Vcore, Vquake_system, hasm, run) are targets,
+  built once. Each Verilator build then compiles on one thread, so the run keeps to four. The two random
+  checks, nearly all of the time, are a target a mode (core_random_reg ..., core_random_system_A ...,
+  core_random_system_debug_C ...), their names kept as the targets of them all, so that they too run four at
+  once. From a fresh tree the whole suite passes in 64 minutes (119 with the random checks whole; about 184
+  one check at a time). The debug stages D and E, the slowest, now set its length.
   *The user's wish (2026-12-18): the laptop's keyboard through our keyboard controller.* *Decided: a virtual
   PS/2 cable*, as the display's: HSoC's kbc.sv (I/O E0h, HIC line 5, unchanged) goes into the Quake board, its
   CLK and DATA driven by a PS/2 device in the fabric (rtl/chipset/ps2_device.sv: a device's side of the wire,
@@ -2386,6 +2397,10 @@ programs in core_random, D21's rows, mutants.
   (HSoC's 486 board's way, which stalls the core's misses for each line): the P6's way, other agents beside the
   CPU. The core only snoops: EADS# drops a line a device wrote, HITM# writes back a dirty line a device reads
   (M6g's remaining item, now the first step: the SD controller's DMA in M7d and the NIC need it).
+  *The user's wish (2026-12-18), after everything else is done:* the RTL rewritten in plain Verilog and
+  simplified, its behaviour kept exactly. The suite, core_latency and the board's runs then check the
+  rewrite (every check as it stands passing unchanged); the package's types and functions become plain
+  declarations and modules. HSoC's blocks, brought over unchanged, are rewritten with the rest.
   *M8b built (2026-12-18, branch m8b, merged after the keyboard's run on the board):* x87_flow.sv in the x87
   port beside the adder, the exponent unit and the multiplier: ADDX, SHIFTX, NORMX, SELECTX and TABLEX in one
   clock, MULX and FLOATX in three, the adder's (docs/notes/m8_flows.md). core_x87_flow checks it alone against

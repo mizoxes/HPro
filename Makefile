@@ -1,9 +1,15 @@
 # HPro: build, test and measurement (docs/spec.md §6-7)
 #
 # Builds go into build/ (never /tmp: it is a shared RAM disk). One heavy job
-# at a time on this machine (Verilator, Yosys/ABC).
+# at a time on this machine (Verilator, Yosys/ABC), on four threads: the suite
+# as four checks at once, each Verilator build on one,
+#   make -j4 -O test VERILATOR_JOBS=1
+# (each check writes only its own files; the benches they share are targets,
+# built once).
 
 BUILD := build
+# a Verilator build's compile jobs
+VERILATOR_JOBS ?= 4
 
 .PHONY: all test clean
 all: test
@@ -236,17 +242,21 @@ CORE_MODES   ?= reg memory cache io full fastx87 x87
 $(BUILD)/core_tb/Vcore: $(CORE_SOURCES) rtl/core/predecode.svh rtl/core/x87_tables.svh tb/core/tb.cpp tb/core/bus_slave.h \
                         tb/core/external_events.h \
                         tb/core/x87_truth.h $(BUILD)/model/libmodel.a
-	verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
+	verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
 	  -Irtl/core --top-module core -Mdir $(BUILD)/core_tb $(CORE_SOURCES) tb/core/tb.cpp $(abspath $(BUILD)/model/libmodel.a) \
 	  -LDFLAGS -lquadmath
-.PHONY: core_random
-core_random: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
-	@mkdir -p $(BUILD)/core_random
-	@for m in $(CORE_MODES); do for s in $$(seq 1 $(CORE_SEEDS)); do \
-	  python3 tools/random_program.py $$s 300 $$m > $(BUILD)/core_random/p.asm && \
-	  $(BUILD)/hasm $(BUILD)/core_random/p.asm -o $(BUILD)/core_random/p.bin && \
-	  $(BUILD)/core_tb/Vcore $(BUILD)/core_random/p.bin $$s > /dev/null || { echo "core_random: $$m seed $$s failed"; exit 1; }; \
-	done; done; echo "core_random: $(CORE_SEEDS) programs passed in each mode ($(CORE_MODES))"
+# (a target a mode, core_random_reg and so on, so that make -j runs the modes at once)
+CORE_RANDOM_RUNS := $(CORE_MODES:%=core_random_%)
+.PHONY: core_random $(CORE_RANDOM_RUNS)
+core_random: $(CORE_RANDOM_RUNS)
+	@echo "core_random: $(CORE_SEEDS) programs passed in each mode ($(CORE_MODES))"
+$(CORE_RANDOM_RUNS): core_random_%: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
+	@mkdir -p $(BUILD)/core_random/$*
+	@for s in $$(seq 1 $(CORE_SEEDS)); do \
+	  python3 tools/random_program.py $$s 300 $* > $(BUILD)/core_random/$*/p.asm && \
+	  $(BUILD)/hasm $(BUILD)/core_random/$*/p.asm -o $(BUILD)/core_random/$*/p.bin && \
+	  $(BUILD)/core_tb/Vcore $(BUILD)/core_random/$*/p.bin $$s > /dev/null || { echo "core_random: $* seed $$s failed"; exit 1; }; \
+	done
 # first_light: the FPGA's test board in simulation (rtl/bringup, tb/bringup), its host side driven as the
 # board's JTAG drives it: FIRST_LIGHT_SEEDS programs a mode, each run uncached (memory compared too) and cached
 # against the model's end (tools/first_light.py; on the board: tools/first_light.sh and first_light.tcl)
@@ -254,7 +264,7 @@ FIRST_LIGHT_SEEDS ?= 10
 BRINGUP_SOURCES := $(CORE_SOURCES) rtl/bringup/test_board.sv rtl/bringup/test_system.sv
 $(BUILD)/first_light/sim/Vtest_system: $(BRINGUP_SOURCES) rtl/core/predecode.svh rtl/core/x87_tables.svh tb/bringup/tb.cpp
 	@mkdir -p $(@D)
-	verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
+	verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
 	  -Irtl/core --top-module test_system -Mdir $(BUILD)/first_light/sim $(BRINGUP_SOURCES) tb/bringup/tb.cpp
 .PHONY: first_light
 first_light: $(BUILD)/first_light/sim/Vtest_system $(BUILD)/hasm
@@ -268,7 +278,7 @@ first_light: $(BUILD)/first_light/sim/Vtest_system $(BUILD)/hasm
 QUAKE_CORE_FRAMES ?= 80
 $(BUILD)/quake_core/Vcore: $(CORE_SOURCES) rtl/core/predecode.svh rtl/core/x87_tables.svh tb/quake/tb.cpp \
                            tb/core/bus_slave.h $(BUILD)/model/libmodel.a
-	verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
+	verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
 	  -Irtl/core --top-module core -Mdir $(BUILD)/quake_core $(CORE_SOURCES) tb/quake/tb.cpp \
 	  $(abspath $(BUILD)/model/libmodel.a) -LDFLAGS -lquadmath
 .PHONY: quake_core
@@ -309,7 +319,7 @@ QUAKE_BOARD_SOURCES := $(CORE_SOURCES) rtl/lib/ultra_ram.sv rtl/chipset/hic.sv r
                        rtl/bringup/l2_cache.sv rtl/bringup/quake_board.sv rtl/bringup/quake_system.sv
 $(BUILD)/quake_board/Vquake_system: $(QUAKE_BOARD_SOURCES) rtl/core/predecode.svh rtl/core/x87_tables.svh \
                                     tb/quake_board/tb.cpp
-	verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
+	verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
 	  -Irtl/core --top-module quake_system -Mdir $(BUILD)/quake_board $(QUAKE_BOARD_SOURCES) tb/quake_board/tb.cpp
 .PHONY: quake_board_sim
 quake_board_sim: $(BUILD)/quake_board/Vquake_system quake_files
@@ -318,7 +328,7 @@ quake_board_sim: $(BUILD)/quake_board/Vquake_system quake_files
 
 # l2_cache: the board's L2 (rtl/bringup/l2_cache.sv, M7c) alone, at 64 sets a way, three seeds (in `test`)
 $(BUILD)/l2_cache/Vl2_cache: rtl/lib/ultra_ram.sv rtl/bringup/l2_cache.sv tb/l2_cache/tb.cpp
-	verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -GSETS=64 --top-module l2_cache \
+	verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -GSETS=64 --top-module l2_cache \
 	  -Mdir $(BUILD)/l2_cache rtl/lib/ultra_ram.sv rtl/bringup/l2_cache.sv tb/l2_cache/tb.cpp
 .PHONY: l2_cache
 l2_cache: $(BUILD)/l2_cache/Vl2_cache
@@ -332,7 +342,7 @@ $(BUILD)/board/timer.bin: tests/board/timer.S
 .PHONY: board_timer
 board_timer: $(BUILD)/quake_board/Vquake_system $(BUILD)/board/timer.bin
 	$(BUILD)/quake_board/Vquake_system $(BUILD)/board/timer.bin /dev/null /dev/null 1 $(QUAKE_DDR_LATENCY) \
-	  $(BUILD)/board/screen -
+	  $(BUILD)/board/timer.screen -
 # board_nic: tests/board/nic.S on the same bench, the bench the relay: the NIC's frames echoed through its rings,
 # its interrupt through the HIC (in `test`)
 $(BUILD)/board/nic.bin: tests/board/nic.S
@@ -342,7 +352,7 @@ $(BUILD)/board/nic.bin: tests/board/nic.S
 .PHONY: board_nic
 board_nic: $(BUILD)/quake_board/Vquake_system $(BUILD)/board/nic.bin
 	$(BUILD)/quake_board/Vquake_system $(BUILD)/board/nic.bin /dev/null /dev/null 1 $(QUAKE_DDR_LATENCY) \
-	  $(BUILD)/board/screen - relay
+	  $(BUILD)/board/nic.screen - relay
 # board_ps2: tests/board/ps2.S on the same bench, the bench the relay's keyboard and mouse: HSoC's controllers
 # and the PS/2 devices on their wires, the answers and the pushed bytes by interrupt (in `test`)
 $(BUILD)/board/ps2.bin: tests/board/ps2.S
@@ -352,7 +362,7 @@ $(BUILD)/board/ps2.bin: tests/board/ps2.S
 .PHONY: board_ps2
 board_ps2: $(BUILD)/quake_board/Vquake_system $(BUILD)/board/ps2.bin
 	$(BUILD)/quake_board/Vquake_system $(BUILD)/board/ps2.bin /dev/null /dev/null 1 $(QUAKE_DDR_LATENCY) \
-	  $(BUILD)/board/screen - ps2
+	  $(BUILD)/board/ps2.screen - ps2
 
 # core_random_system: CORE_SEEDS of HSoC's random system programs (its tools/random_system.py, read, never
 # written) in each stage the milestones have reached (M6a: A; M6b: B; M6c: C; M6d: D, with HLTs and the random
@@ -360,23 +370,27 @@ board_ps2: $(BUILD)/quake_board/Vquake_system $(BUILD)/board/ps2.bin
 # single-stepping (M6f: `debug`)
 CORE_SYSTEM_STAGES ?= A B C D E
 CORE_DEBUG_STAGES ?= C D E
-.PHONY: core_random_system
-core_random_system: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
-	@mkdir -p $(BUILD)/core_random_system
-	@cp $(HSOC)/tests/programs/testlib.inc $(BUILD)/core_random_system/
-	@for t in $(CORE_SYSTEM_STAGES); do for s in $$(seq 1 $(CORE_SEEDS)); do \
-	  python3 $(HSOC)/tools/random_system.py $$s 300 $$t $$( [ $$t = D ] && echo hlt ) > $(BUILD)/core_random_system/p.asm && \
-	  $(BUILD)/hasm $(BUILD)/core_random_system/p.asm -o $(BUILD)/core_random_system/p.bin > /dev/null && \
-	  HPRO_VERDICT=1 env $$( [ $$t = D ] && echo HPRO_IRQ=$$s ) $(BUILD)/core_tb/Vcore $(BUILD)/core_random_system/p.bin $$s > /dev/null || \
-	    { echo "core_random_system: stage $$t seed $$s failed"; exit 1; }; \
-	done; done
-	@for t in $(CORE_DEBUG_STAGES); do for s in $$(seq 1 $(CORE_SEEDS)); do \
-	  python3 $(HSOC)/tools/random_system.py $$s 300 $$t $$( [ $$t = D ] && echo hlt ) debug > $(BUILD)/core_random_system/p.asm && \
-	  $(BUILD)/hasm $(BUILD)/core_random_system/p.asm -o $(BUILD)/core_random_system/p.bin > /dev/null && \
-	  HPRO_VERDICT=1 env $$( [ $$t = D ] && echo HPRO_IRQ=$$s ) $(BUILD)/core_tb/Vcore $(BUILD)/core_random_system/p.bin $$s > /dev/null || \
-	    { echo "core_random_system: stage $$t seed $$s with debug failed"; exit 1; }; \
-	done; done; echo "core_random_system: $(CORE_SEEDS) programs passed in each stage ($(CORE_SYSTEM_STAGES)), and \
-	with debug in $(CORE_DEBUG_STAGES)"
+# (a target a stage, core_random_system_A and so on, and one a debug stage, core_random_system_debug_C and so on)
+CORE_SYSTEM_RUNS := $(CORE_SYSTEM_STAGES:%=core_random_system_%) $(CORE_DEBUG_STAGES:%=core_random_system_debug_%)
+.PHONY: core_random_system $(CORE_SYSTEM_RUNS)
+core_random_system: $(CORE_SYSTEM_RUNS)
+	@echo "core_random_system: $(CORE_SEEDS) programs passed in each stage ($(CORE_SYSTEM_STAGES)), and with debug in \
+	$(CORE_DEBUG_STAGES)"
+# a stage's runs: its programs (the stage $(1), `debug` or none in $(2)) in $(BUILD)/core_random_system/$(3)
+random_system_runs = mkdir -p $(BUILD)/core_random_system/$(3) && \
+	cp $(HSOC)/tests/programs/testlib.inc $(BUILD)/core_random_system/$(3)/ && \
+	for s in $$(seq 1 $(CORE_SEEDS)); do \
+	  python3 $(HSOC)/tools/random_system.py $$s 300 $(1) $(if $(filter D,$(1)),hlt) $(2) \
+	    > $(BUILD)/core_random_system/$(3)/p.asm && \
+	  $(BUILD)/hasm $(BUILD)/core_random_system/$(3)/p.asm -o $(BUILD)/core_random_system/$(3)/p.bin > /dev/null && \
+	  HPRO_VERDICT=1 env $(if $(filter D,$(1)),HPRO_IRQ=$$s) $(BUILD)/core_tb/Vcore \
+	    $(BUILD)/core_random_system/$(3)/p.bin $$s > /dev/null || \
+	    { echo "core_random_system: stage $(1) seed $$s $(if $(2),with debug )failed"; exit 1; }; \
+	done
+$(CORE_SYSTEM_STAGES:%=core_random_system_%): core_random_system_%: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
+	@$(call random_system_runs,$*,,$*)
+$(CORE_DEBUG_STAGES:%=core_random_system_debug_%): core_random_system_debug_%: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
+	@$(call random_system_runs,$*,debug,debug_$*)
 # core_system: tb/core/cpuid.asm (every leaf), tb/core/rdtsc_wrap.asm with the counter started at each of
 # the 40 values below a wrap of its low half; tb/core/system_flags.asm, tb/core/system_registers.asm,
 # tb/core/write_back.asm (M6a), tb/core/segments.asm, tb/core/far_transfers.asm and tb/core/protection.asm
@@ -464,7 +478,7 @@ X87_ROUNDING := rtl/core/x87_normalize.sv rtl/core/x87_round.sv   # (the multipl
 # core_x87_convert: x87_store_convert.sv against the host's x87 on a million values (tb/core/x87_store_convert.cpp)
 .PHONY: core_x87_convert
 core_x87_convert: rtl/core/x87_store_convert.sv rtl/core/hpro_pkg.sv tb/core/x87_store_convert.cpp
-	@verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
+	@verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
 	  --top-module x87_store_convert -Mdir $(BUILD)/core_x87_convert rtl/core/hpro_pkg.sv \
 	  rtl/core/x87_store_convert.sv tb/core/x87_store_convert.cpp > $(BUILD)/core_x87_convert.log 2>&1 \
 	  || { cat $(BUILD)/core_x87_convert.log; exit 1; }
@@ -474,7 +488,7 @@ core_x87_convert: rtl/core/x87_store_convert.sv rtl/core/hpro_pkg.sv tb/core/x87
 # (tb/core/x87_multiplier.cpp)
 .PHONY: core_x87_multiplier
 core_x87_multiplier: rtl/core/x87_multiplier.sv $(X87_ROUNDING) rtl/core/hpro_pkg.sv tb/core/x87_multiplier.cpp
-	@verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
+	@verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
 	  --top-module x87_multiplier -GPIPELINED=0 -Mdir $(BUILD)/core_x87_multiplier rtl/core/hpro_pkg.sv \
 	  rtl/core/x87_multiplier.sv $(X87_ROUNDING) tb/core/x87_multiplier.cpp > $(BUILD)/core_x87_multiplier.log 2>&1 \
 	  || { cat $(BUILD)/core_x87_multiplier.log; exit 1; }
@@ -484,7 +498,7 @@ core_x87_multiplier: rtl/core/x87_multiplier.sv $(X87_ROUNDING) rtl/core/hpro_pk
 .PHONY: core_x87_divider
 core_x87_divider: rtl/core/x87_divider.sv $(X87_ROUNDING) rtl/core/hpro_pkg.sv tb/core/x87_divider_bench.sv \
                   tb/core/x87_divider.cpp
-	@verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
+	@verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
 	  --top-module x87_divider_bench -Mdir $(BUILD)/core_x87_divider rtl/core/hpro_pkg.sv \
 	  rtl/core/x87_divider.sv $(X87_ROUNDING) tb/core/x87_divider_bench.sv tb/core/x87_divider.cpp \
 	  > $(BUILD)/core_x87_divider.log 2>&1 \
@@ -505,7 +519,7 @@ X87_TRANSCENDENTAL := rtl/core/x87_transcendental.sv rtl/core/x87_trigonometric.
                       $(X87_ROUNDING)
 core_x87_transcendental: x87_tables $(X87_TRANSCENDENTAL) rtl/core/hpro_pkg.sv tb/core/x87_transcendental_bench.sv \
                          tb/core/x87_transcendental.cpp tb/core/x87_truth.h
-	@verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Irtl/core \
+	@verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Irtl/core \
 	  --top-module x87_transcendental_bench -Mdir $(BUILD)/core_x87_transcendental rtl/core/hpro_pkg.sv \
 	  $(X87_TRANSCENDENTAL) tb/core/x87_transcendental_bench.sv tb/core/x87_transcendental.cpp -LDFLAGS -lquadmath \
 	  > $(BUILD)/core_x87_transcendental.log 2>&1 || { cat $(BUILD)/core_x87_transcendental.log; exit 1; }
@@ -514,7 +528,7 @@ core_x87_transcendental: x87_tables $(X87_TRANSCENDENTAL) rtl/core/hpro_pkg.sv t
 # core_x87_bcd: x87_bcd.sv against the host's x87 on a million FBLD and FBSTP (tb/core/x87_bcd.cpp)
 .PHONY: core_x87_bcd
 core_x87_bcd: rtl/core/x87_bcd.sv rtl/core/x87_store_integer.sv rtl/core/hpro_pkg.sv tb/core/x87_bcd.cpp
-	@verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
+	@verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
 	  --top-module x87_bcd -Mdir $(BUILD)/core_x87_bcd rtl/core/hpro_pkg.sv \
 	  rtl/core/x87_bcd.sv rtl/core/x87_store_integer.sv tb/core/x87_bcd.cpp > $(BUILD)/core_x87_bcd.log 2>&1 \
 	  || { cat $(BUILD)/core_x87_bcd.log; exit 1; }
@@ -523,7 +537,7 @@ core_x87_bcd: rtl/core/x87_bcd.sv rtl/core/x87_store_integer.sv rtl/core/hpro_pk
 # core_x87_integer: x87_store_integer.sv against the host's x87 on a million values (tb/core/x87_store_integer.cpp)
 .PHONY: core_x87_integer
 core_x87_integer: rtl/core/x87_store_integer.sv rtl/core/hpro_pkg.sv tb/core/x87_store_integer.cpp
-	@verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
+	@verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
 	  --top-module x87_store_integer -Mdir $(BUILD)/core_x87_integer rtl/core/hpro_pkg.sv \
 	  rtl/core/x87_store_integer.sv tb/core/x87_store_integer.cpp > $(BUILD)/core_x87_integer.log 2>&1 \
 	  || { cat $(BUILD)/core_x87_integer.log; exit 1; }
@@ -533,7 +547,7 @@ core_x87_integer: rtl/core/x87_store_integer.sv rtl/core/hpro_pkg.sv tb/core/x87
 # (tb/core/x87_load_integer.cpp)
 .PHONY: core_x87_load_integer
 core_x87_load_integer: rtl/core/x87_load_integer.sv rtl/core/hpro_pkg.sv tb/core/x87_load_integer.cpp
-	@verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
+	@verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
 	  --top-module x87_load_integer -Mdir $(BUILD)/core_x87_load_integer rtl/core/hpro_pkg.sv \
 	  rtl/core/x87_load_integer.sv tb/core/x87_load_integer.cpp > $(BUILD)/core_x87_load_integer.log 2>&1 \
 	  || { cat $(BUILD)/core_x87_load_integer.log; exit 1; }
@@ -542,7 +556,7 @@ core_x87_load_integer: rtl/core/x87_load_integer.sv rtl/core/hpro_pkg.sv tb/core
 # core_x87_adder: x87_adder.sv (combinational) against the host's x87 on a million operand pairs (tb/core/x87_adder.cpp)
 .PHONY: core_x87_adder
 core_x87_adder: rtl/core/x87_adder.sv rtl/core/hpro_pkg.sv tb/core/x87_adder.cpp
-	@verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
+	@verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
 	  --top-module x87_adder -GPIPELINED=0 -Mdir $(BUILD)/core_x87_adder rtl/core/hpro_pkg.sv \
 	  rtl/core/x87_adder.sv tb/core/x87_adder.cpp > $(BUILD)/core_x87_adder.log 2>&1 \
 	  || { cat $(BUILD)/core_x87_adder.log; exit 1; }
@@ -555,7 +569,7 @@ core_x87_flow: rtl/core/x87_flow.sv rtl/core/x87_normalize.sv rtl/core/x87_round
                rtl/core/x87_tables.svh tb/core/x87_flow.cpp
 	@mkdir -p $(BUILD)/core_x87_flow
 	@for form in 0 1; do \
-	  verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Irtl/core \
+	  verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Irtl/core \
 	    --top-module x87_flow "-GPIPELINED=1'b$$form" -Mdir $(BUILD)/core_x87_flow/$$form rtl/core/hpro_pkg.sv \
 	    rtl/core/x87_normalize.sv rtl/core/x87_round.sv rtl/core/x87_flow.sv $(CURDIR)/tb/core/x87_flow.cpp \
 	    > $(BUILD)/core_x87_flow.log 2>&1 || { cat $(BUILD)/core_x87_flow.log; exit 1; }; \
@@ -567,7 +581,7 @@ core_x87_flow: rtl/core/x87_flow.sv rtl/core/x87_normalize.sv rtl/core/x87_round
 # FXTRACT (tb/core/x87_exponent.cpp)
 .PHONY: core_x87_exponent
 core_x87_exponent: rtl/core/x87_exponent.sv $(X87_ROUNDING) rtl/core/hpro_pkg.sv tb/core/x87_exponent.cpp
-	@verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
+	@verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
 	  --top-module x87_exponent -GPIPELINED=0 -Mdir $(BUILD)/core_x87_exponent rtl/core/hpro_pkg.sv \
 	  rtl/core/x87_exponent.sv $(X87_ROUNDING) tb/core/x87_exponent.cpp > $(BUILD)/core_x87_exponent.log 2>&1 \
 	  || { cat $(BUILD)/core_x87_exponent.log; exit 1; }
