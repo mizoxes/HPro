@@ -8,6 +8,8 @@
 //            (RDY#) once its address and data are taken: up to POSTED writes await their responses (one ID: in
 //            order), and as AXI orders no read after a write, the L2 asks DDR4 for no line one of them is to;
 //   VRAM     E0000000h-E000FFFFh, the display controller's, in block RAM, uncached (KEN# off);
+//   NIC      the network controller (rtl/chipset/nic.sv): its packet memory F0000000h-F000FFFFh, uncached as
+//            the VRAM, its registers at ports 160h-17Fh, its interrupt the HIC's line 6;
 //   ports    HSoC's HIC (interrupt controller, 20h-3Fh) and HIT (interval timer, 40h-7Fh: its reference
 //            clock `timer_clock`, 1 MHz), unchanged (rtl/chipset), the HIC's INTR the core's; OUT B0h a console
 //            character (bits 7:0) into a ring of 4096; OUT B4h the frame count; OUT 144h the palette's index,
@@ -22,6 +24,8 @@
 // IDs returned, at the byte addresses:
 //   00000-0FFFF  VRAM (read while paused or held)      10000-103FF  the palette (00RRGGBBh)
 //   14000-17FFF  the console's ring, a character a word
+//   20000-27FFF  the NIC's transmit slots (read)       28000-2FFFF  its receive slots (written)
+//   30000-3001F  the NIC's relay registers (the relay: tools/relay/relay.c, on the processing system's A53)
 //   18000  control: bit 0 run (set: the core starts at its reset, the counts cleared; clear: held in reset),
 //          bit 1 paused (writing it 0 goes on)
 //   18004  the frame to stop at (0: none)   18008  the frame count      1800C  clocks
@@ -88,10 +92,12 @@ module quake_board #(
   input  logic             s_axi_rready
 );
   localparam logic [15:0] VRAM_PAGE = 16'hE000;     // the VRAM's address bits 31:16
+  localparam logic [15:0] NIC_PAGE = 16'hF000;      // the NIC's packet memory's
   localparam logic [13:0] CONSOLE_PORT = 14'h002C, FRAME_PORT = 14'h002D;   // (dword numbers: B0h, B4h,
   localparam logic [13:0] PALETTE_INDEX = 14'h0051, PALETTE_DATA = 14'h0052; // 144h, 148h)
   localparam logic [10:0] HIC_PORTS = 11'h001;      // (dword bits 13:3: 20h-3Fh)
   localparam logic [9:0]  HIT_PORTS = 10'h001;      // (dword bits 13:4: 40h-7Fh)
+  localparam logic [10:0] NIC_PORTS = 11'h00B;      // (dword bits 13:3: 160h-17Fh)
 
   logic        running, paused, released;           // (released: the pause ended, its OUT not yet answered)
   logic [31:0] stop_frame, frame, clocks, instructions, console_count, frame_clocks;
@@ -100,7 +106,7 @@ module quake_board #(
   // ---- the core's bus: a cycle starts at ADS#; its kind decides how its transfers are answered ----
   typedef enum logic [2:0] {IDLE, LOCAL, LINE_ASK, LINE_SERVE, WRITE_ASK} cycle_t;
   cycle_t      cycle;
-  logic        writing, io, special, vram, ken_cycle;
+  logic        writing, io, special, vram, nic, ken_cycle;   // (vram, nic: the cycle's page)
   logic [29:0] dword, first, next_dword;
   logic [127:0] line;
   logic        aw_done, w_done;                     // the write's address and data taken
@@ -112,10 +118,11 @@ module quake_board #(
     automatic logic [1:0] d = dword[1:0], f = first[1:0];
     next_dword = {dword[29:2], d == f ? f ^ 2'd1 : d == (f ^ 2'd1) ? f ^ 2'd2 : f ^ 2'd3};
   end
-  logic starting, starts_vram, ken, local_transfer, line_transfer, frame_out, at_stop, held;
+  logic starting, starts_vram, starts_nic, ken, local_transfer, line_transfer, frame_out, at_stop, held;
   assign starting = running && cycle == IDLE && !bus_ads_n;
   assign starts_vram = bus_a[29:14] == VRAM_PAGE;
-  assign ken = bus_m_io && !bus_w_r && !starts_vram;
+  assign starts_nic = bus_a[29:14] == NIC_PAGE;
+  assign ken = bus_m_io && !bus_w_r && !starts_vram && !starts_nic;
   // (the stop frame's OUT waits, unanswered, until the host ends the pause: the core stays on it)
   assign frame_out = io && writing && dword[13:0] == FRAME_PORT;
   assign at_stop = cycle == LOCAL && frame_out && stop_frame != '0 && bus_d_out == stop_frame && !released;
@@ -135,9 +142,10 @@ module quake_board #(
         io <= !bus_m_io && bus_d_c;
         special <= !bus_m_io && !bus_d_c;
         vram <= starts_vram;
+        nic <= starts_nic;
         ken_cycle <= ken;
         {aw_done, w_done} <= '0;
-        cycle <= !bus_m_io || starts_vram ? LOCAL : bus_w_r ? WRITE_ASK : LINE_ASK;
+        cycle <= !bus_m_io || starts_vram || starts_nic ? LOCAL : bus_w_r ? WRITE_ASK : LINE_ASK;
       end
       LOCAL: if (local_transfer) begin
         if (!bus_blast_n || writing || io || special) cycle <= IDLE;
@@ -237,13 +245,14 @@ module quake_board #(
     end
 
   // ---- the VRAM (the core's, or the host's while the core waits or is held), the palette, the console ----
-  logic        core_writes_vram, core_writes_port, at_hic, at_hit, inta;
+  logic        core_writes_vram, core_writes_port, at_hic, at_hit, at_nic, inta;
   logic [31:0] vram_word, palette_word, console_word;
   logic [7:0]  palette_index;
   assign core_writes_vram = local_transfer && writing && vram;
   assign core_writes_port = local_transfer && io && writing;
   assign at_hic = io && dword[13:3] == HIC_PORTS;
   assign at_hit = io && dword[13:4] == HIT_PORTS;
+  assign at_nic = io && dword[13:3] == NIC_PORTS;
   assign inta = special && !writing;
   block_ram #(.WORDS(16384)) u_vram (.clk,
     .read_address(running && !paused ? (starting ? bus_a[13:0] : next_dword[13:0]) : host_address[15:2]),
@@ -258,18 +267,31 @@ module quake_board #(
   // ---- HSoC's interrupt controller and timer (their registers read and written by IN and OUT) ----
   logic [31:0] hic_word, hit_word;
   logic [1:0]  timer_irq;
+  logic        nic_irq;
   logic [7:0]  inta_vector;
-  hic u_hic (.clk, .rst(core_reset), .lines({30'd0, timer_irq}), .write(core_writes_port && at_hic),
+  hic u_hic (.clk, .rst(core_reset), .lines({25'd0, nic_irq, 4'd0, timer_irq}), .write(core_writes_port && at_hic),
     .offset({dword[2:0], 2'd0}), .write_data(bus_d_out), .byte_enable(~bus_be_n), .read_data(hic_word),
     .inta1(local_transfer && inta && dword[0]), .inta2(local_transfer && inta && !dword[0]), .inta_vector, .intr);
   hit u_hit (.clk, .rst(core_reset), .tref(timer_clock), .write(core_writes_port && at_hit),
     .offset({2'd0, dword[3:0], 2'd0}), .write_data(bus_d_out), .byte_enable(~bus_be_n), .read_data(hit_word),
     .irq(timer_irq));
+  // ---- the network controller: the core's side as the other devices', the relay's through the host window ----
+  logic [31:0] nic_word, nic_memory_word, relay_word, relay_memory_word;
+  logic        host_relay;                          // (the host writes a relay register: below)
+  nic u_nic (.clk, .rst(core_reset), .relay_rst(reset), .write(core_writes_port && at_nic),
+    .offset({dword[2:0], 2'd0}), .write_data(bus_d_out), .byte_enable(~bus_be_n), .read_data(nic_word),
+    .irq(nic_irq), .memory_write(local_transfer && writing && nic && !dword[13]), .memory_write_dword(dword[12:0]),
+    .memory_write_bytes(~bus_be_n), .memory_write_data(bus_d_out),
+    .memory_read_dword(starting ? bus_a[12:0] : next_dword[12:0]), .memory_read_data(nic_memory_word),
+    .relay_write(host_relay), .relay_offset(host_address[4:2]), .relay_write_data(s_axi_wdata),
+    .relay_read_data(relay_word), .relay_memory_write(host_write_beat && host_address[17:15] == 3'b101),
+    .relay_memory_write_dword(host_address[14:2]), .relay_memory_write_data(s_axi_wdata),
+    .relay_memory_read_dword(host_address[14:2]), .relay_memory_read_data(relay_memory_word));
 
   always_comb begin
-    bus_d_in = vram_word;
+    bus_d_in = nic ? nic_memory_word : vram_word;
     if (line_transfer) bus_d_in = line[32 * dword[1:0] +: 32];
-    if (io) bus_d_in = at_hic ? hic_word : at_hit ? hit_word : '1;
+    if (io) bus_d_in = at_hic ? hic_word : at_hit ? hit_word : at_nic ? nic_word : '1;
     if (inta) bus_d_in = dword[0] ? '0 : {24'd0, inta_vector};
   end
 
@@ -291,6 +313,8 @@ module quake_board #(
       4'h0, 4'h1, 4'h2, 4'h3: s_axi_rdata = vram_word;
       4'h4:    s_axi_rdata = palette_word;
       4'h5:    s_axi_rdata = console_word;
+      4'h8, 4'h9: s_axi_rdata = relay_memory_word;
+      4'hC:    s_axi_rdata = relay_word;
       default: s_axi_rdata = control_word;
     endcase
 
@@ -302,6 +326,7 @@ module quake_board #(
   end
   logic host_control;                               // the host writes the control block's word
   assign host_control = host_write_beat && host_address[17:14] == 4'h6;
+  assign host_relay = host_write_beat && host_address[17:14] == 4'hC;
   always_ff @(posedge clk)
     if (reset) {running, paused, released, stop_frame} <= '0;
     else begin

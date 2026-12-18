@@ -7,7 +7,7 @@ BUILD := build
 
 .PHONY: all test clean
 all: test
-test: host_check model_programs model_random_system hasm_check perf_test core_random core_random_system core_system core_interrupts core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_integer core_x87_load_integer core_x87_multiplier core_x87_divider core_x87_exponent core_x87_bcd core_x87_transcendental core_directed first_light board_timer l2_cache
+test: host_check model_programs model_random_system hasm_check perf_test core_random core_random_system core_system core_interrupts core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_integer core_x87_load_integer core_x87_multiplier core_x87_divider core_x87_exponent core_x87_bcd core_x87_transcendental core_directed first_light board_timer board_nic l2_cache
 clean:
 	rm -rf $(BUILD)
 
@@ -195,6 +195,19 @@ $(BUILD)/quake_asm_real_time/quake.bin: $(QUAKE_ASM_OBJS) $(QUAKE_PORT) tests/qu
 quake_asm_real_time: $(BUILD)/quake_asm_real_time/quake.bin quake_files
 	ln -sfn ../quake/id1 $(BUILD)/quake_asm_real_time/id1
 	ln -sf ../quake/args.txt $(BUILD)/quake_asm_real_time/args.txt
+# the assembly build timed by the HIT and streaming each frame on the board's network (tests/quake/net_board.c):
+# build/quake_stream
+$(BUILD)/quake_stream/quake.bin: $(QUAKE_ASM_OBJS) $(QUAKE_PORT) tests/quake/net_board.c tests/quake/quake.ld \
+                                 $(wildcard tests/quake/include/*.h)
+	@mkdir -p $(@D)
+	$(QUAKE_ASM_CC) -DQUAKE_REAL_TIME=1 -DQUAKE_STREAM=1 -nostdlib -static -Wl,-m,elf_i386 -Wl,-T,tests/quake/quake.ld \
+	  -Wl,--build-id=none -Wl,--no-warn-rwx-segments -o $(BUILD)/quake_stream/quake.elf $(QUAKE_PORT) \
+	  tests/quake/net_board.c $(QUAKE_ASM_OBJS)
+	objcopy -O binary $(BUILD)/quake_stream/quake.elf $@
+.PHONY: quake_stream
+quake_stream: $(BUILD)/quake_stream/quake.bin quake_files
+	ln -sfn ../quake/id1 $(BUILD)/quake_stream/id1
+	ln -sf ../quake/args.txt $(BUILD)/quake_stream/args.txt
 
 # ---- the core alone against the model (tb/core; step 4's milestones, docs/notes/step4_plan.md) ----
 # core_random: CORE_SEEDS random programs in each of the milestones' modes so far, each run to its `jmp $`
@@ -274,7 +287,7 @@ quake_core_asm_paged: $(BUILD)/quake_core/Vcore $(BUILD)/quake_asm/quake.bin qua
 # the host port, against tb/quake's (make quake_core first, to that frame or past it). Not in `test` (hours).
 QUAKE_BOARD_FRAME ?= 2
 QUAKE_DDR_LATENCY ?= 30
-QUAKE_BOARD_SOURCES := $(CORE_SOURCES) rtl/lib/ultra_ram.sv rtl/chipset/hic.sv rtl/chipset/hit.sv \
+QUAKE_BOARD_SOURCES := $(CORE_SOURCES) rtl/lib/ultra_ram.sv rtl/chipset/hic.sv rtl/chipset/hit.sv rtl/chipset/nic.sv \
                        rtl/bringup/l2_cache.sv rtl/bringup/quake_board.sv rtl/bringup/quake_system.sv
 $(BUILD)/quake_board/Vquake_system: $(QUAKE_BOARD_SOURCES) rtl/core/predecode.svh rtl/core/x87_tables.svh \
                                     tb/quake_board/tb.cpp
@@ -302,6 +315,16 @@ $(BUILD)/board/timer.bin: tests/board/timer.S
 board_timer: $(BUILD)/quake_board/Vquake_system $(BUILD)/board/timer.bin
 	$(BUILD)/quake_board/Vquake_system $(BUILD)/board/timer.bin /dev/null /dev/null 1 $(QUAKE_DDR_LATENCY) \
 	  $(BUILD)/board/screen -
+# board_nic: tests/board/nic.S on the same bench, the bench the relay: the NIC's frames echoed through its rings,
+# its interrupt through the HIC (in `test`)
+$(BUILD)/board/nic.bin: tests/board/nic.S
+	@mkdir -p $(@D)
+	gcc -m32 -nostdlib -static -Wl,-m,elf_i386 -Wl,-Ttext=0 -Wl,--build-id=none -o $(BUILD)/board/nic.elf $<
+	objcopy -O binary $(BUILD)/board/nic.elf $@
+.PHONY: board_nic
+board_nic: $(BUILD)/quake_board/Vquake_system $(BUILD)/board/nic.bin
+	$(BUILD)/quake_board/Vquake_system $(BUILD)/board/nic.bin /dev/null /dev/null 1 $(QUAKE_DDR_LATENCY) \
+	  $(BUILD)/board/screen - relay
 
 # core_random_system: CORE_SEEDS of HSoC's random system programs (its tools/random_system.py, read, never
 # written) in each stage the milestones have reached (M6a: A; M6b: B; M6c: C; M6d: D, with HLTs and the random

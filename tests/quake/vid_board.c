@@ -5,7 +5,9 @@
  * dword at a time: REP MOVSD) and VID_SetPalette loads its palette
  * (PALIDX 144h, PALDATA 148h). VID_Init sets the controller's 320x200
  * mode: line doubling, VGA's 640x400 at 70 Hz timing, pitch 320
- * (HSoC's board/chipset.md, the DC), as h86's examples/mandel.asm does. */
+ * (HSoC's board/chipset.md, the DC), as h86's examples/mandel.asm does.
+ * The QUAKE_STREAM build also sends each frame and its palette on the
+ * board's network (net_board.c). */
 #include "quakedef.h"
 #include "d_local.h"
 
@@ -33,8 +35,16 @@ static void port_out32(unsigned short port, unsigned long value) {
     __asm__ volatile("outl %0, %w1" : : "a"(value), "Nd"(port));
 }
 
+#ifdef QUAKE_STREAM
+void NET_StreamFrame(const unsigned char *pixels, const unsigned char *palette);
+static unsigned char stream_palette[768];   /* the palette as last loaded */
+#endif
+
 void VID_SetPalette(unsigned char *palette) {
     int i;
+#ifdef QUAKE_STREAM
+    Q_memcpy(stream_palette, palette, sizeof stream_palette);
+#endif
     port_out32(DC_PALIDX, 0);
     for (i = 0; i < 256; i++, palette += 3)
         port_out32(DC_PALDATA, ((unsigned long)palette[0] << 16) | ((unsigned long)palette[1] << 8) | palette[2]);
@@ -75,6 +85,9 @@ void VID_Update(vrect_t *rects) {   /* each rectangle's rows, dwords at a time *
             __asm__ volatile("cld; rep movsl" : "+D"(destination), "+S"(source), "+c"(dwords) : : "memory");
         }
     }
+#ifdef QUAKE_STREAM
+    NET_StreamFrame(vid_buffer, stream_palette);
+#endif
 }
 
 void D_BeginDirectRect(int x, int y, byte *bitmap, int width, int height) {

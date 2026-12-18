@@ -4,9 +4,11 @@
 // JTAG: Quake loaded into DDR4, the stop frame set, `run`; at the stop the screen is read back through the host
 // port, written as SCREENS_NNN.ppm and compared with EXPECTED_NNN.ppm (tb/quake's, the model's to the pixel).
 // Each frame's clocks are printed as the board counts them. EXPECTED "-": no screen, the console printed at the
-// stop instead (a board check's: tests/board).
+// stop instead (a board check's: tests/board). With "relay" after it, the bench plays the network's relay
+// (tools/relay/relay.c) through the host port: the link up and the board's MAC address reported, and each frame
+// the core sends given back to it, every byte inverted (tests/board/nic.S's check).
 //
-// usage: Vquake_system PROGRAM.bin PAK ARGS.txt FRAME LATENCY SCREENS EXPECTED
+// usage: Vquake_system PROGRAM.bin PAK ARGS.txt FRAME LATENCY SCREENS EXPECTED [relay]
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +20,8 @@
 static const uint32_t DDR_BASE = 0x10000000u, RAM_BYTES = 64u << 20;
 static const uint32_t ARGS_ADDRESS = 0x013FF000u, PAK_ADDRESS = 0x01400000u;
 static const uint32_t PALETTE = 0x10000, CONSOLE = 0x14000, CONTROL = 0x18000;
+static const uint32_t TRANSMIT_SLOTS = 0x20000, RECEIVE_SLOTS = 0x28000, RELAY_TX = 0x30000, RELAY_RX = 0x30004,
+                      RELAY_MAC_LOW = 0x30008, RELAY_MAC_HIGH = 0x3000C, RELAY_LINK = 0x30010;
 static const int WIDTH = 320, HEIGHT = 200;
 
 static Vquake_system top;
@@ -118,6 +122,26 @@ static uint32_t host_read(uint32_t address) {
     }
 }
 
+// the relay's part: each frame in the transmit ring back into the receive ring, its bytes inverted (dropped
+// while the receive ring is full), counted
+static unsigned long relayed;
+static void relay() {
+    uint32_t tx = host_read(RELAY_TX), tail = tx & 31, head = tx >> 16 & 31;
+    for (; head != tail; head = (head + 1) & 31) {
+        uint32_t from = TRANSMIT_SLOTS + 2048 * (head & 15), length = host_read(from);
+        uint32_t rx = host_read(RELAY_RX), rx_head = rx & 31, rx_tail = rx >> 16 & 31;
+        if (((rx_tail - rx_head) & 31) < 16) {
+            uint32_t into = RECEIVE_SLOTS + 2048 * (rx_tail & 15);
+            host_write(into, length);
+            for (uint32_t k = 0; k < (length + 3) / 4 && k < 512; k++)
+                host_write(into + 4 + 4 * k, ~host_read(from + 4 + 4 * k));
+            host_write(RELAY_RX, ((rx_tail + 1) & 31) << 16);
+        }
+        host_write(RELAY_TX, ((head + 1) & 31) << 16);
+        relayed++;
+    }
+}
+
 // the console's characters so far (the ring's last 4096), to stderr
 static void print_console() {
     uint32_t count = host_read(CONTROL + 0x14);
@@ -136,8 +160,9 @@ static bool load(const char *path, uint32_t address) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 8) {
-        fprintf(stderr, "usage: %s PROGRAM.bin PAK ARGS.txt FRAME LATENCY SCREENS EXPECTED\n", argv[0]);
+    bool relaying = argc == 9 && !strcmp(argv[8], "relay");
+    if (argc != 8 && !relaying) {
+        fprintf(stderr, "usage: %s PROGRAM.bin PAK ARGS.txt FRAME LATENCY SCREENS EXPECTED [relay]\n", argv[0]);
         return 2;
     }
     unsigned stop = (unsigned)strtoul(argv[4], nullptr, 0);
@@ -146,6 +171,11 @@ int main(int argc, char **argv) {
     top.reset = 1;
     for (int k = 0; k < 4; k++) tick();
     top.reset = 0;
+    if (relaying) {
+        host_write(RELAY_MAC_LOW, 0x52504802u);      // 02:48:50:52:4F:01, relay.c's
+        host_write(RELAY_MAC_HIGH, 0x014Fu);
+        host_write(RELAY_LINK, 0x21u);               // up, 1000 Mb/s
+    }
     host_write(CONTROL + 4, stop);
     host_write(CONTROL, 1);
     // A check every 2^16 clocks; progress every 2^24; stuck if no instruction ends in 2^26 (a REP ends once, and
@@ -153,7 +183,10 @@ int main(int argc, char **argv) {
     unsigned frame = 0;
     uint32_t last_frame_clocks = 0, instructions_before = 0, instructions_at_check = 0;
     for (unsigned long checks = 1; !(host_read(CONTROL) & 2); checks++) {   // until paused at the stop frame
-        for (int k = 0; k < 65536; k++) tick();
+        for (int k = 0; k < 65536; k++) {
+            tick();
+            if (relaying && k % 1024 == 0) relay();
+        }
         if (checks % 256 == 0)
             fprintf(stderr, "quake_board: clock %u, %u instructions, %u console characters\n", host_read(CONTROL + 0xC),
                     host_read(CONTROL + 0x10), host_read(CONTROL + 0x14));
@@ -185,6 +218,7 @@ int main(int argc, char **argv) {
     }
     // (the board's clocks stop at the pause: the stop frame's are those since the last frame)
     fprintf(stderr, "frame %u: %u clocks\n", stop, host_read(CONTROL + 0xC) - last_frame_clocks);
+    if (relaying) fprintf(stderr, "quake_board: %lu frames relayed\n", relayed);
     if (!strcmp(argv[7], "-")) {
         print_console();
         return 0;
