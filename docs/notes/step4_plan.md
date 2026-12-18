@@ -2422,3 +2422,14 @@ programs in core_random, D21's rows, mutants.
   every micro-op and step bit for bit against the C model (a million, both forms), and the whole flow on a
   million operand pairs (x87_operands.h, the transcendental check's, now shared): none differ from the truth
   rounded, flags the host's; core_x87_transcendental and core_x87 as before. Next: the sequencer's FPATAN.
+  *M8c, step 2 built (2026-12-18, branch m8b): FPATAN from the sequencer.* x87_flows.sv gives its 29 micro-ops
+  four a clock (the decoder's sequencer, as x87_image.sv's; FPATAN's form FORM_ROUTINE), in the scheduled order,
+  its values in the flows' temporaries (build/m8/atan_names.py: each name reused once its value is dead, at
+  most five live), the result FLOATX's into ST(1), the pop and C1 the instruction's effect on its last micro-op
+  as before. *Decided:* the stack fault's rule reads `!long_form` (was `!routine`): the same for every other
+  instruction (an image raises no stack fault; an x87 routine was only ever the long form), so an FPATAN of an
+  empty register still takes the assist and its masked response. x87_decode's FPATAN operation stays unused
+  until M8d removes the unit. Measured: core_latency's `fpatan + fld` 39 clocks (the unit's 38) and its zero's
+  39 (the unit's 8), both within D21's 44; no instruction slower than on the Pentium Pro. Checked: the whole
+  suite (core_x87's programs: x87_trig.asm's FPATAN of every pair of the specials under each RC), every check
+  passing.

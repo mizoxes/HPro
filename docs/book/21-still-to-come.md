@@ -243,12 +243,19 @@ and are checked as the unit is, against the host and the truth.
   fixed point (its lsb 2^-82) times 2^scale (18 bits), with four bits of
   notes (an octant, a quadrant, a special's mark). Registers 48 to 63 are the
   flows' temporaries, renamed and committed as the x87 temporary is.
-- **The fixed-point micro-ops** (M8b, `x87_flow.sv`): ADDX, SHIFTX, NORMX,
-  SELECTX and TABLEX in one clock; MULX, an 84 by 84 product with its forms
-  (2 - b for Goldschmidt's steps, a constant factor or addend), and FLOATX,
-  the rounding to an x87 value, in the adder's three. Checked alone against
-  a C model and the host's x87.
-- **The flows** (M8c), in the sequencer: FPATAN first, scheduled in 38
-  clocks against the Pentium Pro's 44; then the trigonometric ones, which
-  branch on their operand's class so a zero stays within its 22; then
+- **The fixed-point micro-ops** (M8b, built: `x87_flow.sv`, in the x87 port):
+  ADDX, SHIFTX, NORMX, SELECTX and TABLEX in one clock; MULX, an 84 by 84
+  product with its forms (2 - b for Goldschmidt's steps, a constant factor or
+  addend), and FLOATX, the rounding to an x87 value, in the adder's three.
+  Checked alone against a C model and the host's x87.
+- **The flows** (M8c), from the sequencer (`x87_flows.sv`, four a clock, as
+  the images are given). Each flow's own steps are FLOW_STEP micro-ops, the
+  immediate naming the step. **FPATAN** is built: 29 micro-ops, its eight
+  steps (the specials' class, which raises IE and DE; p and q ordered; k;
+  num; its normalization; the octant's base; the end) and the general ones,
+  the octant passed along in the words' notes, at most five temporaries
+  live. A million operand pairs give the truth rounded, with the host's
+  flags, and it takes 39 clocks with its FLD against the Pentium Pro's 44,
+  its specials too: they ride the general flow. Then the trigonometric ones,
+  which branch on their operand's class so a zero stays within its 22; then
   F2XM1 and the logarithms. **M8d** removes the unit.

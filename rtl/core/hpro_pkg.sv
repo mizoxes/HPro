@@ -449,8 +449,9 @@ package hpro_pkg;
     FORM_LOAD_PRE_OPERATION_POST_STORE, // CMPXCHG m, r (the same)
     FORM_LOAD_CALL,          // CALL m: the target loaded, the return address pushed, the jump
     FORM_PRE_CALL,           // CALL ESP: ESP into the temporary first
-    FORM_ROUTINE,            // PUSHA, POPA, ENTER, BT* m, r, CPUID, RDTSC, SGDT, SIDT, LGDT, LIDT: routine.sv's
-                             // (its count: four, so it is alone)
+    FORM_ROUTINE,            // PUSHA, POPA, ENTER, BT* m, r, CPUID, RDTSC, SGDT, SIDT, LGDT, LIDT: routine.sv's;
+                             // the x87's images (x87_image.sv) and FPATAN (x87_flows.sv) (its count: four, so it
+                             // is alone)
     FORM_EXCHANGE,           // XCHG m, r: the load into the temporary, the register stored, the temporary moved
     FORM_LOAD_PRE_OPERATION, // FLD m80: the significand loaded into the x87 temporary, the sign and exponent's
                              // word (pre) into the pushed name, joined
