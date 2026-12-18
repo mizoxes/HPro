@@ -1,6 +1,6 @@
 // x87_port: the x87 port after its grant (spec §4, step4_plan.md M5), a
 // clock each:
-//   read    the operands: a and b, x87 values, from the ROB by tag (its x87
+//   read    the operands: a and b, x87 words, from the ROB by tag (its x87
 //           results), else the x87 file by name, or the write stage or the
 //           load's when their producer is there; c, the control word, as an
 //           integer port reads a register (the integer and load write stages
@@ -11,7 +11,10 @@
 //           an integer port's: the control word): a one-clock one, or a
 //           long one's: the adder's (x87_adder.sv: this clock and two
 //           more), the exponent unit's (x87_exponent.sv: as the adder's),
-//           the multiplier's (x87_multiplier.sv: this and four), or an
+//           the microcoded x87's fixed-point unit's (x87_flow.sv: MULX's
+//           and FLOATX's as the adder's; a one-clock one's too, a table's
+//           word read in the write stage), the multiplier's
+//           (x87_multiplier.sv: this and four), or an
 //           iterative unit's, the divider's (x87_divider.sv: its clocks by
 //           its operands and PC), the BCD unit's (x87_bcd.sv) or the
 //           transcendental unit's (x87_transcendental.sv): one micro-op at
@@ -21,7 +24,9 @@
 //           exponent unit's, the multiplier's, the divider's, the BCD
 //           unit's or the transcendental unit's; a compare's or FXAM's, with its
 //           condition codes: x87_compare.sv; a stack fault's: IE, SF and
-//           its condition codes, with the indefinite).
+//           its condition codes, with the indefinite); and a branching
+//           TRIG_CLASS's class to the front end (`classed`: the
+//           sequencer's branch, x87_flows.sv).
 // A one-clock micro-op wakes its consumers as it is granted (the x87
 // queue's), a long one three clocks before it writes (its first execute
 // stage the adder's, its third the multiplier's, an iterative unit's count; its
@@ -76,31 +81,36 @@ module x87_port
   output logic                           w_valid,
   output tag_t                           w_tag,
   output x87_word_t                      w_result,
-  output x87_raised_t                    w_raised
+  output x87_raised_t                    w_raised,
+  output logic                           classed,          // a branching TRIG_CLASS wrote: its operand special
+  output logic                           classed_special
 );
   // ---- read ----
-  function automatic x87_value_t x87_operand(input register_t r, input logic in_rob, input logic hit,
-                                             input x87_word_t rob_word, input tag_t source);
-    x87_operand = in_rob && hit ? rob_word.value : x87_file[5'(r.number - register_number_t'(X87_NAME))].value;
-    if (in_rob && w_valid && w_tag == source) x87_operand = w_result.value;
-    if (in_rob && load_result_valid && load_result_tag == source) x87_operand = load_result_x87_value;
+  function automatic x87_word_t x87_operand(input register_t r, input logic in_rob, input logic hit,
+                                            input x87_word_t rob_word, input tag_t source);
+    x87_operand = in_rob && hit ? rob_word : x87_file[5'(r.number - register_number_t'(X87_NAME))];
+    if (in_rob && w_valid && w_tag == source) x87_operand = w_result;
+    if (in_rob && load_result_valid && load_result_tag == source) x87_operand = x87_word(load_result_x87_value);
   endfunction
   logic                     e_valid;
   uop_t                     e_uop;
   tag_t                     e_tag;
-  x87_value_t [1:0]         e_operand;
+  x87_word_t [1:0]          e_operand;
   logic [1:0]               e_from_w, e_from_load;   // [operand]: its producer finishing as it read: this port, or
                                                      // the load (its value in the write stage, or the result, now)
   logic [31:0]              e_control;
   logic [PRODUCERS-1:0]     e_control_bypass;
   // the micro-op's class, decoded as it issues (the iterative units' claims and the long wake come from them
   // early in the clock: the x87 queue's grant reads the claims)
-  logic                     e_long, e_multiplies, e_iterative, e_divides, e_converts, e_evaluates;
+  logic                     e_long, e_multiplies, e_iterative, e_divides, e_converts, e_evaluates, e_exponent;
+  logic                     e_flows;                 // a KIND_X87_FLOW micro-op (x87_flow.sv's: its codes its own)
   always_ff @(posedge clk) begin
     e_valid <= !reset && !flush && issue_valid && !(issue_speculative && load_failed);
     e_uop <= issue_uop;
     e_long <= x87_long(issue_uop);
-    e_multiplies <= issue_uop.function_code == 4'(X87_MULTIPLY);
+    e_multiplies <= issue_uop.kind == KIND_X87 && issue_uop.function_code == 4'(X87_MULTIPLY);
+    e_exponent <= issue_uop.kind == KIND_X87 && issue_uop.function_code == 4'(X87_EXPONENT);
+    e_flows <= issue_uop.kind == KIND_X87_FLOW;
     e_iterative <= x87_iterative(issue_uop);
     e_divides <= issue_uop.function_code == 4'(X87_DIVIDER);
     e_converts <= issue_uop.function_code == 4'(X87_BCD);
@@ -122,11 +132,14 @@ module x87_port
 
   // ---- execute ----
   // (a producer granted the clock before its consumer writes as the consumer executes)
-  x87_value_t [1:0] operand;
+  x87_word_t [1:0]  operand_word;
+  x87_value_t [1:0] operand;                 // (the words' values: every unit's but x87_flow.sv's)
   logic [31:0]      control;
   always_comb begin
-    for (int k = 0; k < 2; k++)
-      operand[k] = e_from_w[k] ? w_result.value : e_from_load[k] ? load_result_x87_value : e_operand[k];
+    for (int k = 0; k < 2; k++) begin
+      operand_word[k] = e_from_w[k] ? w_result : e_from_load[k] ? x87_word(load_result_x87_value) : e_operand[k];
+      operand[k] = operand_word[k].value;
+    end
     control = bypassed(e_control, e_control_bypass, 1'b0, all_w_result);
   end
 
@@ -228,9 +241,10 @@ module x87_port
   assign compares = e_uop.function_code == 4'(X87_COMPARE) || e_uop.function_code == 4'(X87_COMPARE_UNORDERED)
                  || e_uop.function_code == 4'(X87_TEST) || e_uop.function_code == 4'(X87_EXAMINE);
 
-  // the adder, the exponent unit and the multiplier: their operands now, their results two, two and four
-  // clocks later; a long micro-op's later stages (e2 to e5), the adder's and the exponent unit's leaving after e3
-  logic [5:2]  stage_valid, stage_multiplies, stage_exponent;
+  // the adder, the exponent unit, the flows' unit (MULX, FLOATX) and the multiplier: their operands now, their
+  // results two, two, two and four clocks later; a long micro-op's later stages (e2 to e5), all but the
+  // multiplier's leaving after e3
+  logic [5:2]  stage_valid, stage_multiplies, stage_exponent, stage_flows;
   tag_t [5:2]  stage_tag;
   x87_value_t  sum, product, adjusted;
   x87_raised_t sum_raised, product_raised, adjusted_raised;
@@ -252,7 +266,8 @@ module x87_port
     stage_valid[5] <= !reset && !flush && stage_valid[4];
     stage_tag <= {stage_tag[4:2], e_tag};
     stage_multiplies <= {stage_multiplies[4:2], e_multiplies};
-    stage_exponent <= {stage_exponent[4:2], e_uop.function_code == 4'(X87_EXPONENT)};
+    stage_exponent <= {stage_exponent[4:2], e_exponent};
+    stage_flows <= {stage_flows[4:2], e_flows};
   end
   // the iterative units, the divider, the BCD unit and the transcendental unit: one micro-op at a time in the
   // three, its tag kept from its start
@@ -287,33 +302,59 @@ module x87_port
                              .bounded(to_normalize.bounded), .normalized(normalized.normalized),
                              .exponent(normalized.exponent), .unbounded(normalized.unbounded));
   always_ff @(posedge clk) if (e_valid && e_iterative) iterative_tag <= e_tag;
+  // the microcoded x87's fixed-point micro-ops: a one-clock one's result now, a table's word the clock after (in
+  // the write stage, a block RAM's), MULX's and FLOATX's two clocks after
+  x87_word_t   flow_quick, flow_table_word, flow_long;
+  x87_raised_t flow_quick_raised, flow_raised;
+  logic        flow_special;
+  always_ff @(posedge clk) begin
+    classed <= !reset && !flush && e_valid && e_flows && e_uop.function_code == 4'(FLOW_STEP)
+            && e_uop.immediate[4:0] == 5'(STEP_TRIG_CLASS) && e_uop.immediate[FLOW_BRANCHES];
+    classed_special <= flow_special;
+  end
+  x87_flow u_flow (.clk, .operation(x87_flow_t'(e_uop.function_code)), .immediate(e_uop.immediate),
+                   .a(operand_word[0]), .b(operand_word[1]), .rounding, .overflow_masked(control[3]),
+                   .underflow_masked(control[4]), .quick(flow_quick), .quick_raised(flow_quick_raised),
+                   .special(flow_special), .table_word(flow_table_word),
+                   .long_result(flow_long), .long_raised(flow_raised));
   assign iterative_busy = issue_valid && x87_iterative(issue_uop) || e_valid && e_iterative || divider_busy || bcd_busy
                        || function_busy;
   assign iterative_claim = divider_claim || bcd_claim || function_claim;
 
-  logic sum_finishing, adjusted_finishing, product_finishing;
-  assign sum_finishing = stage_valid[3] && !stage_multiplies[3] && !stage_exponent[3];
+  logic sum_finishing, adjusted_finishing, flow_finishing, product_finishing;
+  assign sum_finishing = stage_valid[3] && !stage_multiplies[3] && !stage_exponent[3] && !stage_flows[3];
+  assign flow_finishing = stage_valid[3] && stage_flows[3];
   assign adjusted_finishing = stage_valid[3] && stage_exponent[3];
   assign product_finishing = stage_valid[5];
   assign long_wake = e_valid && e_long && !e_multiplies && !e_iterative || stage_valid[3] && stage_multiplies[3]
                   || divider_waking || bcd_waking || function_waking;
   assign long_wake_tag = divider_waking || bcd_waking || function_waking ? iterative_tag
                        : stage_valid[3] && stage_multiplies[3] ? stage_tag[3] : e_tag;
-  assign finishing_valid = e_valid && !e_long || sum_finishing || adjusted_finishing || product_finishing
-                        || quotient_finishing || converted_finishing || evaluated_finishing;
-  assign finishing_tag = sum_finishing || adjusted_finishing ? stage_tag[3] : product_finishing ? stage_tag[5]
+  assign finishing_valid = e_valid && !e_long || sum_finishing || adjusted_finishing || flow_finishing
+                        || product_finishing || quotient_finishing || converted_finishing || evaluated_finishing;
+  assign finishing_tag = sum_finishing || adjusted_finishing || flow_finishing ? stage_tag[3]
+                       : product_finishing ? stage_tag[5]
                        : quotient_finishing || converted_finishing || evaluated_finishing ? iterative_tag : e_tag;
 
   // ---- write ----
+  // (a TABLEX's word is its block RAM's, read here: w_result that word or the stage's own)
+  logic      long_finishing, w_table;
+  x87_word_t w_word;
+  assign long_finishing = sum_finishing || adjusted_finishing || flow_finishing || product_finishing
+                       || quotient_finishing || converted_finishing || evaluated_finishing;
   always_ff @(posedge clk) begin
     w_valid <= !reset && !flush && finishing_valid;
     w_tag <= finishing_tag;
-    w_result <= x87_word(sum_finishing ? sum : adjusted_finishing ? adjusted : product_finishing ? product
-                       : quotient_finishing ? quotient : converted_finishing ? converted
-                       : evaluated_finishing ? evaluated : result);
-    w_raised <= sum_finishing ? sum_raised : adjusted_finishing ? adjusted_raised : product_finishing ? product_raised
-              : quotient_finishing ? quotient_raised : converted_finishing ? converted_raised
-              : evaluated_finishing ? evaluated_raised : compares ? compared
+    w_table <= !long_finishing && e_flows && e_uop.function_code == 4'(FLOW_TABLEX);
+    w_word <= sum_finishing ? x87_word(sum) : adjusted_finishing ? x87_word(adjusted) : flow_finishing ? flow_long
+            : product_finishing ? x87_word(product) : quotient_finishing ? x87_word(quotient)
+            : converted_finishing ? x87_word(converted) : evaluated_finishing ? x87_word(evaluated)
+            : e_flows ? flow_quick : x87_word(result);
+    w_raised <= sum_finishing ? sum_raised : adjusted_finishing ? adjusted_raised : flow_finishing ? flow_raised
+              : product_finishing ? product_raised : quotient_finishing ? quotient_raised
+              : converted_finishing ? converted_raised : evaluated_finishing ? evaluated_raised
+              : e_flows ? flow_quick_raised : compares ? compared
               : e_uop.function_code == 4'(X87_STACK_FAULT) ? faulted : pushes_one ? tangent_one_raised : '0;
   end
+  assign w_result = w_table ? flow_table_word : w_word;
 endmodule

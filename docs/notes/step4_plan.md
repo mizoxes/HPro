@@ -2265,7 +2265,7 @@ programs in core_random, D21's rows, mutants.
   *Decided: the steps (M8).* M8a, the domain: x87 words of 102 bits (a value in the low 80, or a scaled
   fixed point whole: hpro_pkg's x87_word_t), registers 48 to 63 the flows' temporaries, renamed and committed as the x87 temporary is; no
   behaviour changes (`make test`, core_latency, and the board's LUTs). M8b, the fixed micro-ops in the x87
-  port (KIND_X87_FIXED's codes, the bank's multiply as a pipelined MULX), checked alone against a C model (the
+  port (KIND_X87_FLOW's codes, the bank's multiply as a pipelined MULX), checked alone against a C model (the
   unit's arithmetic, build/m5/host/trig_model.c's). M8c, the sequencer's flows: FPATAN first (no branch), its
   clocks against 44, the transcendental check's 1M against the host; then the class branch and FSIN, FCOS,
   FSINCOS, FPTAN; then F2XM1, FYL2X, FYL2XP1; then FBLD and FBSTP's BCD. M8d, the unit removed: its LUTs
@@ -2401,6 +2401,92 @@ programs in core_random, D21's rows, mutants.
   simplified, its behaviour kept exactly. The suite, core_latency and the board's runs then check the
   rewrite (every check as it stands passing unchanged); the package's types and functions become plain
   declarations and modules. HSoC's blocks, brought over unchanged, are rewritten with the rest.
+  *M8b built (2026-12-18, branch m8b, merged after the keyboard's run on the board):* x87_flow.sv in the x87
+  port beside the adder, the exponent unit and the multiplier: ADDX, SHIFTX, NORMX, SELECTX and TABLEX in one
+  clock, MULX and FLOATX in three, the adder's (docs/notes/m8_flows.md). core_x87_flow checks it alone against
+  a C model and the host's x87 on a million micro-ops, combinational and pipelined: none differ. No decoder
+  gives the kind yet (the flows are M8c's), so the core's behaviour is M8a's: the whole suite passes, and
+  core_latency (no instruction slower than on the Pentium Pro).
+  *M8c, step 1 built (2026-12-18, branch m8b): FPATAN's steps in the flow unit* (docs/notes/m8_flows.md). The
+  flow's own steps are FLOW_STEP micro-ops, the immediate naming the step (x87_step_t), so the function codes
+  stay the general micro-ops' as the flows add theirs; FPATAN's eight: ATAN_CLASS (the specials, raising IE and
+  DE: an unmasked one keeps the instruction, rob.sv's rule), ATAN_P, ATAN_Q, ATAN_K, ATAN_NUM, ATAN_NORM,
+  ATAN_BASE, ATAN_DONE. Decided on the way: p 2^d at scale 0 where d >= -18 (exact), else p at scale d (k is 0
+  then, so c p is 0), so ADDX's single scale holds and no shift costs a micro-op; the octant rides the notes
+  from ATAN_P to A_k (TABLEX's second table, ARCTANGENT_TABLE); w's magnitude and its sign as a note, as the
+  unit; the base signed by y's sign, so ATAN_DONE gives the result's sign and FLOATX stays general; FLOATX's
+  FLOW_INEXACT, the unit's rounding (a bit below the truncated value, PE always, UE when denormal), the bit
+  ORed in after normalizing (before, a short value carried it into its significand: x87_flow.cpp found it).
+  29 micro-ops, scheduled in 40 clocks (build/m8/atan29_schedule.py's best order; critical path 33) against
+  D21's 44. ATAN_P and ATAN_DONE are deep for one clock: the bitstream measures them. Checked: core_x87_flow,
+  every micro-op and step bit for bit against the C model (a million, both forms), and the whole flow on a
+  million operand pairs (x87_operands.h, the transcendental check's, now shared): none differ from the truth
+  rounded, flags the host's; core_x87_transcendental and core_x87 as before. Next: the sequencer's FPATAN.
+  *M8c, step 2 built (2026-12-18, branch m8b): FPATAN from the sequencer.* x87_flows.sv gives its 29 micro-ops
+  four a clock (the decoder's sequencer, as x87_image.sv's; FPATAN's form FORM_ROUTINE), in the scheduled order,
+  its values in the flows' temporaries (build/m8/atan_names.py: each name reused once its value is dead, at
+  most five live), the result FLOATX's into ST(1), the pop and C1 the instruction's effect on its last micro-op
+  as before. *Decided:* the stack fault's rule reads `!long_form` (was `!routine`): the same for every other
+  instruction (an image raises no stack fault; an x87 routine was only ever the long form), so an FPATAN of an
+  empty register still takes the assist and its masked response. x87_decode's FPATAN operation stays unused
+  until M8d removes the unit. Measured: core_latency's `fpatan + fld` 39 clocks (the unit's 38) and its zero's
+  39 (the unit's 8), both within D21's 44; no instruction slower than on the Pentium Pro. Checked: the whole
+  suite (core_x87's programs: x87_trig.asm's FPATAN of every pair of the specials under each RC), every check
+  passing.
+  *M8c, step 3 (2026-12-18, branch m8b): FSIN's and FCOS's micro-ops in the flow unit.* The steps TRIG_CLASS
+  (the unit's specials, their flags; out of range `unchanged` with C2), TRIG_X, TRIG_T, TRIG_LEAD; REDUCEX, a
+  three-clock micro-op of its own (q P in MULX's multiplier, the exact 131-bit remainder, the step down, the
+  notes); TABLEX's sine and cosine tables (swapped by the note FLOW_USES_COSINE: the cosine as the sine's
+  formula); FLOATX's FLOW_NOTED_SIGN; MULX's constant 2/P. *Decided:* q is a general MULX by 2/P and a SHIFTX to
+  scale 82 (an integer, truncated: x/P's floor or one less, 0 below 2^-1, as the unit's), so only the remainder
+  needs a micro-op of its own; and the specials ride the general flow (FLOATX takes TRIG_CLASS's value, as
+  FPATAN's), so the class branch is a shortcut for the zero's 22 clocks alone, not for correctness. The steps'
+  numbers widen to five bits (FLOW_STEP's immediate[4:0]: room for F2XM1's and the logarithms'). Checked:
+  core_x87_flow, a million micro-ops in each build, a million FPATAN, FSIN and FCOS flows each: 0 differ (FSIN
+  and FCOS 8% an ulp from the host's, each the truth's rounding).
+  *Measured (step 2's bitstream, quake_board with the dc):* worst slack -1.259 ns at 150 MHz, 78% LUTs (main's
+  71%, +0.065 ns), with Vivado's congestion: two thousand failing endpoints across the core and the dc, not the
+  flow's alone. The flow unit was 19.8K LUTs, more than the transcendental unit's 15.1K: its tables' reads were
+  packed in one register, and Vivado made the 4097-row arctangent table of LUTs. *Fixed:* each table read alone
+  into its own register (as the unit's are): out of context 10.2K LUTs and 27.5 BRAM36, 203.7 MHz between its
+  registers. Its deepest one-clock step, ATAN_P (both operands' normal forms, their order, the shift by d: 29
+  levels from the bypass to the port's write), is measured again in the next bitstream; split if it still fails.
+  *M8c, step 4 (2026-12-18, branch m8b): FSIN and FCOS from the sequencer, with the class branch.* x87_flows.sv
+  gives them (FORM_ROUTINE, as FPATAN): the first clock the branching TRIG_CLASS into a temporary and the general
+  flow's first three; the next waits in D1 for the x87 port's answer (`classed`, front_end.sv's class_known); a
+  special x ends with TRIG_CLASS again into ST(0), a general one's flow goes on (21 micro-ops). *Decided:*
+  TRIG_CLASS writes an x87 value (the special's result, or x), never a word with notes, so an x87 register
+  holds a value or a flow's intermediate as before; the special's end is a second TRIG_CLASS (its flags the
+  same again, ORed) because commit takes the condition codes, C2 here, from the instruction's last micro-op,
+  and making them accumulate would change FBSTP's (its codes from its last); only the branching one answers
+  (FLOW_BRANCHES), so the second's write can't answer a later flow. Measured (core_latency): FSIN of zero 9
+  clocks against 22, FSIN 33 against 82 (the unit's 25), FCOS of zero with FSUB 12 against 25, FCOS 33 against
+  82; no instruction slower than on the Pentium Pro. Checked: core_x87 (x87_trig.asm's FSIN and FCOS of every
+  special under each RC), on 8 buses.
+  *Measured (step 4's bitstream, 2026-12-18):* worst slack -1.434 ns at 150 MHz, 80% LUTs, still 220 BRAM: in
+  the whole design, unlike out of context, Vivado made the arctangent's, sine's and cosine's tables of LUTs (the
+  flow unit 23.2K LUTs), giving no reason. *Fixed:* the table registers marked `rom_style = "block"`: the core
+  synthesized alone then maps all four to block RAM (26 RAMB36, the flow unit 15.5K LUTs against the
+  transcendental unit's 15.4K in the same synthesis; so M8d's removal frees the unit's 15K, the flows costing
+  about as much). The worst path is now a one-clock step's: the bypass, the shared magnitude (an 86-bit
+  negation, eleven carry chains), the leading one, the shift, into the port's write (30 levels). The one-clock
+  steps are timed input to output at 200 MHz out of context (vivado.sh's VIVADO_COMBINATIONAL), to find every
+  deep one and make it shallow, before the next bitstream.
+  *M8c step 5 (2026-12-18): FSINCOS as a flow.* 34 micro-ops (x87_flows.sv's sincos): |x|, q, t, u, q_s and
+  q_c once, the rest each function's (REDUCEX by its function: the notes differ), the cosine's FLOATX into the
+  pushed name (x87_decode's, below the top), then the sine's into ST(0). *Decided: FLOATX's FLOW_QUIET_C1* (the
+  sine's round-up not raised), so that C1 is the cosine's, as the host's FSINCOS gives it (checked against the
+  host's FSINCOS itself, a million operands: 0 differ). A special operand ends with two TRIG_CLASS (the cosine's,
+  then the sine's, its C2 last). core_latency: 46 clocks with its FSTP (the unit's 50), a zero 11 (16), against
+  82 and 29.
+  *The table registers marked `rom_style = "block"`* (step 4's bitstream: see above), in the same commit.
+  *Decided (2026-12-18, the user's wish: less time in testing, the machine kept safe): the suite runs six checks
+  at once* (`make -j6 -O test VERILATOR_JOBS=1`; the user allowed six for the suite, Vivado and Quartus stay at
+  four), *the random checks dealt into four parts each* (CORE_PARTS: part p the seeds p, p + 4, ...; 60 targets,
+  core_random_reg.1 and so on), so that no one check sets the suite's length (the debug stages D and E did, about
+  45 minutes each), *and each Verilator build's C++ cached by ccache* (OBJCACHE: a rebuild of unchanged sources
+  in seconds). Measured on the FSINCOS commit: 40 minutes (64 before), 223 job-minutes in all (so six jobs give
+  at best 37), the longest part 14 minutes, memory at most 4.7 GB of 15.
   *Decided (2026-12-19): the display stream at a monitor's steady rate; no frame count on the board.* The relay
   sent a picture each time the board's frame count (the core's OUT B4h after each Host_Frame) moved on, so a
   screen Quake drew outside its frame loop never reached the laptop: a new game's "are you sure?" question,

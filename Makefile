@@ -1,19 +1,29 @@
 # HPro: build, test and measurement (docs/spec.md §6-7)
 #
 # Builds go into build/ (never /tmp: it is a shared RAM disk). One heavy job
-# at a time on this machine (Verilator, Yosys/ABC), on four threads: the suite
-# as four checks at once, each Verilator build on one,
-#   make -j4 -O test VERILATOR_JOBS=1
+# at a time on this machine (Verilator, Yosys/ABC); the suite as six checks at
+# once, each Verilator build on one thread,
+#   make -j6 -O test VERILATOR_JOBS=1
 # (each check writes only its own files; the benches they share are targets,
 # built once).
 
 BUILD := build
 # a Verilator build's compile jobs
 VERILATOR_JOBS ?= 4
+# its C++ compiles cached (verilated.mk's OBJCACHE): a build of sources already
+# compiled, as a rerun's, takes seconds
+export OBJCACHE ?= ccache
+# the random checks' parts: each mode's or stage's seeds dealt into CORE_PARTS
+# targets (part p the seeds p, p + CORE_PARTS, ...), so that make -j balances
+# them; a part's target its mode's or stage's name and .p (core_random_reg.1)
+CORE_PARTS ?= 4
+CORE_PART_NUMBERS = $(shell seq 1 $(CORE_PARTS))
+# a part's seeds, of the target name $(1) (MODE.p)
+part_seeds = $$(seq $(subst .,,$(suffix $(1))) $(CORE_PARTS) $(CORE_SEEDS))
 
 .PHONY: all test clean
 all: test
-test: host_check model_programs model_random_system hasm_check perf_test core_random core_random_system core_system core_interrupts core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_integer core_x87_load_integer core_x87_multiplier core_x87_divider core_x87_exponent core_x87_bcd core_x87_transcendental core_directed first_light board_timer board_nic board_ps2 l2_cache
+test: host_check model_programs model_random_system hasm_check perf_test core_random core_random_system core_system core_interrupts core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_flow core_x87_integer core_x87_load_integer core_x87_multiplier core_x87_divider core_x87_exponent core_x87_bcd core_x87_transcendental core_directed first_light board_timer board_nic board_ps2 l2_cache
 clean:
 	rm -rf $(BUILD)
 
@@ -231,17 +241,18 @@ $(BUILD)/core_tb/Vcore: $(CORE_SOURCES) rtl/core/predecode.svh rtl/core/x87_tabl
 	verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
 	  -Irtl/core --top-module core -Mdir $(BUILD)/core_tb $(CORE_SOURCES) tb/core/tb.cpp $(abspath $(BUILD)/model/libmodel.a) \
 	  -LDFLAGS -lquadmath
-# (a target a mode, core_random_reg and so on, so that make -j runs the modes at once)
-CORE_RANDOM_RUNS := $(CORE_MODES:%=core_random_%)
+# (a target a mode's part, core_random_reg.1 and so on, so that make -j runs them at once)
+CORE_RANDOM_RUNS := $(foreach m,$(CORE_MODES),$(CORE_PART_NUMBERS:%=core_random_$(m).%))
 .PHONY: core_random $(CORE_RANDOM_RUNS)
 core_random: $(CORE_RANDOM_RUNS)
 	@echo "core_random: $(CORE_SEEDS) programs passed in each mode ($(CORE_MODES))"
 $(CORE_RANDOM_RUNS): core_random_%: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	@mkdir -p $(BUILD)/core_random/$*
-	@for s in $$(seq 1 $(CORE_SEEDS)); do \
-	  python3 tools/random_program.py $$s 300 $* > $(BUILD)/core_random/$*/p.asm && \
+	@for s in $(call part_seeds,$*); do \
+	  python3 tools/random_program.py $$s 300 $(basename $*) > $(BUILD)/core_random/$*/p.asm && \
 	  $(BUILD)/hasm $(BUILD)/core_random/$*/p.asm -o $(BUILD)/core_random/$*/p.bin && \
-	  $(BUILD)/core_tb/Vcore $(BUILD)/core_random/$*/p.bin $$s > /dev/null || { echo "core_random: $* seed $$s failed"; exit 1; }; \
+	  $(BUILD)/core_tb/Vcore $(BUILD)/core_random/$*/p.bin $$s > /dev/null || \
+	    { echo "core_random: $(basename $*) seed $$s failed"; exit 1; }; \
 	done
 # first_light: the FPGA's test board in simulation (rtl/bringup, tb/bringup), its host side driven as the
 # board's JTAG drives it: FIRST_LIGHT_SEEDS programs a mode, each run uncached (memory compared too) and cached
@@ -356,16 +367,20 @@ board_ps2: $(BUILD)/quake_board/Vquake_system $(BUILD)/board/ps2.bin
 # single-stepping (M6f: `debug`)
 CORE_SYSTEM_STAGES ?= A B C D E
 CORE_DEBUG_STAGES ?= C D E
-# (a target a stage, core_random_system_A and so on, and one a debug stage, core_random_system_debug_C and so on)
-CORE_SYSTEM_RUNS := $(CORE_SYSTEM_STAGES:%=core_random_system_%) $(CORE_DEBUG_STAGES:%=core_random_system_debug_%)
+# (a target a stage's part, core_random_system_A.1 and so on, and a debug stage's, core_random_system_debug_C.1
+# and so on)
+CORE_SYSTEM_PARTS := $(foreach t,$(CORE_SYSTEM_STAGES),$(CORE_PART_NUMBERS:%=core_random_system_$(t).%))
+CORE_DEBUG_PARTS := $(foreach t,$(CORE_DEBUG_STAGES),$(CORE_PART_NUMBERS:%=core_random_system_debug_$(t).%))
+CORE_SYSTEM_RUNS := $(CORE_SYSTEM_PARTS) $(CORE_DEBUG_PARTS)
 .PHONY: core_random_system $(CORE_SYSTEM_RUNS)
 core_random_system: $(CORE_SYSTEM_RUNS)
 	@echo "core_random_system: $(CORE_SEEDS) programs passed in each stage ($(CORE_SYSTEM_STAGES)), and with debug in \
 	$(CORE_DEBUG_STAGES)"
-# a stage's runs: its programs (the stage $(1), `debug` or none in $(2)) in $(BUILD)/core_random_system/$(3)
+# a stage's part's runs: its programs (the stage $(1), `debug` or none in $(2)) in $(BUILD)/core_random_system/$(3),
+# the part's name (STAGE.p)
 random_system_runs = mkdir -p $(BUILD)/core_random_system/$(3) && \
 	cp $(HSOC)/tests/programs/testlib.inc $(BUILD)/core_random_system/$(3)/ && \
-	for s in $$(seq 1 $(CORE_SEEDS)); do \
+	for s in $(call part_seeds,$(3)); do \
 	  python3 $(HSOC)/tools/random_system.py $$s 300 $(1) $(if $(filter D,$(1)),hlt) $(2) \
 	    > $(BUILD)/core_random_system/$(3)/p.asm && \
 	  $(BUILD)/hasm $(BUILD)/core_random_system/$(3)/p.asm -o $(BUILD)/core_random_system/$(3)/p.bin > /dev/null && \
@@ -373,10 +388,10 @@ random_system_runs = mkdir -p $(BUILD)/core_random_system/$(3) && \
 	    $(BUILD)/core_random_system/$(3)/p.bin $$s > /dev/null || \
 	    { echo "core_random_system: stage $(1) seed $$s $(if $(2),with debug )failed"; exit 1; }; \
 	done
-$(CORE_SYSTEM_STAGES:%=core_random_system_%): core_random_system_%: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
-	@$(call random_system_runs,$*,,$*)
-$(CORE_DEBUG_STAGES:%=core_random_system_debug_%): core_random_system_debug_%: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
-	@$(call random_system_runs,$*,debug,debug_$*)
+$(CORE_SYSTEM_PARTS): core_random_system_%: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
+	@$(call random_system_runs,$(basename $*),,$*)
+$(CORE_DEBUG_PARTS): core_random_system_debug_%: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
+	@$(call random_system_runs,$(basename $*),debug,debug_$*)
 # core_system: tb/core/cpuid.asm (every leaf), tb/core/rdtsc_wrap.asm with the counter started at each of
 # the 40 values below a wrap of its low half; tb/core/system_flags.asm, tb/core/system_registers.asm,
 # tb/core/write_back.asm (M6a), tb/core/segments.asm, tb/core/far_transfers.asm and tb/core/protection.asm
@@ -504,7 +519,7 @@ X87_TRANSCENDENTAL := rtl/core/x87_transcendental.sv rtl/core/x87_trigonometric.
                       rtl/core/x87_exponential.sv rtl/core/x87_logarithm.sv rtl/core/x87_fixed_multiply.sv \
                       $(X87_ROUNDING)
 core_x87_transcendental: x87_tables $(X87_TRANSCENDENTAL) rtl/core/hpro_pkg.sv tb/core/x87_transcendental_bench.sv \
-                         tb/core/x87_transcendental.cpp tb/core/x87_truth.h
+                         tb/core/x87_transcendental.cpp tb/core/x87_operands.h tb/core/x87_truth.h
 	@verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Irtl/core \
 	  --top-module x87_transcendental_bench -Mdir $(BUILD)/core_x87_transcendental rtl/core/hpro_pkg.sv \
 	  $(X87_TRANSCENDENTAL) tb/core/x87_transcendental_bench.sv tb/core/x87_transcendental.cpp -LDFLAGS -lquadmath \
@@ -548,6 +563,22 @@ core_x87_adder: rtl/core/x87_adder.sv rtl/core/hpro_pkg.sv tb/core/x87_adder.cpp
 	  || { cat $(BUILD)/core_x87_adder.log; exit 1; }
 	@$(BUILD)/core_x87_adder/Vx87_adder 1000000 > $(BUILD)/core_x87_adder.out; status=$$?; \
 	  sed 's/^/core_x87_adder: /' $(BUILD)/core_x87_adder.out; exit $$status
+# core_x87_flow: x87_flow.sv (the microcoded x87's fixed-point micro-ops) against a C model and the host's x87 on
+# a million micro-ops, combinational and pipelined, and combinational the FPATAN, FSIN and FCOS flows on a million
+# operands each against the host and the truth (tb/core/x87_flow.cpp)
+.PHONY: core_x87_flow
+core_x87_flow: rtl/core/x87_flow.sv rtl/core/x87_normalize.sv rtl/core/x87_round.sv rtl/core/hpro_pkg.sv \
+               rtl/core/x87_tables.svh tb/core/x87_flow.cpp tb/core/x87_operands.h tb/core/x87_truth.h
+	@mkdir -p $(BUILD)/core_x87_flow
+	@for form in 0 1; do \
+	  verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Irtl/core \
+	    --top-module x87_flow "-GPIPELINED=1'b$$form" -Mdir $(BUILD)/core_x87_flow/$$form rtl/core/hpro_pkg.sv \
+	    rtl/core/x87_normalize.sv rtl/core/x87_round.sv rtl/core/x87_flow.sv $(CURDIR)/tb/core/x87_flow.cpp -LDFLAGS -lquadmath \
+	    > $(BUILD)/core_x87_flow.log 2>&1 || { cat $(BUILD)/core_x87_flow.log; exit 1; }; \
+	done
+	@{ $(BUILD)/core_x87_flow/0/Vx87_flow 1000000 rtl/core/x87_tables.svh \
+	   && $(BUILD)/core_x87_flow/1/Vx87_flow 1000000 rtl/core/x87_tables.svh pipelined; } > $(BUILD)/core_x87_flow.out; \
+	  status=$$?; sed 's/^/core_x87_flow: /' $(BUILD)/core_x87_flow.out; exit $$status
 # core_x87_exponent: x87_exponent.sv (combinational) against the host's x87 on a million FRNDINT, FSCALE and
 # FXTRACT (tb/core/x87_exponent.cpp)
 .PHONY: core_x87_exponent
