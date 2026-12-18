@@ -18,6 +18,7 @@ mkdir -p "$work"
 sources="$(realpath rtl/core/hpro_pkg.sv) $(realpath rtl/core/line_pkg.sv)"
 for source in $(ls rtl/core/*.sv | grep -v -e hpro_pkg -e line_pkg) rtl/lib/block_ram.sv rtl/lib/multiplier.sv \
               rtl/lib/multiport_ram.sv rtl/lib/ultra_ram.sv rtl/chipset/hic.sv rtl/chipset/hit.sv rtl/chipset/nic.sv \
+              rtl/chipset/kbc.sv rtl/chipset/ps2_device.sv \
               rtl/bringup/l2_cache.sv rtl/bringup/quake_board.sv rtl/bringup/quake_system.sv \
               rtl/bringup/quake_top.sv; do
   sources="$sources $(realpath "$source")"

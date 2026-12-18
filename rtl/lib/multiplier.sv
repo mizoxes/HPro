@@ -1,7 +1,8 @@
-// multiplier: a pipelined 33x33 signed multiplier on the Cyclone V's DSP
-// blocks (spec §3 rule 11): the operands captured at a clock's end, the
-// product three clock edges later (registered at the operands, the product
-// and the output, as the blocks' own registers), one a clock.
+// multiplier: a pipelined 33x33 signed multiplier on the FPGA's DSP blocks
+// (spec §3 rule 11; the ZCU104's DSP48E2s): the operands captured at a
+// clock's end, the product three clock edges later (registered at the
+// operands, the product and the output, as the blocks' own registers), one a
+// clock.
 module multiplier (
   input  logic               clk,
   input  logic signed [32:0] a,

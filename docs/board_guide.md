@@ -231,7 +231,7 @@ board's real Ethernet.
   points the A53's PC there and lets it go.
 - **Quake's stream** (the QUAKE_STREAM build, tests/quake/net_board.c): after
   each frame, its palette and its 320x200 pixels go out as 45 UDP broadcasts
-  to port 5050 (each 1456 bytes and a 16-byte header: "HPRO", the frame, the
+  to port 29050 (each 1456 bytes and a 16-byte header: "HPRO", the frame, the
   offset, the size). The core does this itself through its NIC, about 66 KB a
   frame. While the link is down it sends nothing and Quake runs on.
 

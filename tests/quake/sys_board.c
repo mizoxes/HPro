@@ -155,7 +155,9 @@ double Sys_FloatTime(void) {
 double Sys_FloatTime(void) { time_step += 1e-6; return quake_time + time_step; }
 #endif
 char *Sys_ConsoleInput(void) { return NULL; }
+#if !QUAKE_INPUT   /* (with it, in_board.c's: the board's keyboard) */
 void Sys_SendKeyEvents(void) { }
+#endif
 #if !id386   /* (the assembly build, measured apart from D12's binary, takes these from id's sys_dosa.s) */
 void Sys_HighFPPrecision(void) { }
 void Sys_LowFPPrecision(void) { }

@@ -2332,9 +2332,9 @@ programs in core_random, D21's rows, mutants.
   in the x87 port) waits until Quake runs with the NIC and the keyboard, so the core stays as M8a left it.
   *The user's wish (2026-12-18): the laptop's keyboard through our keyboard controller.* *Decided: a virtual
   PS/2 cable*, as the display's: HSoC's kbc.sv (I/O E0h, HIC line 5, unchanged) goes into the Quake board, its
-  CLK and DATA driven by a PS/2 keyboard in the fabric (ps2_keyboard.sv: a device's side of the wire, set 2
-  scan codes clocked out at 12.5 kHz, the host's commands answered: FAh, AAh after a reset). The viewer
-  (tools/quake_stream.py) sends the browser's keys as scan codes in UDP broadcasts to port 5051; the relay hands
+  CLK and DATA driven by a PS/2 device in the fabric (rtl/chipset/ps2_device.sv: a device's side of the wire,
+  the bytes clocked out at 12.5 kHz, the host's commands answered: FAh, AAh after a reset). The viewer
+  (tools/quake_stream.py) sends the browser's keys as scan codes in UDP broadcasts to port 29051; the relay hands
   each such datagram's bytes to the fabric keyboard (a relay register), and every other frame to the NIC. So
   the core sees a real keyboard on a real controller (its driver as kbd.asm's: the interrupt, set 2 decoded),
   not a network protocol; the keys' latency is the network's, about a millisecond. Quake then runs a playable
@@ -2343,8 +2343,26 @@ programs in core_random, D21's rows, mutants.
   *Decided: HSoC's pieces reused.* kbc.sv comes over unchanged (as hic.sv and hit.sv did), wired as HSoC's
   chipset.sv wires it (the lines a wired AND of both sides' pull-downs, HIC line 5); the fabric keyboard follows
   HSoC's keyboard model board/sim/ps2kbd (its timing, its 50 us idle rule, its inhibit abort, its answers: FA AA
-  after FF, FA FA for ED, EE, FA AB 83 for F2, FE on a parity error) and is checked against it. HSoC has no
-  mouse port: the mouse's is a second kbc.sv at HIC line 7 (the NIC has 6), with a mouse's answers.
+  after FF, FA FA for ED, EE, FA AB 83 for F2, FE on a parity error). HSoC has no mouse port: the mouse's is a
+  second kbc.sv at I/O 180h, HIC line 7 (the NIC has 6), its device with a mouse's answers (FA AA 00 after FF,
+  FA 00 for F2, reports only after F4). tests/board/ps2.S (make board_ps2, in `test`) checks both on the
+  board's simulation: the resets, the mouse's identify and enable, a key and a mouse packet pushed by the bench
+  as the relay, all taken by interrupt. Quake's driver: tests/quake/in_board.c (the port's, as id's in_dos.c
+  was DOS's; id's sources untouched), in the playable build `make quake_play`.
+  *The user's choice (2026-12-18): the laptop sees the display, not frames Quake sends.* *Decided: the relay
+  streams the framebuffer.* The VRAM gets a second copy written alike, the display's scan-out copy, which the
+  host window reads at any time (as a display controller scans its framebuffer while the CPU draws; before, the
+  host shared the core's read port and could read only while the core was paused). The relay reads it and the
+  palette each time the board's frame count moves on and broadcasts them (the same HPRO datagrams, so the viewer
+  is unchanged). So the laptop shows what Quake drew into the VRAM, Quake runs clean (the assembly build, no
+  network code), and the core's frame time carries no streaming. Quake's own stream (QUAKE_STREAM,
+  NET_StreamFrame) goes once the relay's runs on the board; the NIC-only bitstream brings up the cable and the
+  viewer with it first. Later the same scan-out copy feeds a monitor: the ZCU104's DisplayPort is the processing
+  system's controller, which takes live video from the fabric (our display controller's timing: 320x200
+  doubled in 640x480 at 60 Hz), the ARM setting up its link once.
+  *Decided (2026-12-18): the stream's ports 29050 (the frames) and 29051 (the keys and mouse)*, not 5050 and
+  5051: on the user's laptop another program held UDP 5050, and Windows refused the viewer's bind (WinError
+  10013). Ports below Windows's dynamic range (49152 on) and away from Hyper-V's reserved blocks.
   *Decided (2026-12-17): DMA beside the core, snooped.* A device is its own bus master (first-party DMA, as
   HSoC's SD controller and a PCI NIC; no central 8237-style controller), but on this board it reaches DDR4
   through its own port of the interconnect, at the same time as the core, not by HOLD/HLDA on the core's bus

@@ -4,6 +4,8 @@
  * reads the ID, the link and the address, sends FRAMES frames of odd lengths into the transmit ring, and waits
  * by HLT for their echoes, each received by the interrupt (HIC line 6, vector 26h), whose handler checks each
  * against what was sent and moves the receive ring's head on. Then STATUS must say a frame was sent, and clear.
+ * First it writes SCAN_WORD to the VRAM's first word, which the bench, as the relay streaming the display, must
+ * read through the host window while the core runs.
  * It passes by printing "NIC: ok" and writing frame 1 (the bench stops there); it fails by printing what went
  * wrong and halting. */
         .set    CODE, 0x08
@@ -21,6 +23,8 @@
         .set    CONSOLE, 0xB0
         .set    FRAME, 0xB4
         .set    FRAMES, 3
+        .set    VRAM, 0xE0000000
+        .set    SCAN_WORD, 0x4E494321           /* (tb/quake_board/tb.cpp's) */
 
         .section .text.start, "ax"
         .globl  _start
@@ -32,6 +36,7 @@ flat:   movw    $DATA, %ax
         movw    %ax, %es
         movw    %ax, %ss
         movl    $0x80000, %esp
+        movl    $SCAN_WORD, VRAM
         /* the IDT: every vector a failure but 26h, the NIC's */
         xorl    %ecx, %ecx
 1:      movl    $unexpected, %eax

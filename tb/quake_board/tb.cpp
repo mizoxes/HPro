@@ -6,9 +6,11 @@
 // Each frame's clocks are printed as the board counts them. EXPECTED "-": no screen, the console printed at the
 // stop instead (a board check's: tests/board). With "relay" after it, the bench plays the network's relay
 // (tools/relay/relay.c) through the host port: the link up and the board's MAC address reported, and each frame
-// the core sends given back to it, every byte inverted (tests/board/nic.S's check).
+// the core sends given back to it, every byte inverted (tests/board/nic.S's check). With "ps2", it plays the
+// relay's other part: from clock PS2_PUSH_CLOCK (the core's set-up done) a key's press and release to the
+// keyboard and a mouse packet to the mouse (tests/board/ps2.S's check).
 //
-// usage: Vquake_system PROGRAM.bin PAK ARGS.txt FRAME LATENCY SCREENS EXPECTED [relay]
+// usage: Vquake_system PROGRAM.bin PAK ARGS.txt FRAME LATENCY SCREENS EXPECTED [relay | ps2]
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -21,7 +23,9 @@ static const uint32_t DDR_BASE = 0x10000000u, RAM_BYTES = 64u << 20;
 static const uint32_t ARGS_ADDRESS = 0x013FF000u, PAK_ADDRESS = 0x01400000u;
 static const uint32_t PALETTE = 0x10000, CONSOLE = 0x14000, CONTROL = 0x18000;
 static const uint32_t TRANSMIT_SLOTS = 0x20000, RECEIVE_SLOTS = 0x28000, RELAY_TX = 0x30000, RELAY_RX = 0x30004,
-                      RELAY_MAC_LOW = 0x30008, RELAY_MAC_HIGH = 0x3000C, RELAY_LINK = 0x30010;
+                      RELAY_MAC_LOW = 0x30008, RELAY_MAC_HIGH = 0x3000C, RELAY_LINK = 0x30010,
+                      RELAY_KEYBOARD = 0x30014, RELAY_MOUSE = 0x30018;
+static const unsigned long PS2_PUSH_CLOCK = 6000000;   // (after the resets' and the mouse's answers: about 4M clocks)
 static const int WIDTH = 320, HEIGHT = 200;
 
 static Vquake_system top;
@@ -123,9 +127,13 @@ static uint32_t host_read(uint32_t address) {
 }
 
 // the relay's part: each frame in the transmit ring back into the receive ring, its bytes inverted (dropped
-// while the receive ring is full), counted
+// while the receive ring is full), counted; and the display's VRAM read as the relay streams it, while the core
+// runs: its first word must come to be tests/board/nic.S's SCAN_WORD
+static const uint32_t SCAN_WORD = 0x4E494321;
 static unsigned long relayed;
+static bool scanned;
 static void relay() {
+    if (host_read(0) == SCAN_WORD) scanned = true;
     uint32_t tx = host_read(RELAY_TX), tail = tx & 31, head = tx >> 16 & 31;
     for (; head != tail; head = (head + 1) & 31) {
         uint32_t from = TRANSMIT_SLOTS + 2048 * (head & 15), length = host_read(from);
@@ -160,9 +168,9 @@ static bool load(const char *path, uint32_t address) {
 }
 
 int main(int argc, char **argv) {
-    bool relaying = argc == 9 && !strcmp(argv[8], "relay");
-    if (argc != 8 && !relaying) {
-        fprintf(stderr, "usage: %s PROGRAM.bin PAK ARGS.txt FRAME LATENCY SCREENS EXPECTED [relay]\n", argv[0]);
+    bool relaying = argc == 9 && !strcmp(argv[8], "relay"), pushing = argc == 9 && !strcmp(argv[8], "ps2");
+    if (argc != 8 && !relaying && !pushing) {
+        fprintf(stderr, "usage: %s PROGRAM.bin PAK ARGS.txt FRAME LATENCY SCREENS EXPECTED [relay | ps2]\n", argv[0]);
         return 2;
     }
     unsigned stop = (unsigned)strtoul(argv[4], nullptr, 0);
@@ -182,10 +190,17 @@ int main(int argc, char **argv) {
     // Quake's longest, 300K dwords, takes far fewer clocks than that even at a long latency).
     unsigned frame = 0;
     uint32_t last_frame_clocks = 0, instructions_before = 0, instructions_at_check = 0;
+    const unsigned HALTED_CHECKS = 128;              // (8.4M clocks: 56 ms at 150 MHz)
+    unsigned halted_checks = 0;
     for (unsigned long checks = 1; !(host_read(CONTROL) & 2); checks++) {   // until paused at the stop frame
         for (int k = 0; k < 65536; k++) {
             tick();
             if (relaying && k % 1024 == 0) relay();
+        }
+        if (pushing && clocks >= PS2_PUSH_CLOCK) {
+            for (uint32_t key : {0x1Cu, 0xF0u, 0x1Cu}) host_write(RELAY_KEYBOARD, key);   // A pressed, released
+            for (uint32_t packet : {0x29u, 0x05u, 0xFBu}) host_write(RELAY_MOUSE, packet); // left, 5 right, 5 down
+            pushing = false;
         }
         if (checks % 256 == 0)
             fprintf(stderr, "quake_board: clock %u, %u instructions, %u console characters\n", host_read(CONTROL + 0xC),
@@ -206,10 +221,11 @@ int main(int argc, char **argv) {
             frame = now;
             last_frame_clocks = at;
         }
-        // halted with no instruction since the last check: halted for good (a HLT waiting for an interrupt ends
-        // well within 2^16 clocks: tests/board's)
+        // halted with no instruction through HALTED_CHECKS checks: halted for good (a HLT waiting for an
+        // interrupt ends well within them: tests/board's, a PS/2 byte's millisecond among them)
         uint32_t instructions = host_read(CONTROL + 0x10);
-        if (host_read(CONTROL + 0x18) & 1 && instructions == instructions_at_check) {
+        halted_checks = host_read(CONTROL + 0x18) & 1 && instructions == instructions_at_check ? halted_checks + 1 : 0;
+        if (halted_checks == HALTED_CHECKS) {
             print_console();
             fprintf(stderr, "quake_board: the core halted at clock %u\n", host_read(CONTROL + 0xC));
             return 1;
@@ -219,6 +235,10 @@ int main(int argc, char **argv) {
     // (the board's clocks stop at the pause: the stop frame's are those since the last frame)
     fprintf(stderr, "frame %u: %u clocks\n", stop, host_read(CONTROL + 0xC) - last_frame_clocks);
     if (relaying) fprintf(stderr, "quake_board: %lu frames relayed\n", relayed);
+    if (relaying && !scanned) {
+        fprintf(stderr, "quake_board: the display's VRAM not read while the core ran\n");
+        return 1;
+    }
     if (!strcmp(argv[7], "-")) {
         print_console();
         return 0;

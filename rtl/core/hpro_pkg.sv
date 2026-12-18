@@ -974,7 +974,6 @@ package hpro_pkg;
   function automatic logic raises_x87(input uop_t uop);
     raises_x87 = uop.kind == KIND_X87 || uop.x87_format != X87_FORMAT_NONE;
   endfunction
-  // an x87 micro-op of the adder's (three clocks: it wakes its consumers two clocks after its grant)
   // an x87 micro-op's latency: the clocks from its grant to its consumer's (the adder's 3, the multiplier's 5,
   // else 1); a long one's (more than 1) consumers are woken by the port, three clocks before it writes. The
   // iterative units' (x87_iterative: the divider's, the BCD unit's, the transcendental unit's) are known only in

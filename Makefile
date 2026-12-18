@@ -7,7 +7,7 @@ BUILD := build
 
 .PHONY: all test clean
 all: test
-test: host_check model_programs model_random_system hasm_check perf_test core_random core_random_system core_system core_interrupts core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_integer core_x87_load_integer core_x87_multiplier core_x87_divider core_x87_exponent core_x87_bcd core_x87_transcendental core_directed first_light board_timer board_nic l2_cache
+test: host_check model_programs model_random_system hasm_check perf_test core_random core_random_system core_system core_interrupts core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_integer core_x87_load_integer core_x87_multiplier core_x87_divider core_x87_exponent core_x87_bcd core_x87_transcendental core_directed first_light board_timer board_nic board_ps2 l2_cache
 clean:
 	rm -rf $(BUILD)
 
@@ -196,7 +196,8 @@ quake_asm_real_time: $(BUILD)/quake_asm_real_time/quake.bin quake_files
 	ln -sfn ../quake/id1 $(BUILD)/quake_asm_real_time/id1
 	ln -sf ../quake/args.txt $(BUILD)/quake_asm_real_time/args.txt
 # the assembly build timed by the HIT and streaming each frame on the board's network (tests/quake/net_board.c):
-# build/quake_stream
+# build/quake_stream; its argument line none, so Quake plays its demos in a loop, in real time, until stopped (the
+# live view tools/quake_stream.py shows)
 $(BUILD)/quake_stream/quake.bin: $(QUAKE_ASM_OBJS) $(QUAKE_PORT) tests/quake/net_board.c tests/quake/quake.ld \
                                  $(wildcard tests/quake/include/*.h)
 	@mkdir -p $(@D)
@@ -207,7 +208,22 @@ $(BUILD)/quake_stream/quake.bin: $(QUAKE_ASM_OBJS) $(QUAKE_PORT) tests/quake/net
 .PHONY: quake_stream
 quake_stream: $(BUILD)/quake_stream/quake.bin quake_files
 	ln -sfn ../quake/id1 $(BUILD)/quake_stream/id1
-	ln -sf ../quake/args.txt $(BUILD)/quake_stream/args.txt
+	printf '%s\0' quake > $(BUILD)/quake_stream/args.txt
+# the assembly build timed by the HIT with the board's keyboard and mouse (tests/quake/in_board.c in place of id's
+# in_null.c), its argument line none (the demos until a key brings the menu): Quake to play from the laptop, the
+# relay streaming the display (tools/relay/relay.c) and tools/quake_stream.py showing it; build/quake_play
+QUAKE_PLAY_OBJS := $(filter-out %/in_null.o,$(QUAKE_ASM_OBJS))
+$(BUILD)/quake_play/quake.bin: $(QUAKE_PLAY_OBJS) $(QUAKE_PORT) tests/quake/in_board.c tests/quake/quake.ld \
+                               $(wildcard tests/quake/include/*.h)
+	@mkdir -p $(@D)
+	$(QUAKE_ASM_CC) -DQUAKE_REAL_TIME=1 -DQUAKE_INPUT=1 -nostdlib -static -Wl,-m,elf_i386 \
+	  -Wl,-T,tests/quake/quake.ld -Wl,--build-id=none -Wl,--no-warn-rwx-segments -o $(BUILD)/quake_play/quake.elf \
+	  $(QUAKE_PORT) tests/quake/in_board.c $(QUAKE_PLAY_OBJS)
+	objcopy -O binary $(BUILD)/quake_play/quake.elf $@
+.PHONY: quake_play
+quake_play: $(BUILD)/quake_play/quake.bin quake_files
+	ln -sfn ../quake/id1 $(BUILD)/quake_play/id1
+	printf '%s\0' quake > $(BUILD)/quake_play/args.txt
 
 # ---- the core alone against the model (tb/core; step 4's milestones, docs/notes/step4_plan.md) ----
 # core_random: CORE_SEEDS random programs in each of the milestones' modes so far, each run to its `jmp $`
@@ -288,6 +304,7 @@ quake_core_asm_paged: $(BUILD)/quake_core/Vcore $(BUILD)/quake_asm/quake.bin qua
 QUAKE_BOARD_FRAME ?= 2
 QUAKE_DDR_LATENCY ?= 30
 QUAKE_BOARD_SOURCES := $(CORE_SOURCES) rtl/lib/ultra_ram.sv rtl/chipset/hic.sv rtl/chipset/hit.sv rtl/chipset/nic.sv \
+                       rtl/chipset/kbc.sv rtl/chipset/ps2_device.sv \
                        rtl/bringup/l2_cache.sv rtl/bringup/quake_board.sv rtl/bringup/quake_system.sv
 $(BUILD)/quake_board/Vquake_system: $(QUAKE_BOARD_SOURCES) rtl/core/predecode.svh rtl/core/x87_tables.svh \
                                     tb/quake_board/tb.cpp
@@ -325,6 +342,16 @@ $(BUILD)/board/nic.bin: tests/board/nic.S
 board_nic: $(BUILD)/quake_board/Vquake_system $(BUILD)/board/nic.bin
 	$(BUILD)/quake_board/Vquake_system $(BUILD)/board/nic.bin /dev/null /dev/null 1 $(QUAKE_DDR_LATENCY) \
 	  $(BUILD)/board/screen - relay
+# board_ps2: tests/board/ps2.S on the same bench, the bench the relay's keyboard and mouse: HSoC's controllers
+# and the PS/2 devices on their wires, the answers and the pushed bytes by interrupt (in `test`)
+$(BUILD)/board/ps2.bin: tests/board/ps2.S
+	@mkdir -p $(@D)
+	gcc -m32 -nostdlib -static -Wl,-m,elf_i386 -Wl,-Ttext=0 -Wl,--build-id=none -o $(BUILD)/board/ps2.elf $<
+	objcopy -O binary $(BUILD)/board/ps2.elf $@
+.PHONY: board_ps2
+board_ps2: $(BUILD)/quake_board/Vquake_system $(BUILD)/board/ps2.bin
+	$(BUILD)/quake_board/Vquake_system $(BUILD)/board/ps2.bin /dev/null /dev/null 1 $(QUAKE_DDR_LATENCY) \
+	  $(BUILD)/board/screen - ps2
 
 # core_random_system: CORE_SEEDS of HSoC's random system programs (its tools/random_system.py, read, never
 # written) in each stage the milestones have reached (M6a: A; M6b: B; M6c: C; M6d: D, with HLTs and the random

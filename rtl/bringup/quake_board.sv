@@ -8,6 +8,9 @@
 //            (RDY#) once its address and data are taken: up to POSTED writes await their responses (one ID: in
 //            order), and as AXI orders no read after a write, the L2 asks DDR4 for no line one of them is to;
 //   VRAM     E0000000h-E000FFFFh, the display controller's, in block RAM, uncached (KEN# off);
+//   KBC      HSoC's PS/2 controllers (rtl/chipset/kbc.sv), the keyboard's at ports E0h-FFh (HIC line 5, as
+//            HSoC's), the mouse's at 180h-19Fh (line 7), each with a PS/2 device on its wire
+//            (rtl/chipset/ps2_device.sv: the bytes the relay pushes, the laptop's keys and mouse);
 //   NIC      the network controller (rtl/chipset/nic.sv): its packet memory F0000000h-F000FFFFh, uncached as
 //            the VRAM, its registers at ports 160h-17Fh, its interrupt the HIC's line 6;
 //   ports    HSoC's HIC (interrupt controller, 20h-3Fh) and HIT (interval timer, 40h-7Fh: its reference
@@ -22,10 +25,11 @@
 // count is held unanswered (`paused`), the core waiting on it, until the host clears the pause, so the screen
 // it reads meanwhile is that frame's. Its side is an AXI4 slave, one transaction at a time, INCR bursts, its
 // IDs returned, at the byte addresses:
-//   00000-0FFFF  VRAM (read while paused or held)      10000-103FF  the palette (00RRGGBBh)
+//   00000-0FFFF  VRAM (the display's scan-out copy: read at any time)   10000-103FF  the palette (00RRGGBBh)
 //   14000-17FFF  the console's ring, a character a word
 //   20000-27FFF  the NIC's transmit slots (read)       28000-2FFFF  its receive slots (written)
-//   30000-3001F  the NIC's relay registers (the relay: tools/relay/relay.c, on the processing system's A53)
+//   30000-3001F  the NIC's relay registers (the relay: tools/relay/relay.c, on the processing system's A53);
+//                30014 a byte for the keyboard, 30018 for the mouse (written: pushed; read: free entries)
 //   18000  control: bit 0 run (set: the core starts at its reset, the counts cleared; clear: held in reset),
 //          bit 1 paused (writing it 0 goes on)
 //   18004  the frame to stop at (0: none)   18008  the frame count      1800C  clocks
@@ -98,6 +102,10 @@ module quake_board #(
   localparam logic [10:0] HIC_PORTS = 11'h001;      // (dword bits 13:3: 20h-3Fh)
   localparam logic [9:0]  HIT_PORTS = 10'h001;      // (dword bits 13:4: 40h-7Fh)
   localparam logic [10:0] NIC_PORTS = 11'h00B;      // (dword bits 13:3: 160h-17Fh)
+  localparam logic [10:0] KEYBOARD_PORTS = 11'h007; // (dword bits 13:3: E0h-FFh)
+  localparam logic [10:0] MOUSE_PORTS = 11'h00C;    // (dword bits 13:3: 180h-19Fh)
+  localparam logic [2:0]  RELAY_KEYBOARD = 3'd5, RELAY_MOUSE = 3'd6;   // (the host's relay dwords 30014, 30018)
+  localparam int unsigned CLOCK_MHZ = 150;          // (quake_top.sv's: the PS/2 devices' timing)
 
   logic        running, paused, released;           // (released: the pause ended, its OUT not yet answered)
   logic [31:0] stop_frame, frame, clocks, instructions, console_count, frame_clocks;
@@ -244,20 +252,26 @@ module quake_board #(
       if (host_responding && s_axi_bready) host_responding <= 1'b0;
     end
 
-  // ---- the VRAM (the core's, or the host's while the core waits or is held), the palette, the console ----
-  logic        core_writes_vram, core_writes_port, at_hic, at_hit, at_nic, inta;
-  logic [31:0] vram_word, palette_word, console_word;
+  // ---- the VRAM (two copies written alike: the core's, and the display's, which the host reads at any time, as
+  // a display controller scans its framebuffer out while the CPU draws), the palette, the console ----
+  logic        core_writes_vram, core_writes_port, core_reads_port, at_hic, at_hit, at_nic, at_keyboard, at_mouse;
+  logic        inta;
+  logic [31:0] vram_word, scan_word, palette_word, console_word;
   logic [7:0]  palette_index;
   assign core_writes_vram = local_transfer && writing && vram;
   assign core_writes_port = local_transfer && io && writing;
   assign at_hic = io && dword[13:3] == HIC_PORTS;
   assign at_hit = io && dword[13:4] == HIT_PORTS;
   assign at_nic = io && dword[13:3] == NIC_PORTS;
+  assign at_keyboard = io && dword[13:3] == KEYBOARD_PORTS;
+  assign at_mouse = io && dword[13:3] == MOUSE_PORTS;
+  assign core_reads_port = local_transfer && io && !writing;
   assign inta = special && !writing;
-  block_ram #(.WORDS(16384)) u_vram (.clk,
-    .read_address(running && !paused ? (starting ? bus_a[13:0] : next_dword[13:0]) : host_address[15:2]),
+  block_ram #(.WORDS(16384)) u_vram (.clk, .read_address(starting ? bus_a[13:0] : next_dword[13:0]),
     .read_data(vram_word), .write(core_writes_vram), .write_address(dword[13:0]), .write_bytes(~bus_be_n),
     .write_data(bus_d_out));
+  block_ram #(.WORDS(16384)) u_scan (.clk, .read_address(host_address[15:2]), .read_data(scan_word),
+    .write(core_writes_vram), .write_address(dword[13:0]), .write_bytes(~bus_be_n), .write_data(bus_d_out));
   block_ram #(.WORDS(256)) u_palette (.clk, .read_address(host_address[9:2]), .read_data(palette_word),
     .write(core_writes_port && dword[13:0] == PALETTE_DATA), .write_address(palette_index), .write_bytes(4'b0111),
     .write_data(bus_d_out));
@@ -267,9 +281,9 @@ module quake_board #(
   // ---- HSoC's interrupt controller and timer (their registers read and written by IN and OUT) ----
   logic [31:0] hic_word, hit_word;
   logic [1:0]  timer_irq;
-  logic        nic_irq;
+  logic        nic_irq, keyboard_irq, mouse_irq;
   logic [7:0]  inta_vector;
-  hic u_hic (.clk, .rst(core_reset), .lines({25'd0, nic_irq, 4'd0, timer_irq}), .write(core_writes_port && at_hic),
+  hic u_hic (.clk, .rst(core_reset), .lines({24'd0, mouse_irq, nic_irq, keyboard_irq, 3'd0, timer_irq}), .write(core_writes_port && at_hic),
     .offset({dword[2:0], 2'd0}), .write_data(bus_d_out), .byte_enable(~bus_be_n), .read_data(hic_word),
     .inta1(local_transfer && inta && dword[0]), .inta2(local_transfer && inta && !dword[0]), .inta_vector, .intr);
   hit u_hit (.clk, .rst(core_reset), .tref(timer_clock), .write(core_writes_port && at_hit),
@@ -288,10 +302,35 @@ module quake_board #(
     .relay_memory_write_dword(host_address[14:2]), .relay_memory_write_data(s_axi_wdata),
     .relay_memory_read_dword(host_address[14:2]), .relay_memory_read_data(relay_memory_word));
 
+  // ---- the keyboard and the mouse: HSoC's controller on a PS/2 wire to a device the relay feeds, each ----
+  // (each line the wired AND of both sides' pull-downs, as HSoC's chipset.sv's)
+  logic [31:0] keyboard_word, mouse_word;
+  logic [4:0]  keyboard_free, mouse_free;
+  logic [1:0]  ps2_clock, ps2_data, controller_clock_low, controller_data_low, device_clock_low, device_data_low;
+  assign ps2_clock = ~(controller_clock_low | device_clock_low);
+  assign ps2_data = ~(controller_data_low | device_data_low);
+  kbc u_keyboard (.clk, .rst(core_reset), .ps2_clock(ps2_clock[0]), .ps2_data(ps2_data[0]),
+    .clock_low(controller_clock_low[0]), .data_low(controller_data_low[0]), .write(core_writes_port && at_keyboard),
+    .read(core_reads_port && at_keyboard), .offset({dword[2:0], 2'd0}), .write_data(bus_d_out),
+    .read_data(keyboard_word), .irq(keyboard_irq));
+  kbc u_mouse (.clk, .rst(core_reset), .ps2_clock(ps2_clock[1]), .ps2_data(ps2_data[1]),
+    .clock_low(controller_clock_low[1]), .data_low(controller_data_low[1]), .write(core_writes_port && at_mouse),
+    .read(core_reads_port && at_mouse), .offset({dword[2:0], 2'd0}), .write_data(bus_d_out),
+    .read_data(mouse_word), .irq(mouse_irq));
+  ps2_device #(.MOUSE(1'b0), .HALF(CLOCK_MHZ * 40), .MICROSECOND(CLOCK_MHZ)) u_keyboard_device (.clk, .rst(reset),
+    .clock_line(ps2_clock[0]), .data_line(ps2_data[0]), .clock_low(device_clock_low[0]),
+    .data_low(device_data_low[0]), .push(host_relay && host_address[4:2] == RELAY_KEYBOARD),
+    .push_byte(s_axi_wdata[7:0]), .free(keyboard_free));
+  ps2_device #(.MOUSE(1'b1), .HALF(CLOCK_MHZ * 40), .MICROSECOND(CLOCK_MHZ)) u_mouse_device (.clk, .rst(reset),
+    .clock_line(ps2_clock[1]), .data_line(ps2_data[1]), .clock_low(device_clock_low[1]),
+    .data_low(device_data_low[1]), .push(host_relay && host_address[4:2] == RELAY_MOUSE),
+    .push_byte(s_axi_wdata[7:0]), .free(mouse_free));
+
   always_comb begin
     bus_d_in = nic ? nic_memory_word : vram_word;
     if (line_transfer) bus_d_in = line[32 * dword[1:0] +: 32];
-    if (io) bus_d_in = at_hic ? hic_word : at_hit ? hit_word : at_nic ? nic_word : '1;
+    if (io) bus_d_in = at_hic ? hic_word : at_hit ? hit_word : at_nic ? nic_word : at_keyboard ? keyboard_word
+                     : at_mouse ? mouse_word : '1;
     if (inta) bus_d_in = dword[0] ? '0 : {24'd0, inta_vector};
   end
 
@@ -310,11 +349,12 @@ module quake_board #(
     endcase
   always_comb
     case (host_address[17:14])
-      4'h0, 4'h1, 4'h2, 4'h3: s_axi_rdata = vram_word;
+      4'h0, 4'h1, 4'h2, 4'h3: s_axi_rdata = scan_word;
       4'h4:    s_axi_rdata = palette_word;
       4'h5:    s_axi_rdata = console_word;
       4'h8, 4'h9: s_axi_rdata = relay_memory_word;
-      4'hC:    s_axi_rdata = relay_word;
+      4'hC:    s_axi_rdata = host_address[4:2] == RELAY_KEYBOARD ? {27'd0, keyboard_free}
+                          : host_address[4:2] == RELAY_MOUSE ? {27'd0, mouse_free} : relay_word;
       default: s_axi_rdata = control_word;
     endcase
 

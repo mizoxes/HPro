@@ -200,6 +200,31 @@ their age. The model gives about 1.6% of a frame for it.
   frames at **34.0 fps** with the C renderer (`make quake_real_time`) and
   **45.4 fps** with id's assembly renderer (`make quake_asm_real_time`):
   about 4.41 M and 3.31 M clocks a frame.
+- **The network** (2026-12-17/18; docs/arm_bridge.md tells it whole). The
+  ZCU104's Ethernet port, its PHY and its controller (GEM3) belong to the
+  processing system, so the core gets a network card of its own in the
+  fabric (rtl/chipset/nic.sv): registers at I/O 160h, 64 KB of packet memory
+  at F0000000h shared as the WD8003's was, two rings of 16 slots, HIC line 6.
+  A bare-metal program on an A53 (tools/relay/relay.c, no OS, no linker) is
+  the cable: it carries the core's frames to the GEM and the GEM's frames
+  into the core's receive ring. On the board the link runs at 1000 Mb/s.
+- **The keyboard and the mouse** (2026-12-18). HSoC's own PS/2 controller
+  (kbc.sv, unchanged) twice: the keyboard's at I/O E0h (HIC line 5), the
+  mouse's at 180h (line 7). On each one's wires a PS/2 device in the fabric
+  (rtl/chipset/ps2_device.sv) clocks bytes out as a keyboard or mouse does,
+  answering the controller's commands. The relay feeds the devices with what
+  the laptop's browser sends (set 2 scan codes, 3-byte mouse packets), so the
+  core sees a real keyboard and mouse on real controllers. Quake's driver
+  (tests/quake/in_board.c) takes the bytes by interrupt; `make board_ps2`
+  checks the whole path in simulation.
+- **The display on the laptop** (2026-12-18). The VRAM has a scan-out copy,
+  written as the core's, that the host window reads at any time, as a
+  display controller scans its framebuffer. The relay streams it with the
+  palette each time a frame ends, in UDP broadcasts that
+  tools/quake_stream.py shows in a browser: what the core drew, with no
+  network code in Quake. Quake streaming its frames itself
+  (`make quake_stream`) brought the path up first: about 35 fps live on the
+  laptop, the core paying about a million clocks a frame to send them.
 
 ## 21.5 M8: the microcoded x87
 

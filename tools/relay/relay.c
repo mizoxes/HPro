@@ -1,10 +1,13 @@
 /* relay.c: the ARM's half of the board's network (step4_plan.md, the NIC): a bare-metal program for an A53 of
  * the ZCU104's processing system that brings up its Ethernet (GEM3, and the TI DP83867 PHY at MDIO address 12)
  * and relays frames between it and the core's network controller (rtl/chipset/nic.sv), through the board's host
- * window (A0000000h: the NIC's packet memory at 20000h, its relay registers at 30000h).
+ * window (A0000000h: the display's VRAM at 0, its palette at 10000h, the board's frame count at 18008h, the
+ * NIC's packet memory at 20000h, its relay registers at 30000h).
  *
  * The core's frames (its transmit ring) go out on the Ethernet; the Ethernet's frames go into its receive ring
- * (dropped while the ring is full). xsdb loads it into the OCM at FFFC0000h, sets the mode word and starts the
+ * (dropped while the ring is full). The display goes out too: each time the board's frame count moves on (the
+ * core's OUT B4h after each frame drawn), its palette and its VRAM, as the display controller scans them out,
+ * in UDP broadcasts to STREAM_PORT (tools/quake_stream.py shows them): the screen as the core drew it. xsdb loads it into the OCM at FFFC0000h, sets the mode word and starts the
  * A53 there (tools/quake_board.tcl); it runs with the MMU and caches off, so every access is the device's own.
  * One C file and no library: it is built without a linker (tools/relay/build.sh: -mcmodel=tiny, every symbol
  * in .text, the object's .text the image), so no data outside its functions' stack and no calls but its own.
@@ -13,7 +16,11 @@
  * it without the PHY: the relay's own test; the link reported up), bit 1 the link reported up whatever the PHY
  * says.
  * The status block (FFFEFF10h on, the relay's for xsdb to read): the stage reached, the PHY's identifier, the
- * link (up, speed), frames sent, frames received, frames dropped. */
+ * link (up, speed), frames sent, frames received, frames dropped, input datagrams (keys and mouse).
+ *
+ * A received UDP datagram to port INPUT_PORT whose payload starts "HKEY" or "HMOU" is the laptop's keyboard or
+ * mouse: its bytes (PS/2 scan codes, mouse packets) are pushed to the board's PS/2 device, not given to the
+ * NIC (docs/arm_bridge.md: the virtual PS/2 cable). */
 
 typedef unsigned int u32;
 typedef unsigned long long u64;
@@ -51,13 +58,30 @@ typedef unsigned long long u64;
 #define RELAY_MAC_LOW  0xA0030008u
 #define RELAY_MAC_HIGH 0xA003000Cu
 #define RELAY_LINK     0xA0030010u  /* 0 up, 5:4 speed */
+#define RELAY_KEYBOARD 0xA0030014u  /* write: a byte for the keyboard's PS/2 wire; read: its free entries */
+#define RELAY_MOUSE    0xA0030018u  /* ... the mouse's */
+#define INPUT_PORT     5051u        /* the laptop's keys and mouse (tools/quake_stream.py) */
+#define BOARD_VRAM     0xA0000000u  /* the display's scan-out copy: 320x200, a byte a pixel */
+#define BOARD_PALETTE  0xA0010000u  /* 256 words of 00RRGGBBh */
+#define BOARD_FRAME    0xA0018008u  /* the frame count */
+
+/* the display's stream: UDP broadcasts from 169.254.77.2 to STREAM_PORT, each "HPRO", then little-endian the
+ * frame's number, the piece's offset and the whole's size (768 bytes of palette, RGB, then the pixels), then
+ * the piece */
+#define STREAM_PORT    5050u
+#define STREAM_MAGIC   0x4F525048u  /* "HPRO" */
+#define PALETTE_BYTES  768u
+#define WHOLE_BYTES    (PALETTE_BYTES + 320u * 200u)
+#define PIECE_BYTES    1456u        /* (a multiple of 4: each piece's pixels start on a VRAM word) */
+#define HEADER_BYTES   (14u + 20u + 8u + 16u)
 
 /* the GEM's descriptors and buffers, in the OCM */
 #define RX_COUNT       16
 #define RX_RING        0xFFFD0000u  /* RX_COUNT descriptors of two words: the buffer | 1 used, 2 the last;
                                        its status (12:0 the length) */
-#define TX_RING        0xFFFD0100u  /* one descriptor: the buffer; 13:0 its length, 15 its last, 30 the last
-                                       descriptor, 31 used (ours) */
+#define TX_RING        0xFFFD0100u  /* two descriptors: the frame's (the buffer; 13:0 its length, 15 its last,
+                                       31 used: ours), then one used and the last (30), where the GEM stops: so
+                                       it sends each frame once (U-Boot's zynq_gem does the same) */
 #define DUMMY_RING     0xFFFD0180u  /* the other queues': used, the last */
 #define RX_BUFFERS     0xFFFD1000u  /* RX_COUNT of 1536 bytes */
 #define TX_BUFFER      0xFFFDB000u
@@ -69,12 +93,23 @@ typedef unsigned long long u64;
 
 static inline u32 read32(u32 address) { return *(volatile u32 *)(u64)address; }
 static inline void write32(u32 address, u32 value) { *(volatile u32 *)(u64)address = value; }
+static inline void write8(u32 address, u32 value) { *(volatile unsigned char *)(u64)address = (unsigned char)value; }
+static void put16(u32 address, u32 value) { write8(address, value >> 8); write8(address + 1, value); }   /* (big) */
+static void put32le(u32 address, u32 value) { for (u32 k = 0; k < 4; k++) write8(address + k, value >> 8 * k); }
 
 static void main_loop(void);
 
-/* the entry: the stack (STACK_TOP), then the program (the image's first bytes) */
+/* the entry (the image's first bytes, at EL3): the instruction cache on (SCTLR_EL3.I; with the MMU off the
+ * instructions are then fetched as cacheable memory, the data still as the device's own: each uncached fetch
+ * from the OCM would cost a tenth of a microsecond), the stack (STACK_TOP), then the program */
 __attribute__((naked, used)) static void start(void) {
-    __asm__ volatile("mov x0, #0xF000\n"
+    __asm__ volatile("ic iallu\n"
+                     "dsb sy\n"
+                     "mrs x0, sctlr_el3\n"
+                     "orr x0, x0, #0x1000\n"
+                     "msr sctlr_el3, x0\n"
+                     "isb\n"
+                     "mov x0, #0xF000\n"
                      "movk x0, #0xFFFE, lsl #16\n"
                      "mov sp, x0\n"
                      "bl main_loop\n"
@@ -88,9 +123,12 @@ typedef struct {
     u32 link;        /* the link as last reported: 0 up, 5:4 the speed */
     u32 clock;       /* GEM3_REF_CTRL as psu_init left it: the gigabit's 125 MHz */
     u32 rx_next;     /* the GEM's next receive descriptor */
+    u32 frame;       /* the frame count last streamed */
+    u32 ip_id;       /* the stream's next IPv4 identification */
+    u32 sending;     /* a frame given to the GEM, its sending not yet seen complete */
 } relay_t;
 
-enum { STAGE, PHY_ID, LINK, SENT, RECEIVED, DROPPED };
+enum { STAGE, PHY_ID, LINK, SENT, RECEIVED, DROPPED, INPUTS };
 static void status(u32 field, u32 value) { write32(OCM_STATUS + 4 * field, value); }
 static void count(u32 field) { write32(OCM_STATUS + 4 * field, read32(OCM_STATUS + 4 * field) + 1); }
 
@@ -165,7 +203,9 @@ static void gem_start(u32 loopback) {
         write32(RX_RING + 8 * i + 4, 0);
     }
     write32(TX_RING, TX_BUFFER);
-    write32(TX_RING + 4, 1u << 31 | 1u << 30);
+    write32(TX_RING + 4, 1u << 31);
+    write32(TX_RING + 8, 0);
+    write32(TX_RING + 12, 1u << 31 | 1u << 30 | 1u << 15);
     write32(DUMMY_RING, 3u);                          /* (an RX descriptor used and last) */
     write32(DUMMY_RING + 4, 1u << 31 | 1u << 30);     /* (a TX one) */
     write32(DUMMY_RING + 8, 1u << 31 | 1u << 30);
@@ -179,41 +219,124 @@ static void gem_start(u32 loopback) {
     write32(GEM + NET_CTRL, 1u << 4 | 1u << 2 | 1u << 3 | (loopback ? 1u << 1 : 0u));
 }
 
+/* the GEM idle: no frame sent, or the last one's sending complete (TX_STATUS bit 5, then cleared) */
+static u32 transmit_idle(relay_t *relay) {
+    if (relay->sending && (read32(GEM + TX_STATUS) & 0x20u)) {
+        write32(GEM + TX_STATUS, 0xFFu);
+        relay->sending = 0;
+    }
+    return !relay->sending;
+}
+
+/* TX_BUFFER's frame of length bytes out: the frame's descriptor the GEM's, the queue back at its start (the GEM
+ * stopped on the second, used) */
+static void gem_send(relay_t *relay, u32 length) {
+    write32(TX_RING + 4, length | 1u << 15);                   /* the GEM's to send: used clear */
+    write32(GEM + TX_QUEUE, TX_RING);
+    __asm__ volatile("dsb sy" ::: "memory");                   /* (the frame in the OCM before the GEM looks) */
+    write32(GEM + NET_CTRL, read32(GEM + NET_CTRL) | 1u << 9);
+    relay->sending = 1;
+    count(SENT);
+}
+
 /* the core's oldest frame out, when one waits and the GEM is idle */
-static void transmit(const relay_t *relay) {
+static void transmit(relay_t *relay) {
     u32 tx = read32(RELAY_TX), tail = tx & 31u, head = tx >> 16 & 31u;
-    if (head == tail || !(read32(TX_RING + 4) >> 31)) return;
+    if (head == tail || !transmit_idle(relay)) return;
     u32 slot = TRANSMIT_SLOTS + 2048u * (head & 15u), length = read32(slot);
     if (length >= 14u && length <= 1514u && (relay->link & 1u)) {
         for (u32 k = 0; k < (length + 3u) / 4u; k++) write32(TX_BUFFER + 4 * k, read32(slot + 4 + 4 * k));
-        write32(TX_RING + 4, length | 1u << 15 | 1u << 30);   /* the GEM's to send: used clear */
-        __asm__ volatile("dsb sy" ::: "memory");               /* (the frame in the OCM before the GEM looks) */
-        write32(GEM + NET_CTRL, read32(GEM + NET_CTRL) | 1u << 9);
-        count(SENT);
+        gem_send(relay, length);
     } else count(DROPPED);
     write32(RELAY_TX, ((head + 1u) & 31u) << 16);
 }
 
-/* the GEM's received frames into the core's receive ring */
+/* one piece of the display's frame into TX_BUFFER (the OCM written a byte at a time: the header's 58 bytes leave
+ * the piece unaligned) and out */
+static void stream_piece(relay_t *relay, u32 offset, u32 bytes) {
+    u32 p = TX_BUFFER, sum = 0;
+    for (u32 k = 0; k < 6; k++) write8(p + k, 0xFFu);          /* Ethernet: to everyone */
+    put32le(p + 6, MAC_ADDRESS_LOW);
+    write8(p + 10, MAC_ADDRESS_HIGH);
+    write8(p + 11, MAC_ADDRESS_HIGH >> 8);
+    put16(p + 12, 0x0800u);
+    u32 ip[10] = {0x4500u, 20u + 8u + 16u + bytes, relay->ip_id++ & 0xFFFFu, 0x4000u, 64u << 8 | 17u, 0,
+                  169u << 8 | 254u, 77u << 8 | 2u, 0xFFFFu, 0xFFFFu};   /* IPv4: don't fragment, TTL 64, UDP */
+    for (u32 k = 0; k < 10; k++) sum += ip[k];
+    while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+    ip[5] = ~sum & 0xFFFFu;
+    for (u32 k = 0; k < 10; k++) put16(p + 14 + 2 * k, ip[k]);
+    put16(p + 34, STREAM_PORT);                                 /* UDP: its checksum none */
+    put16(p + 36, STREAM_PORT);
+    put16(p + 38, 8u + 16u + bytes);
+    put16(p + 40, 0);
+    put32le(p + 42, STREAM_MAGIC);
+    put32le(p + 46, relay->frame);
+    put32le(p + 50, offset);
+    put32le(p + 54, WHOLE_BYTES);
+    for (u32 k = offset; k < offset + bytes; k++) {
+        u32 at = p + HEADER_BYTES + k - offset;
+        if (k < PALETTE_BYTES) write8(at, read32(BOARD_PALETTE + 4 * (k / 3u)) >> 8 * (2u - k % 3u));
+        else if ((k - PALETTE_BYTES) % 4u == 0) put32le(at, read32(BOARD_VRAM + k - PALETTE_BYTES));
+    }
+    gem_send(relay, HEADER_BYTES + bytes);
+}
+
+/* the display out when the board's frame count has moved on: every piece, each once the GEM is idle */
+static void stream(relay_t *relay) {
+    u32 frame = read32(BOARD_FRAME);
+    if (frame == relay->frame || !(relay->link & 1u)) return;
+    relay->frame = frame;
+    for (u32 offset = 0; offset < WHOLE_BYTES; offset += PIECE_BYTES) {
+        while (!transmit_idle(relay)) {}
+        stream_piece(relay, offset, WHOLE_BYTES - offset < PIECE_BYTES ? WHOLE_BYTES - offset : PIECE_BYTES);
+    }
+}
+
+/* the byte at an address (the buffers read a word at a time: the memory is the device's, as the MMU is off) */
+static u32 byte_at(u32 address) { return read32(address & ~3u) >> 8 * (address & 3u) & 0xFFu; }
+static u32 big16(u32 address) { return byte_at(address) << 8 | byte_at(address + 1); }
+
+/* a frame from the laptop's keyboard or mouse: an IPv4 UDP datagram to INPUT_PORT, "HKEY" or "HMOU", then its
+ * bytes, each pushed to the device while it has room (the rest dropped); 1 when the frame was one */
+static u32 input(u32 frame, u32 length) {
+    if (length < 14u + 20u + 8u + 4u || big16(frame + 12) != 0x0800u || byte_at(frame + 14 + 9) != 17u) return 0;
+    u32 udp = frame + 14 + 4 * (byte_at(frame + 14) & 15u);
+    if (big16(udp + 2) != INPUT_PORT) return 0;
+    u32 end = udp + big16(udp + 4), payload = udp + 8;   /* (the UDP length: a short frame's padding is not ours) */
+    if (end > frame + length || payload + 4 > end) return 0;
+    u32 magic = byte_at(payload) | byte_at(payload + 1) << 8 | byte_at(payload + 2) << 16 | byte_at(payload + 3) << 24;
+    u32 device = magic == 0x59454B48u ? RELAY_KEYBOARD : magic == 0x554F4D48u ? RELAY_MOUSE : 0;   /* HKEY, HMOU */
+    if (!device) return 0;
+    for (u32 p = payload + 4; p < end && read32(device) != 0; p++) write32(device, byte_at(p));
+    count(INPUTS);
+    return 1;
+}
+
+/* the GEM's received frames: the laptop's keys and mouse to their devices, the others into the core's receive
+ * ring */
 static void receive(relay_t *relay) {
     u32 descriptor = RX_RING + 8 * relay->rx_next, address = read32(descriptor);
     if (!(address & 1u)) return;
-    u32 length = read32(descriptor + 4) & 0x1FFFu, rx = read32(RELAY_RX), head = rx & 31u, tail = rx >> 16 & 31u;
-    if (((tail - head) & 31u) < 16u && length <= 1514u) {
-        u32 slot = RECEIVE_SLOTS + 2048u * (tail & 15u), buffer = address & ~3u;
-        write32(slot, length);
-        for (u32 k = 0; k < (length + 3u) / 4u; k++) write32(slot + 4 + 4 * k, read32(buffer + 4 * k));
-        write32(RELAY_RX, ((tail + 1u) & 31u) << 16);
-        count(RECEIVED);
-    } else count(DROPPED);
+    u32 length = read32(descriptor + 4) & 0x1FFFu, buffer = address & ~3u;
+    if (!input(buffer, length)) {
+        u32 rx = read32(RELAY_RX), head = rx & 31u, tail = rx >> 16 & 31u;
+        if (((tail - head) & 31u) < 16u && length <= 1514u) {
+            u32 slot = RECEIVE_SLOTS + 2048u * (tail & 15u);
+            write32(slot, length);
+            for (u32 k = 0; k < (length + 3u) / 4u; k++) write32(slot + 4 + 4 * k, read32(buffer + 4 * k));
+            write32(RELAY_RX, ((tail + 1u) & 31u) << 16);
+            count(RECEIVED);
+        } else count(DROPPED);
+    }
     write32(descriptor + 4, 0);
     write32(descriptor, address & ~1u);               /* the GEM's again */
     relay->rx_next = (relay->rx_next + 1u) % RX_COUNT;
 }
 
 __attribute__((used)) static void main_loop(void) {
-    relay_t relay = {read32(OCM_MODE), 0xFFFFFFFFu, read32(GEM3_REF_CTRL), 0};
-    for (u32 field = STAGE; field <= DROPPED; field++) status(field, 0);
+    relay_t relay = {read32(OCM_MODE), 0xFFFFFFFFu, read32(GEM3_REF_CTRL), 0, 0, 0, 0};
+    for (u32 field = STAGE; field <= INPUTS; field++) status(field, 0);
     status(STAGE, 1);
     write32(RELAY_MAC_LOW, MAC_ADDRESS_LOW);
     write32(RELAY_MAC_HIGH, MAC_ADDRESS_HIGH);
@@ -226,5 +349,6 @@ __attribute__((used)) static void main_loop(void) {
         if ((n & 0xFFFFu) == 0) link_update(&relay);
         transmit(&relay);
         receive(&relay);
+        stream(&relay);
     }
 }

@@ -12,7 +12,7 @@
 #   URL        the hw_server (e.g. tcp:localhost:3121)
 #   WORK       tools/quake_board.sh's directory (quake_top.bit, psu_init.tcl)
 #   QUAKE_DIR  build/quake (quake.bin, args.txt, id1/pak0.pak; or build/quake_real_time's binary in its place)
-#   FRAME      the frame to stop at and save, 0 for none (Quake runs to its end), or live
+#   FRAME      the frame to stop at and save, 0 for none (Quake runs to its end, or on until stopped), or live
 #   OUT_DIR    where the screen, the palette and the console go
 #   RELAY      build/relay/relay.bin (tools/relay/build.sh's), or none
 #   MODE       the relay's mode word (default 0)
@@ -21,11 +21,13 @@ set ddr_base 0x10000000
 set board 0xA0000000
 set control [expr {$board + 0x18000}]
 
-# the relay's status block (relay.c's): its stage, the PHY's identifier, the link, frames sent, received, dropped
+# the relay's status block (relay.c's): its stage, the PHY's identifier, the link, frames sent, received, dropped,
+# and the laptop's key and mouse datagrams
 proc relay_report {at} {
-  lassign [mrd -value $at 6] stage phy link sent received dropped
-  format "stage %d, PHY %08X, link %s at %s Mb/s, %d sent, %d received, %d dropped" $stage $phy \
-    [expr {$link & 1 ? "up" : "down"}] [lindex {10 100 1000 ?} [expr {$link >> 4 & 3}]] $sent $received $dropped
+  lassign [mrd -value $at 7] stage phy link sent received dropped inputs
+  format "stage %d, PHY %08X, link %s at %s Mb/s, %d sent, %d received, %d dropped, %d key or mouse datagrams" \
+    $stage $phy [expr {$link & 1 ? "up" : "down"}] [lindex {10 100 1000 ?} [expr {$link >> 4 & 3}]] $sent $received \
+    $dropped $inputs
 }
 
 connect -url $url
@@ -66,11 +68,14 @@ proc save_screen {board out} {
   file rename -force $out/palette.part $out/palette.bin
   file rename -force $out/vram.part $out/vram.bin
 }
-# runs the core until it pauses at the stop frame (true) or halts (false), printing each frame's clocks
+# runs the core until it pauses at the stop frame (true) or halts (false), printing each frame's clocks (and,
+# with the relay, its status every 5 seconds)
 proc run_to_stop {control} {
-  global seen last
+  global seen last relay relay_status
+  set polls 0
   while {([mrd -value $control] & 2) == 0} {
     after 200
+    if {$relay ne "" && [incr polls] % 25 == 0} { puts "relay: [relay_report $relay_status]" }
     set now [mrd -value [expr {$control + 8}]]
     if {$now != $seen} {
       set at [mrd -value [expr {$control + 0x1C}]]

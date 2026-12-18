@@ -17,7 +17,7 @@
 #define TRANSMIT_SLOTS ((unsigned char *)0xF0000000UL)   /* 16 of 2 KB: a length dword, then the frame */
 #define RECEIVE_SLOTS  ((unsigned char *)0xF0008000UL)
 
-#define STREAM_PORT  5050
+#define STREAM_PORT  29050
 #define STREAM_MAGIC 0x4F525048UL   /* "HPRO" */
 #define PIECE_BYTES  1456           /* a piece's data: 1500 less IP's 20, UDP's 8 and our 16 */
 #define HEADER_BYTES 58             /* Ethernet 14, IP 20, UDP 8, ours 16 */

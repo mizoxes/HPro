@@ -45,13 +45,13 @@ brief.
 
 ## Where the design stands
 
-As of 2026-12-16: milestones M1 to M5 are built, and M6's segments,
-protection and faults, external events and paging (M6a to M6e). That covers
-the whole integer instruction set and the whole x87 out of order, branch
-prediction with resteer at the branch, the write-back data cache on the i486
-bus, the code cache and self-modifying code, and paging with its faults
-exact. Every instruction built is at or under the Pentium Pro's clocks. The
-core runs its test programs on a test board in simulation, ready for the
-ZCU104 (chapter 19), and debug is built (M6f: the debug registers, single
-step and breakpoints, 15.7). The cache's system side (M6g) comes next, then
-Quake on the ZCU104 (M7).
+As of 2026-12-18: milestones M1 to M7 are built, and M8a (the x87's 108-bit
+words). That covers the whole integer instruction set and the whole x87 out
+of order, branch prediction with resteer at the branch, the write-back data
+cache on the i486 bus, the code cache and self-modifying code, paging with
+its faults exact, the system's events, debug, and every instruction at or
+under the Pentium Pro's clocks. On the ZCU104 at 150 MHz the core runs Quake
+at 45.4 fps (id's assembly renderer), with a network card, a keyboard and a
+mouse of its own and its display streamed to a laptop (21.4). Next: the
+microcoded x87's flows (M8b to M8d, 21.5), DMA beside the core (M6g's
+remaining item), the generic chip (M7d) and 200 MHz.

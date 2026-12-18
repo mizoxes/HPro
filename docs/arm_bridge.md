@@ -8,12 +8,12 @@ Status (2026-12-18):
 
 | Part | State |
 |---|---|
-| The NIC (`rtl/chipset/nic.sv`) | Written. Passes `make board_nic` in simulation. Not yet on the board |
-| The relay (`tools/relay/relay.c`) | Written and compiled (2.4 KB). Not yet run on the board |
-| Quake's stream (`tests/quake/net_board.c`) | Written and compiled (`make quake_stream`). Not yet run on the board |
-| The viewer (`tools/quake_stream.py`) | Written and checked here with synthetic frames |
-| The keyboard (sections 8-9) | Designed, not built |
-| The mouse (section 10) | Designed, not built |
+| The NIC (`rtl/chipset/nic.sv`) | On the board: the link up at 1000 Mb/s, frames out to the laptop |
+| The relay (`tools/relay/relay.c`) | On the board: forwarding the core's frames, the laptop's frames in. Its display stream and its input path are built, not yet run there |
+| Quake's own stream (`tests/quake/net_board.c`, `make quake_stream`) | On the board: Quake's demos live on the laptop at about 35 fps. The bring-up build only: the relay's display stream replaces it |
+| The viewer (`tools/quake_stream.py`) | On the laptop: shows the stream; sends keys and mouse (not yet run against the board) |
+| The display stream (section 4) | Built: the VRAM's scan-out copy, the relay's `stream`. Bitstream building |
+| The keyboard and mouse (sections 8-10) | Built: `make board_ps2` passes in simulation; Quake's driver `tests/quake/in_board.c` (`make quake_play`). Bitstream building |
 | USB keyboard and mouse (section 11) | Planned |
 
 ## 1. Why the ARM is in the middle
@@ -42,14 +42,22 @@ moves bytes and has no say in what they mean. The keyboard and mouse follow
 the same idea. The core sees HSoC's own PS/2 controllers, and the ARM only
 feeds the wire.
 
+The **display** is option 2 after all, and rightly so (the user's choice,
+2026-12-18): a monitor is outside the core too. The display controller's
+VRAM has a scan-out copy, which the ARM reads as a monitor would, and it
+streams that to the laptop. So the laptop shows what the core drew into the
+VRAM, Quake needs no network code to be seen, and the core's frame time
+carries none of the streaming. Later the same copy feeds a real monitor
+through the ZCU104's DisplayPort.
+
 ```
                  FPGA fabric (the Quake board)                    |  processing system (ARM)
                                                                   |
   core --I/O 160h, F0000000h--> NIC --------- host window --------+--> relay.c on A53 #0 --> GEM3 --> PHY --> RJ45
-  core <--IRQ 6 (HIC)---------- NIC  (A0020000h-A003FFFFh)        |        |
-                                                                  |        | (keys, mouse: designed)
-  core --I/O E0h, IRQ 5-------> kbc.sv <--CLK/DATA-- PS/2 keyboard <--------+
-  core --I/O (free), IRQ (free)-> kbc.sv <--CLK/DATA-- PS/2 mouse  <--------+
+  core <--IRQ 6 (HIC)---------- NIC  (A0020000h-A003FFFFh)        |     ^  |
+  core --E0000000h--> VRAM's scan-out copy, palette (A0000000h) ---+-----+  | (keys, mouse)
+  core --I/O E0h, IRQ 5-------> kbc.sv <--CLK/DATA-- ps2_device (keyboard) <-+
+  core --I/O 180h, IRQ 7------> kbc.sv <--CLK/DATA-- ps2_device (mouse)    <-+
 ```
 
 ## 2. The NIC (`rtl/chipset/nic.sv`)
@@ -160,8 +168,10 @@ Three functions, in C, with no operating system under them:
 - `NET_Receive(frame)`: if HEAD != TAIL, copies slot `HEAD & 15` out, writes
   HEAD + 1 and returns the length; else returns 0.
 
-The stream (QUAKE_STREAM builds only) is `NET_StreamFrame`. VID_Update calls
-it after each frame. It does nothing while the link is down, so a timed run
+The stream (QUAKE_STREAM builds only: `make quake_stream`, the bring-up
+build that first showed Quake on the laptop; the relay's display stream
+replaces it, and it goes once that runs on the board) is `NET_StreamFrame`.
+VID_Update calls it after each frame. It does nothing while the link is down, so a timed run
 with no cable is not slowed. Otherwise it:
 1. gives back any received frames unread (Quake listens to nothing yet);
 2. copies the palette (768 bytes) and the 320x200 pixels into one 64,768-byte
@@ -169,6 +179,12 @@ with no cable is not slowed. Otherwise it:
 3. sends that buffer as 45 UDP broadcasts.
 
 ## 4. The stream's packets
+
+The relay sends them (`stream`): each time the board's frame count (the
+core's OUT B4h after each frame) moves on, it reads the palette (A0010000h,
+256 words of 00RRGGBBh) and the VRAM's scan-out copy (A0000000h, a byte a
+pixel) and sends the frame in pieces. The bring-up build's Quake sends the
+same packets itself.
 
 Each piece is an ordinary Ethernet + IPv4 + UDP frame, 1,514 bytes at most.
 It needs no IP set-up on the laptop: it is a broadcast from a link-local
@@ -180,7 +196,7 @@ address, and any socket bound to the port receives it.
 | 6-11 | source MAC | the board's, 02:48:50:52:4F:01 (locally administered) |
 | 12-13 | EtherType | 0800h, IPv4 |
 | 14-33 | IPv4 header | 20 bytes, no options; don't-fragment; TTL 64; UDP; from 169.254.77.2 to 255.255.255.255; checksum computed |
-| 34-41 | UDP header | port 5050 to 5050; length; checksum 0 (none, allowed in IPv4) |
+| 34-41 | UDP header | port 29050 to 29050; length; checksum 0 (none, allowed in IPv4) |
 | 42-45 | magic | "HPRO" |
 | 46-49 | frame | Quake's frame count since the stream began (little-endian) |
 | 50-53 | offset | where this piece goes in the 64,768-byte whole |
@@ -191,17 +207,30 @@ address, and any socket bound to the port receives it.
 UDP's 8 and our 16. The last piece of each frame is shorter.
 
 **The viewer** (`tools/quake_stream.py`) runs on the laptop with Python's
-standard library alone. It listens on UDP 5050 and puts each frame's pieces
-together by offset. A frame counts as whole when its bytes add up to the
-total; a newer frame number drops an older, incomplete one. It serves a page
-at http://localhost:8321/ that fetches the newest whole frame, draws it
-through its palette on a canvas, and shows the rate it sees.
+standard library alone. It listens on UDP 29050 and puts each frame's pieces
+together by offset, each offset counted once (a piece that comes twice is
+not counted twice). A frame counts as whole when its pieces cover the total;
+a newer frame number drops an older, incomplete one. Every two seconds it
+prints what came: the datagrams, the stream's, those refused, the frames
+made whole. It serves a page at http://localhost:8321/ that fetches the
+newest whole frame, draws it through its palette on a canvas, and shows the
+rate it sees.
+
+The ports were 5050 and 5051 at first; on the user's laptop another program
+held UDP 5050 (Windows refused the bind: WinError 10013), so they are 29050
+and 29051, below Windows's dynamic ports.
 
 ## 5. The relay (`tools/relay/relay.c`)
 
 A bare-metal program for **A53 core 0**: no operating system, no library,
-one C file. It runs with the MMU and caches off, so every load and store
-goes straight to the device or memory it names.
+one C file. It runs with the MMU and the data cache off, so every load and
+store goes straight to the device or memory it names. The instruction cache
+is on (with the MMU off, instructions are then fetched as cacheable memory):
+an uncached fetch from the OCM costs about 87 ns.
+
+Measured on the board (the CPU's cycle counter, 1.2 GHz): a read through the
+host window takes about 120 ns, an OCM read 87 ns, an OCM write 16 ns. So a
+1,514-byte frame crosses in about 50 us.
 
 ### Where things are
 
@@ -209,7 +238,7 @@ goes straight to the device or memory it names.
 |---|---|
 | FFFC0000h | the program (OCM, the PS's 256 KB on-chip RAM); its first bytes are `start` |
 | FFFD0000h | the GEM's 16 receive descriptors |
-| FFFD0100h | the GEM's transmit descriptor (one) |
+| FFFD0100h | the GEM's transmit descriptors: the frame's, then one marked used and last, where the GEM stops |
 | FFFD0180h | dummy descriptors for the GEM's other queues (marked used: idle) |
 | FFFD1000h | 16 receive buffers of 1,536 bytes |
 | FFFDB000h | the transmit buffer |
@@ -218,21 +247,24 @@ goes straight to the device or memory it names.
 | FFFEFF10h | **the status block** (the relay writes it; xsdb reads it) |
 | FF0E0000h | GEM3's registers |
 | FF5E005Ch | GEM3_REF_CTRL, the GEM's transmit clock |
-| A0020000h-A0030013h | the NIC, through the host window |
+| A0000000h, A0010000h, A0018008h | the display: the VRAM's scan-out copy, the palette, the frame count |
+| A0020000h-A003001Bh | the NIC and the PS/2 devices' registers, through the host window |
 
 The mode word: bit 0 turns on the GEM's **local loopback**, which sends its
 own frames back to itself without the PHY and reports the link up. That lets
 the board check itself with no cable. Bit 1 reports the link up whatever the
 PHY says.
 
-The status block, six dwords: the stage reached (1 started, 2 GEM up, 3
+The status block, seven dwords: the stage reached (1 started, 2 GEM up, 3
 running), the PHY's identifier (2000A231h is the DP83867), the link (bit 0
-up, 5:4 the speed), and the counts of frames sent, received and dropped.
+up, 5:4 the speed), the counts of frames sent, received and dropped, and the
+count of key and mouse datagrams.
 
 ### What it does
 
-1. **Start.** `start` points SP at FFFEF000h and calls `main_loop`. It is
-   naked assembly, the image's first bytes.
+1. **Start.** `start` turns the instruction cache on, points SP at
+   FFFEF000h and calls `main_loop`. It is naked assembly, the image's first
+   bytes.
 2. **The MAC address** goes into the NIC's relay registers, for the core.
 3. **The GEM** (`gem_start`):
    - stopped, its interrupts masked (the relay polls);
@@ -255,16 +287,25 @@ up, 5:4 the speed), and the counts of frames sent, received and dropped.
      125 MHz from psu_init for 1000 Mb/s, the divisor five times larger
      (25 MHz) for 100, fifty times (2.5 MHz) for 10. The NIC's LINK
      register is updated too;
-   - **transmit**: if the core's transmit ring holds a frame and the GEM's
-     descriptor is free (its used bit set), copy the frame from the NIC to
-     the transmit buffer, hand the descriptor to the GEM, start it (with a
-     `dsb` first, so the copy is complete before the GEM reads), and move
-     the NIC's HEAD on. A frame with a bad length, or sent while the link
-     is down, is counted as dropped;
+   - **transmit**: if the core's transmit ring holds a frame and the GEM is
+     idle (no frame given it, or TX_STATUS says the last one's sending is
+     complete), copy the frame from the NIC to the transmit buffer, give
+     the frame's descriptor to the GEM, point its queue back at the first
+     descriptor, start it (with a `dsb` first, so the copy is complete
+     before the GEM reads), and move the NIC's HEAD on. A frame with a bad
+     length, or sent while the link is down, is counted as dropped. (With
+     one descriptor that wrapped to itself, the GEM sent each frame several
+     times over before it saw the descriptor used: the laptop got about
+     7 copies of each. The second, used descriptor stops it, as in U-Boot's
+     zynq_gem);
    - **receive**: if the next GEM receive descriptor is used (a frame
-     arrived), copy the frame into the NIC's receive slot at TAIL and move
-     TAIL on. If the core's ring is full, it is dropped. Either way the
-     descriptor goes back to the GEM.
+     arrived), a key or mouse datagram (UDP to 29051, "HKEY" or "HMOU") has
+     its bytes pushed to that PS/2 device while it has room; any other
+     frame is copied into the NIC's receive slot at TAIL, TAIL moved on, or
+     dropped if the core's ring is full. Either way the descriptor goes
+     back to the GEM;
+   - **the display**: when the board's frame count has moved on, the frame
+     is streamed (section 4).
 
 ### Built without a linker
 
@@ -292,11 +333,17 @@ With its RELAY argument, after Quake is loaded:
 
 See docs/board_guide.md section 7 for the commands. In short:
 - `tools/relay/build.sh build/relay` builds the relay;
-- `make quake_stream` builds the streaming Quake;
-- `tools/quake_board.sh` builds the bitstream with the NIC;
-- `quake_board.tcl ... build/relay/relay.bin 1` runs it in loopback mode;
-- drop the `1` with a cable to the laptop, and run `python
-  tools\quake_stream.py` there.
+- `make quake_play` builds Quake with the keyboard and mouse (`make
+  quake_stream`: the bring-up build that sends its own frames);
+- `tools/quake_board.sh` builds the bitstream;
+- `quake_board.tcl URL WORK build/quake_play 0 OUT build/relay/relay.bin`
+  runs it until stopped (FRAME 0), printing the relay's status every five
+  seconds; mode `1` is the loopback;
+- with a cable to the laptop, run the viewer there with Windows's Python (not
+  WSL's: WSL is behind its own network and doesn't get the broadcasts):
+  `python \\wsl.localhost\Ubuntu\home\axiom\HPro\tools\quake_stream.py`, and
+  open http://localhost:8321/. Windows gives the Ethernet adapter a
+  169.254.x.x address on its own, about a minute after the cable.
 
 ## 7. How it is checked
 
@@ -309,100 +356,124 @@ See docs/board_guide.md section 7 for the commands. In short:
   - the core checks each echo in the NIC's interrupt handler (line 6,
     vector 26h), then checks that STATUS's sent bit is set and clears.
 
-  Without the bench's relay it fails ("the link not up"), as it must.
-- **The relay's loopback mode** checks the board's whole path with no cable.
-  With the core streaming, sent and received should rise together.
+  Without the bench's relay it fails ("the link not up"), as it must. It
+  also writes a word into the VRAM, which the bench must read through the
+  host window while the core runs: the scan-out copy the relay streams.
+- **`make board_ps2`** runs `tests/board/ps2.S`: both controllers set up, the
+  keyboard's reset (FA AA), the mouse's reset, identify and enable (FA AA 00,
+  FA 00, FA), then a key (1C F0 1C) and a mouse packet the bench pushes as
+  the relay does, every byte taken by interrupt.
+- **The relay's loopback mode** checks the GEM and the relay with no cable.
+  With the core streaming, sent rises by 46 a frame. Received comes back in
+  490-byte pieces (the GEM's loopback at gigabit), so its counts mean
+  little; with a cable, the laptop's own frames arrive whole.
 - **The viewer** was checked here with synthetic frames, sent over UDP and
   read back byte for byte.
 
-## 8. The keyboard (designed)
+## 8. The keyboard
 
-The goal: the laptop's keys reach the core through **HSoC's own keyboard
-controller**, `kbc.sv` (I/O E0h, HIC line 5), unchanged. The core should see
-a real PS/2 keyboard on a real controller, not a network protocol.
+The laptop's keys reach the core through **HSoC's own keyboard controller**,
+`kbc.sv` (I/O E0h, HIC line 5), unchanged. The core sees a real PS/2
+keyboard on a real controller, not a network protocol.
 
 ```
-browser keydown/keyup --> quake_stream.py --UDP 5051--> GEM --> relay --> PS/2 keyboard (fabric) --CLK/DATA--> kbc.sv --IRQ 5--> core
+browser keydown/keyup --> quake_stream.py --UDP 29051--> GEM --> relay --> ps2_device (fabric) --CLK/DATA--> kbc.sv --IRQ 5--> core
 ```
 
 **What HSoC gives us** (read, never changed; brought over as the HIC and
 HIT were):
-- `rtl/board/kbc.sv`, the controller itself, with its C model
-  (`board/chipset/kbc`). It comes into `rtl/chipset/` unchanged.
+- `rtl/board/kbc.sv`, the controller itself: in `rtl/chipset/kbc.sv`,
+  unchanged but for a first line naming where it came from.
 - `board/sim/ps2kbd`, a PS/2 keyboard **model** in C (simulation only),
-  written apart from the controller to check it. It is the exact
-  behaviour our fabric keyboard must have:
+  written apart from the controller to check it. Our fabric device follows
+  its behaviour:
   - its clock timing;
   - sending only after both lines are high for 50 us;
   - a frame aborted by an inhibit and sent again;
-  - its answers: FF reset gives FA AA, ED gives FA FA, EE gives EE, F2
-    gives FA AB 83, a parity error gives FE, anything else FA.
+  - its answers: FF reset gives FA AA, ED gives FA and takes an argument,
+    EE gives EE, F2 gives FA AB 83, a parity error gives FE, anything else FA.
 - The wiring, from HSoC's `chipset.sv`: each line is the wired AND of both
   sides' pull-downs (`ps2_clock = !(kbc_clock_low || device_clock_low)`),
-  and the controller's interrupt is the HIC's line 5. That leaves line 6
-  for the NIC and line 7 for the mouse.
+  and the controller's interrupt is the HIC's line 5.
 
-HSoC has no mouse port and no PS/2 device in hardware. The fabric keyboard
-is new, written from `ps2kbd`'s behaviour and checked against it.
+**The fabric device** (`rtl/chipset/ps2_device.sv`, new: HSoC has none in
+hardware) is the *device's* side of a PS/2 wire. It holds a FIFO of 16 bytes
+the relay pushes. For each byte it clocks out a frame of 11 bits (a start
+bit, 8 data bits LSB first, odd parity, a stop bit) at about 12.5 kHz, as a
+keyboard does. It also listens: when the controller sends a command
+(inhibit, request to send, bits), it clocks the bits in, ACKs, and answers
+first, ahead of the FIFO. Its MOUSE parameter gives it a mouse's answers
+(section 10).
 
-- **The fabric keyboard** (`ps2_keyboard.sv`, to be written) is the
-  *device's* side of a PS/2 wire, as `ps2kbd` is. It holds a FIFO of bytes. For each byte it
-  clocks out a frame of 11 bits: a start bit, 8 data bits LSB first, odd
-  parity and a stop bit, at about 12.5 kHz, as a keyboard does. It also
-  listens: when the controller sends a command (inhibit, request to send,
-  bits), it clocks the bits in, ACKs, and answers as a keyboard does: FAh for
-  any command, then AAh after a reset (FFh). That exercises `kbc.sv`'s
-  receive and transmit paths as real hardware would.
-- **The relay** gets one more job. A UDP datagram to port 5051 whose payload
-  starts "HKEY" goes to the keyboard instead of the NIC: its bytes are
-  written to a relay register that pushes them into the fabric keyboard's
-  FIFO. Every other frame still goes to the NIC.
-- **The viewer** catches `keydown` and `keyup` on its page and maps each
-  browser key code to its **set 2** scan code:
-  - a press sends the make code (e.g. 1Ch for A);
-  - a release sends F0h then the make code;
-  - extended keys get E0h first (the arrows, for example).
+**The relay** pushes each key datagram's bytes into the device (section 9).
 
-  Each event is one small broadcast.
-- **Quake's keyboard driver** follows HSoC's `tests/programs/kbd.asm`:
-  - enable the controller and its receive interrupt;
-  - on IRQ 5, pop the bytes, decode set 2 (F0h means release, E0h means
-    extended), and call `Key_Event(key, down)`.
-- **A playable build**: the timedemo ignores keys, so a build that starts a
-  map (`+map e1m1`) is needed, timed by the HIT.
+**The viewer** catches `keydown` and `keyup` on its page and maps each
+browser key code to its **set 2** scan code:
+- a press sends the make code (e.g. 1Ch for A);
+- a release sends F0h then the make code;
+- extended keys get E0h first (the arrows, for example).
+
+Each event is one small broadcast, posted from the page to the viewer's
+server, which sends it.
+
+**Quake's driver** (`tests/quake/in_board.c`, the port's, as id's in_dos.c
+was DOS's; id's sources stay untouched):
+- `IN_Init` sets both controllers' clock (TCLK 150 bus clocks a
+  microsecond), turns the mouse's reports on, loads a flat GDT and an IDT
+  of its own (vectors 25h and 27h the controllers', any other a halt),
+  unmasks HIC lines 5 and 7 and enables interrupts;
+- each controller's interrupt pops every byte waiting into a ring of 256
+  (the controller holds only 8 and drops the rest, so the bytes must be
+  taken as they come);
+- `Sys_SendKeyEvents`, once a frame, decodes the ring's set 2 (F0h a
+  release, E0h an extended key) into `Key_Event(key, down)`.
+
+**The playable build** is `make quake_play`: the assembly build timed by the
+HIT, with no argument line, so Quake plays its demos until a key brings up
+the menu, where a new game starts.
 
 Latency: the network adds about a millisecond, and the PS/2 wire about 1 ms
-a byte; a key press is two to three bytes.
+a byte; a key press is one to three bytes.
 
-## 9. The keyboard's registers (to be built)
+## 9. The PS/2 devices' registers
 
-One more relay register, after LINK:
+Two more relay registers, after LINK:
 
 | Address | Register | Bits |
 |---|---|---|
-| A0030014h | KEYS | write: bits 7:0 pushed into the keyboard's FIFO; read: bits 3:0 the FIFO's free entries |
+| A0030014h | KEYBOARD | write: bits 7:0 pushed into the keyboard device's FIFO; read: its free entries (0-16) |
+| A0030018h | MOUSE | the same for the mouse device |
 
-## 10. The mouse (designed)
+The relay pushes a datagram's bytes while the read says there is room, and
+drops the rest.
+
+## 10. The mouse
 
 A PS/2 mouse uses the same wire as the keyboard. It sends **3-byte packets**
 instead of scan codes:
-1. the buttons, the movements' sign bits and overflow bits;
+1. the buttons (bit 0 left, 1 right, 2 middle), bit 3 always set, the
+   movements' sign bits (4 X, 5 Y) and overflow bits;
 2. X movement;
-3. Y movement.
+3. Y movement, up positive.
 
 - **A second `kbc.sv`**, unchanged, is the mouse's port, as the 8042 has a
-  second (aux) port. It goes at free ports and a free HIC line, an
-  extension to HSoC's chipset as the NIC is.
-- **A fabric PS/2 mouse**: the keyboard's device module with the mouse's
-  answers. It answers FAh to commands, and AAh 00h after a reset (00h is a
-  standard mouse's ID). It sends packets only after it receives F4h (enable
-  data reporting), as a real mouse does.
+  second (aux) port: at I/O **180h-19Fh**, HIC **line 7**. HSoC has no mouse
+  port, so this is an extension to its chipset, as the NIC is.
+- **A second `ps2_device`**, with MOUSE set: FA AA 00 after a reset (00h is
+  a standard mouse's ID), FA 00 for F2 (identify). It forwards the relay's
+  bytes only after F4h (enable data reporting), as a real mouse sends
+  packets only then; F5h stops them.
 - **The viewer** asks the browser for pointer lock on a click, so the mouse
-  moves Quake's view instead of the cursor. It sums `movementX` and
-  `movementY` and sends them, with the buttons, as PS/2 packets (port 5051,
-  "HMOU"). Browser Y grows downward and PS/2 Y grows upward, so it negates Y.
-- **Quake's mouse driver** collects each packet on the interrupt and adds the
-  movement to `mx` and `my`, which `IN_Move` turns into view angles.
+  moves Quake's view instead of the cursor (Esc frees it). Once a frame it
+  sends the summed `movementX` and `movementY` and the buttons as one PS/2
+  packet (port 29051, "HMOU"). Browser Y grows downward and PS/2 Y upward,
+  so it negates Y.
+- **Quake's driver** sends F4h in `IN_Init` and takes its FAh before the
+  interrupts are on, so no packet starts with it. `IN_Commands` gathers
+  whole packets (a first byte has bit 3 set: a stray byte is skipped until
+  one does), turns button changes into `K_MOUSE1-3` events and sums the
+  movement, which `IN_Move` turns into the view's yaw and pitch, as id's
+  in_dos.c does. Mouse look is on from the start.
 
 ## 11. USB keyboard and mouse plugged into the board (planned)
 
@@ -434,7 +505,9 @@ the host window, as the relay does.
 | Status stage stays 1 | The GEM didn't come up: GEM3's clock or reset (psu_init) |
 | PHY identifier FFFFFFFFh or 0 | MDIO: the PHY's address (12 on the ZCU104) or MDC's divisor |
 | Link down with a cable | Auto-negotiation; the laptop port's own link light; try mode 2 to force it |
-| Sent rises, the laptop sees nothing | The laptop's firewall (allow Python on UDP 5050); its interface; capture with Wireshark |
+| Sent rises, the laptop sees nothing | The laptop's firewall (allow UDP 29050); the adapter's 169.254 address (`ipconfig`); `Get-NetAdapterStatistics` (its broadcasts should climb by about 1,600 a second); the viewer's own two-second line |
+| The viewer can't bind its port (WinError 10013) | Another program holds it: `netstat -ano -p udp \| findstr :29050` |
+| Datagrams arrive, no frame whole | Pieces lost, or each piece many times over (the GEM resending: the relay's two descriptors) |
 | Sent stays 0 while Quake runs | The core never sends: STATUS.2 (the link, as the core sees it), or the wrong build (not `quake_stream`) |
 | Dropped rises in loopback | The core's receive ring full: it should give frames back each frame |
 | Frames arrive torn | The viewer only shows whole frames; a missing piece drops that frame (UDP has no resend) |
