@@ -217,10 +217,13 @@ their age. The model gives about 1.6% of a frame for it.
   core sees a real keyboard and mouse on real controllers. Quake's driver
   (tests/quake/in_board.c) takes the bytes by interrupt; `make board_ps2`
   checks the whole path in simulation.
-- **The display on the laptop** (2026-12-18). The VRAM has a scan-out copy,
-  written as the core's, that the host window reads at any time, as a
-  display controller scans its framebuffer. The relay streams it with the
-  palette each time a frame ends, in UDP broadcasts that
+- **The display on the laptop** (2026-12-18). The display is HSoC's display
+  controller (rtl/chipset/dc.sv, unchanged: its registers at I/O 120h, a
+  512 KB VRAM at E0000000h, its pixel-clock scan-out, its interrupt the HIC's
+  line 4), the first of M7d's devices. The host window reads its VRAM
+  through the controller's bus port, in the clocks the core leaves it free,
+  and the palette from a copy the board keeps by the controller's own index
+  rules. The relay streams them each time a frame ends, in UDP broadcasts that
   tools/quake_stream.py shows in a browser: what the core drew, with no
   network code in Quake. Quake streaming its frames itself
   (`make quake_stream`) brought the path up first: about 35 fps live on the

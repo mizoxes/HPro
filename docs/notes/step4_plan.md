@@ -2363,6 +2363,16 @@ programs in core_random, D21's rows, mutants.
   *Decided (2026-12-18): the stream's ports 29050 (the frames) and 29051 (the keys and mouse)*, not 5050 and
   5051: on the user's laptop another program held UDP 5050, and Windows refused the viewer's bind (WinError
   10013). Ports below Windows's dynamic range (49152 on) and away from Hyper-V's reserved blocks.
+  *Decided (2026-12-18): M7d starts with HSoC's display controller* (rtl/chipset/dc.sv, unchanged: registers at
+  I/O 120h-15Fh, a 512 KB VRAM mirrored in E0000000h-E00FFFFFh, START, PITCH, the timings, DBL, the vblank
+  interrupt on HIC line 4, a pixel-clock scan-out with RGB, the syncs and DE: what the ZCU104's DisplayPort live
+  input takes). Quake's port already programs it (mode 13h's 640x400 doubled at 70 Hz). It replaces the board's
+  64 KB VRAM and its scan-out copy: a 512 KB copy would not fit (the VRAM's two clocks need block RAM, about
+  114 of the 312 tiles, with 120 used), so the host reads the VRAM through the controller's bus port in the
+  clocks the core leaves it (each host word now asked, then taken, then presented), and the palette from a copy
+  the board keeps by the controller's index rules (it holds its own inside, readable only by moving the
+  core's index). Its pixel clock is the board's own until a monitor needs one; the scan-out waits for
+  DisplayPort.
   *Decided (2026-12-17): DMA beside the core, snooped.* A device is its own bus master (first-party DMA, as
   HSoC's SD controller and a PCI NIC; no central 8237-style controller), but on this board it reaches DDR4
   through its own port of the interconnect, at the same time as the core, not by HOLD/HLDA on the core's bus

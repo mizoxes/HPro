@@ -6,7 +6,7 @@
  *
  * The core's frames (its transmit ring) go out on the Ethernet; the Ethernet's frames go into its receive ring
  * (dropped while the ring is full). The display goes out too: each time the board's frame count moves on (the
- * core's OUT B4h after each frame drawn), its palette and its VRAM, as the display controller scans them out,
+ * core's OUT B4h after each frame drawn), its palette and its VRAM, as the display controller holds them,
  * in UDP broadcasts to STREAM_PORT (tools/quake_stream.py shows them): the screen as the core drew it. xsdb loads it into the OCM at FFFC0000h, sets the mode word and starts the
  * A53 there (tools/quake_board.tcl); it runs with the MMU and caches off, so every access is the device's own.
  * One C file and no library: it is built without a linker (tools/relay/build.sh: -mcmodel=tiny, every symbol
@@ -61,7 +61,7 @@ typedef unsigned long long u64;
 #define RELAY_KEYBOARD 0xA0030014u  /* write: a byte for the keyboard's PS/2 wire; read: its free entries */
 #define RELAY_MOUSE    0xA0030018u  /* ... the mouse's */
 #define INPUT_PORT     5051u        /* the laptop's keys and mouse (tools/quake_stream.py) */
-#define BOARD_VRAM     0xA0000000u  /* the display's scan-out copy: 320x200, a byte a pixel */
+#define BOARD_VRAM     0xA0000000u  /* the DC's VRAM (its first 64 KB): Quake's 320x200 at 0, a byte a pixel */
 #define BOARD_PALETTE  0xA0010000u  /* 256 words of 00RRGGBBh */
 #define BOARD_FRAME    0xA0018008u  /* the frame count */
 

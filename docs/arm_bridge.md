@@ -12,7 +12,7 @@ Status (2026-12-18):
 | The relay (`tools/relay/relay.c`) | On the board: forwarding the core's frames, the laptop's frames in. Its display stream and its input path are built, not yet run there |
 | Quake's own stream (`tests/quake/net_board.c`, `make quake_stream`) | On the board: Quake's demos live on the laptop at about 35 fps. The bring-up build only: the relay's display stream replaces it |
 | The viewer (`tools/quake_stream.py`) | On the laptop: shows the stream; sends keys and mouse (not yet run against the board) |
-| The display stream (section 4) | Built: the VRAM's scan-out copy, the relay's `stream`. Bitstream building |
+| The display stream (section 4) | Built: HSoC's display controller, its VRAM read through its bus port; the relay's `stream`. Checked in simulation, not yet on the board |
 | The keyboard and mouse (sections 8-10) | Built: `make board_ps2` passes in simulation; Quake's driver `tests/quake/in_board.c` (`make quake_play`). Bitstream building |
 | USB keyboard and mouse (section 11) | Planned |
 
@@ -44,8 +44,9 @@ feeds the wire.
 
 The **display** is option 2 after all, and rightly so (the user's choice,
 2026-12-18): a monitor is outside the core too. The display controller's
-VRAM has a scan-out copy, which the ARM reads as a monitor would, and it
-streams that to the laptop. So the laptop shows what the core drew into the
+VRAM is HSoC's display controller's (rtl/chipset/dc.sv), which the ARM
+reads through the controller's bus port in the clocks the core leaves it
+free, and it streams that to the laptop. So the laptop shows what the core drew into the
 VRAM, Quake needs no network code to be seen, and the core's frame time
 carries none of the streaming. Later the same copy feeds a real monitor
 through the ZCU104's DisplayPort.
@@ -55,7 +56,7 @@ through the ZCU104's DisplayPort.
                                                                   |
   core --I/O 160h, F0000000h--> NIC --------- host window --------+--> relay.c on A53 #0 --> GEM3 --> PHY --> RJ45
   core <--IRQ 6 (HIC)---------- NIC  (A0020000h-A003FFFFh)        |     ^  |
-  core --E0000000h--> VRAM's scan-out copy, palette (A0000000h) ---+-----+  | (keys, mouse)
+  core --E0000000h, I/O 120h--> dc.sv: VRAM, palette (A0000000h) -+-----+  | (keys, mouse)
   core --I/O E0h, IRQ 5-------> kbc.sv <--CLK/DATA-- ps2_device (keyboard) <-+
   core --I/O 180h, IRQ 7------> kbc.sv <--CLK/DATA-- ps2_device (mouse)    <-+
 ```
@@ -182,8 +183,9 @@ with no cable is not slowed. Otherwise it:
 
 The relay sends them (`stream`): each time the board's frame count (the
 core's OUT B4h after each frame) moves on, it reads the palette (A0010000h,
-256 words of 00RRGGBBh) and the VRAM's scan-out copy (A0000000h, a byte a
-pixel) and sends the frame in pieces. The bring-up build's Quake sends the
+256 words of 00RRGGBBh: the board's copy, kept by the controller's own index
+rules, as the controller keeps its palette inside) and the VRAM (A0000000h,
+a byte a pixel) and sends the frame in pieces. The bring-up build's Quake sends the
 same packets itself.
 
 Each piece is an ordinary Ethernet + IPv4 + UDP frame, 1,514 bytes at most.
@@ -247,7 +249,7 @@ host window takes about 120 ns, an OCM read 87 ns, an OCM write 16 ns. So a
 | FFFEFF10h | **the status block** (the relay writes it; xsdb reads it) |
 | FF0E0000h | GEM3's registers |
 | FF5E005Ch | GEM3_REF_CTRL, the GEM's transmit clock |
-| A0000000h, A0010000h, A0018008h | the display: the VRAM's scan-out copy, the palette, the frame count |
+| A0000000h, A0010000h, A0018008h | the display: the VRAM, the palette, the frame count |
 | A0020000h-A003001Bh | the NIC and the PS/2 devices' registers, through the host window |
 
 The mode word: bit 0 turns on the GEM's **local loopback**, which sends its
@@ -358,7 +360,7 @@ See docs/board_guide.md section 7 for the commands. In short:
 
   Without the bench's relay it fails ("the link not up"), as it must. It
   also writes a word into the VRAM, which the bench must read through the
-  host window while the core runs: the scan-out copy the relay streams.
+  host window while the core runs, as the relay streams it.
 - **`make board_ps2`** runs `tests/board/ps2.S`: both controllers set up, the
   keyboard's reset (FA AA), the mouse's reset, identify and enable (FA AA 00,
   FA 00, FA), then a key (1C F0 1C) and a mouse packet the bench pushes as

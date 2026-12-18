@@ -304,7 +304,7 @@ quake_core_asm_paged: $(BUILD)/quake_core/Vcore $(BUILD)/quake_asm/quake.bin qua
 QUAKE_BOARD_FRAME ?= 2
 QUAKE_DDR_LATENCY ?= 30
 QUAKE_BOARD_SOURCES := $(CORE_SOURCES) rtl/lib/ultra_ram.sv rtl/chipset/hic.sv rtl/chipset/hit.sv rtl/chipset/nic.sv \
-                       rtl/chipset/kbc.sv rtl/chipset/ps2_device.sv \
+                       rtl/chipset/kbc.sv rtl/chipset/ps2_device.sv rtl/chipset/dc.sv \
                        rtl/bringup/l2_cache.sv rtl/bringup/quake_board.sv rtl/bringup/quake_system.sv
 $(BUILD)/quake_board/Vquake_system: $(QUAKE_BOARD_SOURCES) rtl/core/predecode.svh rtl/core/x87_tables.svh \
                                     tb/quake_board/tb.cpp
