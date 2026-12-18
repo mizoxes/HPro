@@ -1,26 +1,45 @@
 // x87_flows: the microcoded x87's flows (step4_plan.md M8c; docs/notes/m8_flows.md) for the decoder's
-// sequencer, four micro-ops a clock, the clock's `step` choosing them. FPATAN (y ST(1), x ST(0)): the 29
-// micro-ops of x87_arctangent.sv's method (KIND_X87_FLOW: x87_flow.sv's), in the order its schedule found best
-// (build/m8/atan29_schedule.py), the specials' CLASS and the base late; their values in the flows' temporaries
-// (X87_FLOW + n: build/m8/atan_names.py's, each name reused once its value is dead, at most five live), the
-// result FLOATX's into ST(1) (the pop is the instruction's effect, x87_decode's). Combinational.
+// sequencer, four micro-ops a clock, the clock's `step` choosing them (KIND_X87_FLOW: x87_flow.sv's), their
+// values in the flows' temporaries (X87_FLOW + n, each name reused once its value is dead). Combinational.
+//   FPATAN (y ST(1), x ST(0)): the 29 micro-ops of x87_arctangent.sv's method, in the order its schedule found
+//          best (build/m8/atan29_schedule.py), the specials' CLASS and the base late (build/m8/atan_names.py's
+//          names: at most five live); the result FLOATX's into ST(1) (the pop is the instruction's effect,
+//          x87_decode's).
+//   FSIN, FCOS (x ST(0)): x87_trigonometric.sv's method, branching on x's class. The first clock gives the
+//          branching TRIG_CLASS (into a temporary: ST(0) stays x) and the general flow's first three (|x|, x/P,
+//          q: temporaries alone, raising nothing, so harmless for a special x); the next waits for the class
+//          (`waits`: the front end holds it until the x87 port answers). A special x ends with TRIG_CLASS again,
+//          into ST(0): the special's result, its flags (the same again) and C2 on the instruction's last
+//          micro-op, as commit takes them. A general x's flow goes on, 21 micro-ops in all, FLOATX's result into
+//          ST(0).
 module x87_flows
   import hpro_pkg::*;
 (
   input  logic [4:0]  step,
   input  x87_stack_t  stack,          // the stack before (ST(0)'s and ST(1)'s names)
+  input  x87_flows_t  instruction,
+  input  logic        special,        // FSIN's, FCOS's: x special (its TRIG_CLASS's answer, from the second clock)
   output uop_t [UOPS_PER_INSTRUCTION-1:0] uops,
   output logic [2:0]  count,
-  output logic        more
+  output logic        more,
+  output logic        waits           // this clock's micro-ops wait for the class
 );
-  localparam int FPATAN_UOPS = 29;
+  localparam int FPATAN_UOPS = 29, TRIG_UOPS = 21;
   localparam register_t NO_REGISTER = '0;
-  // MULX's forms (its immediate): Goldschmidt's 2 - b, both factors halved, P = v/5 - 1/3
+  // MULX's forms (its immediate): Goldschmidt's 2 - b, both factors halved, P = v/5 - 1/3; times 2/P (x/P); the
+  // sine's q_s = u/120 - 1/6 and q_c = u/24 - 1/2
   localparam logic [31:0] COMPLEMENT = 32'(1) << FLOW_COMPLEMENT;
   localparam logic [31:0] HALVED = 32'(1) << FLOW_HALVED;
   localparam logic [31:0] POLYNOMIAL = 32'(1) << FLOW_CONSTANT_B | 32'(FLOW_ONE_FIFTH) << FLOW_B_WHICH
                                      | 32'(1) << FLOW_CONSTANT_ADDEND | 32'(FLOW_ONE_THIRD) << FLOW_ADDEND_WHICH
                                      | 32'(1) << FLOW_ADDEND_NEGATED;
+  localparam logic [31:0] BY_TWO_OVER_PI = 32'(1) << FLOW_CONSTANT_B | 32'(FLOW_TWO_OVER_PI) << FLOW_B_WHICH;
+  localparam logic [31:0] SINE_SERIES = 32'(1) << FLOW_CONSTANT_B | 32'(FLOW_ONE_120TH) << FLOW_B_WHICH
+                                      | 32'(1) << FLOW_CONSTANT_ADDEND | 32'(FLOW_ONE_SIXTH) << FLOW_ADDEND_WHICH
+                                      | 32'(1) << FLOW_ADDEND_NEGATED;
+  localparam logic [31:0] COSINE_SERIES = 32'(1) << FLOW_CONSTANT_B | 32'(FLOW_ONE_24TH) << FLOW_B_WHICH
+                                        | 32'(1) << FLOW_CONSTANT_ADDEND | 32'(FLOW_ONE_HALF) << FLOW_ADDEND_WHICH
+                                        | 32'(1) << FLOW_ADDEND_NEGATED;
   function automatic register_t temporary(input int n);
     temporary = full_register(X87_FLOW + n);
   endfunction
@@ -71,13 +90,56 @@ module x87_flows
       default: fpatan = micro(FLOW_FLOATX, 32'(1) << FLOW_INEXACT, result, temporary(0), temporary(4));   // rounded
     endcase
   endfunction
+  // FSIN's or FCOS's general micro-op n (its value's name in the comment), of x into result; `function_bit` the
+  // cosine's FLOW_COSINE (TRIG_CLASS's, REDUCEX's)
+  function automatic uop_t trig(input int n, input register_t x, input register_t result, input logic [31:0] function_bit);
+    case (n)
+      0:  trig = micro(FLOW_STEP, 32'(STEP_TRIG_CLASS) | function_bit | 32'(1) << FLOW_BRANCHES, temporary(7), x,
+                       NO_REGISTER);                                                               // the class
+      1:  trig = micro(FLOW_STEP, 32'(STEP_TRIG_X), temporary(0), x, NO_REGISTER);                // |x|
+      2:  trig = micro(FLOW_MULX, BY_TWO_OVER_PI, temporary(1), temporary(0), NO_REGISTER);       // x/P
+      3:  trig = micro(FLOW_SHIFTX, 32'd82, temporary(1), temporary(1), NO_REGISTER);             // q
+      4:  trig = micro(FLOW_REDUCEX, function_bit, temporary(2), x, temporary(1));                // a
+      5:  trig = micro(FLOW_STEP, 32'(STEP_TRIG_T), temporary(3), temporary(2), NO_REGISTER);     // t
+      6:  trig = micro(FLOW_STEP, 32'(STEP_TRIG_LEAD), temporary(4), temporary(2), temporary(0)); // the lead
+      7:  trig = micro(FLOW_TABLEX, 32'(FLOW_TRIG_FIRST), temporary(5), temporary(2), NO_REGISTER);    // S'
+      8:  trig = micro(FLOW_TABLEX, 32'(FLOW_TRIG_SECOND), temporary(6), temporary(2), NO_REGISTER);   // C'
+      9:  trig = micro(FLOW_MULX, '0, temporary(3), temporary(3), temporary(3));                  // u
+      10: trig = micro(FLOW_MULX, '0, temporary(4), temporary(6), temporary(4));                  // X
+      11: trig = micro(FLOW_MULX, SINE_SERIES, temporary(6), temporary(3), NO_REGISTER);          // q_s
+      12: trig = micro(FLOW_MULX, COSINE_SERIES, temporary(1), temporary(3), NO_REGISTER);        // q_c
+      13: trig = micro(FLOW_MULX, '0, temporary(0), temporary(5), temporary(3));                  // S' u
+      14: trig = micro(FLOW_MULX, '0, temporary(2), temporary(4), temporary(3));                  // X u
+      15: trig = micro(FLOW_ADDX, '0, temporary(5), temporary(5), temporary(4));                  // S' + X
+      16: trig = micro(FLOW_MULX, '0, temporary(4), temporary(2), temporary(6));                  // X u q_s
+      17: trig = micro(FLOW_MULX, '0, temporary(0), temporary(0), temporary(1));                  // S' u q_c
+      18: trig = micro(FLOW_ADDX, '0, temporary(0), temporary(0), temporary(4));                  // their sum
+      19: trig = micro(FLOW_ADDX, '0, temporary(0), temporary(5), temporary(0));                  // sin a or cos a
+      default: trig = micro(FLOW_FLOATX, 32'(1) << FLOW_INEXACT | 32'(1) << FLOW_NOTED_SIGN, result, temporary(0),
+                            temporary(7));                                                         // rounded
+    endcase
+  endfunction
   function automatic register_t st(input logic [2:0] k, input x87_stack_t s);
     st = full_register(X87_NAME + int'(s.names[s.top + k]));
   endfunction
 
-  assign count = step == 5'(FPATAN_UOPS / 4) ? 3'(FPATAN_UOPS % 4) : 3'd4;
-  assign more = step < 5'(FPATAN_UOPS / 4);
-  always_comb
+  logic        ends;                  // FSIN's, FCOS's: a special x, its last micro-op now
+  logic [31:0] function_bit;
+  assign waits = instruction != FLOWS_FPATAN && step != '0;
+  assign ends = waits && special;
+  assign function_bit = 32'(instruction == FLOWS_FCOS) << FLOW_COSINE;
+  always_comb begin
+    if (instruction == FLOWS_FPATAN) begin
+      count = step == 5'(FPATAN_UOPS / 4) ? 3'(FPATAN_UOPS % 4) : 3'd4;
+      more = step < 5'(FPATAN_UOPS / 4);
+    end else begin
+      count = ends || step == 5'(TRIG_UOPS / 4) ? 3'd1 : 3'd4;
+      more = !ends && step < 5'(TRIG_UOPS / 4);
+    end
     for (int k = 0; k < UOPS_PER_INSTRUCTION; k++)
-      uops[k] = 3'(k) < count ? fpatan(4 * int'(step) + k, st(3'd1, stack), st(3'd0, stack), st(3'd1, stack)) : '0;
+      uops[k] = 3'(k) >= count ? '0
+              : instruction == FLOWS_FPATAN ? fpatan(4 * int'(step) + k, st(3'd1, stack), st(3'd0, stack), st(3'd1, stack))
+              : ends ? micro(FLOW_STEP, 32'(STEP_TRIG_CLASS) | function_bit, st(3'd0, stack), st(3'd0, stack), NO_REGISTER)
+              : trig(4 * int'(step) + k, st(3'd0, stack), st(3'd0, stack), function_bit);
+  end
 endmodule

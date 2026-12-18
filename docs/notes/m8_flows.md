@@ -116,28 +116,46 @@ shift and a sum); either becomes a step of two clocks if it misses.
 
 ## FSIN, FCOS (x87_trigonometric.sv's method)
 
-x is ST(0). The flow starts with CLASS(x), and the sequencer waits for its
-class (step4_plan.md: the class branch): a special's flow is CLASS's value
-alone (zero, a denormal, a tiny x, |x| from 2^63 on, a NaN, an infinity).
-The general flow, by the unit's steps:
+x is ST(0). The class branch (built 2026-12-18; x87_flows.sv, front_end.sv):
 
-| unit | micro-op | gives |
-|---|---|---|
-| TRUNCATED | TRIG_Q(x) | q, x times 1/P truncated (the 64 by 72 product, shifted by x's exponent) |
-| REDUCED | TRIG_R(x, q) | r = \|x\| - q P, one step down to \|r\| <= P/2 (the 64 by 66 product): \|r\| or \|x\| at scale 0 as a; the quadrant and r's sign in its notes |
-| POINTED | TRIG_T(a) | t = a - k/512 |
-| POINTED | TRIG_LEAD(a, x) | the lead: t, or at k = 0 a's significand at a's exponent (x's own where x was not reduced) |
-| POINTED | TABLEX(a, sine or cosine by the quadrant) | S' and C': S and C for the sine, C and -S for the cosine (the cosine as the sine's formula) |
-| E1 | MULX(t, t), MULX(C', lead) | u; X |
-| E2 | MULX(X, u), MULX(u, 1/120, + -1/6), MULX(u, 1/24, + -1/2), MULX(S', u) | X u; q_s; q_c; S' u |
-| E3 | MULX(X u, q_s), MULX(S' u, q_c) | |
-| SUMMED | ADDX(S', X), ADDX(the two), ADDX(the sums) | sin a (or cos a) |
-| | FLOATX(sum, a) | negated by the quadrant and r's sign (a's notes); rounded |
+- **The first clock** gives the branching TRIG_CLASS (FLOW_BRANCHES set) into a temporary, so ST(0) stays x,
+  and the general flow's first three (\|x\|, x/P, q): they write temporaries alone and raise nothing, so they
+  are harmless for a special x and save the general flow a clock.
+- **The answer:** the x87 port tells the front end a branching TRIG_CLASS's class as it writes (`classed`,
+  `classed_special`), dropped by a flush. The front end holds the flow's next clock in D1 (`advance` low, D2
+  given nothing, so the TRIG_CLASS goes on to the port) until the answer, kept until the instruction moves on
+  or a refetch. No tag is needed: one flow is decoded at a time, and after a refetch only new micro-ops answer.
+- **A special x** ends with TRIG_CLASS again, not branching, into ST(0): the special's result, its flags again
+  (the same: ORed, nothing changes) and C2 with `unchanged` on the instruction's last micro-op, where commit
+  takes the condition codes from (accumulating them over the instruction instead would change FBSTP's, which
+  takes its codes from its last). Measured: FSIN of zero 9 clocks (the Pentium Pro's 22), FCOS of zero with
+  its FSUB 12 (25).
+- **A general x** goes on: its 17 other micro-ops, FLOATX's result into ST(0). 33 clocks (82).
 
-About 20 micro-ops, 22 clocks on the critical path after the class branch's
-6. FCOS is FSIN's flow with the cosine's quadrants; FSINCOS both, sharing
-the reduction (u, t, the lead); FPTAN the sine and cosine as N and D, then
-FPATAN's division (Goldschmidt's three steps).
+The general flow (decided 2026-12-18, from x87_trigonometric.sv's steps). Its notes (REDUCEX's, passed on):
+FLOW_USES_COSINE (the function's quadrant odd for the sine, even for the cosine: the cosine's formula),
+FLOW_NEGATE (the result's sign: x's, the quadrant's, r's), FLOW_REDUCED (a is \|r\|, else \|x\|).
+
+| micro-op | gives |
+|---|---|
+| STEP TRIG_X(x) | \|x\| as a word: its significand at scale x's exponent, exact |
+| MULX(\|x\|, 2/P) (a constant, truncated: the unit's 1/P) | x/P truncated |
+| SHIFTX(that, to scale 82) | q, an integer (lsb 2^0): x/P's floor or one less, as the unit's; 0 below 2^-1 |
+| REDUCEX(x, q), a micro-op of three clocks (MULX's: q P in its multiplier) | r = \|x\| - q P at lsb 2^-65 (131 bits: exact, P 66 bits), one step down to \|r\| <= P/2; a = \|r\| at scale 0 (\|x\| truncated where x is below 2^-1: q 0); the notes, by the immediate's function (FLOW_COSINE) |
+| STEP TRIG_T(a) | t = a - k/512, k = a rounded to 2^-9 |
+| STEP TRIG_LEAD(a, \|x\|) | the lead: t; at k = 0 a normalized where reduced (exact), else \|x\| (exact); negated where FLOW_USES_COSINE |
+| TABLEX(a, TRIG_FIRST), TABLEX(a, TRIG_SECOND) | S', C': S[k] and C[k], or C[k] and S[k] where FLOW_USES_COSINE (k: a's top bits rounded) |
+| MULX(t, t), MULX(C', lead) | u; X |
+| MULX(X, u), MULX(u, 1/120, + -1/6), MULX(u, 1/24, + -1/2), MULX(S', u) | X u; q_s; q_c; S' u |
+| MULX(X u, q_s), MULX(S' u, q_c) | |
+| ADDX(S', X), ADDX(S' u q_c, X u q_s), ADDX(the two) | sin a or cos a; at k = 0 the terms at the lead's scale are the nonzero ones, the others 0 (ADDX: a zero a takes b's scale) |
+| FLOATX(sum, ST(0)), FLOW_INEXACT, FLOW_NOTED_SIGN (negated by FLOW_NEGATE) | the result |
+
+20 micro-ops after TRIG_CLASS; the critical path after the branch about 23 clocks (TRIG_X 1, MULX 3, SHIFTX 1,
+REDUCEX 3, TRIG_T 1, u 3, q_s 3, X u q_s 3, two sums, FLOATX 3); FSIN's bound is 82, its zero's 22. FCOS is
+the same flow, REDUCEX's immediate naming the function; FSINCOS both, sharing the reduction; FPTAN the sine and
+cosine as N and D, then FPATAN's division. REDUCEX's last clock is deep (the 131-bit difference, the step down,
+the magnitude), as the unit's REDUCED clock: the bitstream measures it.
 
 ## F2XM1 (x87_exponential.sv's method)
 

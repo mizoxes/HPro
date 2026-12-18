@@ -256,6 +256,10 @@ and are checked as the unit is, against the host and the truth.
   the octant passed along in the words' notes, at most five temporaries
   live. A million operand pairs give the truth rounded, with the host's
   flags, and it takes 39 clocks with its FLD against the Pentium Pro's 44,
-  its specials too: they ride the general flow. Then the trigonometric ones,
-  which branch on their operand's class so a zero stays within its 22; then
-  F2XM1 and the logarithms. **M8d** removes the unit.
+  its specials too: they ride the general flow. **FSIN and FCOS** are built
+  too: 21 micro-ops, the reduction (REDUCEX: the exact remainder by pi/2, q P
+  in MULX's multiplier) and the series by the unit's tables, branching on
+  their operand's class. The front end waits for the x87 port's answer to the
+  first TRIG_CLASS, and a special ends with a second, so a zero takes 9 clocks
+  against the Pentium Pro's 22, a general operand 33 against 82. Then FSINCOS
+  and FPTAN, F2XM1 and the logarithms. **M8d** removes the unit.

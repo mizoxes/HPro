@@ -24,7 +24,9 @@
 //           exponent unit's, the multiplier's, the divider's, the BCD
 //           unit's or the transcendental unit's; a compare's or FXAM's, with its
 //           condition codes: x87_compare.sv; a stack fault's: IE, SF and
-//           its condition codes, with the indefinite).
+//           its condition codes, with the indefinite); and a branching
+//           TRIG_CLASS's class to the front end (`classed`: the
+//           sequencer's branch, x87_flows.sv).
 // A one-clock micro-op wakes its consumers as it is granted (the x87
 // queue's), a long one three clocks before it writes (its first execute
 // stage the adder's, its third the multiplier's, an iterative unit's count; its
@@ -79,7 +81,9 @@ module x87_port
   output logic                           w_valid,
   output tag_t                           w_tag,
   output x87_word_t                      w_result,
-  output x87_raised_t                    w_raised
+  output x87_raised_t                    w_raised,
+  output logic                           classed,          // a branching TRIG_CLASS wrote: its operand special
+  output logic                           classed_special
 );
   // ---- read ----
   function automatic x87_word_t x87_operand(input register_t r, input logic in_rob, input logic hit,
@@ -302,10 +306,16 @@ module x87_port
   // the write stage, a block RAM's), MULX's and FLOATX's two clocks after
   x87_word_t   flow_quick, flow_table_word, flow_long;
   x87_raised_t flow_quick_raised, flow_raised;
+  logic        flow_special;
+  always_ff @(posedge clk) begin
+    classed <= !reset && !flush && e_valid && e_flows && e_uop.function_code == 4'(FLOW_STEP)
+            && e_uop.immediate[4:0] == 5'(STEP_TRIG_CLASS) && e_uop.immediate[FLOW_BRANCHES];
+    classed_special <= flow_special;
+  end
   x87_flow u_flow (.clk, .operation(x87_flow_t'(e_uop.function_code)), .immediate(e_uop.immediate),
                    .a(operand_word[0]), .b(operand_word[1]), .rounding, .overflow_masked(control[3]),
                    .underflow_masked(control[4]), .quick(flow_quick), .quick_raised(flow_quick_raised),
-                   .table_word(flow_table_word),
+                   .special(flow_special), .table_word(flow_table_word),
                    .long_result(flow_long), .long_raised(flow_raised));
   assign iterative_busy = issue_valid && x87_iterative(issue_uop) || e_valid && e_iterative || divider_busy || bcd_busy
                        || function_busy;

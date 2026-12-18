@@ -2433,3 +2433,33 @@ programs in core_random, D21's rows, mutants.
   39 (the unit's 8), both within D21's 44; no instruction slower than on the Pentium Pro. Checked: the whole
   suite (core_x87's programs: x87_trig.asm's FPATAN of every pair of the specials under each RC), every check
   passing.
+  *M8c, step 3 (2026-12-18, branch m8b): FSIN's and FCOS's micro-ops in the flow unit.* The steps TRIG_CLASS
+  (the unit's specials, their flags; out of range `unchanged` with C2), TRIG_X, TRIG_T, TRIG_LEAD; REDUCEX, a
+  three-clock micro-op of its own (q P in MULX's multiplier, the exact 131-bit remainder, the step down, the
+  notes); TABLEX's sine and cosine tables (swapped by the note FLOW_USES_COSINE: the cosine as the sine's
+  formula); FLOATX's FLOW_NOTED_SIGN; MULX's constant 2/P. *Decided:* q is a general MULX by 2/P and a SHIFTX to
+  scale 82 (an integer, truncated: x/P's floor or one less, 0 below 2^-1, as the unit's), so only the remainder
+  needs a micro-op of its own; and the specials ride the general flow (FLOATX takes TRIG_CLASS's value, as
+  FPATAN's), so the class branch is a shortcut for the zero's 22 clocks alone, not for correctness. The steps'
+  numbers widen to five bits (FLOW_STEP's immediate[4:0]: room for F2XM1's and the logarithms'). Checked:
+  core_x87_flow, a million micro-ops in each build, a million FPATAN, FSIN and FCOS flows each: 0 differ (FSIN
+  and FCOS 8% an ulp from the host's, each the truth's rounding).
+  *Measured (step 2's bitstream, quake_board with the dc):* worst slack -1.259 ns at 150 MHz, 78% LUTs (main's
+  71%, +0.065 ns), with Vivado's congestion: two thousand failing endpoints across the core and the dc, not the
+  flow's alone. The flow unit was 19.8K LUTs, more than the transcendental unit's 15.1K: its tables' reads were
+  packed in one register, and Vivado made the 4097-row arctangent table of LUTs. *Fixed:* each table read alone
+  into its own register (as the unit's are): out of context 10.2K LUTs and 27.5 BRAM36, 203.7 MHz between its
+  registers. Its deepest one-clock step, ATAN_P (both operands' normal forms, their order, the shift by d: 29
+  levels from the bypass to the port's write), is measured again in the next bitstream; split if it still fails.
+  *M8c, step 4 (2026-12-18, branch m8b): FSIN and FCOS from the sequencer, with the class branch.* x87_flows.sv
+  gives them (FORM_ROUTINE, as FPATAN): the first clock the branching TRIG_CLASS into a temporary and the general
+  flow's first three; the next waits in D1 for the x87 port's answer (`classed`, front_end.sv's class_known); a
+  special x ends with TRIG_CLASS again into ST(0), a general one's flow goes on (21 micro-ops). *Decided:*
+  TRIG_CLASS writes an x87 value (the special's result, or x), never a word with notes, so an x87 register
+  holds a value or a flow's intermediate as before; the special's end is a second TRIG_CLASS (its flags the
+  same again, ORed) because commit takes the condition codes, C2 here, from the instruction's last micro-op,
+  and making them accumulate would change FBSTP's (its codes from its last); only the branching one answers
+  (FLOW_BRANCHES), so the second's write can't answer a later flow. Measured (core_latency): FSIN of zero 9
+  clocks against 22, FSIN 33 against 82 (the unit's 25), FCOS of zero with FSUB 12 against 25, FCOS 33 against
+  82; no instruction slower than on the Pentium Pro. Checked: core_x87 (x87_trig.asm's FSIN and FCOS of every
+  special under each RC), on 8 buses.

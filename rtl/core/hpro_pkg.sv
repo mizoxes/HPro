@@ -751,18 +751,26 @@ package hpro_pkg;
   typedef enum logic [3:0] {FLOW_ADDX, FLOW_SHIFTX, FLOW_NORMX, FLOW_SELECTX,   // one clock
                             FLOW_STEP,                                         // ... a flow's own (x87_step_t)
                             FLOW_TABLEX,                                       // one (its word read in the write stage)
-                            FLOW_MULX, FLOW_FLOATX                             // three, the adder's
+                            FLOW_MULX, FLOW_FLOATX, FLOW_REDUCEX               // three, the adder's
                            } x87_flow_t;
-  // a flow's own steps (FLOW_STEP's immediate), each a flow's: FPATAN's (docs/notes/m8_flows.md)
-  typedef enum logic [3:0] {STEP_ATAN_CLASS, STEP_ATAN_P, STEP_ATAN_Q, STEP_ATAN_K, STEP_ATAN_NUM, STEP_ATAN_NORM,
-                            STEP_ATAN_BASE, STEP_ATAN_DONE
+  // a flow's own steps (FLOW_STEP's immediate, its low five bits), each a flow's: FPATAN's, the sine's and
+  // cosine's (docs/notes/m8_flows.md)
+  typedef enum logic [4:0] {STEP_ATAN_CLASS, STEP_ATAN_P, STEP_ATAN_Q, STEP_ATAN_K, STEP_ATAN_NUM, STEP_ATAN_NORM,
+                            STEP_ATAN_BASE, STEP_ATAN_DONE,
+                            STEP_TRIG_CLASS, STEP_TRIG_X, STEP_TRIG_T, STEP_TRIG_LEAD
                            } x87_step_t;
   // TABLEX's tables (its immediate): the reciprocal seed (RECIPROCAL_TABLE), the arctangent's A_k
-  // (ARCTANGENT_TABLE, k = a's bits 82:70, to 4096)
-  typedef enum logic [1:0] {FLOW_RECIPROCAL, FLOW_ARCTANGENT} flow_table_t;
+  // (ARCTANGENT_TABLE, k = a's bits 82:70, to 4096), the sine's and cosine's S' and C' (SINE_TABLE and
+  // COSINE_TABLE, k = a rounded to 2^-9, swapped by a's note FLOW_USES_COSINE)
+  typedef enum logic [1:0] {FLOW_RECIPROCAL, FLOW_ARCTANGENT, FLOW_TRIG_FIRST, FLOW_TRIG_SECOND} flow_table_t;
   localparam int FLOW_SUBTRACTS = 0;            // ADDX: a - b
   localparam int FLOW_AT_ZERO = 0;              // NORMX: at scale 0
   localparam int FLOW_INEXACT = 0;              // FLOATX: a truncated (a bit below it), PE always, UE when denormal
+  localparam int FLOW_NOTED_SIGN = 1;           // ... negated where a's note FLOW_NEGATE is set
+  localparam int FLOW_COSINE = 5;               // TRIG_CLASS, REDUCEX: the function the cosine (else the sine)
+  localparam int FLOW_BRANCHES = 6;             // TRIG_CLASS: its class answers the sequencer (x87_port's `classed`)
+  // the instructions the sequencer gives as flows (x87_flows.sv)
+  typedef enum logic [1:0] {FLOWS_FPATAN, FLOWS_FSIN, FLOWS_FCOS} x87_flows_t;
   localparam int FLOW_COMPLEMENT = 0;           // MULX: b as 2 - b
   localparam int FLOW_HALVED = 1;               // ... both factors halved
   localparam int FLOW_CONSTANT_B = 2;           // ... b a constant (bits 7:4 which, 8 negated: flow_constant_t)
@@ -772,14 +780,18 @@ package hpro_pkg;
   localparam int FLOW_ADDEND_WHICH = 9;
   localparam int FLOW_ADDEND_NEGATED = 13;
   typedef enum logic [3:0] {FLOW_ZERO, FLOW_ONE, FLOW_ONE_HALF, FLOW_ONE_THIRD, FLOW_ONE_FIFTH, FLOW_ONE_SIXTH,
-                            FLOW_ONE_24TH, FLOW_ONE_120TH, FLOW_ONE_720TH, FLOW_LN2, FLOW_HALF_PI
+                            FLOW_ONE_24TH, FLOW_ONE_120TH, FLOW_ONE_720TH, FLOW_LN2, FLOW_HALF_PI,
+                            FLOW_TWO_OVER_PI
                            } flow_constant_t;
-  // a word's notes: a special operand's result is its value (ATAN_CLASS's); FPATAN's octant (ATAN_P's, passed on
-  // to A_k); w's sign (ATAN_NORM's, passed on to the lead); the base's (ATAN_BASE's): the lead taken from it, alone
+  // a word's notes: a special operand's result is its value (ATAN_CLASS's); FPATAN's octant (ATAN_P's,
+  // passed on to A_k); w's sign (ATAN_NORM's, passed on to the lead); the base's (ATAN_BASE's): the lead taken
+  // from it, alone; the sine's and cosine's (REDUCEX's, passed on): the cosine's formula, the result negated, a
+  // reduced (|r|, else |x|)
   localparam int FLOW_SPECIAL = 3;
   localparam int FLOW_SWAPPED = 0, FLOW_X_NEGATIVE = 1, FLOW_Y_NEGATIVE = 2;
   localparam int FLOW_W_NEGATIVE = 0;
   localparam int FLOW_TAKEN = 0, FLOW_ALONE = 1;
+  localparam int FLOW_USES_COSINE = 0, FLOW_NEGATE = 1, FLOW_REDUCED = 2;
   typedef logic signed [130:0] x87_shift_t;
   // a value for x87_normalize, and what it gives back: the divider and the transcendental unit share one (the x87
   // port's), as one micro-op at a time runs in the two
@@ -1006,21 +1018,25 @@ package hpro_pkg;
   function automatic logic done_at_allocation(input uop_t uop);
     done_at_allocation = uop.kind == KIND_NOP || uop.kind == KIND_X87_STATE;
   endfunction
+  // a flow's class step: a special operand's result and the instruction's flags (ATAN_CLASS, TRIG_CLASS)
+  function automatic logic flow_classes(input uop_t uop);
+    flow_classes = uop.kind == KIND_X87_FLOW && uop.function_code == 4'(FLOW_STEP)
+                && (uop.immediate[4:0] == 5'(STEP_ATAN_CLASS) || uop.immediate[4:0] == 5'(STEP_TRIG_CLASS));
+  endfunction
   // a micro-op whose port writes the flags it raises (x87_raised_t) into the ROB: the x87 port's, a converted
   // load's or store data's (the other entries' flags are stale, not read)
   function automatic logic raises_x87(input uop_t uop);
     raises_x87 = uop.kind == KIND_X87 || uop.x87_format != X87_FORMAT_NONE
-              || uop.kind == KIND_X87_FLOW && (uop.function_code == 4'(FLOW_FLOATX)
-                                               || uop.function_code == 4'(FLOW_STEP)
-                                                  && uop.immediate[3:0] == 4'(STEP_ATAN_CLASS));
+              || uop.kind == KIND_X87_FLOW && (uop.function_code == 4'(FLOW_FLOATX) || flow_classes(uop));
   endfunction
-  // an x87 micro-op's latency: the clocks from its grant to its consumer's (the adder's 3, the flows' MULX and
-  // FLOATX 3, the multiplier's 5, else 1); a long one's (more than 1) consumers are woken by the port, three
+  // an x87 micro-op's latency: the clocks from its grant to its consumer's (the adder's 3, the flows' MULX,
+  // FLOATX and REDUCEX 3, the multiplier's 5, else 1); a long one's (more than 1) consumers are woken by the port, three
   // clocks before it writes. The iterative units' (x87_iterative: the divider's, the BCD unit's, the
   // transcendental unit's) are known only in the port: they claim their writes there
   function automatic logic [2:0] x87_latency(input uop_t uop);
     if (uop.kind == KIND_X87_FLOW)
-      x87_latency = uop.function_code == 4'(FLOW_MULX) || uop.function_code == 4'(FLOW_FLOATX) ? 3'd3 : 3'd1;
+      x87_latency = uop.function_code == 4'(FLOW_MULX) || uop.function_code == 4'(FLOW_FLOATX)
+                    || uop.function_code == 4'(FLOW_REDUCEX) ? 3'd3 : 3'd1;
     else if (uop.kind != KIND_X87) x87_latency = 3'd1;
     else
       case (uop.function_code)
@@ -1037,10 +1053,13 @@ package hpro_pkg;
   function automatic logic x87_long(input uop_t uop);
     x87_long = x87_latency(uop) != 3'd1 || x87_iterative(uop);
   endfunction
-  // an x87 micro-op that reads the control word (its third source): one that rounds
+  // an x87 micro-op that reads the control word (its third source): one that rounds; TRIG_CLASS (UM: a denormal's
+  // sine wrapped)
   function automatic logic reads_control(input uop_t uop);
     reads_control = uop.kind == KIND_X87 && (uop.function_code == 4'(X87_CONSTANT) || x87_long(uop))
-                 || uop.kind == KIND_X87_FLOW && uop.function_code == 4'(FLOW_FLOATX);
+                 || uop.kind == KIND_X87_FLOW && (uop.function_code == 4'(FLOW_FLOATX)
+                                                  || uop.function_code == 4'(FLOW_STEP)
+                                                     && uop.immediate[4:0] == 5'(STEP_TRIG_CLASS));
   endfunction
   // a descriptor's load (X87_FORMAT_DESCRIPTOR's, or a checked one's), which reads the GDT's limit (its third
   // source: step4_plan.md M6c2b), for its selector's test (load_port.sv: none read outside the GDT)

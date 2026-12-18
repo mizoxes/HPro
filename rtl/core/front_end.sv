@@ -75,6 +75,8 @@ module front_end
   input  logic [$clog2(RETURNS)-1:0]     flush_return_top,
   input  history_t                       flush_history,          // ... and gshare's history
   input  x87_stack_t                     flush_stack,            // ... and the x87 stack (also at stack_settles)
+  input  logic                           classed,                // an x87 flow's branching TRIG_CLASS wrote, its x
+  input  logic                           classed_special,        // ... special or not (x87_port.sv: FSIN, FCOS)
   input  logic                           stack_settles,          // the back end's flush, a resteered branch's;
                                                                   // an image's tag word committed
   input  logic                           resteer,
@@ -203,6 +205,7 @@ module front_end
   // instruction waits there (advance: D2 then gives nothing); the aligned instructions with D1, unless the first
   // has more clocks (moves)
   logic                  room, drains, advance, hold, moves;
+  logic [1:0]            decoder_flow_waits;   // the first's micro-ops this clock wait for its flow's class answer
   logic [1:0]            found;
   logic [1:0][15:0][7:0] found_window;
   logic [1:0][3:0]       found_length;
@@ -212,10 +215,10 @@ module front_end
   logic [1:0]            found_jumped;
   logic                  crossing;
   // (a decode redirect's clock: the instructions decoded are dropped; an x87 instruction waits while the stack is
-  // stale, below)
-  logic x87_waits;
+  // stale, and an x87 flow for its class, below)
+  logic x87_waits, class_waits;
   assign drains = room && !restart;
-  assign advance = drains && !x87_waits;
+  assign advance = drains && !x87_waits && !class_waits;
   assign moves = advance && !hold;
   // a 66h alone passed on to the next instruction (ahead66): kept by a prefix alone, dropped by any other
   logic             ahead66;
@@ -393,8 +396,10 @@ module front_end
       .x87_stack(d == 0 ? x87_stack : x87_stack_after[0]), .x87_stack_after(x87_stack_after[d]), .x87(x87[d]),
       .x87_stack_unknown(stack_unknown[d]),
       .prefixes(d == 0 ? prefixes : '0),
-      .step(d == 0 ? step : 5'd0), .fetch_base, .missed(aligned_missed[d]), .missed_first(aligned_missed_first[d]),
-      .uops(decoder_uops[d]), .count(decoder_count[d]), .more(decoder_more[d]), .branch(branch[d]),
+      .step(d == 0 ? step : 5'd0), .flow_special(d == 0 && class_special), .fetch_base,
+      .missed(aligned_missed[d]), .missed_first(aligned_missed_first[d]),
+      .uops(decoder_uops[d]), .count(decoder_count[d]), .more(decoder_more[d]), .flow_waits(decoder_flow_waits[d]),
+      .branch(branch[d]),
       .direct_target(direct_target[d]), .backward(backward[d]), .next_eip(next_eip[d]),
       .immediate_move(immediate_move[d]), .immediate32(immediate32[d]), .flags_after(flags_after[d]), .prefixes_after(prefixes_after[d]),
       .string_instruction(string_instruction[d]));
@@ -628,6 +633,15 @@ module front_end
   end
   assign stack_known = !(stack_stale || given[0].valid && given[0].stack_unknown);
   assign x87_waits = !stack_known && |(aligned & x87 & {1'b1, step == 5'd0});
+  // An x87 flow's class (FSIN's, FCOS's: x87_flows.sv): its first clock gives the branching TRIG_CLASS, and the
+  // next waits in D1 (D2 given nothing, so the TRIG_CLASS goes on to the x87 port) until the port answers; the
+  // answer is kept until the instruction moves on, or a refetch drops it. One flow is decoded at a time, so the
+  // answer is its TRIG_CLASS's (after a refetch, only a new one's can come: the port drops the flushed)
+  logic class_known, class_special;
+  always_ff @(posedge clk)
+    if (reset || refetch || moves) class_known <= 1'b0;
+    else if (classed) {class_known, class_special} <= {1'b1, classed_special};
+  assign class_waits = aligned[0] && decoder_flow_waits[0] && !class_known;
   // the return stack: the calls and returns given that fetch didn't turn at (in order: a redirect's, all of them,
   // at their places in program order), then the arriving block's turn (younger), unless a redirect drops it.
   // An instruction has one branch at most (a string none), so the stack moves once an instruction, by its kind

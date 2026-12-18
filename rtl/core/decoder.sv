@@ -9,7 +9,7 @@
 // the second, a routine's (FORM_ROUTINE: PUSHA, POPA, ENTER, BT* m, r,
 // CPUID, RDTSC, SGDT, SIDT, LGDT, LIDT)
 // from routine.sv, an x87 image's (FNSTENV, FLDENV, FNSAVE, FRSTOR) from
-// x87_image.sv, an x87 flow's (FPATAN) from x87_flows.sv, or an assist's long form (an x87 instruction whose
+// x87_image.sv, an x87 flow's (FPATAN, FSIN, FCOS) from x87_flows.sv, or an assist's long form (an x87 instruction whose
 // eight-byte access was not 4-aligned, or with a stack fault: align.sv
 // gives it as FORM_ROUTINE; below); the front end holds the instruction
 // meanwhile. An x87 instruction with a stack fault is, until then, one
@@ -80,11 +80,13 @@ module decoder
   input  x87_stack_t       x87_stack,    // the x87 stack before it (x87_decode.sv)
   input  prefixes_t        prefixes,     // the prefixes before its own
   input  logic [4:0]       step,         // the sequencer's clock within the instruction (0: its first)
+  input  logic             flow_special, // ... an x87 flow's class answer (FSIN's, FCOS's: x special; front_end.sv)
   input  logic             missed,       // its bytes reach a faulted block (M6e)
   input  logic             missed_first, // ... its first byte's
   output uop_t [UOPS_PER_INSTRUCTION-1:0] uops,   // the first `count` are the instruction's, this clock's
   output logic [2:0]       count,
   output logic             more,         // another clock follows (the instruction stays)
+  output logic             flow_waits,   // ... this clock's micro-ops wait for the flow's class answer
   output decoded_flags_t   flags_after,
   output x87_stack_t       x87_stack_after,
   output logic             x87,          // an x87 instruction (D8h to DFh)
@@ -1173,6 +1175,8 @@ module decoder
   logic        routine, routine_more, beyond_four;
   logic [2:0]  form_count;               // this clock's of a form's
   logic [UOPS_PER_INSTRUCTION-1:0][2:0] clock_roles;
+  logic stack_faults;                    // an x87 instruction with a stack fault, before its long form: the assist
+  assign stack_faults = x87 && x87_faults && !long_form;
   generate
   if (SEQUENCER) begin : g_sequencer
     uop_t [UOPS_PER_INSTRUCTION-1:0] integer_uops;
@@ -1198,13 +1202,19 @@ module decoder
                            .uops(image_uops), .count(image_count), .more(image_more));
     uop_t [UOPS_PER_INSTRUCTION-1:0] flow_uops;
     logic [2:0]  flow_count;
-    logic        flow_more, flows;
-    assign flows = x87 && opcode == 8'hD9 && modrm == 8'hF3 && !long_form;   // FPATAN (its long form: a stack fault's)
-    x87_flows u_x87_flows (.step, .stack(x87_stack), .uops(flow_uops), .count(flow_count), .more(flow_more));
+    logic        flow_more, flow_waiting, flows;
+    // FPATAN, FSIN, FCOS (their long form: a stack fault's)
+    assign flows = x87 && opcode == 8'hD9 && (modrm == 8'hF3 || modrm == 8'hFE || modrm == 8'hFF) && !long_form;
+    x87_flows u_x87_flows (.step, .stack(x87_stack),
+                           .instruction(modrm == 8'hF3 ? FLOWS_FPATAN : modrm[0] ? FLOWS_FCOS : FLOWS_FSIN),
+                           .special(flow_special), .uops(flow_uops), .count(flow_count), .more(flow_more),
+                           .waits(flow_waiting));
+    assign flow_waits = flows && flow_waiting && !missed && known && !stack_faults && !refused;
     assign routine_uops = image ? image_uops : flows ? flow_uops : x87 ? long_uops : integer_uops;
     assign routine_count = image ? image_count : flows ? flow_count : x87 ? long_count : integer_count;
     assign routine_more = image ? image_more : flows ? flow_more : x87 ? long_more : integer_more;
   end else begin : g_no_sequencer
+    assign flow_waits = 1'b0;
     assign routine_uops = '0;
     assign routine_count = 3'd0;
     assign routine_more = 1'b0;
@@ -1214,8 +1224,6 @@ module decoder
   assign beyond_four = SEQUENCER && shape.opcode.count > 3'd4;
   assign form_count = !beyond_four ? shape.opcode.count : step[0] ? shape.opcode.count - 3'd4 : 3'd4;
   assign clock_roles = step[0] ? roles.second : roles.first;
-  logic stack_faults;                    // an x87 instruction with a stack fault, before its long form: the assist
-  assign stack_faults = x87 && x87_faults && !long_form;
   assign count = missed || !known || stack_faults || refused ? 3'd1 : routine ? routine_count : form_count;
   assign more = !missed && known && !stack_faults && !refused && (routine ? routine_more : beyond_four && !step[0]);
 

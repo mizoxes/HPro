@@ -404,6 +404,7 @@ module core
   code_position_t   committed_tail;
   logic [1:0][31:4] done_lines;
   logic             store_writes_code;
+  logic         x87_classed, x87_classed_special;   // an x87 flow's class answer (x87_port to the front end)
   front_end #(.READS(WIDTH)) u_front_end (
     .clk, .reset, .flush(flush_fetch), .flush_target, .fetch_base, .flush_assist(commit_assist),
     .flush_form(commit_assist_form), .cpl(architectural[SELECTOR + int'(SEGMENT_CS)][1:0]),
@@ -413,7 +414,9 @@ module core
     .breaking(breakpoints.enabled != '0), .flush_event(commit_event),
     .flush_delivery(commit_delivery), .flush_flags(committed_decoded_flags),
     .flush_returns(committed_returns),
-    .flush_return_top(committed_return_top), .flush_stack(committed_stack), .stack_settles(flush || image_settles), .train, .train_set, .train_way, .train_entry, .train_install,
+    .flush_return_top(committed_return_top), .flush_stack(committed_stack), .classed(x87_classed),
+    .classed_special(x87_classed_special), .stack_settles(flush || image_settles), .train, .train_set, .train_way,
+    .train_entry, .train_install,
     .victim_way, .flush_history(committed_history), .gshare_write, .gshare_write_row, .gshare_write_column,
     .gshare_write_counter, .resteer, .resteer_target, .resteer_state,
     .fetch_request, .fetch_block, .fetch_bytes, .fetch_hit, .fetch_faulted(arrived_faulted), .fetch_frame(arrived_frame),
@@ -904,7 +907,7 @@ module core
     .iterative_busy(x87_iterative_busy), .iterative_claim(x87_iterative_claim),
     .long_wake(x87_long_wake), .long_wake_tag(x87_long_wake_tag), .finishing_valid(x87_finishing_valid),
     .finishing_tag(x87_finishing_tag), .w_valid(x87_w_valid), .w_tag(x87_w_tag), .w_result(x87_w_result),
-    .w_raised(x87_w_raised));
+    .w_raised(x87_w_raised), .classed(x87_classed), .classed_special(x87_classed_special));
 
   // between the store and load queues and the data side (data_memory, below)
   logic        store_write, store_write_unlocks, store_accepted, store_released, fill_ended, fill_uncached, data_quiet;
