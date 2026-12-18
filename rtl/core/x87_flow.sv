@@ -9,9 +9,12 @@
 //   NORMX    a's magnitude with its top bit at 2^0, its sign kept, its scale moved to keep its value; with
 //            FLOW_AT_ZERO its scale 0 instead (the value then a's normalized significand); 0 stays 0
 //   SELECTX  b where a's note the immediate names is set, else a
-//   TABLEX   the table the immediate names, indexed by a's bits, its entry at scale 0: FLOW_RECIPROCAL, the seed
-//            of 1/a for a normalized a (its 13 bits below 2^0; RECIPROCAL_TABLE, x87_tables.svh); a block RAM
-//            read as the micro-op executes, its word out in the write stage (read there: flow_table_word)
+//   STEP     a flow's own step, the immediate naming it (x87_step_t), below
+//   TABLEX   the table the immediate names (flow_table_t), indexed by a's bits, its entry at scale 0, a's notes
+//            kept: FLOW_RECIPROCAL, the seed of 1/a for a normalized a (its 13 bits below 2^0; RECIPROCAL_TABLE,
+//            x87_tables.svh); FLOW_ARCTANGENT, A_k = atan(k/4096) for c = k/4096 (k in a's bits 82:70, to
+//            4096; ARCTANGENT_TABLE). A block RAM read as the micro-op executes, its word out in the write stage
+//            (read there: flow_table_word)
 //   MULX     a's fixed point times b's, each factor its low 84 bits (to +-2), truncated to the lsb 2^-82; the
 //            scales added. Its forms by the immediate: b as 2 - b (FLOW_COMPLEMENT: Goldschmidt's F), b a
 //            constant (FLOW_CONSTANT_B), both factors halved (FLOW_HALVED: the product's scale 2 more, its value
@@ -20,7 +23,22 @@
 //            own), the sum.
 //   FLOATX   a rounded to an x87 value at 64 bits by RC (x87_normalize.sv, x87_round.sv: PE, UE, OE, C1), or
 //            b's value where b's note FLOW_SPECIAL is set (CLASS's word: a special operand's result); zero +0.
-//            Three clocks: normalize, round, the choice.
+//            With FLOW_INEXACT, a is a truncation (a bit set below it: the transcendental unit's rounding), PE
+//            raised always and UE with a denormal result, as the host's. Three clocks: normalize, round, the
+//            choice.
+// FPATAN's steps (docs/notes/m8_flows.md: x87_arctangent.sv's method; a and b its y and x, as x87 values, or
+// the words named):
+//   ATAN_CLASS  the special's value (FLOW_SPECIAL) or nothing; raises the instruction's IE and DE (`quick_raised`)
+//   ATAN_P      p 2^d, the smaller significand (|y| and |x| ordered), at scale 0 where d >= -18 (exact), else at
+//               scale d; 0 where z is 0; its notes the octant (FLOW_SWAPPED, FLOW_X_NEGATIVE, FLOW_Y_NEGATIVE)
+//   ATAN_Q      q, the larger significand, at scale 0
+//   ATAN_K      (p, q's seed) c = k/4096: p's top 17 bits times the seed, to 4096; 0 where p's scale is not 0
+//   ATAN_NUM    (p, c q) p - c q at scale 0; p itself where c q is 0
+//   ATAN_NORM   (num, den) num's magnitude normalized, at scale num's less den's top (w = N3 2^scale); its note
+//               FLOW_W_NEGATIVE
+//   ATAN_BASE   (A_k) the octant's base with y's sign; its notes FLOW_TAKEN (the lead taken from it) and
+//               FLOW_ALONE (k 0 in the first octant: no base)
+//   ATAN_DONE   (base, lead) the base plus or less the lead moved to scale 0; alone, plus or less the lead itself
 // The one-clock micro-ops' result is `quick` as they execute; MULX's and FLOATX's `long_result` two clocks after
 // (the port's third execute stage). PIPELINED 0: every stage combinational (x87_flow.cpp's check).
 module x87_flow
@@ -36,7 +54,8 @@ module x87_flow
   input  logic [1:0]    rounding,           // the control word's RC, OM and UM (FLOATX's)
   input  logic          overflow_masked,
   input  logic          underflow_masked,
-  output x87_word_t     quick,              // ADDX, SHIFTX, NORMX, SELECTX: as they execute
+  output x87_word_t     quick,              // ADDX, SHIFTX, NORMX, SELECTX, STEP: as they execute ...
+  output x87_raised_t   quick_raised,       // ... and the flags a step raises (ATAN_CLASS's)
   output x87_word_t     table_word,         // TABLEX: the clock after (PIPELINED: a block RAM's word)
   output x87_word_t     long_result,        // MULX, FLOATX: two clocks after (PIPELINED)
   output x87_raised_t   long_raised
@@ -55,14 +74,23 @@ module x87_flow
     else if (left >= 0) shifted = value <<< left;
     else shifted = value >>> -left;
   endfunction
+  // a magnitude's top bit (0 for 0), and the magnitude moved so its top is at 2^0
+  function automatic logic [6:0] top_of(input logic [85:0] magnitude);
+    top_of = '0;
+    for (int i = 0; i < 86; i++) if (magnitude[i]) top_of = 7'(i);
+  endfunction
+  function automatic logic [85:0] at_one(input logic [85:0] magnitude, input logic [6:0] top);
+    at_one = top >= 7'd82 ? magnitude >> (top - 7'd82) : magnitude << (7'd82 - top);
+  endfunction
+  logic [85:0] a_magnitude, a_normalized;
+  logic [6:0]  a_top;
+  assign a_magnitude = x.fixed < 0 ? 86'(-x.fixed) : 86'(x.fixed);
+  assign a_top = top_of(a_magnitude);
+  assign a_normalized = at_one(a_magnitude, a_top);
+  x87_scaled_t step;
   always_comb begin
     x87_scaled_t r;
-    logic [85:0] magnitude;                   // (NORMX's: a's magnitude, its top bit)
-    logic [6:0]  top;
     r = x;
-    magnitude = x.fixed < 0 ? 86'(-x.fixed) : 86'(x.fixed);
-    top = '0;
-    for (int i = 0; i < 86; i++) if (magnitude[i]) top = 7'(i);
     case (operation)
       FLOW_ADDX: begin
         r.fixed = immediate[FLOW_SUBTRACTS] ? x.fixed - y.fixed : x.fixed + y.fixed;
@@ -73,32 +101,133 @@ module x87_flow
         r.fixed = shifted(x.fixed, 19'(x.scale) - 19'(signed'(immediate[17:0])));
       end
       FLOW_NORMX:
-        if (magnitude != '0) begin
-          magnitude = top >= 7'd82 ? magnitude >> (top - 7'd82) : magnitude << (7'd82 - top);
-          r.fixed = x.fixed < 0 ? -fixed_t'(magnitude) : fixed_t'(magnitude);
-          r.scale = immediate[FLOW_AT_ZERO] ? '0 : x.scale + 18'(signed'({1'b0, top})) - 18'sd82;
+        if (a_magnitude != '0) begin
+          r.fixed = x.fixed < 0 ? -fixed_t'(a_normalized) : fixed_t'(a_normalized);
+          r.scale = immediate[FLOW_AT_ZERO] ? '0 : x.scale + 18'(signed'({1'b0, a_top})) - 18'sd82;
         end
       FLOW_SELECTX: if (x.notes[immediate[1:0]]) r = y;
+      FLOW_STEP: r = step;
       default: ;
     endcase
     quick = x87_word_t'(r);
   end
 
-  // TABLEX: the block RAM's read
-  logic [12:0] table_index;
-  logic [13:0] table_entry;
-  logic [3:0]  table_notes;
-  assign table_index = x.fixed[81:69];
-  if (PIPELINED) begin : g_table
-    always_ff @(posedge clk) begin
-      table_entry <= RECIPROCAL_TABLE[table_index];
-      table_notes <= x.notes;
-    end
-  end else begin : g_table_now
-    assign table_entry = RECIPROCAL_TABLE[table_index];
-    assign table_notes = x.notes;
+  // ---- the flows' steps ----
+  x87_value_t  atan_y, atan_x;
+  x87_class_t  y_class, x_class;
+  x87_normal_t y_normal, x_normal;
+  assign atan_y = a.value;
+  assign atan_x = b.value;
+  assign y_class = x87_class_of(atan_y);
+  assign x_class = x87_class_of(atan_x);
+  assign y_normal = x87_normal_of(atan_y);
+  assign x_normal = x87_normal_of(atan_x);
+  always_comb begin
+    logic               above, z_zero, swapped, x_negative, y_negative;
+    x87_normal_t        smaller, larger;
+    logic signed [17:0] d;
+    logic [30:0]        estimate;
+    logic [12:0]        k;
+    logic [6:0]         den_top;
+    fixed_t             base, lead;
+    x87_value_t         special_result;
+    step = '0;
+    quick_raised = '0;
+    {estimate, k, den_top, base, lead} = '0;
+    special_result = X87_INDEFINITE;
+    // the order (ATAN_P, ATAN_Q): |y| above |x| (an infinity above a finite value, a finite value above 0; two
+    // infinities equal: z 1); z 0 (a zero, one infinity)
+    above = y_class.infinity ? !x_class.infinity
+          : x_class.infinity || y_class.zero ? 1'b0
+          : x_class.zero || y_normal.exponent > x_normal.exponent
+            || y_normal.exponent == x_normal.exponent && y_normal.significand > x_normal.significand;
+    z_zero = y_class.zero || x_class.zero || y_class.infinity != x_class.infinity;
+    smaller = above ? x_normal : y_normal;
+    larger = above ? y_normal : x_normal;
+    d = smaller.exponent - larger.exponent;
+    // the octant (ATAN_BASE's: A_k's notes, ATAN_P's)
+    {swapped, x_negative, y_negative} = {x.notes[FLOW_SWAPPED], x.notes[FLOW_X_NEGATIVE], x.notes[FLOW_Y_NEGATIVE]};
+    if (operation == FLOW_STEP) case (x87_step_t'(immediate[3:0]))
+      STEP_ATAN_CLASS: begin                 // (y 0 over x +0 or above, or y finite over +infinity: 0, y's sign)
+        step.notes[FLOW_SPECIAL] = 1'b1;
+        if (x_class.unsupported || y_class.unsupported) quick_raised.exceptions[X87_IE] = 1'b1;
+        else if (x_class.nan || y_class.nan) begin
+          quick_raised.exceptions[X87_IE] = x_class.signaling || y_class.signaling;
+          special_result = x87_nan_result(atan_y, atan_x);
+        end else if (y_class.zero && !atan_x.sign || x_class.infinity && !atan_x.sign && !y_class.infinity) begin
+          special_result = '{atan_y.sign, 15'd0, 64'd0};
+          quick_raised.exceptions[X87_DE] = x_class.denormal || y_class.denormal;
+        end else begin
+          step.notes[FLOW_SPECIAL] = 1'b0;
+          quick_raised.exceptions[X87_DE] = x_class.denormal || y_class.denormal;
+        end
+        if (step.notes[FLOW_SPECIAL]) step.fixed = fixed_t'(special_result);   // (the word's value: its low 80)
+      end
+      STEP_ATAN_P: begin
+        step.notes[FLOW_SWAPPED] = above;
+        step.notes[FLOW_X_NEGATIVE] = atan_x.sign;
+        step.notes[FLOW_Y_NEGATIVE] = atan_y.sign;
+        step.fixed = fixed_t'(86'(smaller.significand) << 19);
+        if (z_zero) step.fixed = '0;
+        else if (d >= -18'sd18) step.fixed = step.fixed >>> -d;
+        else step.scale = d;
+      end
+      STEP_ATAN_Q: step.fixed = fixed_t'(86'(larger.significand) << 19);
+      STEP_ATAN_K: begin
+        estimate = 31'(x.fixed[82:66]) * 31'(y.fixed[81:68]);
+        k = x.scale != '0 ? '0 : estimate[30:18] > 13'd4096 ? 13'd4096 : estimate[30:18];
+        step.notes = x.notes;
+        step.fixed = fixed_t'(k) <<< 70;
+      end
+      STEP_ATAN_NUM: begin
+        step = x;
+        if (y.fixed != '0) {step.scale, step.fixed} = {18'sd0, x.fixed - y.fixed};
+      end
+      STEP_ATAN_NORM: begin
+        den_top = top_of(86'(y.fixed));
+        step.notes[FLOW_W_NEGATIVE] = x.fixed < 0;
+        step.fixed = fixed_t'(a_normalized);
+        step.scale = x.scale + 18'(signed'({1'b0, a_top})) - 18'(signed'({1'b0, den_top}));
+      end
+      STEP_ATAN_BASE: begin
+        base = !swapped && !x_negative ? x.fixed : swapped && !x_negative ? fixed_t'(HALF_PI_FIXED) - x.fixed
+             : !swapped ? fixed_t'(HALF_PI_FIXED) + fixed_t'(HALF_PI_FIXED) - x.fixed : fixed_t'(HALF_PI_FIXED) + x.fixed;
+        step.fixed = y_negative ? -base : base;
+        step.notes[FLOW_TAKEN] = y_negative ^ (swapped != x_negative);
+        step.notes[FLOW_ALONE] = x.fixed == '0 && !swapped && !x_negative;
+      end
+      STEP_ATAN_DONE: begin                  // (w's scale above 0: none, as the unit's)
+        lead = x.notes[FLOW_ALONE] ? y.fixed : y.scale > 0 ? '0 : shifted(y.fixed, 19'(y.scale));
+        base = x.notes[FLOW_ALONE] ? '0 : x.fixed;
+        step.fixed = x.notes[FLOW_TAKEN] ^ y.notes[FLOW_W_NEGATIVE] ? base - lead : base + lead;
+        step.scale = x.notes[FLOW_ALONE] ? y.scale : '0;
+      end
+      default: ;
+    endcase
   end
-  assign table_word = x87_word_t'(x87_scaled_t'{notes: table_notes, scale: '0, fixed: fixed_t'(table_entry) <<< 68});
+
+  // TABLEX: the block RAMs' reads (the arctangent's 4096 rows, A_4096 = atan 1 beside them)
+  typedef struct packed {
+    flow_table_t which;
+    logic [13:0] reciprocal;
+    logic [83:0] arctangent;
+    logic        at_one;
+    logic [3:0]  notes;
+  } table_read_t;
+  table_read_t table_read;
+  if (PIPELINED) begin : g_table
+    always_ff @(posedge clk)
+      table_read <= '{flow_table_t'(immediate[1:0]), RECIPROCAL_TABLE[x.fixed[81:69]],
+                      ARCTANGENT_TABLE[{1'b0, x.fixed[81:70]}], x.fixed[82], x.notes};
+  end else begin : g_table_now
+    assign table_read = '{flow_table_t'(immediate[1:0]), RECIPROCAL_TABLE[x.fixed[81:69]],
+                          ARCTANGENT_TABLE[{1'b0, x.fixed[81:70]}], x.fixed[82], x.notes};
+  end
+  assign table_word = x87_word_t'(x87_scaled_t'{
+    notes: table_read.notes, scale: '0,
+    fixed: table_read.which == FLOW_ARCTANGENT
+           ? fixed_t'({2'b00, table_read.at_one ? ARCTANGENT_TABLE[4096] : table_read.arctangent})
+           : fixed_t'(table_read.reciprocal) <<< 68});
 
   // ---- MULX ----
   function automatic fixed_t constant_of(input logic [3:0] which, input logic negated);
@@ -162,7 +291,7 @@ module x87_flow
   // ---- FLOATX ----
   // normalize: |a| as a 128-bit significand (its bit 85 at 127: exponent 3 + scale, biased); round at 64 bits
   typedef struct packed {
-    logic               special, zero, sign;
+    logic               special, zero, sign, inexact;
     x87_value_t         special_value;
     logic [127:0]       normalized;
     logic signed [17:0] exponent, unbounded;
@@ -170,20 +299,21 @@ module x87_flow
     logic               overflow_masked, underflow_masked;
   } floated_t;
   floated_t floated, floated_q;
+  logic [127:0] normalized;                // (inexact: a bit below it, past the 64 bits kept however it moved)
   always_comb begin
-    logic [85:0] magnitude;
-    magnitude = x.fixed < 0 ? 86'(-x.fixed) : 86'(x.fixed);
     floated.special = y.notes[FLOW_SPECIAL];
     floated.special_value = b.value;
-    floated.zero = magnitude == '0;
+    floated.zero = a_magnitude == '0;
     floated.sign = x.fixed < 0;
+    floated.inexact = immediate[FLOW_INEXACT];
+    floated.normalized = normalized | 128'(immediate[FLOW_INEXACT]);
     floated.rounding = rounding;
     floated.overflow_masked = overflow_masked;
     floated.underflow_masked = underflow_masked;
   end
-  x87_normalize u_normalize (.value({x.fixed < 0 ? 86'(-x.fixed) : 86'(x.fixed), 42'd0}),
+  x87_normalize u_normalize (.value({a_magnitude, 42'd0}),
                              .top_exponent(18'sd16386 + x.scale), .bounded(underflow_masked),
-                             .normalized(floated.normalized), .exponent(floated.exponent),
+                             .normalized(normalized), .exponent(floated.exponent),
                              .unbounded(floated.unbounded));
   if (PIPELINED) begin : g_float
     always_ff @(posedge clk) floated_q <= floated;
@@ -222,6 +352,10 @@ module x87_flow
     long_raised = '0;
     if (floats_qq) begin
       long_raised = floated_qq.special || floated_qq.zero ? '0 : rounded_raised_q;
+      if (floated_qq.inexact && !floated_qq.special && !floated_qq.zero) begin
+        long_raised.exceptions[X87_PE] = 1'b1;
+        long_raised.exceptions[X87_UE] = rounded_raised_q.exceptions[X87_UE] || rounded_q.exponent == '0;
+      end
       long_result = x87_word(floated_qq.special ? floated_qq.special_value
                              : floated_qq.zero ? '0 : rounded_q);
     end

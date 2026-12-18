@@ -748,11 +748,20 @@ package hpro_pkg;
   // the microcoded x87's fixed-point micro-ops (KIND_X87_FLOW's function codes: x87_flow.sv, which says what each
   // does), and their immediates' bits
   typedef enum logic [3:0] {FLOW_ADDX, FLOW_SHIFTX, FLOW_NORMX, FLOW_SELECTX,   // one clock
+                            FLOW_STEP,                                         // ... a flow's own (x87_step_t)
                             FLOW_TABLEX,                                       // one (its word read in the write stage)
                             FLOW_MULX, FLOW_FLOATX                             // three, the adder's
                            } x87_flow_t;
+  // a flow's own steps (FLOW_STEP's immediate), each a flow's: FPATAN's (docs/notes/m8_flows.md)
+  typedef enum logic [3:0] {STEP_ATAN_CLASS, STEP_ATAN_P, STEP_ATAN_Q, STEP_ATAN_K, STEP_ATAN_NUM, STEP_ATAN_NORM,
+                            STEP_ATAN_BASE, STEP_ATAN_DONE
+                           } x87_step_t;
+  // TABLEX's tables (its immediate): the reciprocal seed (RECIPROCAL_TABLE), the arctangent's A_k
+  // (ARCTANGENT_TABLE, k = a's bits 82:70, to 4096)
+  typedef enum logic [1:0] {FLOW_RECIPROCAL, FLOW_ARCTANGENT} flow_table_t;
   localparam int FLOW_SUBTRACTS = 0;            // ADDX: a - b
   localparam int FLOW_AT_ZERO = 0;              // NORMX: at scale 0
+  localparam int FLOW_INEXACT = 0;              // FLOATX: a truncated (a bit below it), PE always, UE when denormal
   localparam int FLOW_COMPLEMENT = 0;           // MULX: b as 2 - b
   localparam int FLOW_HALVED = 1;               // ... both factors halved
   localparam int FLOW_CONSTANT_B = 2;           // ... b a constant (bits 7:4 which, 8 negated: flow_constant_t)
@@ -764,7 +773,12 @@ package hpro_pkg;
   typedef enum logic [3:0] {FLOW_ZERO, FLOW_ONE, FLOW_ONE_HALF, FLOW_ONE_THIRD, FLOW_ONE_FIFTH, FLOW_ONE_SIXTH,
                             FLOW_ONE_24TH, FLOW_ONE_120TH, FLOW_ONE_720TH, FLOW_LN2, FLOW_HALF_PI
                            } flow_constant_t;
-  localparam int FLOW_SPECIAL = 3;              // a word's note: a special operand's result is its value (CLASS's)
+  // a word's notes: a special operand's result is its value (ATAN_CLASS's); FPATAN's octant (ATAN_P's, passed on
+  // to A_k); w's sign (ATAN_NORM's, passed on to the lead); the base's (ATAN_BASE's): the lead taken from it, alone
+  localparam int FLOW_SPECIAL = 3;
+  localparam int FLOW_SWAPPED = 0, FLOW_X_NEGATIVE = 1, FLOW_Y_NEGATIVE = 2;
+  localparam int FLOW_W_NEGATIVE = 0;
+  localparam int FLOW_TAKEN = 0, FLOW_ALONE = 1;
   typedef logic signed [130:0] x87_shift_t;
   // a value for x87_normalize, and what it gives back: the divider and the transcendental unit share one (the x87
   // port's), as one micro-op at a time runs in the two
@@ -994,8 +1008,10 @@ package hpro_pkg;
   // a micro-op whose port writes the flags it raises (x87_raised_t) into the ROB: the x87 port's, a converted
   // load's or store data's (the other entries' flags are stale, not read)
   function automatic logic raises_x87(input uop_t uop);
-    raises_x87 = uop.kind == KIND_X87 || uop.kind == KIND_X87_FLOW && uop.function_code == 4'(FLOW_FLOATX)
-              || uop.x87_format != X87_FORMAT_NONE;
+    raises_x87 = uop.kind == KIND_X87 || uop.x87_format != X87_FORMAT_NONE
+              || uop.kind == KIND_X87_FLOW && (uop.function_code == 4'(FLOW_FLOATX)
+                                               || uop.function_code == 4'(FLOW_STEP)
+                                                  && uop.immediate[3:0] == 4'(STEP_ATAN_CLASS));
   endfunction
   // an x87 micro-op's latency: the clocks from its grant to its consumer's (the adder's 3, the flows' MULX and
   // FLOATX 3, the multiplier's 5, else 1); a long one's (more than 1) consumers are woken by the port, three

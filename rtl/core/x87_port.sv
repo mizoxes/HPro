@@ -301,10 +301,11 @@ module x87_port
   // the microcoded x87's fixed-point micro-ops: a one-clock one's result now, a table's word the clock after (in
   // the write stage, a block RAM's), MULX's and FLOATX's two clocks after
   x87_word_t   flow_quick, flow_table_word, flow_long;
-  x87_raised_t flow_raised;
+  x87_raised_t flow_quick_raised, flow_raised;
   x87_flow u_flow (.clk, .operation(x87_flow_t'(e_uop.function_code)), .immediate(e_uop.immediate),
                    .a(operand_word[0]), .b(operand_word[1]), .rounding, .overflow_masked(control[3]),
-                   .underflow_masked(control[4]), .quick(flow_quick), .table_word(flow_table_word),
+                   .underflow_masked(control[4]), .quick(flow_quick), .quick_raised(flow_quick_raised),
+                   .table_word(flow_table_word),
                    .long_result(flow_long), .long_raised(flow_raised));
   assign iterative_busy = issue_valid && x87_iterative(issue_uop) || e_valid && e_iterative || divider_busy || bcd_busy
                        || function_busy;
@@ -341,9 +342,9 @@ module x87_port
             : e_flows ? flow_quick : x87_word(result);
     w_raised <= sum_finishing ? sum_raised : adjusted_finishing ? adjusted_raised : flow_finishing ? flow_raised
               : product_finishing ? product_raised : quotient_finishing ? quotient_raised
-              : converted_finishing ? converted_raised : evaluated_finishing ? evaluated_raised : e_flows ? '0
-              : compares ? compared : e_uop.function_code == 4'(X87_STACK_FAULT) ? faulted
-              : pushes_one ? tangent_one_raised : '0;
+              : converted_finishing ? converted_raised : evaluated_finishing ? evaluated_raised
+              : e_flows ? flow_quick_raised : compares ? compared
+              : e_uop.function_code == 4'(X87_STACK_FAULT) ? faulted : pushes_one ? tangent_one_raised : '0;
   end
   assign w_result = w_table ? flow_table_word : w_word;
 endmodule

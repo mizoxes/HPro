@@ -75,35 +75,44 @@ transcendental unit keeping its own until M8d removes it.
 
 ## FPATAN (x87_arctangent.sv's method)
 
-y is ST(1), x ST(0). By the unit's steps:
+y is ST(1), x ST(0). The flow's own steps are FLOW_STEP micro-ops, the
+immediate naming the step (x87_step_t: the function codes stay the general
+micro-ops'). By the unit's steps, in the order the sequencer gives them (the
+best of build/m8/atan29_schedule.py's search):
 
-| unit | micro-op | gives |
-|---|---|---|
-| start | CLASS(y, x) | the special's value, or the octant (swapped, x negative, y's sign) |
-| ORDERED | ATAN_P(y, x) | p, the smaller significand, at scale d (0 when z is 0) |
-| ORDERED | ATAN_Q(y, x) | q, the larger, at scale 0 |
-| SEEDED | TABLEX(q, reciprocal) | q's seed |
-| POINTED | ATAN_K(p, seed) | c = k/4096 (k in its bits 82:70), from p 2^d's top 17 bits |
-| C1 | MULX(c, q), MULX(c, p 2^d) | c q, c p |
-| BASED | ATAN_BASE(c, CLASS) | the octant's base by A_k; its notes how the lead joins it (its sign; alone) |
-| SPLIT | ATAN_NUM(p, c q) | p 2^d - c q at scale 0; p itself at scale d where c q is 0 (k 0) |
-| SPLIT | ADDX(q, c p) | den |
-| NORMED | ATAN_NORM(num, den) | num normalized, signed, at scale num's less den's top: w's exponent |
-| NORMED | NORMX(den, at 0) | den normalized |
-| seed | TABLEX(den, reciprocal) | den's seed |
-| G0 | MULX(num, seed), MULX(den, seed) | N0, D0 |
-| G1, G2 | MULX(N, 2 - D), MULX(D, 2 - D) | N1, D1; N2, D2 |
-| G3 | MULX(N2, 2 - D2), MULX(N2, N2, halved) | N3; w^2's |
-| SQUARED | SHIFTX(N2 N2, to 0) | v |
-| L1 | MULX(v, 1/5, + -1/3), MULX(N3, v) | P; N3 v |
-| L2 | MULX(N3 v, P) | |
-| SUMMED | ADDX(N3, N3 v P) | the lead, w (1 + v P) |
-| DONE | ATAN_DONE(base, lead) | base +- the lead at scale 0, or the lead alone |
-| | FLOATX(sum, CLASS) | the result |
+| micro-op | gives |
+|---|---|
+| ATAN_P(y, x) | p 2^d: the smaller significand (|y| and |x| ordered as the unit's `above`) at scale 0 where d >= -18 (exact: its 64 bits fit), else at scale d (k is 0 then); 0 where z is 0. Its notes the octant: swapped, x negative, y's sign |
+| ATAN_Q(y, x) | q, the larger significand, at scale 0 |
+| TABLEX(q, reciprocal) | q's seed |
+| ATAN_K(p, seed) | c = k/4096 (k in its bits 82:70, to 4096): p's top 17 bits times the seed, 0 where p's scale is not 0; p's notes |
+| MULX(c, p), MULX(c, q) | c p (0 at p's scale where k is 0), c q |
+| ADDX(q, c p) | den (a zero c p at q's scale) |
+| ATAN_NUM(p, c q) | num = p - c q at scale 0; p itself (its scale) where c q is 0 |
+| NORMX(den, at 0) | den normalized |
+| ATAN_NORM(num, den) | num normalized, signed, at scale num's less den's top: w = N3 2^scale |
+| TABLEX(den, reciprocal) | den's seed |
+| MULX(den, seed), MULX(num, seed) | D0, N0 |
+| MULX(D, 2 - D), MULX(N, 2 - D) | D1, N1; D2, N2 |
+| MULX(N2, N2, halved), MULX(N2, 2 - D2) | w^2's, N3 |
+| SHIFTX(N2 N2, to 0) | v |
+| MULX(v, 1/5, + -1/3), MULX(N3, v), MULX(N3 v, P) | P, N3 v, N3 v P |
+| ATAN_CLASS(y, x) | the special's value (FLOW_SPECIAL) or none; raises IE and DE as the unit |
+| TABLEX(c, arctangent) | A_k (ARCTANGENT_TABLE, k to 4096), c's notes |
+| ATAN_BASE(A_k) | the octant's base (A_k, pi/2 - A_k, pi - A_k or pi/2 + A_k) with y's sign; its notes: whether the lead is taken from it (y's sign, the octant's), and `alone` (k 0 in the first octant: the base 0) |
+| ADDX(N3, N3 v P) | the lead, w (1 + v P), at w's scale |
+| ATAN_DONE(base, lead) | the base plus or less the lead moved to scale 0; or, alone, plus or less the lead itself (its scale kept: a tiny result's accuracy): atan(y / x) |
+| FLOATX(sum, CLASS) | rounded, or the special's value |
 
-28 micro-ops. The order the sequencer gives them is the critical path's (D
-before N; CLASS and the base late): build/m8/flow_schedule.py schedules it in
-38 clocks on the x87 queue, against the P6's 44.
+29 micro-ops: scheduled in 40 clocks (critical path 33), within D21's 44
+for `fpatan + fld` (the zero's too: no branch, the specials ride the
+general flow). The steps' notes carry the octant from ATAN_P to the base.
+ATAN_CLASS raises the instruction's IE and DE (a micro-op that raises, so
+an unmasked one keeps the instruction's results: rob.sv's `keeps`); FLOATX
+raises PE, UE, OE and C1. Two steps are deep for one clock and are
+measured on the bitstream (the port's one-clock path): ATAN_P (a
+denormal's normalization, the order, the shift by d) and ATAN_DONE (a
+shift and a sum); either becomes a step of two clocks if it misses.
 
 ## FSIN, FCOS (x87_trigonometric.sv's method)
 

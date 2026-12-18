@@ -2407,3 +2407,18 @@ programs in core_random, D21's rows, mutants.
   a C model and the host's x87 on a million micro-ops, combinational and pipelined: none differ. No decoder
   gives the kind yet (the flows are M8c's), so the core's behaviour is M8a's: the whole suite passes, and
   core_latency (no instruction slower than on the Pentium Pro).
+  *M8c, step 1 built (2026-12-18, branch m8b): FPATAN's steps in the flow unit* (docs/notes/m8_flows.md). The
+  flow's own steps are FLOW_STEP micro-ops, the immediate naming the step (x87_step_t), so the function codes
+  stay the general micro-ops' as the flows add theirs; FPATAN's eight: ATAN_CLASS (the specials, raising IE and
+  DE: an unmasked one keeps the instruction, rob.sv's rule), ATAN_P, ATAN_Q, ATAN_K, ATAN_NUM, ATAN_NORM,
+  ATAN_BASE, ATAN_DONE. Decided on the way: p 2^d at scale 0 where d >= -18 (exact), else p at scale d (k is 0
+  then, so c p is 0), so ADDX's single scale holds and no shift costs a micro-op; the octant rides the notes
+  from ATAN_P to A_k (TABLEX's second table, ARCTANGENT_TABLE); w's magnitude and its sign as a note, as the
+  unit; the base signed by y's sign, so ATAN_DONE gives the result's sign and FLOATX stays general; FLOATX's
+  FLOW_INEXACT, the unit's rounding (a bit below the truncated value, PE always, UE when denormal), the bit
+  ORed in after normalizing (before, a short value carried it into its significand: x87_flow.cpp found it).
+  29 micro-ops, scheduled in 40 clocks (build/m8/atan29_schedule.py's best order; critical path 33) against
+  D21's 44. ATAN_P and ATAN_DONE are deep for one clock: the bitstream measures them. Checked: core_x87_flow,
+  every micro-op and step bit for bit against the C model (a million, both forms), and the whole flow on a
+  million operand pairs (x87_operands.h, the transcendental check's, now shared): none differ from the truth
+  rounded, flags the host's; core_x87_transcendental and core_x87 as before. Next: the sequencer's FPATAN.

@@ -518,7 +518,7 @@ X87_TRANSCENDENTAL := rtl/core/x87_transcendental.sv rtl/core/x87_trigonometric.
                       rtl/core/x87_exponential.sv rtl/core/x87_logarithm.sv rtl/core/x87_fixed_multiply.sv \
                       $(X87_ROUNDING)
 core_x87_transcendental: x87_tables $(X87_TRANSCENDENTAL) rtl/core/hpro_pkg.sv tb/core/x87_transcendental_bench.sv \
-                         tb/core/x87_transcendental.cpp tb/core/x87_truth.h
+                         tb/core/x87_transcendental.cpp tb/core/x87_operands.h tb/core/x87_truth.h
 	@verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Irtl/core \
 	  --top-module x87_transcendental_bench -Mdir $(BUILD)/core_x87_transcendental rtl/core/hpro_pkg.sv \
 	  $(X87_TRANSCENDENTAL) tb/core/x87_transcendental_bench.sv tb/core/x87_transcendental.cpp -LDFLAGS -lquadmath \
@@ -563,15 +563,16 @@ core_x87_adder: rtl/core/x87_adder.sv rtl/core/hpro_pkg.sv tb/core/x87_adder.cpp
 	@$(BUILD)/core_x87_adder/Vx87_adder 1000000 > $(BUILD)/core_x87_adder.out; status=$$?; \
 	  sed 's/^/core_x87_adder: /' $(BUILD)/core_x87_adder.out; exit $$status
 # core_x87_flow: x87_flow.sv (the microcoded x87's fixed-point micro-ops) against a C model and the host's x87 on
-# a million micro-ops, combinational and pipelined (tb/core/x87_flow.cpp)
+# a million micro-ops, combinational and pipelined, and combinational the FPATAN flow on a million operand pairs
+# against the host and the truth (tb/core/x87_flow.cpp)
 .PHONY: core_x87_flow
 core_x87_flow: rtl/core/x87_flow.sv rtl/core/x87_normalize.sv rtl/core/x87_round.sv rtl/core/hpro_pkg.sv \
-               rtl/core/x87_tables.svh tb/core/x87_flow.cpp
+               rtl/core/x87_tables.svh tb/core/x87_flow.cpp tb/core/x87_operands.h tb/core/x87_truth.h
 	@mkdir -p $(BUILD)/core_x87_flow
 	@for form in 0 1; do \
 	  verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Irtl/core \
 	    --top-module x87_flow "-GPIPELINED=1'b$$form" -Mdir $(BUILD)/core_x87_flow/$$form rtl/core/hpro_pkg.sv \
-	    rtl/core/x87_normalize.sv rtl/core/x87_round.sv rtl/core/x87_flow.sv $(CURDIR)/tb/core/x87_flow.cpp \
+	    rtl/core/x87_normalize.sv rtl/core/x87_round.sv rtl/core/x87_flow.sv $(CURDIR)/tb/core/x87_flow.cpp -LDFLAGS -lquadmath \
 	    > $(BUILD)/core_x87_flow.log 2>&1 || { cat $(BUILD)/core_x87_flow.log; exit 1; }; \
 	done
 	@{ $(BUILD)/core_x87_flow/0/Vx87_flow 1000000 rtl/core/x87_tables.svh \
