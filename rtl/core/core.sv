@@ -467,7 +467,7 @@ module core
       dispatch[k] = going;
       dispatched = dispatched + 2'(going);
       memory_uop[k] = is_memory(renamed[k].kind);
-      x87_uop[k] = renamed[k].kind == KIND_X87;
+      x87_uop[k] = renamed[k].kind == KIND_X87 || renamed[k].kind == KIND_X87_FLOW;
       born_done[k] = done_at_allocation(renamed[k]);
       going = going && renamed[k].after != AFTER_HLT;
     end

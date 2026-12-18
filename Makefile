@@ -7,7 +7,7 @@ BUILD := build
 
 .PHONY: all test clean
 all: test
-test: host_check model_programs model_random_system hasm_check perf_test core_random core_random_system core_system core_interrupts core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_integer core_x87_load_integer core_x87_multiplier core_x87_divider core_x87_exponent core_x87_bcd core_x87_transcendental core_directed first_light board_timer board_nic board_ps2 l2_cache
+test: host_check model_programs model_random_system hasm_check perf_test core_random core_random_system core_system core_interrupts core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_flow core_x87_integer core_x87_load_integer core_x87_multiplier core_x87_divider core_x87_exponent core_x87_bcd core_x87_transcendental core_directed first_light board_timer board_nic board_ps2 l2_cache
 clean:
 	rm -rf $(BUILD)
 
@@ -253,6 +253,7 @@ core_random: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 FIRST_LIGHT_SEEDS ?= 10
 BRINGUP_SOURCES := $(CORE_SOURCES) rtl/bringup/test_board.sv rtl/bringup/test_system.sv
 $(BUILD)/first_light/sim/Vtest_system: $(BRINGUP_SOURCES) rtl/core/predecode.svh rtl/core/x87_tables.svh tb/bringup/tb.cpp
+	@mkdir -p $(@D)
 	verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
 	  -Irtl/core --top-module test_system -Mdir $(BUILD)/first_light/sim $(BRINGUP_SOURCES) tb/bringup/tb.cpp
 .PHONY: first_light
@@ -547,6 +548,21 @@ core_x87_adder: rtl/core/x87_adder.sv rtl/core/hpro_pkg.sv tb/core/x87_adder.cpp
 	  || { cat $(BUILD)/core_x87_adder.log; exit 1; }
 	@$(BUILD)/core_x87_adder/Vx87_adder 1000000 > $(BUILD)/core_x87_adder.out; status=$$?; \
 	  sed 's/^/core_x87_adder: /' $(BUILD)/core_x87_adder.out; exit $$status
+# core_x87_flow: x87_flow.sv (the microcoded x87's fixed-point micro-ops) against a C model and the host's x87 on
+# a million micro-ops, combinational and pipelined (tb/core/x87_flow.cpp)
+.PHONY: core_x87_flow
+core_x87_flow: rtl/core/x87_flow.sv rtl/core/x87_normalize.sv rtl/core/x87_round.sv rtl/core/hpro_pkg.sv \
+               rtl/core/x87_tables.svh tb/core/x87_flow.cpp
+	@mkdir -p $(BUILD)/core_x87_flow
+	@for form in 0 1; do \
+	  verilator --cc --exe --build -j 4 -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Irtl/core \
+	    --top-module x87_flow "-GPIPELINED=1'b$$form" -Mdir $(BUILD)/core_x87_flow/$$form rtl/core/hpro_pkg.sv \
+	    rtl/core/x87_normalize.sv rtl/core/x87_round.sv rtl/core/x87_flow.sv $(CURDIR)/tb/core/x87_flow.cpp \
+	    > $(BUILD)/core_x87_flow.log 2>&1 || { cat $(BUILD)/core_x87_flow.log; exit 1; }; \
+	done
+	@{ $(BUILD)/core_x87_flow/0/Vx87_flow 1000000 rtl/core/x87_tables.svh \
+	   && $(BUILD)/core_x87_flow/1/Vx87_flow 1000000 rtl/core/x87_tables.svh pipelined; } > $(BUILD)/core_x87_flow.out; \
+	  status=$$?; sed 's/^/core_x87_flow: /' $(BUILD)/core_x87_flow.out; exit $$status
 # core_x87_exponent: x87_exponent.sv (combinational) against the host's x87 on a million FRNDINT, FSCALE and
 # FXTRACT (tb/core/x87_exponent.cpp)
 .PHONY: core_x87_exponent

@@ -151,6 +151,7 @@ package hpro_pkg;
     KIND_STORE_ADDRESS,   // a store's address and size into its store queue entry
     KIND_STORE_DATA,      // a store's data (source b, else the immediate) into its store queue entry
     KIND_X87,             // the x87 port's (function: x87_function_t)
+    KIND_X87_FLOW,        // the x87 port's fixed-point micro-ops, the microcoded x87's (function: x87_flow_t)
     KIND_X87_STATE        // an x87 state word into the destination (its x87_state: FNSTSW's, an image's), made as it
                           // commits: done at allocation, it retires first in its clock and wakes its consumers as it
                           // commits
@@ -743,6 +744,27 @@ package hpro_pkg;
   function automatic x87_word_t x87_word(input x87_value_t value);
     x87_word = '{scaled_top: '0, value: value};
   endfunction
+
+  // the microcoded x87's fixed-point micro-ops (KIND_X87_FLOW's function codes: x87_flow.sv, which says what each
+  // does), and their immediates' bits
+  typedef enum logic [3:0] {FLOW_ADDX, FLOW_SHIFTX, FLOW_NORMX, FLOW_SELECTX,   // one clock
+                            FLOW_TABLEX,                                       // one (its word read in the write stage)
+                            FLOW_MULX, FLOW_FLOATX                             // three, the adder's
+                           } x87_flow_t;
+  localparam int FLOW_SUBTRACTS = 0;            // ADDX: a - b
+  localparam int FLOW_AT_ZERO = 0;              // NORMX: at scale 0
+  localparam int FLOW_COMPLEMENT = 0;           // MULX: b as 2 - b
+  localparam int FLOW_HALVED = 1;               // ... both factors halved
+  localparam int FLOW_CONSTANT_B = 2;           // ... b a constant (bits 7:4 which, 8 negated: flow_constant_t)
+  localparam int FLOW_CONSTANT_ADDEND = 3;      // ... a constant added (bits 12:9 which, 13 negated)
+  localparam int FLOW_B_WHICH = 4;
+  localparam int FLOW_B_NEGATED = 8;
+  localparam int FLOW_ADDEND_WHICH = 9;
+  localparam int FLOW_ADDEND_NEGATED = 13;
+  typedef enum logic [3:0] {FLOW_ZERO, FLOW_ONE, FLOW_ONE_HALF, FLOW_ONE_THIRD, FLOW_ONE_FIFTH, FLOW_ONE_SIXTH,
+                            FLOW_ONE_24TH, FLOW_ONE_120TH, FLOW_ONE_720TH, FLOW_LN2, FLOW_HALF_PI
+                           } flow_constant_t;
+  localparam int FLOW_SPECIAL = 3;              // a word's note: a special operand's result is its value (CLASS's)
   typedef logic signed [130:0] x87_shift_t;
   // a value for x87_normalize, and what it gives back: the divider and the transcendental unit share one (the x87
   // port's), as one micro-op at a time runs in the two
@@ -972,14 +994,17 @@ package hpro_pkg;
   // a micro-op whose port writes the flags it raises (x87_raised_t) into the ROB: the x87 port's, a converted
   // load's or store data's (the other entries' flags are stale, not read)
   function automatic logic raises_x87(input uop_t uop);
-    raises_x87 = uop.kind == KIND_X87 || uop.x87_format != X87_FORMAT_NONE;
+    raises_x87 = uop.kind == KIND_X87 || uop.kind == KIND_X87_FLOW && uop.function_code == 4'(FLOW_FLOATX)
+              || uop.x87_format != X87_FORMAT_NONE;
   endfunction
-  // an x87 micro-op's latency: the clocks from its grant to its consumer's (the adder's 3, the multiplier's 5,
-  // else 1); a long one's (more than 1) consumers are woken by the port, three clocks before it writes. The
-  // iterative units' (x87_iterative: the divider's, the BCD unit's, the transcendental unit's) are known only in
-  // the port: they claim their writes there
+  // an x87 micro-op's latency: the clocks from its grant to its consumer's (the adder's 3, the flows' MULX and
+  // FLOATX 3, the multiplier's 5, else 1); a long one's (more than 1) consumers are woken by the port, three
+  // clocks before it writes. The iterative units' (x87_iterative: the divider's, the BCD unit's, the
+  // transcendental unit's) are known only in the port: they claim their writes there
   function automatic logic [2:0] x87_latency(input uop_t uop);
-    if (uop.kind != KIND_X87) x87_latency = 3'd1;
+    if (uop.kind == KIND_X87_FLOW)
+      x87_latency = uop.function_code == 4'(FLOW_MULX) || uop.function_code == 4'(FLOW_FLOATX) ? 3'd3 : 3'd1;
+    else if (uop.kind != KIND_X87) x87_latency = 3'd1;
     else
       case (uop.function_code)
         4'(X87_ADD), 4'(X87_SUBTRACT), 4'(X87_EXPONENT): x87_latency = 3'd3;
@@ -997,7 +1022,8 @@ package hpro_pkg;
   endfunction
   // an x87 micro-op that reads the control word (its third source): one that rounds
   function automatic logic reads_control(input uop_t uop);
-    reads_control = uop.kind == KIND_X87 && uop.function_code == 4'(X87_CONSTANT) || x87_long(uop);
+    reads_control = uop.kind == KIND_X87 && (uop.function_code == 4'(X87_CONSTANT) || x87_long(uop))
+                 || uop.kind == KIND_X87_FLOW && uop.function_code == 4'(FLOW_FLOATX);
   endfunction
   // a descriptor's load (X87_FORMAT_DESCRIPTOR's, or a checked one's), which reads the GDT's limit (its third
   // source: step4_plan.md M6c2b), for its selector's test (load_port.sv: none read outside the GDT)

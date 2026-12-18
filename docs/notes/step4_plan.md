@@ -2265,7 +2265,7 @@ programs in core_random, D21's rows, mutants.
   *Decided: the steps (M8).* M8a, the domain: x87 words of 102 bits (a value in the low 80, or a scaled
   fixed point whole: hpro_pkg's x87_word_t), registers 48 to 63 the flows' temporaries, renamed and committed as the x87 temporary is; no
   behaviour changes (`make test`, core_latency, and the board's LUTs). M8b, the fixed micro-ops in the x87
-  port (KIND_X87_FIXED's codes, the bank's multiply as a pipelined MULX), checked alone against a C model (the
+  port (KIND_X87_FLOW's codes, the bank's multiply as a pipelined MULX), checked alone against a C model (the
   unit's arithmetic, build/m5/host/trig_model.c's). M8c, the sequencer's flows: FPATAN first (no branch), its
   clocks against 44, the transcendental check's 1M against the host; then the class branch and FSIN, FCOS,
   FSINCOS, FPTAN; then F2XM1, FYL2X, FYL2XP1; then FBLD and FBSTP's BCD. M8d, the unit removed: its LUTs
@@ -2386,3 +2386,9 @@ programs in core_random, D21's rows, mutants.
   (HSoC's 486 board's way, which stalls the core's misses for each line): the P6's way, other agents beside the
   CPU. The core only snoops: EADS# drops a line a device wrote, HITM# writes back a dirty line a device reads
   (M6g's remaining item, now the first step: the SD controller's DMA in M7d and the NIC need it).
+  *M8b built (2026-12-18, branch m8b, merged after the keyboard's run on the board):* x87_flow.sv in the x87
+  port beside the adder, the exponent unit and the multiplier: ADDX, SHIFTX, NORMX, SELECTX and TABLEX in one
+  clock, MULX and FLOATX in three, the adder's (docs/notes/m8_flows.md). core_x87_flow checks it alone against
+  a C model and the host's x87 on a million micro-ops, combinational and pipelined: none differ. No decoder
+  gives the kind yet (the flows are M8c's), so the core's behaviour is M8a's: the whole suite passes, and
+  core_latency (no instruction slower than on the Pentium Pro).
