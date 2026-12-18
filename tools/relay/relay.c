@@ -1,13 +1,14 @@
 /* relay.c: the ARM's half of the board's network (step4_plan.md, the NIC): a bare-metal program for an A53 of
  * the ZCU104's processing system that brings up its Ethernet (GEM3, and the TI DP83867 PHY at MDIO address 12)
  * and relays frames between it and the core's network controller (rtl/chipset/nic.sv), through the board's host
- * window (A0000000h: the display's VRAM at 0, its palette at 10000h, the board's frame count at 18008h, the
- * NIC's packet memory at 20000h, its relay registers at 30000h).
+ * window (A0000000h: the display's VRAM at 0, its palette at 10000h, the NIC's packet memory at 20000h, its
+ * relay registers at 30000h).
  *
  * The core's frames (its transmit ring) go out on the Ethernet; the Ethernet's frames go into its receive ring
- * (dropped while the ring is full). The display goes out too: each time the board's frame count moves on (the
- * core's OUT B4h after each frame drawn), its palette and its VRAM, as the display controller holds them,
- * in UDP broadcasts to STREAM_PORT (tools/quake_stream.py shows them): the screen as the core drew it. xsdb loads it into the OCM at FFFC0000h, sets the mode word and starts the
+ * (dropped while the ring is full). The display goes out too, PICTURES_A_SECOND times a second as a monitor
+ * refreshes, whatever the core is doing: its palette and its VRAM, as the display controller holds them, in UDP
+ * broadcasts to STREAM_PORT (tools/quake_stream.py shows them). xsdb loads it into the OCM at FFFC0000h, sets
+ * the mode word and starts the
  * A53 there (tools/quake_board.tcl); it runs with the MMU and caches off, so every access is the device's own.
  * One C file and no library: it is built without a linker (tools/relay/build.sh: -mcmodel=tiny, every symbol
  * in .text, the object's .text the image), so no data outside its functions' stack and no calls but its own.
@@ -63,11 +64,12 @@ typedef unsigned long long u64;
 #define INPUT_PORT     29051u       /* the laptop's keys and mouse (tools/quake_stream.py) */
 #define BOARD_VRAM     0xA0000000u  /* the DC's VRAM (its first 64 KB): Quake's 320x200 at 0, a byte a pixel */
 #define BOARD_PALETTE  0xA0010000u  /* 256 words of 00RRGGBBh */
-#define BOARD_FRAME    0xA0018008u  /* the frame count */
+#define COUNTER_RATE   0xFF260020u  /* the system counter's ticks a second (psu_init's: 100 MHz) */
 
 /* the display's stream: UDP broadcasts from 169.254.77.2 to STREAM_PORT, each "HPRO", then little-endian the
- * frame's number, the piece's offset and the whole's size (768 bytes of palette, RGB, then the pixels), then
+ * picture's number, the piece's offset and the whole's size (768 bytes of palette, RGB, then the pixels), then
  * the piece */
+#define PICTURES_A_SECOND 60u
 #define STREAM_PORT    29050u
 #define STREAM_MAGIC   0x4F525048u  /* "HPRO" */
 #define PALETTE_BYTES  768u
@@ -123,9 +125,10 @@ typedef struct {
     u32 link;        /* the link as last reported: 0 up, 5:4 the speed */
     u32 clock;       /* GEM3_REF_CTRL as psu_init left it: the gigabit's 125 MHz */
     u32 rx_next;     /* the GEM's next receive descriptor */
-    u32 frame;       /* the frame count last streamed */
+    u32 picture;     /* the display's pictures streamed */
     u32 ip_id;       /* the stream's next IPv4 identification */
     u32 sending;     /* a frame given to the GEM, its sending not yet seen complete */
+    u64 due;         /* the system counter's tick at which the next picture is due */
 } relay_t;
 
 enum { STAGE, PHY_ID, LINK, SENT, RECEIVED, DROPPED, INPUTS };
@@ -271,7 +274,7 @@ static void stream_piece(relay_t *relay, u32 offset, u32 bytes) {
     put16(p + 38, 8u + 16u + bytes);
     put16(p + 40, 0);
     put32le(p + 42, STREAM_MAGIC);
-    put32le(p + 46, relay->frame);
+    put32le(p + 46, relay->picture);
     put32le(p + 50, offset);
     put32le(p + 54, WHOLE_BYTES);
     for (u32 k = offset; k < offset + bytes; k++) {
@@ -282,11 +285,18 @@ static void stream_piece(relay_t *relay, u32 offset, u32 bytes) {
     gem_send(relay, HEADER_BYTES + bytes);
 }
 
-/* the display out when the board's frame count has moved on: every piece, each once the GEM is idle */
+/* the system counter (the A53's generic timer, CNTPCT) */
+static u64 ticks(void) {
+    u64 now;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(now));
+    return now;
+}
+
+/* the display out once its picture is due: every piece, each once the GEM is idle */
 static void stream(relay_t *relay) {
-    u32 frame = read32(BOARD_FRAME);
-    if (frame == relay->frame || !(relay->link & 1u)) return;
-    relay->frame = frame;
+    if (!(relay->link & 1u) || ticks() < relay->due) return;
+    relay->due = ticks() + read32(COUNTER_RATE) / PICTURES_A_SECOND;
+    relay->picture++;
     for (u32 offset = 0; offset < WHOLE_BYTES; offset += PIECE_BYTES) {
         while (!transmit_idle(relay)) {}
         stream_piece(relay, offset, WHOLE_BYTES - offset < PIECE_BYTES ? WHOLE_BYTES - offset : PIECE_BYTES);
@@ -335,7 +345,7 @@ static void receive(relay_t *relay) {
 }
 
 __attribute__((used)) static void main_loop(void) {
-    relay_t relay = {read32(OCM_MODE), 0xFFFFFFFFu, read32(GEM3_REF_CTRL), 0, 0, 0, 0};
+    relay_t relay = {read32(OCM_MODE), 0xFFFFFFFFu, read32(GEM3_REF_CTRL), 0, 0, 0, 0, 0};
     for (u32 field = STAGE; field <= INPUTS; field++) status(field, 0);
     status(STAGE, 1);
     write32(RELAY_MAC_LOW, MAC_ADDRESS_LOW);

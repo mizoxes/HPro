@@ -70,6 +70,7 @@ void quake_console_write(const char *text, size_t length) {
 typedef struct { int open; unsigned char *base; long size, position; } ram_file_t;
 static ram_file_t ram_files[4];
 
+#if QUAKE_REAL_TIME
 static long little_long(const unsigned char *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((long)p[3] << 24); }
 
 /* the pak's size: the furthest end of its directory and of each file the directory lists (its header "PACK",
@@ -86,6 +87,18 @@ static long pak_size(void) {
         if (little_long(entry + 56) + little_long(entry + 60) > size) size = little_long(entry + 56) + little_long(entry + 60);
     return size;
 }
+#else
+/* D12's binary's (HSoC's, kept byte for byte the one measured): the pak taken to end with its directory, as
+ * its timedemo loads nothing past it (the board's builds above: id's pak0.pak keeps progs.dat after it) */
+static long pak_size(void) {   /* the pak's header: "PACK", its directory's offset and length */
+    const unsigned char *pak = (const unsigned char *)QUAKE_PAK_BASE;
+    long offset, length;
+    if (pak[0] != 'P' || pak[1] != 'A' || pak[2] != 'C' || pak[3] != 'K') return -1;
+    offset = pak[4] | (pak[5] << 8) | (pak[6] << 16) | ((long)pak[7] << 24);
+    length = pak[8] | (pak[9] << 8) | (pak[10] << 16) | ((long)pak[11] << 24);
+    return offset + length;
+}
+#endif
 
 static int is_pak_path(const char *path) {
     size_t length = strlen(path);

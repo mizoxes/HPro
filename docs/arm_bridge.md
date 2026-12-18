@@ -9,11 +9,10 @@ Status (2026-12-18):
 | Part | State |
 |---|---|
 | The NIC (`rtl/chipset/nic.sv`) | On the board: the link up at 1000 Mb/s, frames out to the laptop |
-| The relay (`tools/relay/relay.c`) | On the board: forwarding the core's frames, the laptop's frames in. Its display stream and its input path are built, not yet run there |
-| Quake's own stream (`tests/quake/net_board.c`, `make quake_stream`) | On the board: Quake's demos live on the laptop at about 35 fps. The bring-up build only: the relay's display stream replaces it |
-| The viewer (`tools/quake_stream.py`) | On the laptop: shows the stream; sends keys and mouse (not yet run against the board) |
-| The display stream (section 4) | Built: HSoC's display controller, its VRAM read through its bus port; the relay's `stream`. Checked in simulation, not yet on the board |
-| The keyboard and mouse (sections 8-10) | Built: `make board_ps2` passes in simulation; Quake's driver `tests/quake/in_board.c` (`make quake_play`). Bitstream building |
+| The relay (`tools/relay/relay.c`) | On the board: forwarding the core's frames, the laptop's frames in, the display out, the laptop's keys and mouse in |
+| The viewer (`tools/quake_stream.py`) | On the laptop: shows the stream; sends keys and mouse |
+| The display stream (section 4) | On the board: HSoC's display controller, its VRAM read through its bus port; the relay's `stream`, 60 pictures a second |
+| The keyboard and mouse (sections 8-10) | On the board: Quake played from the laptop (`make quake_play`, its driver `tests/quake/in_board.c`); `make board_ps2` in simulation |
 | USB keyboard and mouse (section 11) | Planned |
 
 ## 1. Why the ARM is in the middle
@@ -158,35 +157,25 @@ core can be restarted without restarting the relay.
   slots (read), A-B the receive slots (write), C the relay's registers.
 - The NIC's interrupt is the HIC's line 6, beside the timer's lines 0-1.
 
-## 3. The core's driver (`tests/quake/net_board.c`)
+## 3. The core's driver
 
-Three functions, in C, with no operating system under them:
-
-- `NET_LinkUp()`: the ID is right and STATUS.2 is set.
-- `NET_Send(frame, length)`: waits while the transmit ring is full
-  (`(TAIL - HEAD) & 31 >= 16`), writes the length and the frame into slot
-  `TAIL & 15` with `rep movsl`, then writes TAIL + 1.
-- `NET_Receive(frame)`: if HEAD != TAIL, copies slot `HEAD & 15` out, writes
-  HEAD + 1 and returns the length; else returns 0.
-
-The stream (QUAKE_STREAM builds only: `make quake_stream`, the bring-up
-build that first showed Quake on the laptop; the relay's display stream
-replaces it, and it goes once that runs on the board) is `NET_StreamFrame`.
-VID_Update calls it after each frame. It does nothing while the link is down, so a timed run
-with no cable is not slowed. Otherwise it:
-1. gives back any received frames unread (Quake listens to nothing yet);
-2. copies the palette (768 bytes) and the 320x200 pixels into one 64,768-byte
-   buffer;
-3. sends that buffer as 45 UDP broadcasts.
+None yet: Quake does not use the network, and its screen reaches the laptop
+through the relay (section 4). `make board_nic` drives the NIC in simulation
+(tests/board/nic.S): its rings, as section 2 gives them, and its interrupt.
+A bring-up build of Quake once sent its own frames through the NIC
+(`make quake_stream`); the relay's stream replaced it, and it is gone.
 
 ## 4. The stream's packets
 
-The relay sends them (`stream`): each time the board's frame count (the
-core's OUT B4h after each frame) moves on, it reads the palette (A0010000h,
-256 words of 00RRGGBBh: the board's copy, kept by the controller's own index
-rules, as the controller keeps its palette inside) and the VRAM (A0000000h,
-a byte a pixel) and sends the frame in pieces. The bring-up build's Quake sends the
-same packets itself.
+The relay sends them (`stream`) 60 times a second, by the A53's system
+counter, whatever the core is doing, as a monitor refreshes: it reads the
+palette (A0010000h, 256 words of 00RRGGBBh: the board's copy, kept by the
+controller's own index rules, as the controller keeps its palette inside)
+and the VRAM (A0000000h, a byte a pixel) and sends the picture in pieces.
+So what Quake draws outside its frame loop shows too (its loading plaque,
+its "are you sure?" questions, which wait for a key). The stream says
+nothing of Quake's own rate: its console does (`timedemo demo1`, or
+`host_speeds 1` for each frame's time).
 
 Each piece is an ordinary Ethernet + IPv4 + UDP frame, 1,514 bytes at most.
 It needs no IP set-up on the laptop: it is a broadcast from a link-local
@@ -200,7 +189,7 @@ address, and any socket bound to the port receives it.
 | 14-33 | IPv4 header | 20 bytes, no options; don't-fragment; TTL 64; UDP; from 169.254.77.2 to 255.255.255.255; checksum computed |
 | 34-41 | UDP header | port 29050 to 29050; length; checksum 0 (none, allowed in IPv4) |
 | 42-45 | magic | "HPRO" |
-| 46-49 | frame | Quake's frame count since the stream began (little-endian) |
+| 46-49 | frame | the relay's picture count since it started (little-endian) |
 | 50-53 | offset | where this piece goes in the 64,768-byte whole |
 | 54-57 | total | 64,768: the palette (256 x RGB) then the pixels |
 | 58- | data | up to 1,456 bytes |
@@ -215,8 +204,7 @@ not counted twice). A frame counts as whole when its pieces cover the total;
 a newer frame number drops an older, incomplete one. Every two seconds it
 prints what came: the datagrams, the stream's, those refused, the frames
 made whole. It serves a page at http://localhost:8321/ that fetches the
-newest whole frame, draws it through its palette on a canvas, and shows the
-rate it sees.
+newest whole frame and draws it through its palette on a canvas.
 
 The ports were 5050 and 5051 at first; on the user's laptop another program
 held UDP 5050 (Windows refused the bind: WinError 10013), so they are 29050

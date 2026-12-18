@@ -229,11 +229,13 @@ board's real Ethernet.
   section, so the assembler resolves every reference) and takes the object's
   code as the image, relay.bin. xsdb puts it at FFFC0000h, sets its mode word,
   points the A53's PC there and lets it go.
-- **Quake's stream** (the QUAKE_STREAM build, tests/quake/net_board.c): after
-  each frame, its palette and its 320x200 pixels go out as 45 UDP broadcasts
-  to port 29050 (each 1456 bytes and a 16-byte header: "HPRO", the frame, the
-  offset, the size). The core does this itself through its NIC, about 66 KB a
-  frame. While the link is down it sends nothing and Quake runs on.
+- **The display stream**: the relay also sends the screen 60 times a second,
+  as a monitor refreshes, whatever the core is doing: the display
+  controller's palette and its 320x200 pixels, read through the host window,
+  as 45 UDP broadcasts to port 29050 (each 1456 bytes and a 16-byte header:
+  "HPRO", the picture, the offset, the size). And it takes the laptop's keys
+  and mouse from port 29051 to the board's PS/2 devices. Quake has no network
+  code. Its frame rate is its console's: `timedemo demo1`.
 
 ### Running it
 
@@ -248,14 +250,15 @@ board's real Ethernet.
    ```
 
    then open http://localhost:8321/.
-3. In WSL, the bitstream with the NIC, the relay, and the streaming Quake:
+3. In WSL, the bitstream, the relay, and the playable Quake (the demos until
+   a key brings the menu):
 
    ```sh
-   tools/quake_board.sh build/vivado/quake_board_nic   # (an hour)
+   tools/quake_board.sh build/vivado/quake_board_dc   # (an hour)
    tools/relay/build.sh build/relay
-   make quake_stream
-   ~/Xilinx/2026.1/Vivado/bin/xsdb tools/quake_board.tcl tcp:localhost:3121 build/vivado/quake_board_nic \
-       build/quake_stream 0 build/quake_board/stream build/relay/relay.bin
+   make quake_play
+   ~/Xilinx/2026.1/Vivado/bin/xsdb tools/quake_board.tcl tcp:localhost:3121 build/vivado/quake_board_dc \
+       build/quake_play 0 build/quake_board/play build/relay/relay.bin
    ```
 
    The script prints the relay's state after it starts and at the end: its

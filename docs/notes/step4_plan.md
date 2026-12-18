@@ -2401,3 +2401,18 @@ programs in core_random, D21's rows, mutants.
   simplified, its behaviour kept exactly. The suite, core_latency and the board's runs then check the
   rewrite (every check as it stands passing unchanged); the package's types and functions become plain
   declarations and modules. HSoC's blocks, brought over unchanged, are rewritten with the rest.
+  *Decided (2026-12-19): the display stream at a monitor's steady rate; no frame count on the board.* The relay
+  sent a picture each time the board's frame count (the core's OUT B4h after each Host_Frame) moved on, so a
+  screen Quake drew outside its frame loop never reached the laptop: a new game's "are you sure?" question,
+  which waits for a key, looked like a hang. The relay now sends the display 60 times a second by the A53's
+  system counter, whatever the core does, as a monitor refreshes; Quake has no network code (the bring-up
+  build that streamed its own frames, `make quake_stream`, net_board.c, is gone). The user's decision: the
+  board's frame count (the host window's 18004h-1800Ch: the stop frame, the count, its clock) goes too, in the
+  next bitstream; the board's rate is Quake's own, its console's `timedemo demo1`. The testbenches keep B4h
+  (D12's clocks a frame are the simulation's).
+  *Fixed (2026-12-19): progs.dat.* A new game stopped on "progs.dat has wrong version number (0 should be
+  6)": sys_board.c's pak_size took the pak to end with its directory, but id's pak0.pak keeps progs.dat after
+  it, so the read was cut to nothing (the demos never load progs.dat). The size is now the furthest end the
+  directory lists (696d9b7), in the board's builds (QUAKE_REAL_TIME) only: D12's binary keeps the first form,
+  so it stays byte for byte the one measured (QUAKE_MD5, checked), as its timedemo loads nothing past the
+  directory.

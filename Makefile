@@ -201,20 +201,6 @@ $(BUILD)/quake_asm_real_time/quake.bin: $(QUAKE_ASM_OBJS) $(QUAKE_PORT) tests/qu
 quake_asm_real_time: $(BUILD)/quake_asm_real_time/quake.bin quake_files
 	ln -sfn ../quake/id1 $(BUILD)/quake_asm_real_time/id1
 	ln -sf ../quake/args.txt $(BUILD)/quake_asm_real_time/args.txt
-# the assembly build timed by the HIT and streaming each frame on the board's network (tests/quake/net_board.c):
-# build/quake_stream; its argument line none, so Quake plays its demos in a loop, in real time, until stopped (the
-# live view tools/quake_stream.py shows)
-$(BUILD)/quake_stream/quake.bin: $(QUAKE_ASM_OBJS) $(QUAKE_PORT) tests/quake/net_board.c tests/quake/quake.ld \
-                                 $(wildcard tests/quake/include/*.h)
-	@mkdir -p $(@D)
-	$(QUAKE_ASM_CC) -DQUAKE_REAL_TIME=1 -DQUAKE_STREAM=1 -nostdlib -static -Wl,-m,elf_i386 -Wl,-T,tests/quake/quake.ld \
-	  -Wl,--build-id=none -Wl,--no-warn-rwx-segments -o $(BUILD)/quake_stream/quake.elf $(QUAKE_PORT) \
-	  tests/quake/net_board.c $(QUAKE_ASM_OBJS)
-	objcopy -O binary $(BUILD)/quake_stream/quake.elf $@
-.PHONY: quake_stream
-quake_stream: $(BUILD)/quake_stream/quake.bin quake_files
-	ln -sfn ../quake/id1 $(BUILD)/quake_stream/id1
-	printf '%s\0' quake > $(BUILD)/quake_stream/args.txt
 # the assembly build timed by the HIT with the board's keyboard and mouse (tests/quake/in_board.c in place of id's
 # in_null.c), its argument line none (the demos until a key brings the menu): Quake to play from the laptop, the
 # relay streaming the display (tools/relay/relay.c) and tools/quake_stream.py showing it; build/quake_play

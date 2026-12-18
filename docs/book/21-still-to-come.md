@@ -223,11 +223,11 @@ their age. The model gives about 1.6% of a frame for it.
   line 4), the first of M7d's devices. The host window reads its VRAM
   through the controller's bus port, in the clocks the core leaves it free,
   and the palette from a copy the board keeps by the controller's own index
-  rules. The relay streams them each time a frame ends, in UDP broadcasts that
-  tools/quake_stream.py shows in a browser: what the core drew, with no
-  network code in Quake. Quake streaming its frames itself
-  (`make quake_stream`) brought the path up first: about 35 fps live on the
-  laptop, the core paying about a million clocks a frame to send them.
+  rules. The relay streams them 60 times a second, as a monitor refreshes,
+  in UDP broadcasts that tools/quake_stream.py shows in a browser: what the
+  core drew, with no network code in Quake. Quake streaming its frames itself
+  brought the path up first, the core paying about a million clocks a frame
+  to send them; the relay's stream replaced it.
 
 ## 21.5 M8: the microcoded x87
 

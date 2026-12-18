@@ -4,9 +4,10 @@ board's network, live in a browser, and this computer's keyboard and mouse sent 
 whose Ethernet port is cabled to the ZCU104's (Windows's own Python will do: the standard library alone), then
 open http://localhost:HTTP_PORT/ (default 8321). docs/arm_bridge.md has the whole path.
 
-The frames: the QUAKE_STREAM build's UDP broadcasts to port 29050 (tests/quake/net_board.c), each "HPRO", then
-little-endian the frame's number, the piece's offset and the whole's size (768 bytes of palette, RGB, then 320x200
-pixels), then the piece. The page draws the newest whole frame through its palette, with the rate it sees.
+The frames: the relay's UDP broadcasts to port 29050 (tools/relay/relay.c: the display, 60 times a second, whatever
+Quake is doing; Quake's own rate is its console's, timedemo's), each "HPRO", then little-endian the frame's number,
+the piece's offset and the whole's size (768 bytes of palette, RGB, then 320x200 pixels), then the piece. The page
+draws the newest whole frame through its palette.
 
 The keys and the mouse: the page turns each key's press and release into PS/2 scan codes (set 2, a keyboard's
 own) and, once a click has locked the pointer to it, the mouse's movement and buttons into PS/2 mouse packets;
@@ -28,12 +29,11 @@ PAGE = b"""<!DOCTYPE html><title>HPro: Quake from the ZCU104</title>
 <body style="margin:0;background:#000;color:#8c8;font:14px monospace">
 <div style="display:flex;justify-content:center;align-items:center;height:96vh">
 <canvas id="screen" width="320" height="200" style="height:90vh;image-rendering:pixelated"></canvas></div>
-<div id="rate" style="position:fixed;left:8px;top:6px"></div>
 <div style="position:fixed;left:8px;bottom:6px">keys go to the board; click the screen for the mouse (Esc frees it)</div>
 <script>
 const canvas = document.getElementById('screen'), context = canvas.getContext('2d');
-const image = context.createImageData(320, 200), rate = document.getElementById('rate');
-let last = -1, shown = 0, since = performance.now();
+const image = context.createImageData(320, 200);
+let last = -1;
 async function show() {
   try {
     const answer = await fetch('frame?' + last);
@@ -46,14 +46,8 @@ async function show() {
         image.data.set([palette[c], palette[c + 1], palette[c + 2], 255], 4 * i);
       }
       context.putImageData(image, 0, 0);
-      shown++;
     }
   } catch (e) {}
-  const now = performance.now();
-  if (now - since > 1000) {
-    rate.textContent = (shown * 1000 / (now - since)).toFixed(1) + ' fps, frame ' + last;
-    shown = 0; since = now;
-  }
   sendMouse();
   requestAnimationFrame(show);
 }
