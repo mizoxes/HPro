@@ -10,14 +10,17 @@
 //            FLOW_AT_ZERO its scale 0 instead (the value then a's normalized significand); 0 stays 0
 //   SELECTX  b where a's note the immediate names is set, else a
 //   STEP     a flow's own step, the immediate naming it (x87_step_t), below
-//   TABLEX   the table the immediate names (flow_table_t), indexed by a's bits, its entry at scale 0, a's notes
+//   TABLEX   the table the immediate names (flow_table_t), indexed by a's bits, its entry at scale 0 (FLOW_LOG's
+//            at a's), a's notes
 //            kept: FLOW_RECIPROCAL, the seed of 1/a for a normalized a (its 13 bits below 2^0; RECIPROCAL_TABLE,
 //            x87_tables.svh); FLOW_ARCTANGENT, A_k = atan(k/4096) for c = k/4096 (k in a's bits 82:70, to
 //            4096; ARCTANGENT_TABLE); FLOW_TRIG_FIRST and FLOW_TRIG_SECOND, S' and C' for a in [0, pi/4] at k =
 //            a rounded to 2^-9: sin(k/512) and cos(k/512) (SINE_TABLE, COSINE_TABLE), swapped where a's note
 //            FLOW_USES_COSINE is set; FLOW_EXPONENTIAL, H = 2^(k/512) / 2 (EXPONENTIAL_TABLE) for k = a rounded
-//            to 2^-9 (-512 to 512), its note FLOW_K_ZERO where k is 0. A block RAM read as the micro-op executes, then its output register, so
-//            that its word feeds nothing in the clock it is read: three clocks, MULX's
+//            to 2^-9 (-512 to 512), its note FLOW_K_ZERO where k is 0; FLOW_LOG_RECIPROCAL and FLOW_LOG, R_k (14
+//            bits: LOG_RECIPROCAL_TABLE) and 1 + T_k = 1 - log2 R_k (LOG_TABLE) for k = a - 1 rounded to 2^-9
+//            (-128 to 256). A block RAM read as the micro-op executes, then its output register, so that its word
+//            feeds nothing in the clock it is read: three clocks, MULX's
 //   MULX     a's fixed point times b's, each factor its low 84 bits (to +-2), truncated to the lsb 2^-82; the
 //            scales added. Its forms by the immediate: b as 2 - b (FLOW_COMPLEMENT: Goldschmidt's F), b a
 //            constant (FLOW_CONSTANT_B), both factors halved (FLOW_HALVED: the product's scale 2 more, its value
@@ -28,7 +31,9 @@
 //            b's value where b's note FLOW_SPECIAL is set (ATAN_CLASS's word: a special operand's result); zero +0.
 //            With FLOW_INEXACT, a is a truncation (a bit set below it: the transcendental unit's rounding), PE
 //            raised always and UE with a denormal result, as the host's; with FLOW_NOTED_SIGN, a negated where its
-//            note FLOW_NEGATE is set; with FLOW_QUIET_C1, its round-up not raised (FSINCOS's sine). Three clocks:
+//            note FLOW_NEGATE is set; with FLOW_QUIET_C1, its round-up not raised (FSINCOS's sine); with
+//            FLOW_NOTED_EXACT, no bit below a where its note FLOW_EXACT is set (the logarithms' power of 2: PE still
+//            raised, the host's). Three clocks:
 //            normalize, round, the choice.
 //   REDUCEX  the sine's and cosine's reduction (x87_trigonometric.sv's), a an x87 value x (normal, below 2^63:
 //            TRIG_CLASS's general operand) and b q, x/P's floor or one less (an integer at scale 82: MULX by 2/P,
@@ -71,6 +76,19 @@
 //   LEAD        x's significand with x's sign, at scale x's exponent (k 0's G is it times ln 2)
 //   EXP_T       (x fixed) t = x - k/512 at scale 0, k = x rounded to 2^-9
 //   EXP_SUM     (H, G V) 2H - 1 + G V at scale 0 (G V at scale 0); where H's note FLOW_K_ZERO is set, G V itself
+// The logarithms' steps (x87_logarithm.sv's method: the argument 2^E m', m' in [0.75, 1.5), z = m' R_k - 1
+// exact, log2 = E + T_k + log2 e z (1 - z/2 + ...); a and b FYL2X's y and x, as x87 values, or the words named;
+// the immediate's FLOW_PLUS_ONE FYL2XP1's 1 + x):
+//   LOG_CLASS     the special's value (FLOW_SPECIAL) or nothing, as the unit's: an unsupported encoding or 0
+//                 times infinity the indefinite (IE), a NaN the arithmetic's, the log of a negative number IE,
+//                 FYL2X's log2 0 infinite (ZE), FYL2XP1's x from -1 down x itself (PE), a log or y 0 or
+//                 infinite their product; raises a denormal's DE
+//   LOG_ARGUMENT  (x) the argument: FYL2X's |x|'s significand at x's exponent, FYL2XP1's 1 + x (x from 2^64 on: x;
+//                 below 1 at scale 0, x truncated); its note FLOW_SMALL FYL2XP1's x below 2^-10 (its lead z's)
+//   LOG_HALVE     (m, normalized) m' (m from 1.5 on halved, its scale E one more), or with FLOW_STEP_AT_ZERO at scale
+//                 0; its note FLOW_KEPT where k and E are 0 (z's lead normalized: the log near 0)
+//   LOG_SUM       (1 + T_k at E, the series) E + T_k + the series (at its scale), at the scale of E's bits (the
+//                 log below 2 to it), its note FLOW_EXACT where the series is 0; the series itself where FLOW_KEPT
 // The one-clock micro-ops' result is `quick` as they execute; TABLEX's, MULX's, FLOATX's and REDUCEX's
 // `long_result` two clocks after (the port's third execute stage). PIPELINED 0: every stage combinational
 // (x87_flow.cpp's check).
@@ -134,6 +152,10 @@ module x87_flow
   assign point = 9'((x.fixed + (fixed_t'(1) <<< 72)) >>> 73);
   logic signed [10:0] power;                 // the exponential's k: a rounded to 2^-9, signed (EXP_T, TABLEX)
   assign power = 11'((x.fixed + (fixed_t'(1) <<< 72)) >>> 73);
+  // the logarithms' tables' row: k + 128, k = m' - 1 rounded to 2^-9 (LOG_HALVE, TABLEX)
+  function automatic logic [8:0] log_row(input fixed_t m);
+    log_row = 9'(((m - (fixed_t'(1) <<< 82) + (fixed_t'(1) <<< 72)) >>> 73) + 128);
+  endfunction
   x87_scaled_t step;
   always_comb begin
     x87_scaled_t r;
@@ -184,10 +206,14 @@ module x87_flow
     fixed_t             base, lead;
     x87_value_t         special_result;
     logic               out_of_range, tiny_argument;
+    logic               plus_one, log_negative, log_infinite, log_zero;
+    logic signed [99:0] log_sum;              // (E + T_k + the series: E to +-16446)
+    logic [17:0]        e_magnitude;
+    logic [4:0]         e_bits;
     step = '0;
     quick_raised = '0;
     special = 1'b0;
-    {estimate, k, den_top, base, lead} = '0;
+    {estimate, k, den_top, base, lead, log_sum, e_magnitude, e_bits} = '0;
     special_result = X87_INDEFINITE;
     // the sine's and cosine's x out of range (C2), or tiny (below 2^-68, the host's: its sine x, its cosine 1)
     out_of_range = !a_class.nan && !a_class.infinity && !a_class.denormal && !a_class.zero
@@ -205,6 +231,11 @@ module x87_flow
                                                                                                     // larger's)
     // the octant (ATAN_BASE's: A_k's notes, ATAN_P's)
     {swapped, x_negative, y_negative} = {x.notes[FLOW_SWAPPED], x.notes[FLOW_X_NEGATIVE], x.notes[FLOW_Y_NEGATIVE]};
+    // the logarithm's x (b): its log below 0, infinite, 0
+    plus_one = immediate[FLOW_PLUS_ONE];
+    log_negative = plus_one ? b_value.sign : b_value.exponent < 15'h3FFF;
+    log_infinite = b_class.infinity || !plus_one && b_class.zero;
+    log_zero = plus_one ? b_class.zero : b_value == X87_ONE;
     if (operation == FLOW_STEP) case (x87_step_t'(immediate[4:0]))
       STEP_ATAN_CLASS: begin                 // (y 0 over x +0 or above, or y finite over +infinity: 0, y's sign)
         step.notes[FLOW_SPECIAL] = 1'b1;
@@ -336,6 +367,60 @@ module x87_flow
         {step.scale, step.fixed} = {a_normal.exponent, a_value.sign ? -lead : lead};
       end
       STEP_EXP_T: step.fixed = x.fixed - (fixed_t'(power) <<< 73);
+      STEP_LOG_CLASS: begin                  // (a y, b x)
+        step.notes[FLOW_SPECIAL] = 1'b1;
+        if (b_class.unsupported || a_class.unsupported) quick_raised.exceptions[X87_IE] = 1'b1;
+        else if (b_class.nan || a_class.nan) begin
+          quick_raised.exceptions[X87_IE] = b_class.signaling || a_class.signaling;
+          special_result = x87_nan_result(a_value, b_value);
+        end else if (b_value.sign && (plus_one ? b_class.infinity : !b_class.zero)   // the log of a negative number
+                     || log_infinite && a_class.zero || log_zero && a_class.infinity)   // 0 times infinity
+          quick_raised.exceptions[X87_IE] = 1'b1;
+        else if (plus_one && b_value.sign && b_value.exponent >= 15'h3FFF) begin   // FYL2XP1's x from -1 down
+          if (a_class.zero || a_class.infinity) special_result = '{!a_value.sign, a_value.exponent, a_value.significand};
+          else begin
+            special_result = b_value;
+            quick_raised.exceptions[X87_PE] = 1'b1;
+            quick_raised.exceptions[X87_DE] = a_class.denormal;
+          end
+        end else if (log_infinite || log_zero || a_class.zero || a_class.infinity) begin
+          special_result = '{a_value.sign ^ log_negative, log_infinite || a_class.infinity ? 15'h7FFF : 15'd0,
+                             log_infinite || a_class.infinity ? 64'h8000_0000_0000_0000 : 64'd0};
+          quick_raised.exceptions[X87_ZE] = !plus_one && b_class.zero && !a_class.infinity;   // (log2 0)
+          quick_raised.exceptions[X87_DE] = !quick_raised.exceptions[X87_ZE] && (b_class.denormal || a_class.denormal);
+        end else begin
+          step.notes[FLOW_SPECIAL] = 1'b0;
+          quick_raised.exceptions[X87_DE] = b_class.denormal || a_class.denormal;
+        end
+        if (step.notes[FLOW_SPECIAL]) step.fixed = fixed_t'(special_result);   // (the word's value: its low 80)
+      end
+      STEP_LOG_ARGUMENT: begin               // (a x)
+        lead = fixed_t'(86'(a_normal.significand) << 19);   // (in [1, 2))
+        step.notes[FLOW_SMALL] = plus_one && a_normal.exponent < -18'sd10;
+        if (!plus_one || a_normal.exponent >= 18'sd0) begin
+          step.scale = a_normal.exponent;
+          step.fixed = lead;
+          if (plus_one && a_normal.exponent < 18'sd64) step.fixed = lead + shifted(fixed_t'(1) <<< 82,
+                                                                                    -19'(a_normal.exponent));
+        end else step.fixed = a_value.sign ? (fixed_t'(1) <<< 82) - shifted(lead, 19'(a_normal.exponent))
+                                           : (fixed_t'(1) <<< 82) + shifted(lead, 19'(a_normal.exponent));
+      end
+      STEP_LOG_HALVE: begin
+        step = x;
+        if (x.fixed[81]) {step.scale, step.fixed} = {x.scale + 18'sd1, x.fixed >>> 1};   // (m from 1.5 on)
+        step.notes[FLOW_KEPT] = log_row(step.fixed) == 9'd128 && step.scale == '0;
+        if (immediate[FLOW_STEP_AT_ZERO]) step.scale = '0;
+      end
+      STEP_LOG_SUM:
+        if (x.notes[FLOW_KEPT]) {step.scale, step.fixed} = {y.scale, y.fixed};
+        else begin
+          e_magnitude = x.scale < 0 ? -x.scale : x.scale;
+          for (int i = 0; i < 17; i++) if (e_magnitude[i]) e_bits = 5'(i + 1);   // (|E| < 2^e_bits)
+          log_sum = (100'(x.scale) <<< 82) + 100'(x.fixed) - (100'(1) <<< 82) + 100'(shifted(y.fixed, 19'(y.scale)));
+          step.scale = 18'(e_bits);
+          step.fixed = fixed_t'(log_sum >>> e_bits);
+          step.notes[FLOW_EXACT] = y.fixed == '0;
+        end
       STEP_EXP_SUM:
         if (x.notes[FLOW_K_ZERO]) step = y;
         else step.fixed = (x.fixed <<< 1) - (fixed_t'(1) <<< 82) + y.fixed;
@@ -347,51 +432,60 @@ module x87_flow
   // cosine's 403), then their output registers
   // (each table's word read alone into its own register, as a block RAM reads, and marked so: packed with the
   // others, or in the whole design unmarked, the arctangent's, the sine's and the cosine's were made of LUTs)
-  (* rom_style = "block" *) logic [13:0] reciprocal;
-  (* rom_style = "block" *) logic [83:0] arctangent, sine, cosine, half_power;
+  (* rom_style = "block" *) logic [13:0] reciprocal, log_reciprocal;
+  (* rom_style = "block" *) logic [83:0] arctangent, sine, cosine, half_power, log_entry;
   typedef struct packed {
-    flow_table_t which;
-    logic        at_one;
-    logic [3:0]  notes;
+    flow_table_t        which;
+    logic               at_one;
+    logic [3:0]         notes;
+    logic signed [17:0] scale;
   } table_read_t;
-  logic [13:0] reciprocal_q;
-  logic [83:0] arctangent_q, sine_q, cosine_q, half_power_q;
+  logic [13:0] reciprocal_q, log_reciprocal_q;
+  logic [83:0] arctangent_q, sine_q, cosine_q, half_power_q, log_entry_q;
   logic [10:0] power_row;                    // (the exponential's row: k + 512)
   assign power_row = 11'(power) + 11'd512;
   table_read_t table_read, table_reading, table_read_q;
   assign table_reading = '{flow_table_t'(immediate[2:0]), x.fixed[82],
-                           flow_table_t'(immediate[2:0]) == FLOW_EXPONENTIAL ? 4'(power == '0) << FLOW_K_ZERO : x.notes};
+                           flow_table_t'(immediate[2:0]) == FLOW_EXPONENTIAL ? 4'(power == '0) << FLOW_K_ZERO : x.notes,
+                           flow_table_t'(immediate[2:0]) == FLOW_LOG ? x.scale : '0};
   if (PIPELINED) begin : g_table
     always_ff @(posedge clk) reciprocal <= RECIPROCAL_TABLE[x.fixed[81:69]];
     always_ff @(posedge clk) arctangent <= ARCTANGENT_TABLE[{1'b0, x.fixed[81:70]}];
     always_ff @(posedge clk) sine <= SINE_TABLE[point];
     always_ff @(posedge clk) cosine <= COSINE_TABLE[point];
     always_ff @(posedge clk) half_power <= EXPONENTIAL_TABLE[power_row];
+    always_ff @(posedge clk) log_reciprocal <= LOG_RECIPROCAL_TABLE[log_row(x.fixed)];
+    always_ff @(posedge clk) log_entry <= LOG_TABLE[log_row(x.fixed)];
     always_ff @(posedge clk) table_read <= table_reading;
     always_ff @(posedge clk)
-      {reciprocal_q, arctangent_q, sine_q, cosine_q, half_power_q, table_read_q}
-        <= {reciprocal, arctangent, sine, cosine, half_power, table_read};
+      {reciprocal_q, arctangent_q, sine_q, cosine_q, half_power_q, log_reciprocal_q, log_entry_q, table_read_q}
+        <= {reciprocal, arctangent, sine, cosine, half_power, log_reciprocal, log_entry, table_read};
   end else begin : g_table_now
     assign reciprocal = RECIPROCAL_TABLE[x.fixed[81:69]];
     assign arctangent = ARCTANGENT_TABLE[{1'b0, x.fixed[81:70]}];
     assign sine = SINE_TABLE[point];
     assign cosine = COSINE_TABLE[point];
     assign half_power = EXPONENTIAL_TABLE[power_row];
+    assign log_reciprocal = LOG_RECIPROCAL_TABLE[log_row(x.fixed)];
+    assign log_entry = LOG_TABLE[log_row(x.fixed)];
     assign table_read = table_reading;
-    assign {reciprocal_q, arctangent_q, sine_q, cosine_q, half_power_q, table_read_q}
-      = {reciprocal, arctangent, sine, cosine, half_power, table_read};
+    assign {reciprocal_q, arctangent_q, sine_q, cosine_q, half_power_q, log_reciprocal_q, log_entry_q, table_read_q}
+      = {reciprocal, arctangent, sine, cosine, half_power, log_reciprocal, log_entry, table_read};
   end
   logic [83:0] table_entry;
   always_comb
     case (table_read_q.which)
-      FLOW_RECIPROCAL:  table_entry = 84'(reciprocal_q) << 68;
-      FLOW_ARCTANGENT:  table_entry = table_read_q.at_one ? ARCTANGENT_TABLE[4096] : arctangent_q;
-      FLOW_TRIG_FIRST:  table_entry = table_read_q.notes[FLOW_USES_COSINE] ? cosine_q : sine_q;
-      FLOW_TRIG_SECOND: table_entry = table_read_q.notes[FLOW_USES_COSINE] ? sine_q : cosine_q;
-      default:          table_entry = half_power_q;
+      FLOW_RECIPROCAL:     table_entry = 84'(reciprocal_q) << 68;
+      FLOW_ARCTANGENT:     table_entry = table_read_q.at_one ? ARCTANGENT_TABLE[4096] : arctangent_q;
+      FLOW_TRIG_FIRST:     table_entry = table_read_q.notes[FLOW_USES_COSINE] ? cosine_q : sine_q;
+      FLOW_TRIG_SECOND:    table_entry = table_read_q.notes[FLOW_USES_COSINE] ? sine_q : cosine_q;
+      FLOW_EXPONENTIAL:    table_entry = half_power_q;
+      FLOW_LOG_RECIPROCAL: table_entry = 84'(log_reciprocal_q) << 69;
+      default:             table_entry = log_entry_q;     // (FLOW_LOG)
     endcase
   x87_word_t table_word;
-  assign table_word = x87_word_t'(x87_scaled_t'{notes: table_read_q.notes, scale: '0, fixed: fixed_t'({2'b00, table_entry})});
+  assign table_word = x87_word_t'(x87_scaled_t'{notes: table_read_q.notes, scale: table_read_q.scale,
+                                                fixed: fixed_t'({2'b00, table_entry})});
 
   // ---- MULX ----
   function automatic fixed_t constant_of(input logic [3:0] which, input logic negated);
@@ -408,6 +502,9 @@ module x87_flow
       4'(FLOW_LN2):          c = LN2;
       4'(FLOW_HALF_PI):      c = HALF_PI_FIXED;
       4'(FLOW_TWO_OVER_PI):  c = 84'(HALF_PI_RECIPROCAL) << 10;   // (truncated: q from it, x/P's floor or one less)
+      4'(FLOW_ONE_FOURTH):   c = ONE_FOURTH;
+      4'(FLOW_ONE_SEVENTH):  c = ONE_SEVENTH;
+      4'(FLOW_LOG2_E):       c = LOG2_E;
       default:               c = '0;
     endcase
     constant_of = negated ? -fixed_t'({2'b00, c}) : fixed_t'({2'b00, c});
@@ -526,7 +623,7 @@ module x87_flow
     floated.sign = (x.fixed < 0) ^ (immediate[FLOW_NOTED_SIGN] && x.notes[FLOW_NEGATE]);
     floated.inexact = immediate[FLOW_INEXACT];
     floated.quiet = immediate[FLOW_QUIET_C1];
-    floated.normalized = normalized | 128'(immediate[FLOW_INEXACT]);
+    floated.normalized = normalized | 128'(immediate[FLOW_INEXACT] && !(immediate[FLOW_NOTED_EXACT] && x.notes[FLOW_EXACT]));
     floated.rounding = rounding;
     floated.overflow_masked = overflow_masked;
     floated.underflow_masked = underflow_masked;

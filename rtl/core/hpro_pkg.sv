@@ -758,29 +758,34 @@ package hpro_pkg;
                             FLOW_MULX, FLOW_FLOATX, FLOW_REDUCEX               // three, the adder's
                            } x87_flow_t;
   // a flow's own steps (FLOW_STEP's immediate, its low five bits), each a flow's: FPATAN's, the sine's and
-  // cosine's, FPTAN's, F2XM1's (docs/notes/m8_flows.md)
+  // cosine's, FPTAN's, F2XM1's, the logarithms' (docs/notes/m8_flows.md)
   typedef enum logic [4:0] {STEP_ATAN_CLASS, STEP_ATAN_P, STEP_ATAN_Q, STEP_ATAN_K, STEP_ATAN_NUM, STEP_ATAN_NORM,
                             STEP_ATAN_BASE, STEP_ATAN_DONE,
                             STEP_TRIG_CLASS, STEP_TRIG_X, STEP_TRIG_T, STEP_TRIG_LEAD,
                             STEP_TAN_NORM,
-                            STEP_EXP_CLASS, STEP_EXP_FIX, STEP_LEAD, STEP_EXP_T, STEP_EXP_SUM
+                            STEP_EXP_CLASS, STEP_EXP_FIX, STEP_LEAD, STEP_EXP_T, STEP_EXP_SUM,
+                            STEP_LOG_CLASS, STEP_LOG_ARGUMENT, STEP_LOG_HALVE, STEP_LOG_SUM
                            } x87_step_t;
   // TABLEX's tables (its immediate): the reciprocal seed (RECIPROCAL_TABLE), the arctangent's A_k
   // (ARCTANGENT_TABLE, k = a's bits 82:70, to 4096), the sine's and cosine's S' and C' (SINE_TABLE and
   // COSINE_TABLE, k = a rounded to 2^-9, swapped by a's note FLOW_USES_COSINE), the exponential's H, half of
-  // 2^(k/512) (EXPONENTIAL_TABLE, k = a rounded to 2^-9, from -512 to 512; its note FLOW_K_ZERO)
+  // 2^(k/512) (EXPONENTIAL_TABLE, k = a rounded to 2^-9, from -512 to 512; its note FLOW_K_ZERO), the
+  // logarithms' R_k and 1 + T_k (LOG_RECIPROCAL_TABLE, LOG_TABLE, k = a - 1 rounded to 2^-9, from -128 to 256)
   typedef enum logic [2:0] {FLOW_RECIPROCAL, FLOW_ARCTANGENT, FLOW_TRIG_FIRST, FLOW_TRIG_SECOND,
-                            FLOW_EXPONENTIAL} flow_table_t;
+                            FLOW_EXPONENTIAL, FLOW_LOG_RECIPROCAL, FLOW_LOG} flow_table_t;
   localparam int FLOW_SUBTRACTS = 0;            // ADDX: a - b
   localparam int FLOW_AT_ZERO = 0;              // NORMX: at scale 0
   localparam int FLOW_INEXACT = 0;              // FLOATX: a truncated (a bit below it), PE always, UE when denormal
   localparam int FLOW_NOTED_SIGN = 1;           // ... negated where a's note FLOW_NEGATE is set
   localparam int FLOW_QUIET_C1 = 2;             // ... its round-up not raised (FSINCOS's sine: C1 the cosine's)
+  localparam int FLOW_NOTED_EXACT = 3;          // ... no bit below a where its note FLOW_EXACT is set (PE still)
   localparam int FLOW_COSINE = 5;               // TRIG_CLASS, REDUCEX: the function the cosine (else the sine)
   localparam int FLOW_BRANCHES = 6;             // TRIG_CLASS: its class answers the sequencer (x87_port's `classed`)
+  localparam int FLOW_PLUS_ONE = 5;             // LOG_CLASS, LOG_ARGUMENT: FYL2XP1's log2(1 + x) (else FYL2X's)
+  localparam int FLOW_STEP_AT_ZERO = 7;         // LOG_HALVE: at scale 0 (a step's immediate: its bits 4:0 the step)
   // the instructions the sequencer gives as flows (x87_flows.sv)
   typedef enum logic [2:0] {FLOWS_FPATAN, FLOWS_FSIN, FLOWS_FCOS, FLOWS_FSINCOS, FLOWS_FPTAN,
-                            FLOWS_F2XM1} x87_flows_t;
+                            FLOWS_F2XM1, FLOWS_FYL2X, FLOWS_FYL2XP1} x87_flows_t;
   localparam int FLOW_COMPLEMENT = 0;           // MULX: b as 2 - b
   localparam int FLOW_HALVED = 1;               // ... both factors halved
   localparam int FLOW_CONSTANT_B = 2;           // ... b a constant (bits 7:4 which, 8 negated: flow_constant_t)
@@ -791,18 +796,20 @@ package hpro_pkg;
   localparam int FLOW_ADDEND_NEGATED = 13;
   typedef enum logic [3:0] {FLOW_ZERO, FLOW_ONE, FLOW_ONE_HALF, FLOW_ONE_THIRD, FLOW_ONE_FIFTH, FLOW_ONE_SIXTH,
                             FLOW_ONE_24TH, FLOW_ONE_120TH, FLOW_ONE_720TH, FLOW_LN2, FLOW_HALF_PI,
-                            FLOW_TWO_OVER_PI
+                            FLOW_TWO_OVER_PI, FLOW_ONE_FOURTH, FLOW_ONE_SEVENTH, FLOW_LOG2_E
                            } flow_constant_t;
   // a word's notes: a special operand's result is its value (ATAN_CLASS's); FPATAN's octant (ATAN_P's,
   // passed on to A_k); w's sign (ATAN_NORM's, passed on to the lead); the base's (ATAN_BASE's): the lead taken
   // from it, alone; the sine's and cosine's (REDUCEX's, passed on): the cosine's formula, the result negated, a
-  // reduced (|r|, else |x|); the exponential's: k 0 (TABLEX's H's)
+  // reduced (|r|, else |x|); the exponential's: k 0 (TABLEX's H's); the logarithms': the lead kept in z's
+  // place (LOG_HALVE's: k and E 0), FYL2XP1's small x (LOG_ARGUMENT's), the log exact (LOG_SUM's: a power of 2)
   localparam int FLOW_SPECIAL = 3;
   localparam int FLOW_SWAPPED = 0, FLOW_X_NEGATIVE = 1, FLOW_Y_NEGATIVE = 2;
   localparam int FLOW_W_NEGATIVE = 0;
   localparam int FLOW_TAKEN = 0, FLOW_ALONE = 1;
   localparam int FLOW_USES_COSINE = 0, FLOW_NEGATE = 1, FLOW_REDUCED = 2;
   localparam int FLOW_K_ZERO = 0;
+  localparam int FLOW_KEPT = 0, FLOW_SMALL = 1, FLOW_EXACT = 2;
   typedef logic signed [130:0] x87_shift_t;
   // a value for x87_normalize, and what it gives back: the divider and the transcendental unit share one (the x87
   // port's), as one micro-op at a time runs in the two
@@ -1030,11 +1037,11 @@ package hpro_pkg;
     done_at_allocation = uop.kind == KIND_NOP || uop.kind == KIND_X87_STATE;
   endfunction
   // a flow's class step: a special operand's result and the instruction's flags (ATAN_CLASS, TRIG_CLASS,
-  // EXP_CLASS)
+  // EXP_CLASS, LOG_CLASS)
   function automatic logic flow_classes(input uop_t uop);
     flow_classes = uop.kind == KIND_X87_FLOW && uop.function_code == 4'(FLOW_STEP)
                 && (uop.immediate[4:0] == 5'(STEP_ATAN_CLASS) || uop.immediate[4:0] == 5'(STEP_TRIG_CLASS)
-                    || uop.immediate[4:0] == 5'(STEP_EXP_CLASS));
+                    || uop.immediate[4:0] == 5'(STEP_EXP_CLASS) || uop.immediate[4:0] == 5'(STEP_LOG_CLASS));
   endfunction
   // a micro-op whose port writes the flags it raises (x87_raised_t) into the ROB: the x87 port's, a converted
   // load's or store data's (the other entries' flags are stale, not read)

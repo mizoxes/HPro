@@ -25,6 +25,11 @@
 //   F2XM1 (x ST(0)): x87_exponential.sv's method, 2^x - 1 = 2H - 1 + G V, in 23 micro-ops, no branch (a special
 //          x's value EXP_CLASS's, FLOATX's choice); at k = 0 G is x's significand times ln 2 (SELECTX by H's
 //          note), so a tiny result keeps its precision.
+//   FYL2X, FYL2XP1 (y ST(1), x ST(0); the result into ST(1), popped as FPATAN's): x87_logarithm.sv's method in 29
+//          micro-ops, no branch: the argument 2^E m' (m' in [0.75, 1.5)), z = m' R_k - 1 exact, log2 = E + T_k +
+//          log2 e lead Q, Q = 1 - z/2 + z^2 (1/3 - z/4) + z^4 (1/5 - z/6 + z^2/7), the lead z, or where k and E
+//          are 0 z normalized (FYL2XP1's x below 2^-10: x's own), so a log near 0 keeps its precision; then times
+//          y, exact where the argument is a power of two (LOG_SUM's note).
 module x87_flows
   import hpro_pkg::*;
 (
@@ -37,7 +42,8 @@ module x87_flows
   output logic        more,
   output logic        waits           // this clock's micro-ops wait for the class
 );
-  localparam int FPATAN_UOPS = 29, TRIG_UOPS = 21, SINCOS_UOPS = 34, TANGENT_UOPS = 44, EXPONENTIAL_UOPS = 23;
+  localparam int FPATAN_UOPS = 29, TRIG_UOPS = 21, SINCOS_UOPS = 34, TANGENT_UOPS = 44, EXPONENTIAL_UOPS = 23,
+                 LOGARITHM_UOPS = 29;
   localparam register_t NO_REGISTER = '0;
   // MULX's forms (its immediate): Goldschmidt's 2 - b, both factors halved, P = v/5 - 1/3; times 2/P (x/P); the
   // sine's q_s = u/120 - 1/6 and q_c = u/24 - 1/2
@@ -61,6 +67,20 @@ module x87_flows
                                      | 32'(1) << FLOW_CONSTANT_ADDEND | 32'(FLOW_ONE_24TH) << FLOW_ADDEND_WHICH;
   localparam logic [31:0] BY_720TH = 32'(1) << FLOW_CONSTANT_B | 32'(FLOW_ONE_720TH) << FLOW_B_WHICH;
   localparam logic [31:0] PLUS_ONE = 32'(1) << FLOW_CONSTANT_ADDEND | 32'(FLOW_ONE) << FLOW_ADDEND_WHICH;
+  // the logarithms': less 1 (z); log2(1 + z)'s 1 - z/2, 1/3 - z/4, 1/5 - z/6; times 1/7; times log2 e, halved (the
+  // lead to 2 by log2 e past MULX's factors)
+  localparam logic [31:0] LESS_ONE = PLUS_ONE | 32'(1) << FLOW_ADDEND_NEGATED;
+  localparam logic [31:0] FIRST_PAIR = 32'(1) << FLOW_CONSTANT_B | 32'(FLOW_ONE_HALF) << FLOW_B_WHICH
+                                     | 32'(1) << FLOW_B_NEGATED | PLUS_ONE;
+  localparam logic [31:0] SECOND_PAIR = 32'(1) << FLOW_CONSTANT_B | 32'(FLOW_ONE_FOURTH) << FLOW_B_WHICH
+                                      | 32'(1) << FLOW_B_NEGATED
+                                      | 32'(1) << FLOW_CONSTANT_ADDEND | 32'(FLOW_ONE_THIRD) << FLOW_ADDEND_WHICH;
+  localparam logic [31:0] THIRD_PAIR = 32'(1) << FLOW_CONSTANT_B | 32'(FLOW_ONE_SIXTH) << FLOW_B_WHICH
+                                     | 32'(1) << FLOW_B_NEGATED
+                                     | 32'(1) << FLOW_CONSTANT_ADDEND | 32'(FLOW_ONE_FIFTH) << FLOW_ADDEND_WHICH;
+  localparam logic [31:0] BY_SEVENTH = 32'(1) << FLOW_CONSTANT_B | 32'(FLOW_ONE_SEVENTH) << FLOW_B_WHICH;
+  localparam logic [31:0] BY_LOG2_E = 32'(1) << FLOW_CONSTANT_B | 32'(FLOW_LOG2_E) << FLOW_B_WHICH
+                                    | 32'(1) << FLOW_HALVED;
   function automatic register_t temporary(input int n);
     temporary = full_register(X87_FLOW + n);
   endfunction
@@ -137,6 +157,44 @@ module x87_flows
       20: exponential = micro(FLOW_MULX, '0, temporary(2), temporary(2), temporary(4));                 // G V
       21: exponential = micro(FLOW_STEP, 32'(STEP_EXP_SUM), temporary(0), temporary(0), temporary(2)); // 2^x - 1
       default: exponential = micro(FLOW_FLOATX, 32'(1) << FLOW_INEXACT, result, temporary(0), temporary(7));   // rounded
+    endcase
+  endfunction
+  // FYL2X's or FYL2XP1's micro-op n (its value's name in the comment), of y and x into result; `function_bit`
+  // FYL2XP1's FLOW_PLUS_ONE
+  function automatic uop_t logarithm(input int n, input register_t y, input register_t x, input register_t result,
+                                     input logic [31:0] function_bit);
+    case (n)
+      0:  logarithm = micro(FLOW_STEP, 32'(STEP_LOG_CLASS) | function_bit, temporary(7), y, x);          // the special's
+      1:  logarithm = micro(FLOW_STEP, 32'(STEP_LOG_ARGUMENT) | function_bit, temporary(0), x, NO_REGISTER);   // a
+      2:  logarithm = micro(FLOW_STEP, 32'(STEP_LEAD), temporary(1), x, NO_REGISTER);                     // x's lead
+      3:  logarithm = micro(FLOW_STEP, 32'(STEP_LEAD), temporary(2), y, NO_REGISTER);                     // y's
+      4:  logarithm = micro(FLOW_NORMX, '0, temporary(0), temporary(0), NO_REGISTER);                     // m at E
+      5:  logarithm = micro(FLOW_STEP, 32'(STEP_LOG_HALVE), temporary(4), temporary(0), NO_REGISTER);     // m' at E
+      6:  logarithm = micro(FLOW_STEP, 32'(STEP_LOG_HALVE) | 32'(1) << FLOW_STEP_AT_ZERO, temporary(0), temporary(0),
+                            NO_REGISTER);                                                                  // m' at 0
+      7:  logarithm = micro(FLOW_TABLEX, 32'(FLOW_LOG_RECIPROCAL), temporary(3), temporary(0), NO_REGISTER);   // R_k
+      8:  logarithm = micro(FLOW_TABLEX, 32'(FLOW_LOG), temporary(4), temporary(4), NO_REGISTER);         // 1 + T_k
+      9:  logarithm = micro(FLOW_MULX, LESS_ONE, temporary(3), temporary(0), temporary(3));               // z
+      10: logarithm = micro(FLOW_NORMX, '0, temporary(5), temporary(3), NO_REGISTER);                     // z normalized
+      11: logarithm = micro(FLOW_MULX, '0, temporary(6), temporary(3), temporary(3));                     // z^2
+      12: logarithm = micro(FLOW_MULX, FIRST_PAIR, temporary(0), temporary(3), NO_REGISTER);              // 1 - z/2
+      13: logarithm = micro(FLOW_MULX, SECOND_PAIR, temporary(8), temporary(3), NO_REGISTER);             // 1/3 - z/4
+      14: logarithm = micro(FLOW_MULX, THIRD_PAIR, temporary(9), temporary(3), NO_REGISTER);              // 1/5 - z/6
+      15: logarithm = micro(FLOW_SELECTX, 32'(FLOW_SMALL), temporary(5), temporary(5), temporary(1));     // kept's lead
+      16: logarithm = micro(FLOW_SELECTX, 32'(FLOW_KEPT), temporary(3), temporary(3), temporary(5));      // the lead
+      17: logarithm = micro(FLOW_MULX, BY_LOG2_E, temporary(3), temporary(3), NO_REGISTER);               // log2 e lead
+      18: logarithm = micro(FLOW_MULX, BY_SEVENTH, temporary(1), temporary(6), NO_REGISTER);              // z^2/7
+      19: logarithm = micro(FLOW_MULX, '0, temporary(5), temporary(6), temporary(6));                     // z^4
+      20: logarithm = micro(FLOW_MULX, '0, temporary(6), temporary(6), temporary(8));                     // its z^2 term
+      21: logarithm = micro(FLOW_ADDX, '0, temporary(9), temporary(9), temporary(1));                     // 1/5 - z/6 + z^2/7
+      22: logarithm = micro(FLOW_MULX, '0, temporary(5), temporary(5), temporary(9));                     // its z^4 term
+      23: logarithm = micro(FLOW_ADDX, '0, temporary(0), temporary(0), temporary(6));
+      24: logarithm = micro(FLOW_ADDX, '0, temporary(0), temporary(0), temporary(5));                     // Q
+      25: logarithm = micro(FLOW_MULX, '0, temporary(0), temporary(3), temporary(0));                     // the series
+      26: logarithm = micro(FLOW_STEP, 32'(STEP_LOG_SUM), temporary(0), temporary(4), temporary(0));      // the log
+      27: logarithm = micro(FLOW_MULX, '0, temporary(0), temporary(0), temporary(2));                     // y log
+      default: logarithm = micro(FLOW_FLOATX, 32'(1) << FLOW_INEXACT | 32'(1) << FLOW_NOTED_EXACT, result,
+                                 temporary(0), temporary(7));                                              // rounded
     endcase
   endfunction
   // FSIN's or FCOS's general micro-op n (its value's name in the comment), of x into result; `function_bit` the
@@ -253,10 +311,12 @@ module x87_flows
 
   logic ends;                         // a special x, its last micro-ops now
   int   total, left;                  // the flow's micro-ops (a general x's); those from this clock's on
-  assign waits = instruction != FLOWS_FPATAN && instruction != FLOWS_F2XM1 && step != '0;
+  assign waits = (instruction == FLOWS_FSIN || instruction == FLOWS_FCOS || instruction == FLOWS_FSINCOS
+                  || instruction == FLOWS_FPTAN) && step != '0;
   assign ends = waits && special;
   assign total = instruction == FLOWS_FPATAN ? FPATAN_UOPS : instruction == FLOWS_FSINCOS ? SINCOS_UOPS
-               : instruction == FLOWS_FPTAN ? TANGENT_UOPS : instruction == FLOWS_F2XM1 ? EXPONENTIAL_UOPS : TRIG_UOPS;
+               : instruction == FLOWS_FPTAN ? TANGENT_UOPS : instruction == FLOWS_F2XM1 ? EXPONENTIAL_UOPS
+               : instruction == FLOWS_FYL2X || instruction == FLOWS_FYL2XP1 ? LOGARITHM_UOPS : TRIG_UOPS;
   assign left = total - 4 * int'(step);
   always_comb begin
     count = ends ? (instruction == FLOWS_FSINCOS || instruction == FLOWS_FPTAN ? 3'd2 : 3'd1)
@@ -267,6 +327,9 @@ module x87_flows
       else case (instruction)
         FLOWS_FPATAN:  uops[k] = fpatan(4 * int'(step) + k, st(3'd1, stack), st(3'd0, stack), st(3'd1, stack));
         FLOWS_F2XM1:   uops[k] = exponential(4 * int'(step) + k, st(3'd0, stack), st(3'd0, stack));
+        FLOWS_FYL2X, FLOWS_FYL2XP1:
+                       uops[k] = logarithm(4 * int'(step) + k, st(3'd1, stack), st(3'd0, stack), st(3'd1, stack),
+                                           32'(instruction == FLOWS_FYL2XP1) << FLOW_PLUS_ONE);
         FLOWS_FSINCOS: uops[k] = ends ? special_end(k == 0, st(3'd0, stack), k == 0 ? st(3'd7, stack) : st(3'd0, stack))
                                       : sincos(4 * int'(step) + k, st(3'd0, stack), st(3'd0, stack), st(3'd7, stack));
         FLOWS_FPTAN:   uops[k] = ends ? (k == 0 ? tangent_one(st(3'd0, stack), st(3'd7, stack))

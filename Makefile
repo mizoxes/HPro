@@ -567,7 +567,7 @@ core_x87_adder: rtl/core/x87_adder.sv rtl/core/hpro_pkg.sv tb/core/x87_adder.cpp
 	  sed 's/^/core_x87_adder: /' $(BUILD)/core_x87_adder.out; exit $$status
 # core_x87_flow: x87_flow.sv (the microcoded x87's fixed-point micro-ops) against a C model and the host's x87 on
 # a million micro-ops, combinational and pipelined, and combinational the flows (FPATAN, FSIN, FCOS, FSINCOS, FPTAN,
-# F2XM1) on a million operands each against the host and the truth (tb/core/x87_flow.cpp)
+# F2XM1, FYL2X, FYL2XP1) on a million operands each against the host and the truth (tb/core/x87_flow.cpp)
 .PHONY: core_x87_flow
 core_x87_flow: rtl/core/x87_flow.sv rtl/core/x87_normalize.sv rtl/core/x87_round.sv rtl/core/hpro_pkg.sv \
                rtl/core/x87_tables.svh tb/core/x87_flow.cpp tb/core/x87_operands.h tb/core/x87_truth.h

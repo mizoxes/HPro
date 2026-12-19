@@ -2569,3 +2569,19 @@ programs in core_random, D21's rows, mutants.
   raises no result flags once IE, DE or ZE comes before the result, and the unit's one micro-op had cleared its
   own; the ROB now drops OE, UE, PE and the round-up from every later micro-op of a kept instruction. core_x87
   passes on its 8 buses.
+  *M8c step 8 (2026-12-19): FYL2X and FYL2XP1 as flows.* 29 micro-ops each, x87_logarithm.sv's method, no
+  branch (docs/notes/m8_flows.md): four steps (LOG_CLASS, the unit's specials; LOG_ARGUMENT, x or 1 + x;
+  LOG_HALVE, m' and whether k and E are 0; LOG_SUM, E + T_k + the series at the scale of E's bits), two tables
+  (R_k, 1 + T_k: the unit's), LEAD for y and FYL2XP1's small x. *Decided: log2 e factored out of the series*,
+  log2(1 + z) = log2 e lead (1 - z/2 + z^2 (1/3 - z/4) + z^4 (1/5 - z/6 + z^2/7)): the unit's c1 to c7 would
+  need seven constants where four were left; this needs three (1/4, 1/7, log2 e), the flow_constant_t's four
+  bits now 15 used. *Decided: LOG_HALVE gives m' twice*, at E' (for T_k's word, which carries E' to LOG_SUM)
+  and at scale 0 (with FLOW_STEP_AT_ZERO, step bit 7: a step's bits 4:0 are its number), so z = m' R_k - 1
+  comes out at scale 0: one micro-op more, rather than a table word at scale -E. Two things the bench found:
+  the lead normalized to [1, 2) times log2 e passes MULX's +-2 factors (the unit's lead is in [0.5, 1)), so
+  that product is MULX's HALVED form (exact: the lead's low bits are 0) and LOG_SUM adds the series at its
+  scale; and an exact result (the argument a power of two: y E) still raises PE on the host, so
+  FLOW_NOTED_EXACT drops only the bit below the value. core_x87_flow: a million of each, 0 differ (48461 and
+  48635 an ulp from the host's). core_latency: 38 clocks each against 103 and 98 (the unit's 35). core_x87
+  passes on its 8 buses. Left for M8c: FBLD and FBSTP's BCD; then M8d removes the transcendental unit, whose
+  instructions are all flows now.

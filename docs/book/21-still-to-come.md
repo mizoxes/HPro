@@ -272,7 +272,10 @@ and are checked as the unit is, against the host and the truth.
   FPATAN's division: 44 micro-ops, 61 clocks with its FSTP against 82 (a zero
   11 against 13). **F2XM1** is built: 23 micro-ops and no branch (the
   specials' value is FLOATX's choice), its own table of 2^(k/512) / 2, 32
-  clocks against 66. Then the logarithms. **M8d** removes the unit.
+  clocks against 66. **FYL2X and FYL2XP1** are built: 29 micro-ops each,
+  the series with log2 e factored out (three new constants, not seven), 38
+  clocks against 103 and 98. Every transcendental is now a flow; FBLD and
+  FBSTP's BCD come next. **M8d** removes the unit.
   An instruction kept by its class step's unmasked IE or DE (its state as it
   was) still commits its flow's temporaries, which the rest of the flow reads,
   and raises none of its FLOATX's result flags.

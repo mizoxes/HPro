@@ -211,17 +211,29 @@ and the truth.
 
 P6 bounds 103 and 98 for every operand: no branch. The argument a (x, or 1 +
 x) = 2^E m', c = 1 + k/512 near m', z = m' R_k - 1 exact, log2 a = E + T_k +
-the series in z (z to z^7, Estrin's pairs as the unit's), times y.
+log2(1 + z). Built (M8c step 8): 29 micro-ops (x87_flows.sv's `logarithm`),
+0 of a million differ from the host and the truth, 38 clocks each. The
+series is the unit's with log2 e factored out, so three constants are new
+(1/4, 1/7, log2 e) where c1 to c7 would have taken seven of the four left:
+log2(1 + z) = log2 e lead Q, Q = 1 - z/2 + z^2 (1/3 - z/4) + z^4 (1/5 - z/6 +
+z^2/7), every term carrying the lead once, so the series is at the lead's
+scale.
 
 | micro-op | gives |
 |---|---|
-| CLASS(y, x) | the special's value |
-| LOG_ARGUMENT(x) | m' normalized (1 + x formed for FYL2XP1); E in its scale |
-| TABLEX(m', log reciprocal) | R_k |
-| MULX(m', R_k, + -1) | z |
-| the series' MULXs and ADDXs (z^2, z^3, z^4, z^5, z^7; c1 - c2 z, ...) | the series |
-| LOG_SUM(m', the series) | E (m''s scale) + T_k (its table by m''s k) + the series, normalized (its 100 bits inside), the lead at k = 0 |
-| MULX(y's significand, the log) | at y's exponent and the log's |
-| FLOATX(product, CLASS) | the result |
+| LOG_CLASS(y, x) | the special's value, the unit's rules; DE |
+| LOG_ARGUMENT(x) | a: x's significand at E, or 1 + x (FYL2XP1's x below 2^-10 noted SMALL) |
+| LEAD(x), LEAD(y) | the small x's lead; y with its sign at its exponent |
+| NORMX(a) | m in [1, 2) at E |
+| LOG_HALVE(m), LOG_HALVE(m, at zero) | m' in [0.75, 1.5) at E', and at scale 0 (z's factor); KEPT where k and E' are 0 |
+| TABLEX(m', log reciprocal), TABLEX(m' at E', log) | R_k; 1 + T_k at E' |
+| MULX(m', R_k, - 1), NORMX(z) | z (exact); z normalized |
+| MULX(z, z), MULX(z, -1/2, + 1), MULX(z, -1/4, + 1/3), MULX(z, -1/6, + 1/5) | z^2 and the pairs |
+| SELECTX, SELECTX | the lead: z, or (KEPT) z normalized, or (SMALL) x's lead |
+| MULX(lead, log2 e, halved) | at the lead's scale and 2 more (the lead to 2 by log2 e passes MULX's factors) |
+| MULX(z^2, 1/7), MULX(z^2, z^2), MULX(z^2, ...), ADDX, MULX(z^4, ...), ADDX, ADDX | Q |
+| MULX(log2 e lead, Q) | the series |
+| LOG_SUM(1 + T_k, the series) | E + T_k + the series at the scale of E's bits, or the series itself (KEPT); EXACT where the series is 0 |
+| MULX(the log, y) | |
+| FLOATX(product, CLASS), FLOW_NOTED_EXACT | the result (no bit below an exact one; PE still, the host's) |
 
-About 22 micro-ops, a critical path of about 28 clocks against 98.
