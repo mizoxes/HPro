@@ -80,9 +80,11 @@ module x87_flow_step
   x87_normal_t a_normal, b_normal;
   assign {a_value, b_value} = {a.value, b.value};
   assign {a_class, b_class, a_normal, b_normal} = {n.a_class, n.b_class, n.a_normal, n.b_normal};
-  logic mine;                                // this instance's micro-op
-  assign mine = operation == FLOW_STEP ? flow_long_step(x87_step_t'(immediate[4:0])) == LONG
-                                       : operation == FLOW_NORMX && LONG;
+  // a step this instance gives (a constant: each arm below guarded by it, so the other instance's arms are not
+  // built here)
+  function automatic logic ours(input x87_step_t s);
+    ours = flow_long_step(s) == LONG;
+  endfunction
   // |x| with its top at 2^0 (ATAN_NORM, TAN_NORM, TRIG_LEAD)
   logic [85:0] a_normalized;
   assign a_normalized = n.top >= 7'd82 ? n.magnitude >> (n.top - 7'd82) : n.magnitude << (7'd82 - n.top);
@@ -124,14 +126,15 @@ module x87_flow_step
     log_negative = plus_one ? b_value.sign : b_value.exponent < 15'h3FFF;
     log_infinite = b_class.infinity || !plus_one && b_class.zero;
     log_zero = plus_one ? b_class.zero : b_value == X87_ONE;
-    if (mine && operation == FLOW_NORMX) begin
+    if (LONG && operation == FLOW_NORMX) begin
       step = x;
       if (n.magnitude != '0) begin
         step.fixed = x_at_one;
         step.scale = immediate[FLOW_AT_ZERO] ? '0 : x.scale + 18'(signed'({1'b0, n.top})) - 18'sd82;
       end
-    end else if (mine) case (x87_step_t'(immediate[4:0]))
-      STEP_ATAN_CLASS: begin                 // (y 0 over x +0 or n.above, or y finite over +infinity: 0, y's sign)
+    end else if (operation == FLOW_STEP) case (x87_step_t'(immediate[4:0]))
+      STEP_ATAN_CLASS: if (ours(STEP_ATAN_CLASS)) begin   // (y 0 over x +0 or above, or y finite over +infinity: 0,
+                                                          // y's sign)
         step.notes[FLOW_SPECIAL] = 1'b1;
         if (b_class.unsupported || a_class.unsupported) raised.exceptions[X87_IE] = 1'b1;
         else if (b_class.nan || a_class.nan) begin
@@ -146,7 +149,7 @@ module x87_flow_step
         end
         if (step.notes[FLOW_SPECIAL]) step.fixed = fixed_t'(special_result);   // (the word's value: its low 80)
       end
-      STEP_ATAN_P: begin
+      STEP_ATAN_P: if (ours(STEP_ATAN_P)) begin
         step.notes[FLOW_SWAPPED] = n.above;
         step.notes[FLOW_X_NEGATIVE] = b_value.sign;
         step.notes[FLOW_Y_NEGATIVE] = a_value.sign;
@@ -155,40 +158,40 @@ module x87_flow_step
         else if (d >= -18'sd18) step.fixed = step.fixed >>> -d;
         else step.scale = d;
       end
-      STEP_ATAN_Q: step.fixed = fixed_t'(86'(larger.significand) << 19);
-      STEP_ATAN_K: begin
+      STEP_ATAN_Q: if (ours(STEP_ATAN_Q)) step.fixed = fixed_t'(86'(larger.significand) << 19);
+      STEP_ATAN_K: if (ours(STEP_ATAN_K)) begin
         estimate = 31'(x.fixed[82:66]) * 31'(y.fixed[81:68]);
         k = x.scale != '0 ? '0 : estimate[30:18] > 13'd4096 ? 13'd4096 : estimate[30:18];
         step.notes = x.notes;
         step.fixed = fixed_t'(k) <<< 70;
       end
-      STEP_ATAN_NUM: begin
+      STEP_ATAN_NUM: if (ours(STEP_ATAN_NUM)) begin
         step = x;
         if (y.fixed != '0) {step.scale, step.fixed} = {18'sd0, x.fixed - y.fixed};
       end
-      STEP_ATAN_NORM: begin
+      STEP_ATAN_NORM: if (ours(STEP_ATAN_NORM)) begin
         step.notes[FLOW_W_NEGATIVE] = x.fixed < 0;
         step.fixed = fixed_t'(a_normalized);
         step.scale = x.scale + 18'(signed'({1'b0, n.top})) - 18'(signed'({1'b0, n.y_top}));
       end
-      STEP_ATAN_DEN: begin                   // (den = q + c p: q in [1, 2), c p in [0, 2))
+      STEP_ATAN_DEN: if (ours(STEP_ATAN_DEN)) begin                   // (den = q + c p: q in [1, 2), c p in [0, 2))
         step = x;
         if (x.fixed[83]) step.fixed = x.fixed >>> 1;
       end
-      STEP_ATAN_BASE: begin
+      STEP_ATAN_BASE: if (ours(STEP_ATAN_BASE)) begin
         base = !swapped && !x_negative ? x.fixed : swapped && !x_negative ? fixed_t'(HALF_PI_FIXED) - x.fixed
              : !swapped ? fixed_t'(HALF_PI_FIXED) + fixed_t'(HALF_PI_FIXED) - x.fixed : fixed_t'(HALF_PI_FIXED) + x.fixed;
         step.fixed = y_negative ? -base : base;
         step.notes[FLOW_TAKEN] = y_negative ^ (swapped != x_negative);
         step.notes[FLOW_ALONE] = x.fixed == '0 && !swapped && !x_negative;
       end
-      STEP_ATAN_DONE: begin                  // (w's scale n.above 0: none)
+      STEP_ATAN_DONE: if (ours(STEP_ATAN_DONE)) begin                  // (w's scale above 0: none)
         lead = x.notes[FLOW_ALONE] ? y.fixed : y.scale > 0 ? '0 : flow_shifted(y.fixed, 19'(y.scale));
         base = x.notes[FLOW_ALONE] ? '0 : x.fixed;
         step.fixed = x.notes[FLOW_TAKEN] ^ y.notes[FLOW_W_NEGATIVE] ? base - lead : base + lead;
         step.scale = x.notes[FLOW_ALONE] ? y.scale : '0;
       end
-      STEP_TRIG_CLASS: begin
+      STEP_TRIG_CLASS: if (ours(STEP_TRIG_CLASS)) begin
         special_result = a_value;
         if (a_class.unsupported || a_class.infinity) begin
           raised.exceptions[X87_IE] = 1'b1;
@@ -214,17 +217,18 @@ module x87_flow_step
         end
         step = x87_scaled_t'(x87_word(special_result));
       end
-      STEP_TRIG_X: {step.scale, step.fixed} = {a_normal.exponent, fixed_t'(86'(a_normal.significand) << 19)};
-      STEP_TAN_NORM: begin
+      STEP_TRIG_X: if (ours(STEP_TRIG_X))
+        {step.scale, step.fixed} = {a_normal.exponent, fixed_t'(86'(a_normal.significand) << 19)};
+      STEP_TAN_NORM: if (ours(STEP_TAN_NORM)) begin
         step.notes[FLOW_NEGATE] = x.notes[FLOW_NEGATE] ^ y.notes[FLOW_NEGATE];
         step.fixed = fixed_t'(a_normalized);
         step.scale = x.scale - y.scale + 18'(signed'({1'b0, n.top})) - 18'(signed'({1'b0, n.y_top}));
       end
-      STEP_TRIG_T: begin
+      STEP_TRIG_T: if (ours(STEP_TRIG_T)) begin
         step = x;
         {step.scale, step.fixed} = {18'sd0, x.fixed - (fixed_t'(n.point) <<< 73)};
       end
-      STEP_TRIG_LEAD: begin
+      STEP_TRIG_LEAD: if (ours(STEP_TRIG_LEAD)) begin
         step = x;
         if (n.point != '0) {step.scale, step.fixed} = {18'sd0, x.fixed - (fixed_t'(n.point) <<< 73)};
         else if (x.notes[FLOW_REDUCED])
@@ -232,7 +236,7 @@ module x87_flow_step
         else {step.scale, step.fixed} = {y.scale, y.fixed};
         if (x.notes[FLOW_USES_COSINE]) step.fixed = -step.fixed;
       end
-      STEP_EXP_CLASS: begin
+      STEP_EXP_CLASS: if (ours(STEP_EXP_CLASS)) begin
         step.notes[FLOW_SPECIAL] = 1'b1;
         special_result = a_value;
         if (a_class.unsupported) begin
@@ -253,16 +257,16 @@ module x87_flow_step
         end
         if (step.notes[FLOW_SPECIAL]) step.fixed = fixed_t'(special_result);   // (the word's value: its low 80)
       end
-      STEP_EXP_FIX: begin
+      STEP_EXP_FIX: if (ours(STEP_EXP_FIX)) begin
         lead = fixed_t'(86'(a_normal.significand) << 19);
         step.fixed = flow_shifted(a_value.sign ? -lead : lead, 19'(a_normal.exponent));
       end
-      STEP_LEAD: begin
+      STEP_LEAD: if (ours(STEP_LEAD)) begin
         lead = fixed_t'(86'(a_normal.significand) << 19);
         {step.scale, step.fixed} = {a_normal.exponent, a_value.sign ? -lead : lead};
       end
-      STEP_EXP_T: step.fixed = x.fixed - (fixed_t'(n.power) <<< 73);
-      STEP_LOG_CLASS: begin                  // (a y, b x)
+      STEP_EXP_T: if (ours(STEP_EXP_T)) step.fixed = x.fixed - (fixed_t'(n.power) <<< 73);
+      STEP_LOG_CLASS: if (ours(STEP_LOG_CLASS)) begin                  // (a y, b x)
         step.notes[FLOW_SPECIAL] = 1'b1;
         if (b_class.unsupported || a_class.unsupported) raised.exceptions[X87_IE] = 1'b1;
         else if (b_class.nan || a_class.nan) begin
@@ -289,7 +293,7 @@ module x87_flow_step
         end
         if (step.notes[FLOW_SPECIAL]) step.fixed = fixed_t'(special_result);   // (the word's value: its low 80)
       end
-      STEP_LOG_ARGUMENT: begin               // (a x)
+      STEP_LOG_ARGUMENT: if (ours(STEP_LOG_ARGUMENT)) begin               // (a x)
         lead = fixed_t'(86'(a_normal.significand) << 19);   // (in [1, 2))
         step.notes[FLOW_SMALL] = plus_one && a_normal.exponent < -18'sd10;
         if (!plus_one || a_normal.exponent >= 18'sd0) begin
@@ -300,23 +304,24 @@ module x87_flow_step
         end else step.fixed = a_value.sign ? (fixed_t'(1) <<< 82) - flow_shifted(lead, 19'(a_normal.exponent))
                                            : (fixed_t'(1) <<< 82) + flow_shifted(lead, 19'(a_normal.exponent));
       end
-      STEP_LOG_HALVE: begin
+      STEP_LOG_HALVE: if (ours(STEP_LOG_HALVE)) begin
         step = x;
         if (x.fixed[81]) {step.scale, step.fixed} = {x.scale + 18'sd1, x.fixed >>> 1};   // (m from 1.5 on)
         step.notes[FLOW_KEPT] = flow_log_row(step.fixed) == 9'd128 && step.scale == '0;
         if (immediate[FLOW_STEP_AT_ZERO]) step.scale = '0;
       end
-      STEP_LOG_SUM:
+      STEP_LOG_SUM: if (ours(STEP_LOG_SUM))
         if (x.notes[FLOW_KEPT]) {step.scale, step.fixed} = {y.scale, y.fixed};
         else begin
           e_magnitude = x.scale < 0 ? -x.scale : x.scale;
           for (int i = 0; i < 17; i++) if (e_magnitude[i]) e_bits = 5'(i + 1);   // (|E| < 2^e_bits)
-          log_sum = (100'(x.scale) <<< 82) + 100'(x.fixed) - (100'(1) <<< 82) + 100'(flow_shifted(y.fixed, 19'(y.scale)));
+          log_sum = (100'(x.scale) <<< 82) + 100'(x.fixed) - (100'(1) <<< 82)
+                  + 100'(flow_shifted(y.fixed, 19'(y.scale)));
           step.scale = 18'(e_bits);
           step.fixed = fixed_t'(log_sum >>> e_bits);
           step.notes[FLOW_EXACT] = y.fixed == '0;
         end
-      STEP_EXP_SUM:
+      STEP_EXP_SUM: if (ours(STEP_EXP_SUM))
         if (x.notes[FLOW_K_ZERO]) step = y;
         else step.fixed = (x.fixed <<< 1) - (fixed_t'(1) <<< 82) + y.fixed;
       default: ;

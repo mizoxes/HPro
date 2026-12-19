@@ -95,11 +95,12 @@ module x87_flow
     // |y| above |x| (an infinity above a finite value, a finite value above 0; two infinities equal: z 1); z 0
     // (a zero, one infinity)
     analysis.above = analysis.a_class.infinity ? !analysis.b_class.infinity
-            : analysis.b_class.infinity || analysis.a_class.zero ? 1'b0
-            : analysis.b_class.zero || order_key(a.value) > order_key(b.value);
-    analysis.z_zero = analysis.a_class.zero || analysis.b_class.zero || analysis.a_class.infinity != analysis.b_class.infinity;
-    analysis.out_of_range = !analysis.a_class.nan && !analysis.a_class.infinity && !analysis.a_class.denormal && !analysis.a_class.zero
-                  && analysis.a_normal.exponent >= 18'sd63;
+                   : analysis.b_class.infinity || analysis.a_class.zero ? 1'b0
+                   : analysis.b_class.zero || order_key(a.value) > order_key(b.value);
+    analysis.z_zero = analysis.a_class.zero || analysis.b_class.zero
+                   || analysis.a_class.infinity != analysis.b_class.infinity;
+    analysis.out_of_range = !analysis.a_class.nan && !analysis.a_class.infinity && !analysis.a_class.denormal
+                         && !analysis.a_class.zero && analysis.a_normal.exponent >= 18'sd63;
     analysis.tiny = a.value.exponent != '0 && analysis.a_normal.exponent < -18'sd68;
     analysis.point = 9'((x.fixed + (fixed_t'(1) <<< 72)) >>> 73);
     analysis.power = 11'((x.fixed + (fixed_t'(1) <<< 72)) >>> 73);

@@ -2628,3 +2628,9 @@ programs in core_random, D21's rows, mutants.
   45 with the long steps in the old order). core_latency: FSIN 0 11 (22), FCOS 0 14 (25), FSINCOS 0 13 (29),
   FPTAN 0 12 (13), the general ones as before or a clock more (FPTAN 62 of 82, FYL2X 41 of 103). core_x87_flow:
   every micro-op and every flow 0 of 100,000 differ, pipelined too.
+  *Measured and fixed (2026-12-19): the steps' instances built every arm.* The long steps' 150 MHz bitstream
+  (build/vivado/quake_board_long) missed by 1.41 ns: its worst path ran from the bypass through |x| and its top
+  into a long step's normalization, in the one-clock instance, because each instance chose its arms by a signal
+  (the step is its own or not) that synthesis could not fold. Each arm is now guarded by a constant (`ours`, of
+  the instance's LONG), so an instance holds only its own steps: the unit alone at 5 ns met with +0.177 ns
+  (207 MHz, from 162) in 16.2K LUTs (from 23.0K), its worst path a long result's.
