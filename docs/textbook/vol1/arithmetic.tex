@@ -2,15 +2,229 @@
 \chapter{Integer arithmetic in hardware}
 \label{ch:arithmetic}
 
+\Cref{ch:numbers} said what the bits of a number mean. This chapter says how a circuit computes with them:
+how it adds, subtracts, shifts, multiplies and divides, and how the x86's decimal instructions fit on top.
+We describe each operation as an algorithm on bits; \cref{ch:combinational} turns the algorithms into gates,
+and \cref{ch:fpga} into the LUTs and carry chains of an FPGA.
+
 \section{Addition and the carry}
+
+Add two binary numbers the way you add decimal ones, column by column from the right, carrying when a
+column overflows. In base two a column adds three bits, the two operands' \(a_i\) and \(b_i\) and the carry
+\(c_i\) from the column to its right, so its total is 0, 1, 2 or 3: one bit of sum and one of carry.
+\begin{align}
+s_i &= a_i \oplus b_i \oplus c_i , \label{eq:sum}\\
+c_{i+1} &= a_i b_i + a_i c_i + b_i c_i . \label{eq:carry}
+\end{align}
+Here \(\oplus\) is exclusive or (1 when an odd number of its inputs are 1), juxtaposition is and, and \(+\)
+between bits is or. The circuit that computes one column is a \term{full adder} (\cref{fig:fulladder}).
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[circuit logic US, every circuit symbol/.style={thick, fill=hprolight},
+                    dot/.style={circle, fill, inner sep=1.2pt}]
+  % the inputs, entering on the left
+  \coordinate (A) at (0,3.0);  \coordinate (B) at (0,2.4);  \coordinate (C) at (0,1.2);
+  \node[left] at (A) {\(a_i\)}; \node[left] at (B) {\(b_i\)}; \node[left] at (C) {\(c_i\)};
+  % the gates
+  \node[xor gate, inputs=nn] (p)  at (2.2,2.7) {};
+  \node[xor gate, inputs=nn] (s)  at (5.4,2.4) {};
+  \node[and gate, inputs=nn] (pc) at (5.4,1.0) {};
+  \node[and gate, inputs=nn] (g)  at (5.4,-0.2) {};
+  \node[or gate,  inputs=nn] (co) at (7.4,0.4) {};
+  % a and b into the XOR, and down to the generate AND
+  \draw (A) -- (A -| p.input 1) -- (p.input 1);
+  \draw (B) -- (B -| p.input 2) -- (p.input 2);
+  \draw (0.7,0 |- A) node[dot] {} |- (g.input 1);
+  \draw (1.1,0 |- B) node[dot] {} |- (g.input 2);
+  % p into the sum XOR and the AND with the carry
+  \draw (p.output) -- ++(0.5,0) coordinate (pj) |- (s.input 1);
+  \draw (pj) node[dot] {} |- (pc.input 1);
+  % the carry in, to both
+  \draw (C) -- ++(4.1,0) coordinate (cj) |- (s.input 2);
+  \draw (cj) node[dot] {} |- (pc.input 2);
+  % the outputs
+  \draw (pc.output) -- ++(0.4,0) |- (co.input 1);
+  \draw (g.output) -- ++(0.4,0) |- (co.input 2);
+  \draw (s.output) -- (9.0,0 |- s.output) node[right] {\(s_i\)};
+  \draw (co.output) -- (9.0,0 |- co.output) node[right] {\(c_{i+1}\)};
+  % names
+  \node[above, font=\scriptsize, text=hpro] at (pj) {\(p_i\)};
+  \node[below, font=\scriptsize, text=hpro] at (g.south) {\(g_i\)};
+\end{tikzpicture}
+\caption{A full adder. The first XOR's output, \(p_i = a_i \oplus b_i\), is the column's
+\emph{propagate}: a carry coming in goes out. The AND of \(a_i\) and \(b_i\) is its \emph{generate}: a carry
+goes out whatever comes in.}
+\label{fig:fulladder}
+\end{figure}
+
+Chain \(n\) full adders, each column's carry out into the next column's carry in, and you have a
+\term{ripple-carry adder}. It is small, but slow in principle: the top column's sum waits for a carry that
+may have to travel through every column below it. With \(n = 32\) that is 32 full adders in a row.
+
+\paragraph{Generate and propagate.} Rewrite \cref{eq:carry} with two signals per column,
+\[
+g_i = a_i b_i \quad \text{(generate)}, \qquad p_i = a_i \oplus b_i \quad \text{(propagate)},
+\]
+and the carry becomes
+\begin{equation}
+\label{eq:gp}
+c_{i+1} = g_i + p_i\, c_i .
+\end{equation}
+A column \emph{generates} a carry when both its bits are 1, and \emph{propagates} the incoming one when
+exactly one is. This one line is the key to every fast adder. Unfolding it,
+\[
+c_{i+2} = g_{i+1} + p_{i+1} g_i + p_{i+1} p_i c_i ,
+\]
+and in general a whole block of columns has a generate and a propagate of its own: it generates when some
+column in it generates and every column above that one propagates, and it propagates when all its columns
+do. Blocks combine like columns, by the same rule, and so the carries of \(n\) columns can be found in
+\(\log_2 n\) steps instead of \(n\). \Cref{ch:combinational} builds these \term{carry-lookahead} and
+\term{prefix} adders.
+
+\begin{keyidea}
+An FPGA does not build a prefix adder from LUTs. It has a dedicated \term{carry chain} beside its LUTs
+(\cref{ch:fpga}): each LUT computes \(p_i\) and \(g_i\), and a hard-wired multiplexer per column computes
+\cref{eq:gp} in a few tens of picoseconds. A 32-bit carry chain is four \texttt{CARRY8} blocks in a row,
+which is exactly what appeared at the end of HPro's slowest paths in the timing reports of
+\cref{ch:flow}.
+\end{keyidea}
 
 \section{Subtraction as addition}
 
+\Cref{ch:numbers} showed that \(A - B = A + \overline{B} + 1\) in two's complement. So one adder does both:
+put \(B\) through a row of XOR gates controlled by a \emph{subtract} signal (an XOR with 1 inverts its other
+input), and feed the same signal into the carry in.
+\[
+\text{result} = A + (B \oplus \textit{sub}) + \textit{sub} .
+\]
+The carry out then means ``no borrow'': subtracting a larger unsigned number from a smaller one gives a
+carry out of 0. The x86 defines CF after a subtraction as the \emph{borrow}, so its ALU inverts the carry out
+when it subtracts. \insn{cmp} is a subtraction that keeps only the flags.
+
 \section{Shifts and rotations}
+
+Shifting a binary number left by \(k\) places multiplies it by \(2^k\); shifting right divides by \(2^k\),
+rounding towards minus infinity when the bits shifted in on the left are copies of the sign (an
+\term{arithmetic shift}, \insn{sar}) and towards zero for unsigned numbers when they are zeros (a
+\term{logical shift}, \insn{shr}). A \term{rotation} (\insn{rol}, \insn{ror}) feeds the bits that fall off
+one end back in at the other; \insn{rcl} and \insn{rcr} rotate through the carry flag as a 33rd bit.
+
+A shifter that moves by any amount from 0 to 31 in one step is a \term{barrel shifter}: five layers of
+multiplexers, the first shifting by 1 or not, the next by 2 or not, then 4, 8 and 16, each layer controlled
+by one bit of the shift count. The count's bits are its binary digits, so the layers together shift by any
+amount.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=9mm, y=11mm]
+  \foreach \l/\what in {0/{the bits}, 1/{shifted by 1 or not}, 2/{then by 2 or not}} {
+    \foreach \i in {0,...,7} \node[draw, minimum size=6mm, font=\scriptsize] (n\l\i) at (\i, -\l) {};
+    \node[left, font=\footnotesize] at (-0.6, -\l) {\what};
+  }
+  \foreach \i in {0,...,7} {
+    \pgfmathtruncatemacro{\j}{\i+1} \ifnum\j<8 \draw[-{Stealth[length=1.5mm]}, hpro] (n0\j.south) -- (n1\i.north); \fi
+    \draw[-{Stealth[length=1.5mm]}] (n0\i.south) -- (n1\i.north);
+    \pgfmathtruncatemacro{\j}{\i+2} \ifnum\j<8 \draw[-{Stealth[length=1.5mm]}, hpro] (n1\j.south) -- (n2\i.north); \fi
+    \draw[-{Stealth[length=1.5mm]}] (n1\i.south) -- (n2\i.north);
+  }
+\end{tikzpicture}
+\caption{The first layers of an 8-bit barrel shifter, shifting right. Each box is a two-input multiplexer:
+it takes the bit above it (black) or the one \(2^k\) places towards the most significant end (blue), as
+bit \(k\) of the count says. Three such layers shift by any amount from 0 to 7; five shift a 32-bit word by
+0 to 31.}
+\label{fig:barrel}
+\end{figure}
 
 \section{Multiplication: partial products, Booth, trees}
 
+Multiplying by hand in binary is simpler than in decimal, because each digit of the multiplier is 0 or 1:
+the \term{partial product} for bit \(j\) of \(B\) is either 0 or \(A\) shifted left by \(j\).
+\[
+A \times B = \sum_{j=0}^{n-1} b_j \, A \, 2^j .
+\]
+So an \(n\)-bit multiplication is the sum of \(n\) shifted copies of \(A\), each kept or zeroed by one bit of
+\(B\). The question is only how to add \(n\) numbers quickly.
+
+\paragraph{One at a time.} The 8086 added them one per clock, in microcode: dozens of clocks for a
+multiplication. The 486 took 13 to 42 clocks for \insn{imul}.
+
+\paragraph{Fewer partial products: Booth recoding.} Look at the multiplier two bits at a time, together
+with the bit below, and each pair asks for \(-2A\), \(-A\), \(0\), \(+A\) or \(+2A\): all cheap, a shift and
+perhaps an inversion. That halves the number of partial products. This is \term{radix-4 Booth recoding}, and
+it also handles signed multipliers without a correction.
+
+\paragraph{Adding many numbers at once: carry-save trees.} A full adder takes three bits of the same weight
+and gives two: a sum of that weight and a carry of the next. Applied to three whole numbers, column by
+column, a row of full adders turns three numbers into two, with no carry rippling between columns. This is
+a \term{carry-save adder}, and its delay is one full adder, whatever the width. A tree of them reduces
+\(n\) partial products to two in about \(\log_{3/2} n\) levels (a \term{Wallace tree}), and one ordinary
+adder adds the last two.
+
+\begin{inhpro}
+In an FPGA the multiplication is done by \term{DSP slices}: hard multipliers of \(27 \times 18\) bits with
+an adder behind them. HPro's integer multiplier, and the x87's 64-bit significand multiplier, are built from
+several DSP slices whose partial products are added in their own cascaded adders (\cref{ch:fpga}). So
+\insn{imul} takes no more than the Pentium Pro's 4 clocks in HPro, a check its test suite makes on every
+change.
+\end{inhpro}
+
 \section{Division: restoring, non-restoring, SRT}
+
+Division by hand is a loop: at each step, try subtracting the divisor, shifted, from the remainder; if the
+result is not negative, keep it and write a 1 in the quotient, otherwise write a 0 and keep the old
+remainder. In binary the trial has only two outcomes, so each step gives one quotient bit.
+
+\paragraph{Restoring division.} Exactly the loop above. When the trial goes negative, the old remainder is
+\emph{restored}. An \(n\)-bit quotient takes \(n\) steps.
+
+\paragraph{Non-restoring division.} Instead of restoring, keep the negative remainder and \emph{add} the
+divisor at the next step instead of subtracting it. Shifting a remainder \(r\) left and then adding \(D\)
+gives the same as restoring \(r + D\), shifting, and subtracting: \(2r + D = 2(r + D) - D\). One adder, one
+operation per step, and the quotient digits become \(+1\) and \(-1\), converted to ordinary binary at the end.
+
+\paragraph{SRT division.} Named for Sweeney, Robertson and Tocher, who found it independently around 1958.
+Allow a quotient digit of 0 as well as \(\pm 1\). The digit no longer needs the exact sign of the remainder,
+only a rough look at its top few bits, so each step needs no full-width carry before it can choose. Higher
+radices give two or more quotient bits per step from a small table. The Pentium's infamous division bug of
+1994 was five missing entries in such a table.
+
+\begin{inhpro}
+HPro's integer divider (\insn{div}, \insn{idiv}) is restoring division in radix 2: one quotient bit a
+clock, so a 32-bit divide takes 35 clocks against the Pentium Pro's 39. The x87 divider works in radix 4:
+each clock it subtracts all three candidates, \(D\), \(2D\) and \(3D\), from four times the remainder at
+once, and keeps the largest that leaves it non-negative, two quotient bits a clock. Both are iterative
+units: an instruction occupies them for many clocks, and the out-of-order core runs other instructions
+around it.
+\end{inhpro}
 
 \section{Decimal: BCD and the adjust instructions}
 
+\term{Binary-coded decimal} stores one decimal digit in each four bits: 47 is \texttt{0100 0111}, the hex
+number \texttt{47h}. It wastes six of every sixteen codes, but converting to and from text is trivial, and
+the x86 inherited instructions for it from the 8080.
+
+Adding two BCD digits with a binary adder can give a code above 9, or a carry out of the four bits. Either
+way, adding 6 corrects it, skipping the six unused codes: \(\texttt{08h} + \texttt{05h} = \texttt{0Dh}\), and
+\(\texttt{0Dh} + 6 = \texttt{13h}\), BCD for 13. The \term{auxiliary carry} flag records the carry out of the
+low four bits, and \insn{daa} (\emph{decimal adjust after addition}) applies the rule to both digits of a
+byte. \insn{das}, \insn{aaa}, \insn{aas}, \insn{aam} and \insn{aad} do the same for subtraction, for
+unpacked BCD (one digit a byte), and around multiplication and division.
+
+The x87 has its own decimal format, a ten-byte \term{packed BCD} integer of 18 digits and a sign, loaded and
+stored by \insn{fbld} and \insn{fbstp}: converting it to binary is a multiplication by powers of ten, digit
+by digit.
+
+\section*{Summary}
+\begin{itemize}
+\item A column of addition is a full adder: sum is the XOR of three bits, carry their majority.
+\item Generate and propagate describe how carries move, and let a fast adder find all carries in
+\(\log n\) steps. FPGAs provide a hardware carry chain instead.
+\item Subtraction is addition of the inverted operand with a carry in of one.
+\item A barrel shifter shifts by any amount in \(\log_2 n\) layers of multiplexers.
+\item Multiplication adds partial products; Booth recoding halves their number, carry-save trees add them
+without carries until the end.
+\item Division produces quotient digits one step at a time; non-restoring and SRT methods make each step
+cheap.
+\item BCD stores decimal digits in nibbles; adding 6 corrects a binary sum to decimal.
+\end{itemize}

@@ -2,15 +2,192 @@
 \chapter{Floating point}
 \label{ch:floating}
 
+Integers cover a fixed range evenly: a 32-bit integer counts in steps of one from about minus two billion to
+plus two billion. Physics, geometry and Quake need something else: the distance to a wall and the width of
+a pixel in the same computation, numbers from \(10^{-30}\) to \(10^{30}\) with the same \emph{relative}
+precision. \term{Floating point} gives that, by storing a number as a fraction and a power of two. This
+chapter describes the format the x87 uses, how its results are rounded, what happens at the edges of its
+range, and the fixed-point words HPro's microcoded transcendentals compute in.
+
 \section{Scientific notation in base two}
+
+Scientists write \(6.022 \times 10^{23}\): a \term{significand} with one digit before the point, times a
+power of ten. In base two the same idea gives
+\begin{equation}
+\label{eq:float}
+x = (-1)^s \times 1.f_1 f_2 \dots f_{p-1}{}_2 \times 2^{e} ,
+\end{equation}
+a sign \(s\), a significand of \(p\) bits whose first bit is always 1 (that is what \emph{normalized}
+means: the point is moved until a 1 stands before it), and an \term{exponent} \(e\). The number of
+significand bits \(p\) is the \term{precision}. Between two consecutive powers of two the representable
+numbers are evenly spaced, \(2^{e-p+1}\) apart: that spacing is one \term{unit in the last place}, an
+\term{ulp}. Each power of two doubles the spacing, so the relative spacing stays near \(2^{-p}\) across the
+whole range.
+
+\begin{example}
+\(-6.5 = -110.1_2 = -1.101_2 \times 2^2\). The sign is 1, the exponent 2, the significand \(1.101_2\).
+\end{example}
 
 \section{IEEE 754 and the x87's 80-bit format}
 
+The IEEE 754 standard of 1985, written largely around Intel's 8087, fixed three things: the formats, the
+rounding of every operation, and what happens at the edges. Its formats store \cref{eq:float} in three fields:
+
+\begin{center}
+\begin{tabular}{lcccc}
+\toprule
+format & sign & exponent & significand & bias \\
+\midrule
+single (32 bits) & 1 & 8 & 23 (+1 implicit) & 127 \\
+double (64 bits) & 1 & 11 & 52 (+1 implicit) & 1023 \\
+x87 extended (80 bits) & 1 & 15 & 64 (explicit) & 16383 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The exponent is stored with a \term{bias} added, so that it is never negative and two positive numbers
+compare like integers. Single and double precision do not store the leading 1: it is always 1 for a normal
+number, so the bit is implicit, and precision is 24 and 53 bits. The x87's own format stores it explicitly,
+64 bits of significand, which makes its arithmetic simpler and is why its registers are 80 bits wide.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[field/.style={draw, minimum height=8mm, font=\footnotesize, fill=hprolight}]
+  \node[field, minimum width=6mm] (s) at (0,0) {s};
+  \node[field, minimum width=30mm, anchor=west] (e) at (s.east) {exponent (15)};
+  \node[field, minimum width=6mm, anchor=west] (j) at (e.east) {1};
+  \node[field, minimum width=62mm, anchor=west] (f) at (j.east) {fraction (63)};
+  \node[above, font=\scriptsize] at (s.north) {79};
+  \node[above right, font=\scriptsize, inner xsep=1pt] at (e.north west) {78};
+  \node[above, font=\scriptsize] at (j.north) {63};
+  \node[above left, font=\scriptsize, inner xsep=1pt] at (f.north east) {0};
+  \draw[decorate, decoration={brace, mirror, amplitude=4pt}] (j.south west) -- (f.south east)
+    node[midway, below=5pt, font=\footnotesize] {significand, 64 bits, its integer bit explicit};
+\end{tikzpicture}
+\caption{The x87's extended format: 80 bits, as its registers hold them and \insn{fld}/\insn{fstp} with a
+\texttt{tbyte} operand move them.}
+\label{fig:extended}
+\end{figure}
+
 \section{Rounding: the four modes, guard, round and sticky}
+
+The exact result of an operation on two \(p\)-bit numbers usually needs more than \(p\) bits: the product of
+two 64-bit significands has 128. IEEE 754 demands that every basic operation (add, subtract, multiply,
+divide, square root) return \emph{the exact result, rounded once}, by one of four rules:
+
+\begin{description}
+\item[to nearest, ties to even] the representable number nearest the exact result; exactly halfway, the
+one whose last bit is 0. The default, and the most accurate.
+\item[towards \(-\infty\)] the largest representable number not above it.
+\item[towards \(+\infty\)] the smallest not below it.
+\item[towards zero] truncation.
+\end{description}
+
+The x87 selects among them with the RC field of its control word, and with the PC field rounds to 24, 53
+or 64 bits of precision.
+
+\paragraph{Three extra bits are enough.} A rounding unit does not need all 128 bits of a product. Past the
+\(p\) bits it keeps, it needs to know only: the next bit (the \term{guard} bit, \(G\)); the bit after it (the
+\term{round} bit, \(R\)); and whether any bit beyond is 1 (the \term{sticky} bit, \(S\), the OR of all of them).
+To nearest, the result rounds up when
+\[
+G \land (R \lor S \lor \text{last bit}) ,
+\]
+the last term breaking a tie towards even. The other modes round away from zero when \(G \lor R \lor S\) and
+the direction asks for it. The result was \term{inexact}, and the precision exception PE is raised, whenever
+\(G \lor R \lor S\).
+
+\begin{pitfall}
+Rounding up can carry out of the top: \(1.111\ldots1 + \text{ulp} = 10.000\ldots0\). The significand must
+then be shifted right one place and the exponent increased, and that can overflow the exponent.
+\end{pitfall}
 
 \section{Special values: zeros, infinities, NaNs, denormals}
 
+The smallest and largest exponent codes are reserved:
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+exponent field & significand & meaning \\
+\midrule
+all zeros & zero & \(\pm 0\): two zeros, with signs \\
+all zeros & not zero & a \term{denormal}: \(0.f \times 2^{e_{\min}}\) \\
+all ones & integer bit 1, fraction 0 & \(\pm\infty\) \\
+all ones & fraction not 0 & a \term{NaN}, ``not a number'' \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{Infinities} are what overflow gives when it is masked, and what \(1/0\) gives. They obey
+arithmetic's limits: \(\infty + 1 = \infty\), \(1/\infty = 0\).
+
+\paragraph{NaNs} are what operations without an answer give: \(0/0\), \(\infty - \infty\),
+\(\sqrt{-1}\). A NaN propagates through every later operation, so the error shows at the end. A
+\emph{signalling} NaN raises the invalid exception when touched; a \emph{quiet} one does not. The x87's
+\term{indefinite}, the NaN it creates itself, is a negative quiet NaN.
+
+\paragraph{Denormals} fill the gap between zero and the smallest normal number. Without them, the
+difference of two distinct small numbers could round to zero, and \(x - y = 0\) would not imply \(x = y\).
+They give up the leading 1, and with it precision, as they approach zero: \term{gradual underflow}.
+
 \section{Exceptions, masks and the status word}
 
-\section{Fixed point and scaled words}
+IEEE 754 names five exceptional events, and the x87 adds one:
 
+\begin{center}
+\begin{tabular}{llp{7cm}}
+\toprule
+flag & name & raised when \\
+\midrule
+IE & invalid & an operation has no meaningful result (\(0/0\), a signalling NaN, a stack fault) \\
+DE & denormal & an operand is a denormal (the x87's own) \\
+ZE & zero divide & a finite non-zero number is divided by zero \\
+OE & overflow & the rounded result is too large \\
+UE & underflow & the result is tiny (and, when masked, inexact) \\
+PE & precision & the result was rounded \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Each has a flag in the \term{status word}, which stays set until cleared (\emph{sticky}), and a mask bit in
+the \term{control word}. Masked, the event gives a default result (an infinity, a NaN, a denormal) and only
+the flag records it. Unmasked, the x87 records it and the \emph{next} x87 instruction traps to the operating
+system, as exception 16, \#MF. Almost all software runs with every exception masked.
+
+The status word also holds the stack pointer TOP and the condition codes C0--C3, which compares and
+\insn{fprem} set and \insn{fstsw ax}; \insn{sahf} copy to the integer flags for a conditional jump.
+
+\section{Fixed point and scaled words}
+\label{sec:fixed}
+
+Before floating point, and still inside every floating-point unit, there is \term{fixed point}: an
+integer that the programmer agrees to read with an implied point somewhere. A 32-bit word read with 16
+bits after the point covers \(-32768\) to \(32767.99998\) in steps of \(2^{-16}\). Quake uses exactly this
+format for texture coordinates in its inner loops, because integer arithmetic was faster than the x87 on
+a Pentium.
+
+Fixed point adds and subtracts exactly like integers. A product of two fixed-point numbers has twice the
+fraction bits, so it is shifted back. Its weakness is range: it has none to spare, and a computation whose
+values grow or shrink by large factors loses either its top or its precision.
+
+\begin{inhpro}
+HPro's microcoded transcendentals (\insn{fsin}, \insn{fpatan}, \insn{f2xm1}, \insn{fyl2x} and the rest)
+compute in a \emph{scaled} fixed-point word: 86 bits of signed fixed point with 82 bits after the point,
+plus an 18-bit power of two that scales it and four note bits. Inside a function the scale changes
+rarely, so most micro-operations are fixed-point adds and multiplies, cheaper and faster than floating
+point, and the result is converted to the x87 format, rounded once, at the end. \Cref{ch:functions}
+explains the mathematics; Volume II the micro-operations.
+\end{inhpro}
+
+\section*{Summary}
+\begin{itemize}
+\item A floating-point number is a sign, a normalized significand and a power of two; its relative
+precision is the same across its range.
+\item IEEE 754 fixes formats, rounding and special cases; the x87's own format has 64 explicit significand
+bits.
+\item Every operation is exact, then rounded once; guard, round and sticky bits are all a rounder needs.
+\item Zeros are signed; infinities and NaNs carry errors forward; denormals underflow gradually.
+\item Six sticky flags record exceptional events; masked, they give default results, unmasked they trap.
+\item Fixed point is an integer with an agreed point: fast, exact for sums, short of range.
+\end{itemize}

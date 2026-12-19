@@ -2,15 +2,264 @@
 \chapter{Numbers, bits and bases}
 \label{ch:numbers}
 
+A processor does one thing: it changes numbers into other numbers. Everything else, the pictures Quake
+draws, the keys you press, the instructions themselves, is a number that something has agreed to read in a
+particular way. This chapter is about how numbers are written down in a machine: as strings of bits, in
+base two, with a fixed number of places. Each of those three choices has consequences that reach all the
+way up to the instruction set, and we meet them again and again in the rest of the book.
+
 \section{Counting in any base}
+
+When you write \(4096\) you mean
+\[
+4096 = 4 \cdot 10^3 + 0 \cdot 10^2 + 9 \cdot 10^1 + 6 \cdot 10^0 .
+\]
+Each place stands for a power of ten, and each digit says how many of that power to take. Nothing about
+this is special to ten. Pick any whole number \(b \ge 2\), the \term{base} (or \term{radix}), and allow the
+digits \(0, 1, \dots, b-1\). A string of \(n\) digits \(d_{n-1} d_{n-2} \dots d_1 d_0\) then means
+\begin{equation}
+\label{eq:positional}
+N = \sum_{i=0}^{n-1} d_i \, b^i .
+\end{equation}
+The rightmost digit, \(d_0\), is the \term{least significant}: changing it changes \(N\) the least. The
+leftmost, \(d_{n-1}\), is the \term{most significant}.
+
+\begin{theorem}[Every number has exactly one representation]
+For a base \(b \ge 2\), every whole number \(N\) with \(0 \le N < b^n\) is written by exactly one string of
+\(n\) digits in \cref{eq:positional}.
+\end{theorem}
+\begin{proof}
+There are \(b^n\) strings of \(n\) digits and \(b^n\) numbers in the range, and each string's value lies in
+the range (the largest, all digits \(b-1\), is \(b^n - 1\) by the geometric series). So it is enough to show
+that two different strings never mean the same number. Take two strings that differ, and let \(k\) be the
+highest place where they do, say \(d_k > e_k\). The places above \(k\) agree, so the difference of the two
+numbers is
+\[
+(d_k - e_k)\, b^k + \sum_{i<k} (d_i - e_i)\, b^i \;\ge\; b^k - \sum_{i<k} (b-1)\, b^i \;=\; b^k - (b^k - 1) = 1 .
+\]
+The difference is at least one, so the numbers differ.
+\end{proof}
+
+The same reasoning gives the rule for finding the digits: divide \(N\) by \(b\); the remainder is \(d_0\),
+and the quotient is the number the remaining digits write. Repeat until the quotient is zero.
+
+\begin{example}
+Write 2026 in base 2. Divide repeatedly by two and keep the remainders:
+\begin{center}
+\begin{tabular}{rrr}
+\toprule
+\(N\) & \(N \div 2\) & remainder \\
+\midrule
+2026 & 1013 & 0 \\
+1013 & 506 & 1 \\
+506 & 253 & 0 \\
+253 & 126 & 1 \\
+126 & 63 & 0 \\
+63 & 31 & 1 \\
+31 & 15 & 1 \\
+15 & 7 & 1 \\
+7 & 3 & 1 \\
+3 & 1 & 1 \\
+1 & 0 & 1 \\
+\bottomrule
+\end{tabular}
+\end{center}
+Reading the remainders from the bottom up, \(2026 = 11111101010_2\). Check it with
+\cref{eq:positional}: \(1024 + 512 + 256 + 128 + 64 + 32 + 8 + 2 = 2026\).
+\end{example}
 
 \section{Binary, octal and hexadecimal}
 
+Machines use base two, \term{binary}, because its two digits are easy to build: a wire is either near the
+supply voltage or near ground. \Cref{ch:cmos} explains why a transistor gives exactly those two states,
+and why anything in between is avoided. A binary digit is a \term{bit}.
+
+Binary strings are long and people misread them, so we group bits. Three bits make one digit of base eight,
+\term{octal}; four bits make one digit of base sixteen, \term{hexadecimal} (\emph{hex}), whose digits are
+\(0\)--\(9\) and then \(\mathrm{A}\)--\(\mathrm{F}\) for ten to fifteen. Because \(16 = 2^4\), converting
+between binary and hex needs no arithmetic at all: cut the binary string into groups of four from the
+right, and replace each group by its hex digit.
+\[
+2026 = \underbrace{0111}_{7}\;\underbrace{1110}_{\mathrm{E}}\;\underbrace{1010}_{\mathrm{A}}{}_2
+     = 7\mathrm{EA}_{16} .
+\]
+Intel's manuals, and this book, write a hex number with a trailing \texttt{h}: \texttt{7EAh}. C writes
+\texttt{0x7EA} and SystemVerilog \texttt{12'h7EA}, where the \texttt{12} is the number's width in bits. In
+hardware the width matters, as the next section shows.
+
+\begin{center}
+\begin{tabular}{ccc@{\hspace{3em}}ccc}
+\toprule
+binary & hex & decimal & binary & hex & decimal \\
+\midrule
+0000 & 0 & 0 & 1000 & 8 & 8 \\
+0001 & 1 & 1 & 1001 & 9 & 9 \\
+0010 & 2 & 2 & 1010 & A & 10 \\
+0011 & 3 & 3 & 1011 & B & 11 \\
+0100 & 4 & 4 & 1100 & C & 12 \\
+0101 & 5 & 5 & 1101 & D & 13 \\
+0110 & 6 & 6 & 1110 & E & 14 \\
+0111 & 7 & 7 & 1111 & F & 15 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
 \section{Unsigned integers and their range}
+
+On paper a number has as many digits as it needs. In a machine it has as many as there are wires: a
+register is a fixed row of \(n\) flip-flops, each holding a bit. An \(n\)-bit \term{unsigned integer} is
+read by \cref{eq:positional} with \(b = 2\), and so covers
+\[
+0 \le N \le 2^n - 1 .
+\]
+The 486 works on 8, 16 and 32 bits at a time, so its unsigned ranges are \(0\)--\(255\),
+\(0\)--\(65\,535\) and \(0\)--\(4\,294\,967\,295\).
+
+\begin{keyidea}
+Arithmetic on \(n\) bits is arithmetic \emph{modulo \(2^n\)}. An adder with \(n\) output wires cannot write
+a result of \(2^n\) or more, so it writes the remainder after dividing by \(2^n\): the low \(n\) bits of the
+true sum. Adding 1 to \texttt{FFFFFFFFh} on 32 bits gives \(0\). The bit that did not fit is the
+\term{carry}, and the processor keeps it in a flag (\cref{sec:flags}).
+\end{keyidea}
+
+It helps to picture the \(2^n\) values on a circle rather than a line (\cref{fig:wheel}). Adding moves
+clockwise, subtracting counter-clockwise, and passing the top, from \(2^n-1\) to \(0\), is what the carry
+records.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+  \draw[thick] (0,0) circle (2.6);
+  \foreach \i in {0,...,15} {
+    \pgfmathsetmacro{\a}{90 - \i*22.5}
+    \pgfmathtruncatemacro{\s}{\i < 8 ? \i : \i - 16}
+    \fill (\a:2.6) circle (1.5pt);
+    \node at (\a:3.05) {\small \i};
+    \node[text=hpro] at (\a:2.15) {\footnotesize \s};
+  }
+  \draw[-{Stealth[length=2mm]}, thick, warn] (100:3.6) arc (100:80:3.6)
+    node[midway, above, black] {\footnotesize carry};
+  \draw[-{Stealth[length=2mm]}, thick, hpro] (-78:1.55) arc (-78:-102:1.55)
+    node[midway, above, black] {\footnotesize overflow};
+\end{tikzpicture}
+\caption{The sixteen values of four bits, read as unsigned numbers (outside) and as two's complement
+numbers (inside). Crossing from 15 to 0 sets the carry; crossing from 7 to \(-8\) is a signed overflow.}
+\label{fig:wheel}
+\end{figure}
 
 \section{Two's complement}
 
+Negative numbers need a sign. The obvious way, one bit for the sign and the rest for the size (\term{sign
+and magnitude}), gives two zeros and makes an adder decide, before it adds, whether to add or subtract.
+Every processor since the 1960s uses another way instead, \term{two's complement}, in which the circle of
+\cref{fig:wheel} is simply relabelled: the bottom half of the circle, the values whose most significant bit
+is 1, stands for the negative numbers.
+
+\begin{definition}
+An \(n\)-bit string \(d_{n-1} \dots d_0\) read in two's complement means
+\begin{equation}
+\label{eq:twos}
+N = -d_{n-1}\, 2^{n-1} + \sum_{i=0}^{n-2} d_i\, 2^i .
+\end{equation}
+\end{definition}
+
+The most significant bit weighs \(-2^{n-1}\) instead of \(+2^{n-1}\); every other bit is as before. So the
+range is \(-2^{n-1} \le N \le 2^{n-1} - 1\): on 8 bits, \(-128\) to \(127\). The string of all ones is
+\(-1\), and the most significant bit is the sign: 1 for negative.
+
+The beauty of the scheme is that \emph{the adder does not change}. Compare \cref{eq:twos} with
+\cref{eq:positional}: the two readings of a string differ by exactly \(d_{n-1}\, 2^n\), a multiple of \(2^n\).
+Modulo \(2^n\) they are the same number. Since \(n\)-bit addition is addition modulo \(2^n\), the same adder
+gives the right bits whichever way the programmer reads them. The processor never needs to know whether a
+register holds a signed or an unsigned number. Only the instructions that compare, multiply, divide or
+widen ask, and each comes in a signed and an unsigned version (\insn{jl} and \insn{jb}, \insn{imul} and
+\insn{mul}).
+
+\paragraph{Negation.} Inverting every bit of \(N\) gives \(2^n - 1 - N\): each bit becomes one minus itself,
+and the all-ones string is \(2^n - 1\). Adding one gives \(2^n - N\), which is \(-N\) modulo \(2^n\). So
+\begin{equation}
+-N = \overline{N} + 1 ,
+\end{equation}
+which is how \insn{neg} works, and why subtraction is addition: \(A - B = A + \overline{B} + 1\), the
+\(+1\) going in as the adder's carry-in. \Cref{ch:arithmetic} builds that adder.
+
+\begin{pitfall}
+\(-2^{n-1}\) has no positive partner on \(n\) bits: negating \(-128\) on 8 bits gives \(-128\) again.
+Dividing it by \(-1\) is the one integer division whose quotient does not fit, and the x86 answers it with
+a divide error, the same \#DE as dividing by zero.
+\end{pitfall}
+
+\paragraph{Widening.} To move a signed number to more bits, copy its sign bit into the new places
+(\term{sign extension}): \(-3\) is \texttt{FDh} on 8 bits and \texttt{FFFDh} on 16. An unsigned number gets
+zeros (\term{zero extension}). \insn{movsx} and \insn{movzx} are the two.
+
 \section{Overflow, carry and the flags}
+\label{sec:flags}
+
+Because one adder serves both readings, it must report going off the end of the range for both. It does so
+with two different flags.
+
+\begin{itemize}
+\item The \term{carry flag} (CF) is the bit that did not fit: the unsigned result was out of range. In
+\cref{fig:wheel} it is crossing between 15 and 0.
+\item The \term{overflow flag} (OF) says the signed result was out of range: crossing between 7 and
+\(-8\). Two numbers of the same sign were added and the result has the other sign. Equivalently, the carry
+into the most significant bit differs from the carry out of it:
+\[
+\mathrm{OF} = c_{n-1} \oplus c_n .
+\]
+\end{itemize}
+
+The x86 keeps four more flags about every arithmetic result: the \term{zero flag} (ZF, the result is
+zero), the \term{sign flag} (SF, its top bit), the \term{parity flag} (PF, its low byte has an even number of
+ones), and the \term{auxiliary carry} (AF, the carry out of bit 3, for decimal arithmetic,
+\cref{ch:arithmetic}). Conditional jumps read combinations of them: \insn{jb} (below, unsigned) jumps on CF;
+\insn{jl} (less, signed) jumps on \(\mathrm{SF} \ne \mathrm{OF}\).
+
+\begin{example}
+Add \(100 + 50\) on 8 bits. In binary, \(01100100 + 00110010 = 10010110\). Read unsigned, that is 150,
+correct, and CF is 0. Read signed, it is \(-106\): two positive numbers made a negative one, so OF is 1. The
+carry into bit 7 was 1 and the carry out of it 0, and \(1 \oplus 0 = 1\). SF is 1, ZF 0, and PF 1 (four ones).
+\end{example}
+
+\begin{inhpro}
+Computing six flags for every result is a real cost in an out-of-order machine: a later instruction may
+read any of them, so each result carries them along. HPro's ALU computes them beside the sum, and its
+rename stage tracks the flags as a register of their own (Volume II).
+\end{inhpro}
 
 \section{Bytes, words and endianness}
 
+Memory is a long row of bytes, each with an address. A 32-bit number takes four of them, and there are
+two ways to put it there. The x86 is \term{little-endian}: the least significant byte goes at the lowest
+address. The 32-bit value \texttt{12345678h} stored at address 100 is laid out as
+
+\begin{center}
+\begin{tikzpicture}[byte/.style={draw, minimum width=14mm, minimum height=8mm, font=\ttfamily}]
+  \foreach \b [count=\i from 0] in {78, 56, 34, 12} {
+    \node[byte] (b\i) at (1.4*\i, 0) {\b};
+    \node[above=1mm of b\i, font=\footnotesize] {\the\numexpr 100+\i\relax};
+  }
+  \node[left=3mm of b0, font=\footnotesize, align=right] {address};
+\end{tikzpicture}
+\end{center}
+
+so that reading the byte at 100 gives the low byte, \texttt{78h}, whatever the width the value was written
+with. A big-endian machine would store \texttt{12h} first. Neither is better; the x86 chose little-endian,
+and everything that talks to it, the bus, the network relay, the framebuffer, has to agree.
+
+The x86 names its widths by history: a \term{byte} is 8 bits, a \term{word} 16 (the 8086's register), a
+\term{doubleword} 32, and a \term{quadword} 64. The x87 adds a ten-byte \emph{extended} real of 80 bits,
+the subject of \cref{ch:floating}.
+
+\section*{Summary}
+\begin{itemize}
+\item A number in base \(b\) is a sum of digits times powers of \(b\); its digits are found by repeated
+division.
+\item Hardware uses base two; hex is binary in groups of four.
+\item \(n\)-bit arithmetic is arithmetic modulo \(2^n\); the bit that does not fit is the carry.
+\item Two's complement gives the top bit a weight of \(-2^{n-1}\), so one adder serves signed and unsigned
+numbers, and subtraction is the addition of the inverse plus one.
+\item CF reports unsigned overflow, OF signed overflow; ZF, SF, PF and AF describe the result.
+\item The x86 is little-endian: the low byte at the low address.
+\end{itemize}
