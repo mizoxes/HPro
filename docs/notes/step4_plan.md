@@ -2650,3 +2650,25 @@ programs in core_random, D21's rows, mutants.
   long steps 0.85% more clocks; the unit's run before M8 3,360,933,270). M8 is whole on the board at 150 MHz.
   *Decided: the 200 MHz campaign starts from a bitstream at 200 MHz* (QUAKE_BOARD_DIVIDE=6): its failing paths,
   counted by block, say which to cut first, as the flow unit's did at 150.
+  *Measured (2026-12-19): the board's bitstream at 200 MHz* (build/vivado/quake_board_200; the failing paths
+  listed by build/vivado/paths_200/paths.tcl): worst slack -1.507 ns, 41,157 of 183,974 endpoints failing, the
+  failure spread evenly from -1.5 to 0 over every block (by endpoints: the front end 11.8K, the ROB 5.2K, the
+  memory queue 3.6K, the data memory 3.5K, the board 3.2K, the integer queue 3.1K, the store queue 2.3K, the x87
+  port 1.6K) and thousands of them 0 to 3 levels deep (the VRAM's read into the fill buffer, the BIU's into the
+  PS's port: wires across the chip). A routed design that misses balances its failures, so it hides which paths
+  are deep. *Decided:* rank the core's paths by depth on its synthesized netlist alone, at 5 ns (no placement
+  to spread them), cut the deep ones first (each cut kept within D21: core_latency), then route again.
+  *Measured (2026-12-19): the core synthesized alone at 5 ns* (build/vivado/paths_200: synth_paths.tcl lists
+  each failing endpoint's worst path; detail.tcl traces one cell by cell). 4,611 endpoints failing, worst
+  -2.457 ns, 34 levels, from three sources alone: the load queue (3,649), the front end (944: REP's batch, from
+  the front end's known ECX into the sequencer's phase), the x87 port (18: the bypass into the divider's
+  unpacking). The load queue's were one chain: the retry choice's "a head access" bit into the interrupts' hold,
+  then retirement's three slots, the event, the delivery and its EIP's adds. *Cut, each within D21 (no
+  instruction's clocks change):* (1) the retry takes a ready head access first (the oldest load: at most one),
+  so whether it is one is |(ready & at_head), from flops; (2) the instruction breakpoints are compared as an
+  instruction is allocated, the ROB keeping its four matches (a DR write refetches what follows, so they are
+  current), not at the head; (3) the ROB gives each event's next EIP, added per slot beside retirement's
+  choice, not after it (a trap's pushed EIP; only the ROB's events are traps). Worst then -1.733 ns, 29
+  levels, 4,209 failing. What is left of the chain: the interrupts' hold from the head's state (about 8 levels)
+  before slot 0's retirement, the three slots (about 10), then the delivery or the ROB's read of next clock's
+  head entries (its address from this clock's retire count).

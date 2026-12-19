@@ -124,6 +124,7 @@ module core
   breakpoints_t breakpoints;                              // DR0-DR3 and DR7 as they commit (debug's)
   logic [WIDTH-1:0][3:0]  retire_matches;                 // retirement's (the ROB's)
   logic [WIDTH-1:0][31:0] allocate_eip, retire_value, retire_eip;
+  logic [WIDTH-1:0][3:0]  allocate_code_hits;
 
   // ---- commit: the clock after retirement, its results go into the architectural file and the map ----
   logic [WIDTH-1:0]       committing, commit_writes_flags, commit_writes_decoded_flags, commit_last;
@@ -1059,7 +1060,7 @@ module core
   logic [31:0]            assist_eip, event_eip, rob_event_eip;
   transfer_form_t         assist_form;
   event_t                 event_value, rob_event_value;
-  logic [3:0]             event_length;
+  logic [31:0]            event_next_eip;
   after_t [WIDTH-1:0]     allocate_after, retire_after;
   logic                   boundary;
 
@@ -1098,18 +1099,17 @@ module core
   // its accesses' data breakpoint matches gather to its end, where a debug trap is left pending for the next
   // boundary (interrupts.sv), BS when it started with TF (but MOV SS and POP SS, and HLT), B0-B3 when an enabled
   // one matched. A delivery (the front end's) is no instruction: neither stepped nor watched (the model's).
-  // The head's first byte is compared with the instruction breakpoints, taken at its boundary unless RF is
-  // set ----
+  // Each instruction's first byte is compared with the instruction breakpoints as it is allocated (the ROB
+  // keeps its matches: the breakpoints change only by a write that refetches what follows), and one enabled is
+  // taken at the head's boundary unless RF is set ----
   logic         debugging, ending, stepped, trap_pending, breakpoint;
   logic [3:0]   matched, gathered, code_hits;
-  logic [31:0]  head_eip;
   logic [15:0]  trap_status;
   always_ff @(posedge clk) breakpoints <= breakpoints_of(architectural[DR0 + 3:DR0], architectural[DR7]);
   assign debugging = stepping || breakpoints.enabled != '0;
   assign gathered = matched | retire_matches[0];
   assign ending = retire[0] && (retire_last[0] || retire_after[0] == AFTER_BATCH) && !delivering;
   assign stepped = stepping && retire_after[0] != AFTER_STACK_SHADOW && retire_after[0] != AFTER_HLT;
-  assign code_hits = code_matches(breakpoints, head_eip);
   assign breakpoint = (code_hits & breakpoints.enabled) != '0 && !committed_decoded_flags.resume;
   always_ff @(posedge clk) begin
     stepping <= !reset && committed_stepping;
@@ -1187,6 +1187,7 @@ module core
       allocate_writes_flags[k] = renamed[k].writes_flags;
       allocate_writes_decoded_flags[k] = renamed[k].writes_decoded_flags;
       allocate_eip[k] = renamed[k].eip;
+      allocate_code_hits[k] = code_matches(breakpoints, renamed[k].eip);
       allocate_last[k] = renamed[k].last;
       allocate_exits[k] = renamed[k].exits;
       allocate_commit_action[k] = renamed[k].commit_action;
@@ -1217,7 +1218,7 @@ module core
   rob #(.WIDTH(WIDTH), .RETIRES(WIDTH), .PORTS(PORTS), .DONES(2), .READS(READS), .X87_READS(3), .X87_WRITES(2),
         .RAISE_WRITES(3), .OFFSET_WRITES(2)) u_rob (
     .clk, .reset, .flush, .hold(flush || retirement_held), .cr0(architectural[CR0]), .one_at_a_time(debugging),
-    .allocate(dispatch), .allocate_destination, .allocate_writes_flags, .allocate_writes_decoded_flags, .allocate_eip,
+    .allocate(dispatch), .allocate_destination, .allocate_writes_flags, .allocate_writes_decoded_flags, .allocate_eip, .allocate_code_hits,
     .allocate_last, .allocate_exits, .allocate_commit_action,
     .allocate_load, .allocate_store, .allocate_branch, .allocate_length, .allocate_fetched_last, .code_bound,
     .allocate_btb, .allocate_code_tail,
@@ -1251,9 +1252,9 @@ module core
     .retire_flags,
     .retire_eip, .retire_redirect, .retire_refetch, .retire_target, .retire_fell_through, .retire_last, .retire_load, .retire_store, .retire_branch,
     .retire_length, .retire_btb, .retire_code_tail, .retire_x87_value, .retire_x87, .retire_raised,
-    .retire_data_pointer, .retire_segment, .retire_offset, .retire_matches, .head_eip, .retire_state_made, .retire_x87_state, .retire_after,
+    .retire_data_pointer, .retire_segment, .retire_offset, .retire_matches, .head_code_hits(code_hits), .retire_state_made, .retire_x87_state, .retire_after,
     .boundary, .assist, .assist_eip, .assist_form, .event_raised(rob_event_raised), .event_value(rob_event_value),
-    .event_eip(rob_event_eip), .event_length,
+    .event_eip(rob_event_eip), .event_next_eip,
     .page_walk, .page_walk_linear, .page_walk_supervisor, .page_walk_write, .page_walk_eip);
 
   // ---- a page walk (step4_plan.md M6e): from a load that missed its page at the ROB's head (flushed behind
@@ -1325,10 +1326,11 @@ module core
     commit_shutdown <= shuts_down;
     if (event_raised) begin
       commit_event_eip <= event_eip;
+      // (its pushed EIP: a trap's the next instruction's, and only the ROB's events are traps)
       commit_delivery <= '{vector_number: delivered_value.vector_number, has_code: delivered_value.has_code,
                            code: delivered_value.code, fault: !delivered_value.trap && !delivered_value.at_boundary,
                            software: delivered_value.software,
-                           eip: event_eip + (delivered_value.trap ? 32'(event_length) : 32'd0) - fetch_base};
+                           eip: (delivered_value.trap ? event_next_eip : event_eip) - fetch_base};
     end
     commit_redirect <= retire & retire_redirect;
     commit_refetch <= retire & retire_refetch;

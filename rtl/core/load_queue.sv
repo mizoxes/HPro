@@ -138,18 +138,22 @@ module load_queue
     freed = (written && written_position == on) || (!for_write && arrived && arrived_store == on);
   endfunction
 
-  // the retry this clock: the lowest ready entry
-  load_index_t chosen;
+  // the retry this clock: a ready head access first (the oldest load: at most one, and retirement waits on it),
+  // else the lowest ready entry; so whether the retry is a head access comes from the flops alone, not through
+  // the choice (it holds the interrupts' boundary, and retirement behind it, in this clock)
+  load_index_t             chosen;
+  logic [LOAD_ENTRIES-1:0] candidates;
+  assign retry_at_head = |(ready & at_head);
   always_comb begin
+    candidates = retry_at_head ? ready & at_head : ready;
     chosen = '0;
-    for (int i = LOAD_ENTRIES - 1; i >= 0; i--) if (ready[i]) chosen = load_index_t'(i);
+    for (int i = LOAD_ENTRIES - 1; i >= 0; i--) if (candidates[i]) chosen = load_index_t'(i);
   end
   assign retry_load = chosen;
   assign retry_tag = tag[chosen];
   assign retry_address = address[chosen];
   assign retry_size = size[chosen];
   assign retry_store = store[chosen];
-  assign retry_at_head = at_head[chosen];
   assign retry_function = load_function[chosen];
   assign retry_format = format[chosen];
   assign retry_merged = merged[chosen];

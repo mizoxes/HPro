@@ -120,6 +120,8 @@ module rob
   input  logic [WIDTH-1:0]             allocate_writes_flags,
   input  logic [WIDTH-1:0]             allocate_writes_decoded_flags,   // the decoded flags from the value (CLD, STD, CLI, STI, POPF)
   input  logic [WIDTH-1:0][31:0]       allocate_eip,
+  input  logic [WIDTH-1:0][3:0]        allocate_code_hits,     // the instruction breakpoints its first byte matches
+                                                               // (M6f: compared as allocated, off retirement's path)
   input  logic [WIDTH-1:0]             allocate_last,          // the instruction's last micro-op
   input  logic [WIDTH-1:0]             allocate_exits,         // ... or its last when it redirects (uop_t)
   input  commit_action_t [WIDTH-1:0]   allocate_commit_action, // what it does as it commits (uop_t)
@@ -226,8 +228,7 @@ module rob
   output segment_t [RETIRES-1:0]       retire_segment,
   output logic [RETIRES-1:0][31:0]     retire_offset,
   output logic [RETIRES-1:0][3:0]      retire_matches,         // the data breakpoints its access matched (M6f)
-  output logic [31:0]                  head_eip,               // the head's instruction's first byte (retirement's
-                                                               // choice apart: an instruction breakpoint's, M6f)
+  output logic [3:0]                   head_code_hits,         // the head's (retirement's choice apart)
   output logic [RETIRES-1:0]           retire_state_made,
   output x87_state_t [RETIRES-1:0]     retire_x87_state,
   output after_t [RETIRES-1:0]         retire_after,
@@ -239,7 +240,7 @@ module rob
   output logic                         event_raised,           // the oldest not retiring raises an event
   output event_t                       event_value,            // ... its value
   output logic [31:0]                  event_eip,              // ... its instruction's address
-  output logic [3:0]                   event_length,           // ... and length (a trap's next EIP)
+  output logic [31:0]                  event_next_eip,         // ... and the next's (a trap's)
   output logic                         page_walk,              // the oldest not retiring missed its page
   output logic [31:0]                  page_walk_linear,       // ... the linear address (CR2's on a #PF)
   output logic                         page_walk_supervisor,   // ... a linear access's: supervisor
@@ -279,6 +280,7 @@ module rob
     logic        writes_flags, writes_decoded_flags, last, exits, load, store;
     commit_action_t commit_action;
     logic [31:0] eip;
+    logic [3:0]  code_hits;
     branch_t     branch;
     logic [3:0]  length;
     logic [32:0] fetched_last;
@@ -325,6 +327,7 @@ module rob
       allocated_written[k].load = allocate_load[k];
       allocated_written[k].store = allocate_store[k];
       allocated_written[k].eip = allocate_eip[k];
+      allocated_written[k].code_hits = allocate_code_hits[k];
       allocated_written[k].branch = allocate_branch[k];
       allocated_written[k].length = allocate_length[k];
       allocated_written[k].fetched_last = allocate_fetched_last[k];
@@ -378,7 +381,7 @@ module rob
     .clk, .reset, .write(raise), .write_address(raise_entry), .write_data(raised),
     .read_address(next_oldest), .read_data(raised_read));
   logic [RETIRES-1:0][35:0] offset_read;
-  assign head_eip = allocated_read[0].eip;
+  assign head_code_hits = allocated_read[0].code_hits;
   current_ram #(.WORDS(ROB_ENTRIES), .WIDTH(36), .WRITES(OFFSET_WRITES), .READS(RETIRES)) u_offsets (
     .clk, .reset, .write(offset_write), .write_address(offset_entry), .write_data(offset),
     .read_address(next_oldest), .read_data(offset_read));
@@ -451,8 +454,10 @@ module rob
   logic [RETIRES-1:0]        slot_loading, slot_assists, slot_faults, slot_events, slot_page_misses, slot_supervisor;
   logic [RETIRES-1:0]        slot_page_writes;
   x87_raised_t [RETIRES-1:0] slot_raised;
+  logic [RETIRES-1:0][31:0]  slot_next_eip;     // (each slot's, beside retirement's choice, not after it)
   always_comb
     for (int k = 0; k < RETIRES; k++) begin
+      slot_next_eip[k] = allocated_read[k].eip + 32'(allocated_read[k].length);
       slot_loading[k] = load_complete && loading == entry(head + tag_t'(k));
       slot_assists[k] = slot_loading[k] ? load_complete_assists : assists[entry(head + tag_t'(k))];
       slot_faults[k] = slot_loading[k] ? load_complete_faults : faults[entry(head + tag_t'(k))];
@@ -496,7 +501,7 @@ module rob
     event_raised = 1'b0;
     event_value = '0;
     event_eip = '0;
-    event_length = '0;
+    event_next_eip = '0;
     page_walk = 1'b0;
     page_walk_linear = '0;
     page_walk_supervisor = 1'b0;
@@ -542,7 +547,7 @@ module rob
                         has_code: 1'b1, default: '0}
                     : event_t'(result.value);
         event_eip = allocated_read[k].eip;
-        event_length = allocated_read[k].length;
+        event_next_eip = slot_next_eip[k];
       end
       if (going && valid[oldest[k]] && done[oldest[k]] && slot_page_misses[k] && !past_limit && !waiting) begin
         page_walk = 1'b1;
