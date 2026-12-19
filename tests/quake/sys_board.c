@@ -7,7 +7,7 @@
  *   0          the program (code, data, BSS); the stack below 4 MB
  *   4 MB       Quake's hunk (all its memory: Host_Init's memsize)
  *   QUAKE_ARGS a command line (text, NUL or zero padded), else the default
- *   20 MB      id1/pak0.pak (its size from its own header)
+ *   20 MB      id1/pak0.pak (its size from its own directory)
  *   40 MB      the allocator's region (qlibc.c's malloc)
  * The debug window (I/O 80h-BFh, the testbench's hooks): port B0h takes
  * a dword (sequence << 8) | character for each console character, port

@@ -307,9 +307,10 @@ quake_core_asm_paged: $(BUILD)/quake_core/Vcore $(BUILD)/quake_asm/quake.bin qua
 	  $(BUILD)/quake/args.txt $(QUAKE_CORE_FRAMES) $(BUILD)/quake_core/asm_paged
 
 # ---- the Quake board in simulation (tb/quake_board, M7b): the core on rtl/bringup/quake_board.sv, a C++ DDR4
-# answering QUAKE_DDR_LATENCY clocks after each address, stopped at QUAKE_BOARD_FRAME and its screen read through
-# the host port, against tb/quake's (make quake_core first, to that frame or past it). Not in `test` (hours).
-QUAKE_BOARD_FRAME ?= 2
+# answering QUAKE_DDR_LATENCY clocks after each address, Quake ending after QUAKE_BOARD_FRAMES timedemo frames and
+# the screen it ended on read through the host port, against tb/quake's (make quake_core first, to that frame or
+# past it). Not in `test` (hours).
+QUAKE_BOARD_FRAMES ?= 2
 QUAKE_DDR_LATENCY ?= 30
 QUAKE_BOARD_SOURCES := $(CORE_SOURCES) rtl/lib/ultra_ram.sv rtl/chipset/hic.sv rtl/chipset/hit.sv rtl/chipset/nic.sv \
                        rtl/chipset/kbc.sv rtl/chipset/ps2_device.sv rtl/chipset/dc.sv \
@@ -320,8 +321,9 @@ $(BUILD)/quake_board/Vquake_system: $(QUAKE_BOARD_SOURCES) rtl/core/predecode.sv
 	  -Irtl/core --top-module quake_system -Mdir $(BUILD)/quake_board $(QUAKE_BOARD_SOURCES) tb/quake_board/tb.cpp
 .PHONY: quake_board_sim
 quake_board_sim: $(BUILD)/quake_board/Vquake_system quake_files
-	$(BUILD)/quake_board/Vquake_system $(BUILD)/quake/quake.bin $(BUILD)/quake/id1/pak0.pak $(BUILD)/quake/args.txt \
-	  $(QUAKE_BOARD_FRAME) $(QUAKE_DDR_LATENCY) $(BUILD)/quake_board/screen $(BUILD)/quake_core/screen
+	printf '%s\0' "quake -frames $(QUAKE_BOARD_FRAMES) +timedemo demo1" > $(BUILD)/quake_board/args.txt
+	$(BUILD)/quake_board/Vquake_system $(BUILD)/quake/quake.bin $(BUILD)/quake/id1/pak0.pak \
+	  $(BUILD)/quake_board/args.txt $(QUAKE_DDR_LATENCY) $(BUILD)/quake_board/screen $(BUILD)/quake_core/screen
 
 # l2_cache: the board's L2 (rtl/bringup/l2_cache.sv, M7c) alone, at 64 sets a way, three seeds (in `test`)
 $(BUILD)/l2_cache/Vl2_cache: rtl/lib/ultra_ram.sv rtl/bringup/l2_cache.sv tb/l2_cache/tb.cpp
@@ -338,7 +340,7 @@ $(BUILD)/board/timer.bin: tests/board/timer.S
 	objcopy -O binary $(BUILD)/board/timer.elf $@
 .PHONY: board_timer
 board_timer: $(BUILD)/quake_board/Vquake_system $(BUILD)/board/timer.bin
-	$(BUILD)/quake_board/Vquake_system $(BUILD)/board/timer.bin /dev/null /dev/null 1 $(QUAKE_DDR_LATENCY) \
+	$(BUILD)/quake_board/Vquake_system $(BUILD)/board/timer.bin /dev/null /dev/null $(QUAKE_DDR_LATENCY) \
 	  $(BUILD)/board/timer.screen -
 # board_nic: tests/board/nic.S on the same bench, the bench the relay: the NIC's frames echoed through its rings,
 # its interrupt through the HIC (in `test`)
@@ -348,7 +350,7 @@ $(BUILD)/board/nic.bin: tests/board/nic.S
 	objcopy -O binary $(BUILD)/board/nic.elf $@
 .PHONY: board_nic
 board_nic: $(BUILD)/quake_board/Vquake_system $(BUILD)/board/nic.bin
-	$(BUILD)/quake_board/Vquake_system $(BUILD)/board/nic.bin /dev/null /dev/null 1 $(QUAKE_DDR_LATENCY) \
+	$(BUILD)/quake_board/Vquake_system $(BUILD)/board/nic.bin /dev/null /dev/null $(QUAKE_DDR_LATENCY) \
 	  $(BUILD)/board/nic.screen - relay
 # board_ps2: tests/board/ps2.S on the same bench, the bench the relay's keyboard and mouse: HSoC's controllers
 # and the PS/2 devices on their wires, the answers and the pushed bytes by interrupt (in `test`)
@@ -358,7 +360,7 @@ $(BUILD)/board/ps2.bin: tests/board/ps2.S
 	objcopy -O binary $(BUILD)/board/ps2.elf $@
 .PHONY: board_ps2
 board_ps2: $(BUILD)/quake_board/Vquake_system $(BUILD)/board/ps2.bin
-	$(BUILD)/quake_board/Vquake_system $(BUILD)/board/ps2.bin /dev/null /dev/null 1 $(QUAKE_DDR_LATENCY) \
+	$(BUILD)/quake_board/Vquake_system $(BUILD)/board/ps2.bin /dev/null /dev/null $(QUAKE_DDR_LATENCY) \
 	  $(BUILD)/board/ps2.screen - ps2
 
 # core_random_system: CORE_SEEDS of HSoC's random system programs (its tools/random_system.py, read, never

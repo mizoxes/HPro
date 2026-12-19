@@ -237,7 +237,7 @@ host window takes about 120 ns, an OCM read 87 ns, an OCM write 16 ns. So a
 | FFFEFF10h | **the status block** (the relay writes it; xsdb reads it) |
 | FF0E0000h | GEM3's registers |
 | FF5E005Ch | GEM3_REF_CTRL, the GEM's transmit clock |
-| A0000000h, A0010000h, A0018008h | the display: the VRAM, the palette, the frame count |
+| A0000000h, A0010000h | the display: the VRAM, the palette |
 | A0020000h-A003001Bh | the NIC and the PS/2 devices' registers, through the host window |
 
 The mode word: bit 0 turns on the GEM's **local loopback**, which sends its
@@ -294,8 +294,8 @@ count of key and mouse datagrams.
      frame is copied into the NIC's receive slot at TAIL, TAIL moved on, or
      dropped if the core's ring is full. Either way the descriptor goes
      back to the GEM;
-   - **the display**: when the board's frame count has moved on, the frame
-     is streamed (section 4).
+   - **the display**: when its picture is due (60 a second, by the system
+     counter), it is streamed (section 4).
 
 ### Built without a linker
 
@@ -317,18 +317,18 @@ With its RELAY argument, after Quake is loaded:
    reset, at the image's first byte;
 4. xsdb then switches to the PSU target, because a running A53 can't read
    memory for xsdb; the board's memory map is named there too;
-5. it prints the status block after 500 ms and again at the end.
+5. it prints the status block after 500 ms, every five seconds, and at the
+   end.
 
 ## 6. Running it
 
 See docs/board_guide.md section 7 for the commands. In short:
 - `tools/relay/build.sh build/relay` builds the relay;
-- `make quake_play` builds Quake with the keyboard and mouse (`make
-  quake_stream`: the bring-up build that sends its own frames);
+- `make quake_play` builds Quake with the keyboard and mouse;
 - `tools/quake_board.sh` builds the bitstream;
-- `quake_board.tcl URL WORK build/quake_play 0 OUT build/relay/relay.bin`
-  runs it until stopped (FRAME 0), printing the relay's status every five
-  seconds; mode `1` is the loopback;
+- `quake_board.tcl URL WORK build/quake_play OUT build/relay/relay.bin`
+  runs it until stopped, printing Quake's console as it comes and the relay's
+  status every five seconds; mode `1` is the loopback;
 - with a cable to the laptop, run the viewer there with Windows's Python (not
   WSL's: WSL is behind its own network and doesn't get the broadcasts):
   `python \\wsl.localhost\Ubuntu\home\axiom\HPro\tools\quake_stream.py`, and

@@ -36,7 +36,7 @@ naming the variant, table or constant. Two sources, a and b, x87 words.
 | ADDX | a + b or a - b, at their scale (a zero takes the other's: the sine's lead at k = 0) | 1 |
 | SHIFTX | a moved to the scale the immediate names (truncated; 0 past the fixed point's bottom) | 1 |
 | NORMX | a's magnitude normalized (its top at 2^0), its scale moved to keep its value; or at scale 0 | 1 |
-| TABLEX | the entry of the table the immediate names, indexed by a's bits (at the table's scale: the exponential's H at 1, so 2H); a block RAM read as it executes, its word read in the write stage | 1 |
+| TABLEX | the entry of the table the immediate names, indexed by a's bits (at the table's scale: the exponential's H at 1, so 2H); a block RAM read as it executes, then its output register | 3 |
 | SELECTX | b where a's notes say (the exponential's k = 0), else a | 1 |
 | FLOATX | a rounded to an x87 value at 64 bits by RC, or b's value where b is a special's (CLASS's word); its flags | 3 |
 | function codes | each function's own steps, below (CLASS, ORDER, the reduction, ...) | 1 |
@@ -59,8 +59,11 @@ multiplier, its timing theirs (x87_port.sv): a one-clock micro-op wakes its
 consumers as it is granted, a long one three clocks before it writes, so a
 dependent micro-op executes as its producer writes.
 
-- The one-clock codes (ADDX, SHIFTX, NORMX, TABLEX, SELECTX, the functions'
-  own) in the execute stage, as X87_MOVE is.
+- The one-clock codes (ADDX, SHIFTX, NORMX, SELECTX, the functions' own) in
+  the execute stage, as X87_MOVE is.
+- TABLEX in three, the adder's timing: the block RAM's read, its output
+  register, the long result's choice (its word fed straight on, read and
+  used in one clock, was the board's worst path: 8.6 ns).
 - MULX in three stages, the adder's timing (its wake at the first): an 84 by
   84 product, pipelined, one a clock. Its factors' forms (2 - b, halved, a
   constant) before the first stage, its addend after the last.

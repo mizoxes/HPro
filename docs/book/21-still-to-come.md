@@ -244,9 +244,10 @@ and are checked as the unit is, against the host and the truth.
   notes (an octant, a quadrant, a special's mark). Registers 48 to 63 are the
   flows' temporaries, renamed and committed as the x87 temporary is.
 - **The fixed-point micro-ops** (M8b, built: `x87_flow.sv`, in the x87 port):
-  ADDX, SHIFTX, NORMX, SELECTX and TABLEX in one clock; MULX, an 84 by 84
-  product with its forms (2 - b for Goldschmidt's steps, a constant factor or
-  addend), and FLOATX, the rounding to an x87 value, in the adder's three.
+  ADDX, SHIFTX, NORMX and SELECTX in one clock; TABLEX, a block RAM read and
+  its output register, MULX, an 84 by 84 product with its forms (2 - b for
+  Goldschmidt's steps, a constant factor or addend), and FLOATX, the rounding
+  to an x87 value, in the adder's three.
   Checked alone against a C model and the host's x87.
 - **The flows** (M8c), from the sequencer (`x87_flows.sv`, four a clock, as
   the images are given). Each flow's own steps are FLOW_STEP micro-ops, the
@@ -255,14 +256,16 @@ and are checked as the unit is, against the host and the truth.
   num; its normalization; the octant's base; the end) and the general ones,
   the octant passed along in the words' notes, at most five temporaries
   live. A million operand pairs give the truth rounded, with the host's
-  flags, and it takes 39 clocks with its FLD against the Pentium Pro's 44,
-  its specials too: they ride the general flow. **FSIN and FCOS** are built
+  flags, and it takes 44 clocks with its FLD, the Pentium Pro's 44 (39
+  before its table read took three clocks, for the board's timing), its
+  specials too: they ride the general flow. **FSIN and FCOS** are built
   too: 21 micro-ops, the reduction (REDUCEX: the exact remainder by pi/2, q P
   in MULX's multiplier) and the series by the unit's tables, branching on
   their operand's class. The front end waits for the x87 port's answer to the
   first TRIG_CLASS, and a special ends with a second, so a zero takes 9 clocks
   against the Pentium Pro's 22, a general operand 33 against 82. **FSINCOS**
-  shares one reduction between its two functions: 34 micro-ops, 46 clocks with
+  shares one reduction between its two functions: 34 micro-ops, 45 clocks with
   its FSTP against 82 (a zero 11 against 29), the sine's rounding quiet so that
-  C1 is the cosine's. Then FPTAN, F2XM1 and the logarithms. **M8d** removes the
-  unit.
+  C1 is the cosine's. **FPTAN** is FSINCOS's up to its two sums, then
+  FPATAN's division: 44 micro-ops, 61 clocks with its FSTP against 82 (a zero
+  11 against 13). Then F2XM1 and the logarithms. **M8d** removes the unit.

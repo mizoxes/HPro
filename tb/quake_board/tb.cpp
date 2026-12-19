@@ -1,21 +1,23 @@
 // tb/quake_board/tb.cpp: the Quake board (rtl/bringup/quake_board.sv, step4_plan.md M7b) in simulation, with the
 // core: a C++ DDR4 behind its memory port, each read answered LATENCY clocks after its address is taken (the
 // processing system's, as the board will add), and its host port driven as tools/quake_board.tcl drives it over
-// JTAG: Quake loaded into DDR4, the stop frame set, `run`; at the stop the screen is read back through the host
-// port, written as SCREENS_NNN.ppm and compared with EXPECTED_NNN.ppm (tb/quake's, the model's to the pixel).
-// Each frame's clocks are printed as the board counts them. EXPECTED "-": no screen, the console printed at the
-// stop instead (a board check's: tests/board). With "relay" after it, the bench plays the network's relay
+// JTAG: Quake loaded into DDR4, `run`, until the core halts for good. Quake halts at its end: its argument line's
+// "-frames N" timedemo frames done, it prints the frame it ended on ("N frames in all"), whose screen is read
+// back through the host port, written as SCREENS_NNN.ppm and compared with EXPECTED_NNN.ppm (tb/quake's, the
+// model's to the pixel). EXPECTED "-": no screen; a board check's (tests/board), which passes when the console's
+// last line ends ": ok". With "relay" after it, the bench plays the network's relay
 // (tools/relay/relay.c) through the host port: the link up and the board's MAC address reported, and each frame
 // the core sends given back to it, every byte inverted (tests/board/nic.S's check). With "ps2", it plays the
 // relay's other part: from clock PS2_PUSH_CLOCK (the core's set-up done) a key's press and release to the
 // keyboard and a mouse packet to the mouse (tests/board/ps2.S's check).
 //
-// usage: Vquake_system PROGRAM.bin PAK ARGS.txt FRAME LATENCY SCREENS EXPECTED [relay | ps2]
+// usage: Vquake_system PROGRAM.bin PAK ARGS.txt LATENCY SCREENS EXPECTED [relay | ps2]
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <string>
 #include <vector>
 #include "Vquake_system.h"
 
@@ -150,11 +152,13 @@ static void relay() {
     }
 }
 
-// the console's characters so far (the ring's last 4096), to stderr
-static void print_console() {
+// the console's characters so far (the ring's last 4096)
+static std::string console_text() {
+    std::string text;
     uint32_t count = host_read(CONTROL + 0x14);
     for (uint32_t k = count > 4096 ? count - 4096 : 0; k < count; k++)
-        fputc((int)(host_read(CONSOLE + 4 * (k % 4096)) & 0xFF), stderr);
+        text += (char)(host_read(CONSOLE + 4 * (k % 4096)) & 0xFF);
+    return text;
 }
 
 static bool load(const char *path, uint32_t address) {
@@ -168,13 +172,12 @@ static bool load(const char *path, uint32_t address) {
 }
 
 int main(int argc, char **argv) {
-    bool relaying = argc == 9 && !strcmp(argv[8], "relay"), pushing = argc == 9 && !strcmp(argv[8], "ps2");
-    if (argc != 8 && !relaying && !pushing) {
-        fprintf(stderr, "usage: %s PROGRAM.bin PAK ARGS.txt FRAME LATENCY SCREENS EXPECTED [relay | ps2]\n", argv[0]);
+    bool relaying = argc == 8 && !strcmp(argv[7], "relay"), pushing = argc == 8 && !strcmp(argv[7], "ps2");
+    if (argc != 7 && !relaying && !pushing) {
+        fprintf(stderr, "usage: %s PROGRAM.bin PAK ARGS.txt LATENCY SCREENS EXPECTED [relay | ps2]\n", argv[0]);
         return 2;
     }
-    unsigned stop = (unsigned)strtoul(argv[4], nullptr, 0);
-    latency = (unsigned)strtoul(argv[5], nullptr, 0);
+    latency = (unsigned)strtoul(argv[4], nullptr, 0);
     if (!load(argv[1], 0) || !load(argv[3], ARGS_ADDRESS) || !load(argv[2], PAK_ADDRESS)) return 2;
     top.reset = 1;
     for (int k = 0; k < 4; k++) tick();
@@ -184,15 +187,13 @@ int main(int argc, char **argv) {
         host_write(RELAY_MAC_HIGH, 0x014Fu);
         host_write(RELAY_LINK, 0x21u);               // up, 1000 Mb/s
     }
-    host_write(CONTROL + 4, stop);
     host_write(CONTROL, 1);
     // A check every 2^16 clocks; progress every 2^24; stuck if no instruction ends in 2^26 (a REP ends once, and
     // Quake's longest, 300K dwords, takes far fewer clocks than that even at a long latency).
-    unsigned frame = 0;
-    uint32_t last_frame_clocks = 0, instructions_before = 0, instructions_at_check = 0;
+    uint32_t instructions_before = 0, instructions_at_check = 0;
     const unsigned HALTED_CHECKS = 128;              // (8.4M clocks: 56 ms at 150 MHz)
     unsigned halted_checks = 0;
-    for (unsigned long checks = 1; !(host_read(CONTROL) & 2); checks++) {   // until paused at the stop frame
+    for (unsigned long checks = 1; halted_checks < HALTED_CHECKS; checks++) {   // until halted for good
         for (int k = 0; k < 65536; k++) {
             tick();
             if (relaying && k % 1024 == 0) relay();
@@ -208,42 +209,39 @@ int main(int argc, char **argv) {
         if (checks % 1024 == 0) {
             uint32_t instructions = host_read(CONTROL + 0x10);
             if (instructions == instructions_before) {
-                print_console();
+                fputs(console_text().c_str(), stderr);
                 fprintf(stderr, "quake_board: no instruction ended in 2^26 clocks, to clock %u\n", host_read(CONTROL + 0xC));
                 return 1;
             }
             instructions_before = instructions;
         }
-        unsigned now = host_read(CONTROL + 8);
-        if (now != frame) {
-            uint32_t at = host_read(CONTROL + 0x1C);
-            fprintf(stderr, "frame %u: %u clocks\n", now, at - last_frame_clocks);
-            frame = now;
-            last_frame_clocks = at;
-        }
         // halted with no instruction through HALTED_CHECKS checks: halted for good (a HLT waiting for an
         // interrupt ends well within them: tests/board's, a PS/2 byte's millisecond among them)
         uint32_t instructions = host_read(CONTROL + 0x10);
         halted_checks = host_read(CONTROL + 0x18) & 1 && instructions == instructions_at_check ? halted_checks + 1 : 0;
-        if (halted_checks == HALTED_CHECKS) {
-            print_console();
-            fprintf(stderr, "quake_board: the core halted at clock %u\n", host_read(CONTROL + 0xC));
-            return 1;
-        }
         instructions_at_check = instructions;
     }
-    // (the board's clocks stop at the pause: the stop frame's are those since the last frame)
-    fprintf(stderr, "frame %u: %u clocks\n", stop, host_read(CONTROL + 0xC) - last_frame_clocks);
+    std::string console = console_text();
+    fputs(console.c_str(), stderr);
+    fprintf(stderr, "quake_board: the core halted, %u clocks, %u instructions\n", host_read(CONTROL + 0xC),
+            host_read(CONTROL + 0x10));
     if (relaying) fprintf(stderr, "quake_board: %lu frames relayed\n", relayed);
     if (relaying && !scanned) {
         fprintf(stderr, "quake_board: the display's VRAM not read while the core ran\n");
         return 1;
     }
-    if (!strcmp(argv[7], "-")) {
-        print_console();
-        return 0;
+    if (!strcmp(argv[6], "-")) {
+        size_t ok = console.rfind(": ok\n");
+        return !(ok != std::string::npos && ok + 5 == console.size());
     }
-    // the stop frame's screen, through the host port
+    // the screen of the frame Quake ended on (sys_board.c's last line: "... N frames in all"), through the host port
+    size_t in_all = console.rfind(" frames in all");
+    size_t number = in_all == std::string::npos ? in_all : console.find_last_not_of("0123456789", in_all - 1) + 1;
+    if (number == in_all) {
+        fprintf(stderr, "quake_board: Quake did not end on its timedemo frames\n");
+        return 1;
+    }
+    unsigned frame = (unsigned)strtoul(console.c_str() + number, nullptr, 10);
     std::vector<uint8_t> screen(WIDTH * HEIGHT * 3);
     uint32_t palette[256];
     for (int i = 0; i < 256; i++) palette[i] = host_read(PALETTE + 4 * i);
@@ -256,14 +254,14 @@ int main(int argc, char **argv) {
         }
     }
     char path[512];
-    snprintf(path, sizeof path, "%s_%03u.ppm", argv[6], stop);
+    snprintf(path, sizeof path, "%s_%03u.ppm", argv[5], frame);
     FILE *f = fopen(path, "wb");
     if (!f) { perror(path); return 2; }
     fprintf(f, "P6\n%d %d\n255\n", WIDTH, HEIGHT);
     fwrite(screen.data(), 1, screen.size(), f);
     fclose(f);
     // against tb/quake's screen of the same frame
-    snprintf(path, sizeof path, "%s_%03u.ppm", argv[7], stop);
+    snprintf(path, sizeof path, "%s_%03u.ppm", argv[6], frame);
     f = fopen(path, "rb");
     if (!f) { perror(path); return 2; }
     std::vector<uint8_t> expected(15 + screen.size());
@@ -272,9 +270,7 @@ int main(int argc, char **argv) {
     size_t header = strlen("P6\n320 200\n255\n");
     unsigned long differing = 0;
     for (size_t i = 0; i < screen.size(); i++) differing += got != header + screen.size() || screen[i] != expected[header + i];
-    printf("quake_board: frame %u at latency %u, %lu clocks; %lu of the screen's bytes not tb/quake's\n", stop, latency,
+    printf("quake_board: frame %u at latency %u, %lu clocks; %lu of the screen's bytes not tb/quake's\n", frame, latency,
            clocks, differing);
-    host_write(CONTROL, 1);                          // (the pause ended: the OUT answered)
-    for (int k = 0; k < 100; k++) tick();
     return differing != 0;
 }

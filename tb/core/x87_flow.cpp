@@ -27,7 +27,7 @@ typedef __int128 i128;
 typedef unsigned __int128 u128;
 enum { ADDX, SHIFTX, NORMX, SELECTX, STEP, TABLEX, MULX, FLOATX, REDUCEX, OPERATIONS };   // hpro_pkg's x87_flow_t
 enum { ATAN_CLASS, ATAN_P, ATAN_Q, ATAN_K, ATAN_NUM, ATAN_NORM, ATAN_BASE, ATAN_DONE,       // x87_step_t
-       TRIG_CLASS, TRIG_X, TRIG_T, TRIG_LEAD, STEPS };
+       TRIG_CLASS, TRIG_X, TRIG_T, TRIG_LEAD, TAN_NORM, STEPS };
 enum { TABLE_RECIPROCAL, TABLE_ARCTANGENT, TABLE_TRIG_FIRST, TABLE_TRIG_SECOND };    // flow_table_t
 enum { SUBTRACTS = 0, AT_ZERO = 0, COMPLEMENT = 0, HALVED = 1, CONSTANT_B = 2, CONSTANT_ADDEND = 3, B_WHICH = 4,
        B_NEGATED = 8, ADDEND_WHICH = 9, ADDEND_NEGATED = 13, INEXACT = 0, NOTED_SIGN = 1, QUIET_C1 = 2,
@@ -113,10 +113,14 @@ static word step_model(uint32_t imm, word a, word b, bool underflow_masked, int 
     reg80 y = value_in(a), x = value_in(b);
     value_class y_class = class_of(y), x_class = class_of(x);
     normal y_normal = normal_of(y), x_normal = normal_of(x);
+    // (x87_flow.sv's order_key: the exponent, 0 read as 1, then the significand)
+    auto key_above = [](reg80 p, reg80 q) {
+        int pe = p.se & 0x7FFF ? p.se & 0x7FFF : 1, qe = q.se & 0x7FFF ? q.se & 0x7FFF : 1;
+        return pe != qe ? pe > qe : p.m > q.m;
+    };
     bool above = y_class.infinity ? !x_class.infinity
                : x_class.infinity || y_class.zero ? false
-               : x_class.zero || y_normal.exponent > x_normal.exponent
-                 || (y_normal.exponent == x_normal.exponent && y_normal.significand > x_normal.significand);
+               : x_class.zero || key_above(y, x);
     bool z_zero = y_class.zero || x_class.zero || y_class.infinity != x_class.infinity;
     normal smaller = above ? x_normal : y_normal, larger = above ? y_normal : x_normal;
     int d = smaller.exponent - larger.exponent;
@@ -165,6 +169,14 @@ static word step_model(uint32_t imm, word a, word b, bool underflow_masked, int 
         r.notes = (a.fixed < 0) << W_NEGATIVE;
         r.fixed = (i128)at_one(m, top);
         r.scale = (int)wrap(a.scale + top - den_top, 18);
+        break;
+    }
+    case TAN_NORM: {
+        u128 m = a.fixed < 0 ? (u128)-a.fixed : (u128)a.fixed, den = (u128)b.fixed & (((u128)1 << 86) - 1);
+        int top = m ? top_bit(m) : 0, den_top = den ? top_bit(den) : 0;
+        r.notes = ((a.notes ^ b.notes) >> NEGATE & 1) << NEGATE;
+        r.fixed = (i128)at_one(m, top);
+        r.scale = (int)wrap(a.scale - b.scale + top - den_top, 18);
         break;
     }
     case ATAN_BASE: {
@@ -486,8 +498,7 @@ static word run(int op, uint32_t imm, word a, word b, int rc, bool overflow_mask
     unit->clk = 0;
     unit->eval();
     raised = op == STEP ? unit->quick_raised : op == FLOATX ? unit->long_raised : 0;
-    return get(op == TABLEX ? unit->table_word : op == MULX || op == FLOATX || op == REDUCEX ? unit->long_result
-                                               : unit->quick);
+    return get(op == TABLEX || op == MULX || op == FLOATX || op == REDUCEX ? unit->long_result : unit->quick);
 }
 // atan(y / x) by the flow's micro-ops, in the sequencer's order; its flags (the exceptions, C1 at bit 6)
 static reg80 fpatan_flow(reg80 y_value, reg80 x_value, int rc, bool om, bool um, int &raised) {
@@ -548,16 +559,11 @@ static long check_fpatan(long n) {
 
 // sin x or cos x by the flow's micro-ops: TRIG_CLASS's value where x is special (the sequencer's branch), else
 // the general flow's; its flags (the exceptions, C1 at bit 6, C2, unchanged)
-static reg80 trig_flow(reg80 x_value, bool cosine_of, int rc, bool om, bool um, int &raised) {
-    word x = value_word(x_value), none = {0, 0, 0};
-    int class_raised, float_raised, ignored;
+// the sine's or cosine's flow of a general x to its sum (sin a or cos a, before FLOATX; its sign in its notes)
+static word trig_sum(word x, uint32_t function, int rc, bool om, bool um) {
+    word none = {0, 0, 0};
+    int ignored;
     auto op = [&](int code, uint32_t imm, word a, word b) { return run(code, imm, a, b, rc, om, um, ignored); };
-    const uint32_t function = (uint32_t)cosine_of << FUNCTION_COSINE;
-    word classed = run(STEP, TRIG_CLASS | function, x, none, rc, om, um, class_raised);
-    if (unit->special) {
-        raised = class_raised;
-        return value_in(classed);
-    }
     word magnitude = op(STEP, TRIG_X, x, none);
     word scaled = op(MULX, 1u << CONSTANT_B | TWO_OVER_PI << B_WHICH, magnitude, none);
     word q = op(SHIFTX, 82, scaled, none);
@@ -571,29 +577,56 @@ static reg80 trig_flow(reg80 x_value, bool cosine_of, int rc, bool om, bool um, 
     word q_c = op(MULX, 1u << CONSTANT_B | ONE_24TH << B_WHICH | 1u << CONSTANT_ADDEND | ONE_HALF << ADDEND_WHICH
                         | 1u << ADDEND_NEGATED, u, none);
     word product_u_q = op(MULX, 0, product_u, q_s), s_u_q = op(MULX, 0, s_u, q_c);
-    word first = op(ADDX, 0, s, product), second = op(ADDX, 0, s_u_q, product_u_q), sum = op(ADDX, 0, first, second);
-    word result = run(FLOATX, 1u << INEXACT | 1u << NOTED_SIGN, sum, classed, rc, om, um, float_raised);
+    word first = op(ADDX, 0, s, product), second = op(ADDX, 0, s_u_q, product_u_q);
+    return op(ADDX, 0, first, second);
+}
+// a sine's, cosine's or tangent's flow (x87_operands.h's SINE, COSINE, TANGENT): the class, a special's end, or
+// the general x's sum, its quotient for the tangent (FPTAN's: the sine's sum over the cosine's), FLOATX
+static reg80 trig_flow(reg80 x_value, int function, int rc, bool om, bool um, int &raised) {
+    word x = value_word(x_value), none = {0, 0, 0};
+    int class_raised, float_raised, ignored;
+    auto op = [&](int code, uint32_t imm, word a, word b) { return run(code, imm, a, b, rc, om, um, ignored); };
+    const uint32_t cosine = 1u << FUNCTION_COSINE, complement = 1u << COMPLEMENT;
+    word classed = run(STEP, TRIG_CLASS | (function == COSINE ? cosine : 0), x, none, rc, om, um, class_raised);
+    if (unit->special) {
+        raised = class_raised;
+        return value_in(classed);
+    }
+    word result = trig_sum(x, function == COSINE ? cosine : 0, rc, om, um);
+    if (function == TANGENT) {
+        word n = result, d = trig_sum(x, cosine, rc, om, um);
+        word d_n = op(NORMX, 1u << AT_ZERO, d, none), n_n = op(STEP, TAN_NORM, n, d);
+        word seed = op(TABLEX, TABLE_RECIPROCAL, d_n, none);
+        word d0 = op(MULX, 0, d_n, seed), n0 = op(MULX, 0, n_n, seed);
+        word d1 = op(MULX, complement, d0, d0), n1 = op(MULX, complement, n0, d0);
+        word d2 = op(MULX, complement, d1, d1), n2 = op(MULX, complement, n1, d1);
+        result = op(MULX, complement, n2, d2);
+    }
+    result = run(FLOATX, 1u << INEXACT | 1u << NOTED_SIGN, result, classed, rc, om, um, float_raised);
     raised = float_raised;                              // (a general x's class raises nothing)
     return value_in(result);
 }
-// COUNT operands through the sine's or cosine's flow, checked as x87_transcendental.cpp checks the unit's
-static long check_trig(long n, bool cosine_of) {
+// COUNT operands through the sine's, cosine's or tangent's flow, checked as x87_transcendental.cpp checks the
+// unit's
+static long check_trig(long n, int function) {
+    const char *name = function == SINE ? "FSIN" : function == COSINE ? "FCOS" : "FPTAN";
     long bad = 0, off = 0;
     for (long i = 0; i < n; i++) {
         int rc = rand() & 3, sw, raised;
         bool om = rand() % 4 != 0, um = rand() % 4 != 0;
-        reg80 x = operand(), hr = host(x, x, cosine_of ? COSINE : SINE, rc, om, um, sw);
-        reg80 cr = trig_flow(x, cosine_of, rc, om, um, raised);
+        reg80 x = operand(), hr = host(x, x, function, rc, om, um, sw);
+        reg80 cr = trig_flow(x, function, rc, om, um, raised);
         int exponent = x.se & 0x7FFF;
         bool out = sw >> 10 & 1;                          // (out of range: C2, ST(0) as it was)
+        if (out) hr = x;                                  // (the host's FPTAN then pushes nothing)
         bool special = out || exponent < 16383 - 68 || exponent == 0x7FFF || !(x.m >> 63);   // (below 2^-68: x, 1)
         uint64_t distance = ulps(cr, hr);
         bool exact = special ? distance == 0 : distance <= 1;
         int flags = raised & 0x3F, host_flags = sw & 0x3F;
         if (!special) {                                   // (the truth: the result its rounding, C1 its direction)
             bool up_known, up;
-            truth_function function = cosine_of ? TRUTH_COSINE : TRUTH_SINE;
-            exact = exact && rounds_truth(cr, truth(x, function), rc, up_known, up, um, false)
+            truth_function truth_of = function == SINE ? TRUTH_SINE : function == COSINE ? TRUTH_COSINE : TRUTH_TANGENT;
+            exact = exact && rounds_truth(cr, truth(x, truth_of), rc, up_known, up, um, false)
                           && (!up_known || (raised >> 6 & 1) == up);
             if (distance != 0 && (tiny(cr, um) || tiny(hr, um)))
                 host_flags = (host_flags & ~0x10) | (flags & 0x10);   // (UE: each one's own result's)
@@ -602,10 +635,10 @@ static long check_trig(long n, bool cosine_of) {
         if ((!exact || flags != host_flags || (raised >> C2 & 1) != out || (raised >> UNCHANGED & 1) != out)
             && bad++ < 12)
             printf("%s flow rc %d om %d um %d  %04X:%016llX  host %04X:%016llX %02X C2 %d  flow %04X:%016llX %02X C2 %d\n",
-                   cosine_of ? "fcos" : "fsin", rc, om, um, x.se, (unsigned long long)x.m, hr.se,
+                   name, rc, om, um, x.se, (unsigned long long)x.m, hr.se,
                    (unsigned long long)hr.m, host_flags, out, cr.se, (unsigned long long)cr.m, flags, raised >> C2 & 1);
     }
-    printf("%ld %s flows: %ld differ (%ld an ulp from the host's)\n", n, cosine_of ? "FCOS" : "FSIN", bad, off);
+    printf("%ld %s flows: %ld differ (%ld an ulp from the host's)\n", n, name, bad, off);
     return bad;
 }
 
@@ -627,7 +660,7 @@ static long check_sincos(long n) {
         bool om = rand() % 4 != 0, um = rand() % 4 != 0;
         reg80 x = operand(), host_sine, host_cosine;
         host_sincos(x, rc, om, um, host_sine, host_cosine, sw);
-        reg80 sine = trig_flow(x, false, rc, om, um, sine_raised), cosine = trig_flow(x, true, rc, om, um, cosine_raised);
+        reg80 sine = trig_flow(x, SINE, rc, om, um, sine_raised), cosine = trig_flow(x, COSINE, rc, om, um, cosine_raised);
         int raised = (sine_raised | cosine_raised) & ~0x40 | (cosine_raised & 0x40);
         int exponent = x.se & 0x7FFF;
         bool out = sw >> 10 & 1;
@@ -668,7 +701,7 @@ int main(int argc, char **argv) {
     srand(8);
     std::vector<trial> trials(n);
     for (long i = 0; i < n; i++) { trials[i] = random_trial(); counts[trials[i].op]++; }
-    int table_delay = pipelined ? 1 : 0, long_delay = pipelined ? 2 : 0;
+    int long_delay = pipelined ? 2 : 0;
     for (long i = 0; i < n + long_delay; i++) {
         const trial &t = trials[i < n ? i : n - 1];
         put(c->a, t.a); put(c->b, t.b);
@@ -676,13 +709,10 @@ int main(int argc, char **argv) {
         c->overflow_masked = !(t.unmasked & 0x08); c->underflow_masked = !(t.unmasked & 0x10);
         c->clk = 0;
         c->eval();
-        bool lasts = t.op == MULX || t.op == FLOATX || t.op == REDUCEX;
-        if (i < n && t.op != TABLEX && !lasts && !check(t, c->quick, c->quick_raised, c->special)) bad++;
-        long j = i - table_delay;
-        if (j >= 0 && j < n && trials[j].op == TABLEX && !check(trials[j], c->table_word, 0)) bad++;
-        j = i - long_delay;
-        if (j >= 0 && j < n && (trials[j].op == MULX || trials[j].op == FLOATX || trials[j].op == REDUCEX)
-            && !check(trials[j], c->long_result, c->long_raised)) bad++;
+        auto lasts = [](int op) { return op == TABLEX || op == MULX || op == FLOATX || op == REDUCEX; };
+        if (i < n && !lasts(t.op) && !check(t, c->quick, c->quick_raised, c->special)) bad++;
+        long j = i - long_delay;
+        if (j >= 0 && j < n && lasts(trials[j].op) && !check(trials[j], c->long_result, c->long_raised)) bad++;
         if (bad > 10) break;
         c->clk = 1;
         c->eval();
@@ -693,9 +723,10 @@ int main(int argc, char **argv) {
     if (!pipelined) {
         unit = c;
         bad += check_fpatan(n);
-        bad += check_trig(n, false);
-        bad += check_trig(n, true);
+        bad += check_trig(n, SINE);
+        bad += check_trig(n, COSINE);
         bad += check_sincos(n);
+        bad += check_trig(n, TANGENT);
     }
     delete c;
     return bad != 0;

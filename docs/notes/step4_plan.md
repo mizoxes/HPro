@@ -2487,6 +2487,49 @@ programs in core_random, D21's rows, mutants.
   45 minutes each), *and each Verilator build's C++ cached by ccache* (OBJCACHE: a rebuild of unchanged sources
   in seconds). Measured on the FSINCOS commit: 40 minutes (64 before), 223 job-minutes in all (so six jobs give
   at best 37), the longest part 14 minutes, memory at most 4.7 GB of 15.
+  *The flow unit's one-clock depth (2026-12-18).* Timed input to output out of context at 200 MHz (vivado.sh's
+  VIVADO_COMBINATIONAL, VIVADO_CLOCK_NS=5): worst -0.984 ns, 154 paths, three kinds: REDUCEX's third clock (the
+  remainder, the step down when 2r > P, the magnitude: three 131-bit carry chains in a row), ATAN_P (both
+  normalizations, the order, the smaller chosen, d, the shift by -d) and NORMX (negated, normalized, negated
+  again). *Decided: shallower, each result bit for bit as before, no clock added*: REDUCEX's x - P and
+  x - floor(P/2) - 1 formed the clock the product is, so that r, r - P, their negations and 2r > P are
+  subtractions from the product side by side (one carry chain); ATAN_P's order from the encodings (order_key:
+  the exponent, 0 read as 1, then the significand, beside the normalization; an unsupported operand's order is
+  free, its class a special's, the bench's model the same) and d's two differences side by side; NORMX's sign
+  kept by shifting x itself (left exact; right, one to three places, x's floor and one on where a negative x's
+  bits shifted out are not all 0). core_x87_flow: 0 of a million differ in both builds. Then worst -0.257 ns,
+  84 paths, all one: ATAN_P's a normalized (its leading zeros), d, the shift by -d (22 levels, 5.22 ns). At
+  150 MHz the unit has 1.4 ns to spare; the 200 MHz step (the whole core's) takes this path up with the rest.
+  *Measured (the bitstream again, 2026-12-18, with the tables in block RAM and the shallower steps):* worst
+  slack -2.027 ns at 150 MHz, LUTs 76.9%, 244 BRAM tiles. The worst path starts at the arctangent table's block
+  RAM (its word unregistered), goes through TABLEX's choice of table, the port's write, the bypass into the next
+  micro-op's magnitude and normalization, and ends at the port's write again: 30 levels, 8.58 ns. A block RAM
+  read and its word used in the same clock is too much. *Decided (2026-12-19): TABLEX three clocks, MULX's*
+  (hpro_pkg's x87_latency): the read, the block RAM's output register, the long result's choice, so the word
+  feeds nothing in the clock it is read; the port's own one-clock table path (w_table) is gone. The cost, by
+  core_latency: FPATAN 39 to 44 clocks, the Pentium Pro's 44 exactly (no margin left: a later change on its chain
+  must take clocks from elsewhere); FSIN, FCOS 33, FSINCOS 45 with its FSTP, unchanged within a clock (their
+  tables read beside other work). core_x87_flow: 0 of a million differ, combinational and pipelined.
+  *M8c step 6 (2026-12-19): FPTAN as a flow.* 44 micro-ops: FSINCOS's to its two sums (the sine's N, the
+  cosine's D: tan x = N / D, its sign their notes' together), then FPATAN's division: D normalized at scale 0
+  (NORMX AT_ZERO), N by a new step, TAN_NORM (N's magnitude normalized, its scale N's less D's and its top less
+  D's), D's reciprocal seed, Goldschmidt's three steps, then the pushed value (x87_decode's X87_CONSTANT
+  CONSTANT_TANGENT_ONE: 1.0, a NaN's quiet form, the indefinite, a denormal's DE, or |x| >= 2^63 unchanged with
+  C2) and FLOATX of N3 into ST(0) last. *Decided: the pushed value before the tangent*, as FSINCOS's cosine and
+  the unit's order: x87_decode's stack effect takes the instruction's first write as the push and its last as
+  ST(0)'s (the other order left the tangent on top: core_latency's chain caught it), the 1.0 reads x before
+  ST(0)'s register is written, and C1 is the tangent's rounding, from the last micro-op. A special x ends as
+  FSINCOS's: the pushed value, then TRIG_CLASS of the sine into ST(0). The sequencer's count fixed in the same
+  step: a flow whose micro-ops are a multiple of 4 gave an empty last step. core_x87_flow: a million FPTANs, 0
+  differ (60073 an ulp from the host's FPTAN). core_latency: 61 clocks with its
+  FSTP against 82, a zero 11 against 13.
+  *Done (2026-12-19): the board's frame count gone* (as decided above): quake_board.sv without the stop frame,
+  the count and its clock, OUT B4h ignored; the host reads the screen once the core has halted for good. The
+  board's bench (tb/quake_board) runs to that halt: a board check (tests/board) passes when the console's last
+  line ends ": ok", Quake (`make quake_board_sim`, its QUAKE_BOARD_FRAMES timedemo frames) by the screen of the
+  frame it ended on, its console's "N frames in all", against tb/quake's. tools/quake_board.tcl runs until the
+  halt, printing the console as it comes (a timedemo's rate with it); its live mode and tools/quake_view.py are
+  gone (the relay's stream replaced them). board_timer, board_nic and board_ps2 pass.
   *Decided (2026-12-19): the display stream at a monitor's steady rate; no frame count on the board.* The relay
   sent a picture each time the board's frame count (the core's OUT B4h after each Host_Frame) moved on, so a
   screen Quake drew outside its frame loop never reached the laptop: a new game's "are you sure?" question,

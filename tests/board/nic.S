@@ -6,8 +6,8 @@
  * against what was sent and moves the receive ring's head on. Then STATUS must say a frame was sent, and clear.
  * First it writes SCAN_WORD to the VRAM's first word, which the bench, as the relay streaming the display, must
  * read through the host window while the core runs.
- * It passes by printing "NIC: ok" and writing frame 1 (the bench stops there); it fails by printing what went
- * wrong and halting. */
+ * It passes by printing "NIC: ok", it fails by printing what went wrong, and either way halts (the bench
+ * judges by the console's last line). */
         .set    CODE, 0x08
         .set    DATA, 0x10
         .set    HIC_IMR, 0x28
@@ -21,7 +21,6 @@
         .set    TRANSMIT_SLOTS, 0xF0000000      /* 16 of 2 KB: the length, then the frame */
         .set    RECEIVE_SLOTS, 0xF0008000
         .set    CONSOLE, 0xB0
-        .set    FRAME, 0xB4
         .set    FRAMES, 3
         .set    VRAM, 0xE0000000
         .set    SCAN_WORD, 0x4E494321           /* (tb/quake_board/tb.cpp's) */
@@ -116,9 +115,8 @@ flat:   movw    $DATA, %ax
         jnz     fail
         movl    $ok, %esi
         call    print
-        movl    $1, %eax
-        outl    %eax, $FRAME
-        jmp     .
+        cli
+        hlt
 
 /* frame_length(EAX = k): 61 + 100 k, in EAX */
 frame_length:

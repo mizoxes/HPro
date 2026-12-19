@@ -18,14 +18,14 @@
 //            the VRAM, its registers at ports 160h-17Fh, its interrupt the HIC's line 6;
 //   ports    HSoC's HIC (interrupt controller, 20h-3Fh) and HIT (interval timer, 40h-7Fh: its reference
 //            clock `timer_clock`, 1 MHz), unchanged (rtl/chipset), the HIC's INTR the core's; OUT B0h a console
-//            character (bits 7:0) into a ring of 4096; OUT B4h the frame count; an IN of any other port all
-//            ones;
+//            character (bits 7:0) into a ring of 4096; an OUT to any other port ignored (Quake's B4h, the
+//            testbenches' frame count), an IN of any other port all ones;
 //   special  cycles (HLT's, a shutdown's) answered; the INTA pair (its first at address 4) answered from the
 //            HIC, the vector at the second.
 // A host (xsdb through the processing system's M_AXI_HPM0_FPD: tools/quake_board.tcl) loads Quake into DDR4
-// while the core is held in reset, then sets `run`. It may name a frame to stop at: the OUT of that frame's
-// count is held unanswered (`paused`), the core waiting on it, until the host clears the pause, so the screen
-// it reads meanwhile is that frame's. Its side is an AXI4 slave, one transaction at a time, INCR bursts, its
+// while the core is held in reset, then sets `run`; it reads the console as the core runs, and the screen once
+// the core has halted for good (Quake's end: its timedemo's, Sys_Quit, Sys_Error's). Its side is an AXI4
+// slave, one transaction at a time, INCR bursts, its
 // IDs returned, each word two clocks after it is asked (the VRAM's maybe later), at the byte addresses:
 //   00000-0FFFF  the VRAM's first 64 KB (through the DC's bus port, in a clock the core leaves it free)
 //   10000-103FF  the palette (00RRGGBBh: the board's copy, written as the DC's own by its index rules)
@@ -33,11 +33,9 @@
 //   20000-27FFF  the NIC's transmit slots (read)       28000-2FFFF  its receive slots (written)
 //   30000-3001F  the NIC's relay registers (the relay: tools/relay/relay.c, on the processing system's A53);
 //                30014 a byte for the keyboard, 30018 for the mouse (written: pushed; read: free entries)
-//   18000  control: bit 0 run (set: the core starts at its reset, the counts cleared; clear: held in reset),
-//          bit 1 paused (writing it 0 goes on)
-//   18004  the frame to stop at (0: none)   18008  the frame count      1800C  clocks
-//   18010  instructions retired             18014  the console's characters so far
-//   18018  bit 0 the core halted           1801C  the clocks as the last frame ended
+//   18000  control: bit 0 run (set: the core starts at its reset, the counts cleared; clear: held in reset)
+//   1800C  clocks                           18010  instructions retired
+//   18014  the console's characters so far  18018  bit 0 the core halted
 module quake_board #(
   parameter logic [31:0] DDR_BASE = 32'h1000_0000,  // the core's address 0 in DDR4
   parameter int          POSTED = 8                 // writes awaiting their responses, at most
@@ -100,7 +98,7 @@ module quake_board #(
 );
   localparam logic [11:0] VRAM_WINDOW = 12'hE00;    // the VRAM's address bits 31:20
   localparam logic [15:0] NIC_PAGE = 16'hF000;      // the NIC's packet memory's
-  localparam logic [13:0] CONSOLE_PORT = 14'h002C, FRAME_PORT = 14'h002D;   // (dword numbers: B0h, B4h,
+  localparam logic [13:0] CONSOLE_PORT = 14'h002C;  // (dword numbers: B0h,
   localparam logic [13:0] PALETTE_INDEX = 14'h0051, PALETTE_DATA = 14'h0052; // the DC's 144h, 148h)
   localparam logic [10:0] DC_PORTS = 11'h009;       // (dword bits 13:3: 120h-13Fh, and the next: 140h-15Fh)
   localparam logic [10:0] HIC_PORTS = 11'h001;      // (dword bits 13:3: 20h-3Fh)
@@ -111,8 +109,8 @@ module quake_board #(
   localparam logic [2:0]  RELAY_KEYBOARD = 3'd5, RELAY_MOUSE = 3'd6;   // (the host's relay dwords 30014, 30018)
   localparam int unsigned CLOCK_MHZ = 150;          // (quake_top.sv's: the PS/2 devices' timing)
 
-  logic        running, paused, released;           // (released: the pause ended, its OUT not yet answered)
-  logic [31:0] stop_frame, frame, clocks, instructions, console_count, frame_clocks;
+  logic        running;
+  logic [31:0] clocks, instructions, console_count;
   assign core_reset = reset || !running;
 
   // ---- the core's bus: a cycle starts at ADS#; its kind decides how its transfers are answered ----
@@ -130,16 +128,12 @@ module quake_board #(
     automatic logic [1:0] d = dword[1:0], f = first[1:0];
     next_dword = {dword[29:2], d == f ? f ^ 2'd1 : d == (f ^ 2'd1) ? f ^ 2'd2 : f ^ 2'd3};
   end
-  logic starting, starts_vram, starts_nic, ken, local_transfer, line_transfer, frame_out, at_stop, held;
+  logic starting, starts_vram, starts_nic, ken, local_transfer, line_transfer;
   assign starting = running && cycle == IDLE && !bus_ads_n;
   assign starts_vram = bus_a[29:18] == VRAM_WINDOW;
   assign starts_nic = bus_a[29:14] == NIC_PAGE;
   assign ken = bus_m_io && !bus_w_r && !starts_vram && !starts_nic;
-  // (the stop frame's OUT waits, unanswered, until the host ends the pause: the core stays on it)
-  assign frame_out = io && writing && dword[13:0] == FRAME_PORT;
-  assign at_stop = cycle == LOCAL && frame_out && stop_frame != '0 && bus_d_out == stop_frame && !released;
-  assign held = cycle == LOCAL && paused || at_stop;
-  assign local_transfer = cycle == LOCAL && !held;
+  assign local_transfer = cycle == LOCAL;
   assign line_transfer = cycle == LINE_SERVE;
   assign bus_ken_n = !(starting ? ken : ken_cycle && cycle != IDLE);
   assign bus_brdy_n = !(line_transfer || local_transfer && !writing && !io && !special);
@@ -354,14 +348,12 @@ module quake_board #(
   logic [31:0] control_word;
   always_ff @(posedge clk)
     case (host_address[4:2])
-      3'd0: control_word <= {30'd0, paused, running};
-      3'd1: control_word <= stop_frame;
-      3'd2: control_word <= frame;
+      3'd0: control_word <= {31'd0, running};
       3'd3: control_word <= clocks;
       3'd4: control_word <= instructions;
       3'd5: control_word <= console_count;
       3'd6: control_word <= {31'd0, halted};
-      default: control_word <= frame_clocks;
+      default: control_word <= '0;
     endcase
   always_comb
     case (host_address[17:14])
@@ -384,9 +376,9 @@ module quake_board #(
   assign host_control = host_write_beat && host_address[17:14] == 4'h6;
   assign host_relay = host_write_beat && host_address[17:14] == 4'hC;
   always_ff @(posedge clk)
-    if (reset) {running, paused, released, stop_frame} <= '0;
+    if (reset) running <= 1'b0;
     else begin
-      if (running && !paused) begin
+      if (running) begin
         clocks <= clocks + 32'd1;
         instructions <= instructions + 32'(counted);
       end
@@ -394,18 +386,9 @@ module quake_board #(
       // (the DC's index rules: PALIDX's low byte sets it, a PALDATA read or write moves it on)
       if (core_writes_port && dword[13:0] == PALETTE_INDEX && !bus_be_n[0]) palette_index <= bus_d_out[7:0];
       if (local_transfer && io && dword[13:0] == PALETTE_DATA) palette_index <= palette_index + 8'd1;
-      if (core_writes_port && frame_out) begin
-        frame <= bus_d_out;
-        frame_clocks <= clocks;
-      end
-      if (at_stop) paused <= 1'b1;
-      if (local_transfer) released <= 1'b0;
       if (host_control && host_address[4:2] == 3'd0) begin
         running <= s_axi_wdata[0];
-        if (paused && !s_axi_wdata[1]) {paused, released} <= 2'b01;
-        if (s_axi_wdata[0] && !running)
-          {clocks, instructions, frame, frame_clocks, console_count, palette_index} <= '0;
+        if (s_axi_wdata[0] && !running) {clocks, instructions, console_count, palette_index} <= '0;
       end
-      if (host_control && host_address[4:2] == 3'd1) stop_frame <= s_axi_wdata;
     end
 endmodule

@@ -4,8 +4,8 @@
  * keyboard and a mouse packet (the left button, 5 right, 5 down: 29 05 FB, Y's sign in bit 5) to the mouse. The program sets each controller's clock (150 bus clocks a microsecond) and its receive interrupt,
  * resets the keyboard (FF: FA AA), resets, identifies and enables the mouse (FF: FA AA 00; F2: FA 00; F4: FA),
  * each answer taken by interrupt into the device's ring, then waits by HLT for the pushed bytes. It passes by
- * printing "PS/2: ok" and writing frame 1 (the bench stops there); it fails by printing what went wrong and
- * halting. */
+ * printing "PS/2: ok", it fails by printing what went wrong, and either way halts (the bench judges by the
+ * console's last line). */
         .set    CODE, 0x08
         .set    DATA, 0x10
         .set    HIC_IMR, 0x28
@@ -18,7 +18,6 @@
         .set    CTRL, 0x0C                      /* bit 0 enabled, 1 the receive interrupt */
         .set    TCLK, 0x10
         .set    CONSOLE, 0xB0
-        .set    FRAME, 0xB4
 
         .section .text.start, "ax"
         .globl  _start
@@ -93,9 +92,8 @@ flat:   movw    $DATA, %ax
         call    compare
         movl    $ok, %esi
         call    print
-        movl    $1, %eax
-        outl    %eax, $FRAME
-        jmp     .
+        cli
+        hlt
 
 /* controller_start(BX = its first port): its ID checked, TCLK 150, CTRL enabled with the receive interrupt */
 controller_start:

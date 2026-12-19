@@ -16,6 +16,12 @@
 //          ends with TRIG_CLASS of the cosine into the pushed name, then of the sine into ST(0). A general x's
 //          flow shares |x|, q, t, u, q_s and q_c, and runs the rest twice, each function's (REDUCEX's notes
 //          differ): 34 micro-ops, the sine's FLOATX quiet (C1 the cosine's).
+//   FPTAN (x ST(0); 1.0 pushed, as FSINCOS's cosine): FSIN's branch; a special ends with the pushed value
+//          (x87_decode's X87_CONSTANT CONSTANT_TANGENT_ONE: 1.0, or the special's NaN), then TRIG_CLASS of the
+//          sine into ST(0) (the tangent's specials are the sine's). A general x's flow is FSINCOS's up to its two
+//          sums, N and D (tan x = N / D, its sign their notes' together), then FPATAN's division: D normalized,
+//          N by TAN_NORM, D's seed, Goldschmidt's three steps; the pushed value (x read before ST(0)'s register is
+//          written), then FLOATX of the quotient into ST(0), last (C1 its rounding's): 44 micro-ops.
 module x87_flows
   import hpro_pkg::*;
 (
@@ -28,7 +34,7 @@ module x87_flows
   output logic        more,
   output logic        waits           // this clock's micro-ops wait for the class
 );
-  localparam int FPATAN_UOPS = 29, TRIG_UOPS = 21, SINCOS_UOPS = 34;
+  localparam int FPATAN_UOPS = 29, TRIG_UOPS = 21, SINCOS_UOPS = 34, TANGENT_UOPS = 44;
   localparam register_t NO_REGISTER = '0;
   // MULX's forms (its immediate): Goldschmidt's 2 - b, both factors halved, P = v/5 - 1/3; times 2/P (x/P); the
   // sine's q_s = u/120 - 1/6 and q_c = u/24 - 1/2
@@ -166,32 +172,66 @@ module x87_flows
                                            | 32'(1) << FLOW_QUIET_C1, sine, temporary(10), temporary(7));   // the sine
     endcase
   endfunction
+  // FPTAN's pushed value, by x (x87_decode's micro-op)
+  function automatic uop_t tangent_one(input register_t x, input register_t pushed);
+    tangent_one = '0;
+    tangent_one.kind = KIND_X87;
+    tangent_one.size = 2'd2;
+    tangent_one.function_code = 4'(X87_CONSTANT);
+    tangent_one.immediate = 32'(CONSTANT_TANGENT_ONE);
+    tangent_one.destination = pushed;
+    tangent_one.source_b = x;
+  endfunction
+  // FPTAN's general micro-op n, of x into the tangent (ST(0)) and the pushed value: FSINCOS's to its sums (the
+  // sine's N in T10, the cosine's D in T14), then the division
+  function automatic uop_t tangent(input int n, input register_t x, input register_t result, input register_t pushed);
+    case (n)
+      32: tangent = micro(FLOW_NORMX, 32'(1) << FLOW_AT_ZERO, temporary(1), temporary(14), NO_REGISTER);  // D normalized
+      33: tangent = micro(FLOW_STEP, 32'(STEP_TAN_NORM), temporary(0), temporary(10), temporary(14));     // N normalized
+      34: tangent = micro(FLOW_TABLEX, 32'(FLOW_RECIPROCAL), temporary(3), temporary(1), NO_REGISTER);    // D's seed
+      35: tangent = micro(FLOW_MULX, '0, temporary(1), temporary(1), temporary(3));             // D0
+      36: tangent = micro(FLOW_MULX, '0, temporary(0), temporary(0), temporary(3));             // N0
+      37: tangent = micro(FLOW_MULX, COMPLEMENT, temporary(3), temporary(1), temporary(1));     // D1
+      38: tangent = micro(FLOW_MULX, COMPLEMENT, temporary(0), temporary(0), temporary(1));     // N1
+      39: tangent = micro(FLOW_MULX, COMPLEMENT, temporary(1), temporary(3), temporary(3));     // D2
+      40: tangent = micro(FLOW_MULX, COMPLEMENT, temporary(0), temporary(0), temporary(3));     // N2
+      41: tangent = micro(FLOW_MULX, COMPLEMENT, temporary(0), temporary(0), temporary(1));     // N3
+      42: tangent = tangent_one(x, pushed);                                                    // the pushed 1.0
+      43: tangent = micro(FLOW_FLOATX, 32'(1) << FLOW_INEXACT | 32'(1) << FLOW_NOTED_SIGN, result, temporary(0),
+                          temporary(7));                                                       // tan x
+      default: tangent = sincos(n, x, NO_REGISTER, NO_REGISTER);
+    endcase
+  endfunction
   function automatic register_t st(input logic [2:0] k, input x87_stack_t s);
     st = full_register(X87_NAME + int'(s.names[s.top + k]));
   endfunction
 
-  // a special x's end (FSIN's, FCOS's, FSINCOS's): TRIG_CLASS of the function into its register (FSINCOS's
-  // cosine first, into the pushed name)
+  // a special x's end (FSIN's, FCOS's, FSINCOS's, FPTAN's): TRIG_CLASS of the function into its register
+  // (FSINCOS's cosine first, into the pushed name; FPTAN's pushed value first, then the sine's)
   function automatic uop_t special_end(input logic cosine, input register_t x, input register_t result);
     special_end = micro(FLOW_STEP, 32'(STEP_TRIG_CLASS) | 32'(cosine) << FLOW_COSINE, result, x, NO_REGISTER);
   endfunction
 
-  logic       ends;                   // a special x, its last micro-ops now
-  logic [5:0] total;                  // the flow's micro-ops (a general x's)
+  logic ends;                         // a special x, its last micro-ops now
+  int   total, left;                  // the flow's micro-ops (a general x's); those from this clock's on
   assign waits = instruction != FLOWS_FPATAN && step != '0;
   assign ends = waits && special;
-  assign total = instruction == FLOWS_FPATAN ? 6'(FPATAN_UOPS) : instruction == FLOWS_FSINCOS ? 6'(SINCOS_UOPS)
-               : 6'(TRIG_UOPS);
+  assign total = instruction == FLOWS_FPATAN ? FPATAN_UOPS : instruction == FLOWS_FSINCOS ? SINCOS_UOPS
+               : instruction == FLOWS_FPTAN ? TANGENT_UOPS : TRIG_UOPS;
+  assign left = total - 4 * int'(step);
   always_comb begin
-    count = ends ? (instruction == FLOWS_FSINCOS ? 3'd2 : 3'd1)
-          : step == 5'(total / 4) ? 3'(total % 4) : 3'd4;
-    more = !ends && step < 5'(total / 4);
+    count = ends ? (instruction == FLOWS_FSINCOS || instruction == FLOWS_FPTAN ? 3'd2 : 3'd1)
+          : left >= 4 ? 3'd4 : 3'(left);
+    more = !ends && left > 4;
     for (int k = 0; k < UOPS_PER_INSTRUCTION; k++)
       if (3'(k) >= count) uops[k] = '0;
       else case (instruction)
         FLOWS_FPATAN:  uops[k] = fpatan(4 * int'(step) + k, st(3'd1, stack), st(3'd0, stack), st(3'd1, stack));
         FLOWS_FSINCOS: uops[k] = ends ? special_end(k == 0, st(3'd0, stack), k == 0 ? st(3'd7, stack) : st(3'd0, stack))
                                       : sincos(4 * int'(step) + k, st(3'd0, stack), st(3'd0, stack), st(3'd7, stack));
+        FLOWS_FPTAN:   uops[k] = ends ? (k == 0 ? tangent_one(st(3'd0, stack), st(3'd7, stack))
+                                                : special_end(1'b0, st(3'd0, stack), st(3'd0, stack)))
+                                      : tangent(4 * int'(step) + k, st(3'd0, stack), st(3'd0, stack), st(3'd7, stack));
         default:       uops[k] = ends ? special_end(instruction == FLOWS_FCOS, st(3'd0, stack), st(3'd0, stack))
                                       : trig(4 * int'(step) + k, st(3'd0, stack), st(3'd0, stack),
                                              32'(instruction == FLOWS_FCOS) << FLOW_COSINE);

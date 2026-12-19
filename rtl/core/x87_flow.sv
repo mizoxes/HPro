@@ -15,8 +15,8 @@
 //            x87_tables.svh); FLOW_ARCTANGENT, A_k = atan(k/4096) for c = k/4096 (k in a's bits 82:70, to
 //            4096; ARCTANGENT_TABLE); FLOW_TRIG_FIRST and FLOW_TRIG_SECOND, S' and C' for a in [0, pi/4] at k =
 //            a rounded to 2^-9: sin(k/512) and cos(k/512) (SINE_TABLE, COSINE_TABLE), swapped where a's note
-//            FLOW_USES_COSINE is set. A block RAM read as the micro-op executes, its word out in the write stage
-//            (read there: flow_table_word)
+//            FLOW_USES_COSINE is set. A block RAM read as the micro-op executes, then its output register, so
+//            that its word feeds nothing in the clock it is read: three clocks, MULX's
 //   MULX     a's fixed point times b's, each factor its low 84 bits (to +-2), truncated to the lsb 2^-82; the
 //            scales added. Its forms by the immediate: b as 2 - b (FLOW_COMPLEMENT: Goldschmidt's F), b a
 //            constant (FLOW_CONSTANT_B), both factors halved (FLOW_HALVED: the product's scale 2 more, its value
@@ -58,8 +58,12 @@
 //   TRIG_T      (a) t = a - k/512 at scale 0, k = a rounded to 2^-9
 //   TRIG_LEAD   (a, |x|) the lead: t; at k = 0 a normalized where reduced, else |x| (each exact); negated where
 //               a's note FLOW_USES_COSINE is set (the cosine's -S lead)
-// The one-clock micro-ops' result is `quick` as they execute; MULX's and FLOATX's `long_result` two clocks after
-// (the port's third execute stage). PIPELINED 0: every stage combinational (x87_flow.cpp's check).
+// FPTAN's step (its division N / D, the sine's sum over the cosine's, D normalized at scale 0 by NORMX):
+//   TAN_NORM    (N, D) N's magnitude normalized, at scale N's less D's and N's top less D's (N / D = N3 2^scale);
+//               its note FLOW_NEGATE the two's FLOW_NEGATE together (tan x's sign)
+// The one-clock micro-ops' result is `quick` as they execute; TABLEX's, MULX's, FLOATX's and REDUCEX's
+// `long_result` two clocks after (the port's third execute stage). PIPELINED 0: every stage combinational
+// (x87_flow.cpp's check).
 module x87_flow
   import hpro_pkg::*;
 #(
@@ -76,8 +80,7 @@ module x87_flow
   output x87_word_t     quick,              // ADDX, SHIFTX, NORMX, SELECTX, STEP: as they execute ...
   output x87_raised_t   quick_raised,       // ... and the flags a step raises (ATAN_CLASS's, TRIG_CLASS's)
   output logic          special,            // ... TRIG_CLASS's operand special (the sequencer's branch)
-  output x87_word_t     table_word,         // TABLEX: the clock after (PIPELINED: a block RAM's word)
-  output x87_word_t     long_result,        // MULX, FLOATX, REDUCEX: two clocks after (PIPELINED)
+  output x87_word_t     long_result,        // TABLEX, MULX, FLOATX, REDUCEX: two clocks after (PIPELINED)
   output x87_raised_t   long_raised
 );
   `include "x87_tables.svh"
@@ -107,6 +110,16 @@ module x87_flow
   assign a_magnitude = x.fixed < 0 ? 86'(-x.fixed) : 86'(x.fixed);
   assign a_top = top_of(a_magnitude);
   assign a_normalized = at_one(a_magnitude, a_top);
+  // NORMX's x moved as |x| to its one, its sign kept, without negating the moved magnitude: x shifted left
+  // exactly; right (|x| at 2 or above: one to three places) rounded toward 0 as |x| is, x's floor and one on
+  // where a negative x's bits shifted out are not all 0 (each right shift beside the normalization)
+  fixed_t x_at_one;
+  always_comb begin
+    x_at_one = x.fixed <<< (7'd82 - a_top);
+    for (int s = 1; s <= 3; s++)
+      if (a_top == 7'(82 + s))
+        x_at_one = (x.fixed >>> s) + fixed_t'(x.fixed < 0 && (x.fixed & ((fixed_t'(1) <<< s) - 1)) != '0);
+  end
   logic [8:0] point;                         // the sine's k: a rounded to 2^-9 (TRIG_T, TRIG_LEAD, TABLEX)
   assign point = 9'((x.fixed + (fixed_t'(1) <<< 72)) >>> 73);
   x87_scaled_t step;
@@ -124,7 +137,7 @@ module x87_flow
       end
       FLOW_NORMX:
         if (a_magnitude != '0) begin
-          r.fixed = x.fixed < 0 ? -fixed_t'(a_normalized) : fixed_t'(a_normalized);
+          r.fixed = x_at_one;
           r.scale = immediate[FLOW_AT_ZERO] ? '0 : x.scale + 18'(signed'({1'b0, a_top})) - 18'sd82;
         end
       FLOW_SELECTX: if (x.notes[immediate[1:0]]) r = y;
@@ -144,6 +157,11 @@ module x87_flow
   assign b_class = x87_class_of(b_value);
   assign a_normal = x87_normal_of(a_value);
   assign b_normal = x87_normal_of(b_value);
+  // a value's order key: a supported value's magnitude orders as its exponent (0 read as 1), then its
+  // significand (an unsupported one's order matters not: its class is a special's)
+  function automatic logic [78:0] order_key(input x87_value_t v);
+    order_key = {v.exponent == '0 ? 15'd1 : v.exponent, v.significand};
+  endfunction
   always_comb begin
     logic               above, z_zero, swapped, x_negative, y_negative;
     x87_normal_t        smaller, larger;
@@ -167,12 +185,12 @@ module x87_flow
     // infinities equal: z 1); z 0 (a zero, one infinity)
     above = a_class.infinity ? !b_class.infinity
           : b_class.infinity || a_class.zero ? 1'b0
-          : b_class.zero || a_normal.exponent > b_normal.exponent
-            || a_normal.exponent == b_normal.exponent && a_normal.significand > b_normal.significand;
+          : b_class.zero || order_key(a_value) > order_key(b_value);
     z_zero = a_class.zero || b_class.zero || a_class.infinity != b_class.infinity;
     smaller = above ? b_normal : a_normal;
     larger = above ? a_normal : b_normal;
-    d = smaller.exponent - larger.exponent;
+    d = above ? b_normal.exponent - a_normal.exponent : a_normal.exponent - b_normal.exponent;   // (smaller's less
+                                                                                                    // larger's)
     // the octant (ATAN_BASE's: A_k's notes, ATAN_P's)
     {swapped, x_negative, y_negative} = {x.notes[FLOW_SWAPPED], x.notes[FLOW_X_NEGATIVE], x.notes[FLOW_Y_NEGATIVE]};
     if (operation == FLOW_STEP) case (x87_step_t'(immediate[4:0]))
@@ -258,6 +276,12 @@ module x87_flow
         step = x87_scaled_t'(x87_word(special_result));
       end
       STEP_TRIG_X: {step.scale, step.fixed} = {a_normal.exponent, fixed_t'(86'(a_normal.significand) << 19)};
+      STEP_TAN_NORM: begin
+        den_top = top_of(86'(y.fixed));
+        step.notes[FLOW_NEGATE] = x.notes[FLOW_NEGATE] ^ y.notes[FLOW_NEGATE];
+        step.fixed = fixed_t'(a_normalized);
+        step.scale = x.scale - y.scale + 18'(signed'({1'b0, a_top})) - 18'(signed'({1'b0, den_top}));
+      end
       STEP_TRIG_T: begin
         step = x;
         {step.scale, step.fixed} = {18'sd0, x.fixed - (fixed_t'(point) <<< 73)};
@@ -275,7 +299,7 @@ module x87_flow
   end
 
   // TABLEX: the block RAMs' reads (the arctangent's 4096 rows, A_4096 = atan 1 beside them; the sine's and
-  // cosine's 403)
+  // cosine's 403), then their output registers
   // (each table's word read alone into its own register, as a block RAM reads, and marked so: packed with the
   // others, or in the whole design unmarked, the arctangent's, the sine's and the cosine's were made of LUTs)
   (* rom_style = "block" *) logic [13:0] reciprocal;
@@ -285,7 +309,9 @@ module x87_flow
     logic        at_one;
     logic [3:0]  notes;
   } table_read_t;
-  table_read_t table_read, table_reading;
+  logic [13:0] reciprocal_q;
+  logic [83:0] arctangent_q, sine_q, cosine_q;
+  table_read_t table_read, table_reading, table_read_q;
   assign table_reading = '{flow_table_t'(immediate[1:0]), x.fixed[82], x.notes};
   if (PIPELINED) begin : g_table
     always_ff @(posedge clk) reciprocal <= RECIPROCAL_TABLE[x.fixed[81:69]];
@@ -293,22 +319,26 @@ module x87_flow
     always_ff @(posedge clk) sine <= SINE_TABLE[point];
     always_ff @(posedge clk) cosine <= COSINE_TABLE[point];
     always_ff @(posedge clk) table_read <= table_reading;
+    always_ff @(posedge clk)
+      {reciprocal_q, arctangent_q, sine_q, cosine_q, table_read_q} <= {reciprocal, arctangent, sine, cosine, table_read};
   end else begin : g_table_now
     assign reciprocal = RECIPROCAL_TABLE[x.fixed[81:69]];
     assign arctangent = ARCTANGENT_TABLE[{1'b0, x.fixed[81:70]}];
     assign sine = SINE_TABLE[point];
     assign cosine = COSINE_TABLE[point];
     assign table_read = table_reading;
+    assign {reciprocal_q, arctangent_q, sine_q, cosine_q, table_read_q} = {reciprocal, arctangent, sine, cosine, table_read};
   end
   logic [83:0] table_entry;
   always_comb
-    case (table_read.which)
-      FLOW_RECIPROCAL:  table_entry = 84'(reciprocal) << 68;
-      FLOW_ARCTANGENT:  table_entry = table_read.at_one ? ARCTANGENT_TABLE[4096] : arctangent;
-      FLOW_TRIG_FIRST:  table_entry = table_read.notes[FLOW_USES_COSINE] ? cosine : sine;
-      FLOW_TRIG_SECOND: table_entry = table_read.notes[FLOW_USES_COSINE] ? sine : cosine;
+    case (table_read_q.which)
+      FLOW_RECIPROCAL:  table_entry = 84'(reciprocal_q) << 68;
+      FLOW_ARCTANGENT:  table_entry = table_read_q.at_one ? ARCTANGENT_TABLE[4096] : arctangent_q;
+      FLOW_TRIG_FIRST:  table_entry = table_read_q.notes[FLOW_USES_COSINE] ? cosine_q : sine_q;
+      FLOW_TRIG_SECOND: table_entry = table_read_q.notes[FLOW_USES_COSINE] ? sine_q : cosine_q;
     endcase
-  assign table_word = x87_word_t'(x87_scaled_t'{notes: table_read.notes, scale: '0, fixed: fixed_t'({2'b00, table_entry})});
+  x87_word_t table_word;
+  assign table_word = x87_word_t'(x87_scaled_t'{notes: table_read_q.notes, scale: '0, fixed: fixed_t'({2'b00, table_entry})});
 
   // ---- MULX ----
   function automatic fixed_t constant_of(input logic [3:0] which, input logic negated);
@@ -370,6 +400,12 @@ module x87_flow
       formed.addend = '0;
     end
   end
+  // REDUCEX's two bounds, formed the clock the product is: x - P (the step down's r) and x - floor(P/2) - 1 (2r
+  // > P where, less the product, it is not negative), so that the third clock's subtractions run side by side
+  localparam x87_shift_t P = x87_shift_t'(HALF_PI);
+  x87_shift_t x_down, x_half, x_down_qq, x_half_qq;
+  assign x_down = formed_q.reduction.x - P;
+  assign x_half = formed_q.reduction.x - (P >>> 1) - x87_shift_t'(1);
   logic signed [167:0] product, product_q;
   formed_t             formed_qq;
   if (PIPELINED) begin : g_multiply
@@ -377,11 +413,13 @@ module x87_flow
       formed_q <= formed;
       product_q <= formed_q.f * formed_q.g;   // (the DSP cascade: its operands' flops, this one)
       formed_qq <= formed_q;
+      {x_down_qq, x_half_qq} <= {x_down, x_half};
     end
   end else begin : g_multiply_now
     assign formed_q = formed;
     assign formed_qq = formed;
     assign product_q = formed.f * formed.g;
+    assign {x_down_qq, x_half_qq} = {x_down, x_half};
   end
   assign product = product_q;
   x87_scaled_t multiplied;
@@ -389,19 +427,23 @@ module x87_flow
                         fixed: fixed_t'(product >>> 82) + formed_qq.addend};
   // REDUCEX: r = |x| - q P, one step down (2r > P: r - P, the quadrant one on), its magnitude and the notes (the
   // sine's quadrants 0 to 3 are sin r, cos r, -sin r, -cos r, the cosine's cos r, -sin r, -cos r, sin r; sin(-x)
-  // = -sin x)
-  localparam x87_shift_t P = x87_shift_t'(HALF_PI);
+  // = -sin x); each of r, r - P, their negations and 2r > P a subtraction with the product, side by side
   x87_scaled_t reduced;
   always_comb begin
     reduction_t         n;
-    x87_shift_t         remainder, r;
+    x87_shift_t         q_p, remainder, remainder_down, r, r_magnitude;
+    logic               down;
     logic [1:0]         quadrant;
     logic               uses_cosine;
     n = formed_qq.reduction;
-    remainder = n.x - x87_shift_t'(product);
-    r = remainder;
-    quadrant = formed_qq.f[1:0];
-    if (2 * remainder > P) {r, quadrant} = {remainder - P, quadrant + 2'd1};
+    q_p = x87_shift_t'(product);
+    remainder = n.x - q_p;
+    remainder_down = x_down_qq - q_p;
+    down = !(x_half_qq - q_p < 0);
+    r = down ? remainder_down : remainder;
+    r_magnitude = down ? (remainder_down < 0 ? q_p - x_down_qq : remainder_down)
+                       : (remainder < 0 ? q_p - n.x : remainder);
+    quadrant = formed_qq.f[1:0] + 2'(down);
     if (!n.reduced) {r, quadrant} = '0;
     uses_cosine = n.cosine ? !quadrant[0] : quadrant[0];
     reduced = '0;
@@ -409,7 +451,7 @@ module x87_flow
     reduced.notes[FLOW_NEGATE] = n.cosine ? quadrant[1] ^ quadrant[0] ^ (quadrant[0] && r < 0)
                                           : n.sign ^ quadrant[1] ^ (!quadrant[0] && r < 0);
     reduced.notes[FLOW_REDUCED] = n.reduced;
-    reduced.fixed = !n.reduced ? n.unreduced : fixed_t'(r < 0 ? -r : r) <<< 17;
+    reduced.fixed = !n.reduced ? n.unreduced : fixed_t'(r_magnitude) <<< 17;
   end
 
   // ---- FLOATX ----
@@ -464,17 +506,19 @@ module x87_flow
     assign floated_qq = floated_q;
   end
 
-  // ---- the long micro-ops' results, the third clock: MULX's, FLOATX's or REDUCEX's ----
-  logic floats, floats_q, floats_qq, reduces, reduces_q, reduces_qq;
+  // ---- the long micro-ops' results, the third clock: TABLEX's, MULX's, FLOATX's or REDUCEX's ----
+  logic floats, floats_q, floats_qq, reduces, reduces_q, reduces_qq, tables, tables_q, tables_qq;
   assign floats = operation == FLOW_FLOATX;
   assign reduces = operation == FLOW_REDUCEX;
+  assign tables = operation == FLOW_TABLEX;
   if (PIPELINED) begin : g_which
-    always_ff @(posedge clk) {floats_q, floats_qq, reduces_q, reduces_qq} <= {floats, floats_q, reduces, reduces_q};
+    always_ff @(posedge clk)
+      {floats_q, floats_qq, reduces_q, reduces_qq, tables_q, tables_qq} <= {floats, floats_q, reduces, reduces_q, tables, tables_q};
   end else begin : g_which_now
-    assign {floats_q, floats_qq, reduces_q, reduces_qq} = {floats, floats, reduces, reduces};
+    assign {floats_q, floats_qq, reduces_q, reduces_qq, tables_q, tables_qq} = {floats, floats, reduces, reduces, tables, tables};
   end
   always_comb begin
-    long_result = x87_word_t'(reduces_qq ? reduced : multiplied);
+    long_result = tables_qq ? table_word : x87_word_t'(reduces_qq ? reduced : multiplied);
     long_raised = '0;
     if (floats_qq) begin
       long_raised = floated_qq.special || floated_qq.zero ? '0 : rounded_raised_q;

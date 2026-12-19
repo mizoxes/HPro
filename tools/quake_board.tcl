@@ -1,22 +1,21 @@
 # quake_board.tcl: Quake on the ZCU104 (step4_plan.md M7b), driven by xsdb over the board's JTAG: the bitstream
 # (tools/quake_board.sh's), the processing system started (its psu_init: DDR4 up, the PL's ports open), Quake,
-# its argument line and its pak loaded into DDR4 where the Quake board's memory starts (DDR_BASE), the core run
-# to FRAME, and that frame's screen, the palette and the console saved in OUT_DIR (tools/quake_board.py makes
-# them a picture). Each frame's clocks are printed as the board counts them. FRAME "live": the core stopped at
-# each next frame in turn and its screen saved, until Quake halts (tools/quake_view.py shows it in a browser;
-# the board's clocks stop while it waits, so each frame's count stays its own). With RELAY, the network's relay
-# (tools/relay: relay.bin) runs on the first A53 from the OCM before the core starts, its mode word MODE (bit 0
-# the GEM's loopback, bit 1 the link reported up), and its status is printed at the end.
+# its argument line and its pak loaded into DDR4 where the Quake board's memory starts (DDR_BASE), and the core
+# run until it halts (Quake's end: its timedemo's, Sys_Quit, Sys_Error's), its console printed as it comes (a
+# timedemo's rate among it); then the screen, the palette and the console are saved in OUT_DIR
+# (tools/quake_board.py makes them a picture). With RELAY, the network's relay (tools/relay: relay.bin) runs on
+# the first A53 from the OCM before the core starts, its mode word MODE (bit 0 the GEM's loopback, bit 1 the
+# link reported up), and its status is printed every 5 seconds and at the end.
 #
-# usage: xsdb tools/quake_board.tcl URL WORK QUAKE_DIR FRAME OUT_DIR [RELAY [MODE]]
+# usage: xsdb tools/quake_board.tcl URL WORK QUAKE_DIR OUT_DIR [RELAY [MODE]]
 #   URL        the hw_server (e.g. tcp:localhost:3121)
 #   WORK       tools/quake_board.sh's directory (quake_top.bit, psu_init.tcl)
-#   QUAKE_DIR  build/quake (quake.bin, args.txt, id1/pak0.pak; or build/quake_real_time's binary in its place)
-#   FRAME      the frame to stop at and save, 0 for none (Quake runs to its end, or on until stopped), or live
+#   QUAKE_DIR  quake.bin, args.txt and id1/pak0.pak (e.g. build/quake_real_time: timedemo demo1 in real time;
+#              build/quake_play: played from the laptop)
 #   OUT_DIR    where the screen, the palette and the console go
 #   RELAY      build/relay/relay.bin (tools/relay/build.sh's), or none
 #   MODE       the relay's mode word (default 0)
-lassign $argv url work quake frame out relay mode
+lassign $argv url work quake out relay mode
 set ddr_base 0x10000000
 set board 0xA0000000
 set control [expr {$board + 0x18000}]
@@ -68,46 +67,34 @@ proc save_screen {board out} {
   file rename -force $out/palette.part $out/palette.bin
   file rename -force $out/vram.part $out/vram.bin
 }
-# runs the core until it pauses at the stop frame (true) or halts (false), printing each frame's clocks (and,
-# with the relay, its status every 5 seconds)
-proc run_to_stop {control} {
-  global seen last relay relay_status
-  set polls 0
-  while {([mrd -value $control] & 2) == 0} {
-    after 200
-    if {$relay ne "" && [incr polls] % 25 == 0} { puts "relay: [relay_report $relay_status]" }
-    set now [mrd -value [expr {$control + 8}]]
-    if {$now != $seen} {
-      set at [mrd -value [expr {$control + 0x1C}]]
-      puts "frame $now: [expr {($at - $last) & 0xFFFFFFFF}] clocks"
-      set seen $now
-      set last $at
-    }
-    if {[mrd -value [expr {$control + 0x18}]] & 1} { puts "quake_board: the core halted"; return 0 }
+# the console's characters FROM to COUNT (the ring keeps the last 4096), as text
+proc console_text {board from count} {
+  set text ""
+  for {set k [expr {max($from, $count - 4096)}]} {$k < $count} {incr k $n} {
+    set at [expr {$k % 4096}]
+    set n [expr {min($count - $k, 4096 - $at)}]
+    foreach word [mrd -value [expr {$board + 0x14000 + 4 * $at}] $n] { append text [format %c [expr {$word & 0xFF}]] }
   }
-  return 1
+  return $text
 }
-set seen 0
-set last 0
+
 file mkdir $out
-if {$frame eq "live"} {
-  mwr [expr {$control + 4}] 1
-  mwr $control 1
-  while {[run_to_stop $control]} {
-    save_screen $board $out
-    mwr [expr {$control + 4}] [expr {[mrd -value [expr {$control + 8}]] + 1}]
-    mwr $control 1   ;# (the pause ended: Quake goes on to the next frame)
-  }
-  exit
-}
-mwr [expr {$control + 4}] $frame
 mwr $control 1
-run_to_stop $control
+set printed 0
+set polls 0
+set halted 0
+while {!$halted} {
+  after 200
+  set halted [expr {[mrd -value [expr {$control + 0x18}]] & 1}]
+  set count [mrd -value [expr {$control + 0x14}]]
+  puts -nonewline [console_text $board $printed $count]
+  flush stdout
+  set printed $count
+  if {$relay ne "" && [incr polls] % 25 == 0} { puts "relay: [relay_report $relay_status]" }
+}
 save_screen $board $out
-set characters [mrd -value [expr {$control + 0x14}]]
-set count [expr {min($characters, 4096)}]
+set count [expr {min($printed, 4096)}]
 if {$count > 0} { mrd -bin -file $out/console.bin [expr {$board + 0x14000}] $count }
-set f [open $out/console_count.txt w]; puts $f $characters; close $f
-puts "quake_board: frame $frame, [mrd -value [expr {$control + 0xC}]] clocks, [mrd -value [expr {$control + 0x10}]] instructions"
+set f [open $out/console_count.txt w]; puts $f $printed; close $f
+puts "quake_board: the core halted, [mrd -value [expr {$control + 0xC}]] clocks, [mrd -value [expr {$control + 0x10}]] instructions"
 if {$relay ne ""} { puts "relay: [relay_report $relay_status]" }
-mwr $control 1   ;# (the pause ended: Quake goes on)

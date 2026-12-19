@@ -2,8 +2,8 @@
  * on the board's simulation (make board_timer). It reads both IDs, then runs the HIT's channel 0 every 100
  * ticks of 1 us, its interrupt through the HIC's line 0 at vector 20h, and waits by HLT for five of them. The
  * handler clears the channel's STATUS, ends the line with EOI, and takes RDTSC at the first and the fifth: four
- * periods, 400 us, are 60000 clocks at the board's 150 MHz. It passes by printing "HIT and HIC: ok" and
- * writing frame 1 (the bench stops there); it fails by printing what went wrong and halting. */
+ * periods, 400 us, are 60000 clocks at the board's 150 MHz. It passes by printing "HIT and HIC: ok", it fails
+ * by printing what went wrong, and either way halts (the bench judges by the console's last line). */
         .set    CODE, 0x08
         .set    DATA, 0x10
         .set    HIC_IMR, 0x28
@@ -15,7 +15,6 @@
         .set    HIT_CTRL0, 0x50                 /* bit 0 enable, 1 one-shot, 2 interrupt enable */
         .set    HIT_RELOAD0, 0x54
         .set    CONSOLE, 0xB0
-        .set    FRAME, 0xB4
         .set    PERIODS_CLOCKS, 60000           /* four periods of 100 us at 150 MHz */
         .set    SLACK, 1000                     /* the RDTSC's distance from each interrupt varies by this */
 
@@ -75,9 +74,8 @@ flat:   movw    $DATA, %ax
         ja      fail
         movl    $ok, %esi
         call    print
-        movl    $1, %eax
-        outl    %eax, $FRAME
-        jmp     .
+        cli
+        hlt
 
 /* the timer's interrupt: channel 0's STATUS cleared (its level dropped), line 0 ended, counted */
 tick:   pushl   %eax

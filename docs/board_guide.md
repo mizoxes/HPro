@@ -93,7 +93,7 @@ training. Without it the DDR4 is dead and the core has no memory.
 
 ```sh
 ~/Xilinx/2026.1/Vivado/bin/xsdb tools/quake_board.tcl tcp:localhost:3121 \
-    build/vivado/quake_board build/quake 70 build/quake_board/board
+    build/vivado/quake_board_dc build/quake_real_time build/quake_board/board
 ```
 
 **xsdb** is AMD's scriptable debugger (Tcl). It talks through hw_server to the
@@ -129,15 +129,14 @@ map, halt and start processors, and program the PL. The script, step by step:
 
    A detail that cost a run: args.txt must end in a NUL, not a newline, or Quake
    reads past its arguments (printf 'quake +timedemo demo1\0').
-9. **Start**: the frame to stop at goes into the control block (18004h), then
-   `mwr` 1 into the control word (18000h): the core leaves reset and runs.
-10. **Watch**: the script polls the frame count (18008h) every 200 ms and
-    prints each frame's clocks (from 1801Ch, the clock count when the frame
-    ended). At the stop frame the board holds the core's frame OUT unanswered,
-    so the core waits (`paused`) and the screen in VRAM is that frame's.
+9. **Start**: `mwr` 1 into the control word (18000h): the core leaves reset
+   and runs.
+10. **Watch**: every 200 ms the script prints the console's new characters
+    (the ring at 14000h, its count at 18014h), so a timedemo's rate appears as
+    Quake prints it, until the core halts (18018h): Quake halts at its end (a
+    timedemo's, Sys_Quit, Sys_Error's).
 11. **Read**: `mrd -bin` copies VRAM (64 KB), the palette (1 KB) and the
     console ring to files, plus the clock and instruction counts.
-12. **Go on**: writing the control word with bit 1 clear ends the pause.
 
 Then `python3 tools/quake_board.py build/quake_board/board` turns vram.bin and
 palette.bin into screen.png and prints the console.
@@ -146,17 +145,17 @@ palette.bin into screen.png and prints the console.
 
 | offset | what |
 |---|---|
-| 00000-0FFFF | VRAM, 320x200 bytes (readable while the core is paused or held) |
+| 00000-0FFFF | VRAM, 320x200 bytes (read in the clocks the core leaves the display controller free) |
 | 10000-103FF | the palette, 256 words of 00RRGGBBh |
 | 14000-17FFF | the console ring, a character a word |
-| 18000 | control: bit 0 run (set: the core starts, counts cleared; clear: reset), bit 1 paused (write 0: go on) |
-| 18004 | the frame to stop at (0: none) |
-| 18008 | the frame count (Quake's OUT B4h) |
+| 18000 | control: bit 0 run (set: the core starts, counts cleared; clear: reset) |
 | 1800C | clocks since the start |
 | 18010 | instructions retired |
 | 18014 | console characters written |
 | 18018 | bit 0: the core halted |
-| 1801C | the clock count as the last frame ended |
+
+The board keeps no frame count: Quake's rate is its own, timedemo's (section
+5); the testbenches count frames by Quake's OUT B4h, which the board ignores.
 
 ### How the core talks back
 
@@ -169,8 +168,8 @@ the i486 bus, as on a PC:
 - **VRAM** (E0000000h-E000FFFFh): block RAM in the fabric, uncached, so every
   pixel write reaches it.
 - **I/O ports**: HSoC's interrupt controller (20h-3Fh) and interval timer
-  (40h-7Fh, a 1 MHz reference); OUT B0h a console character, OUT B4h the
-  frame count, OUT 144h and 148h the palette.
+  (40h-7Fh, a 1 MHz reference); OUT B0h a console character, OUT 144h and
+  148h the palette (OUT B4h, the testbenches' frame count, ignored).
 
 The host sees the effects in the window above.
 
@@ -180,15 +179,13 @@ Quake's default binary (D12's, byte for byte) advances 1/72 s a frame whatever
 the clock, so its fps is computed as 150 MHz / clocks a frame. `make
 quake_real_time` (C renderer) and `make quake_asm_real_time` (id's assembly
 renderer) build Quake reading time from the board's HIT, so timedemo's last
-line is the real rate. Give their build directory as the QUAKE_DIR and 0 as
-the frame (no stop): demo1's 969 frames ran at 34.0 fps (C) and 45.4 fps
+line is the real rate. Give their build directory as the QUAKE_DIR: demo1's
+969 frames ran at 34.0 fps (C) and 45.4 fps
 (assembly) at 150 MHz.
 
 ## 6. Live, and the temperature
 
-- **Live**: FRAME `live` makes the script stop at every frame, save it and go
-  on; `python3 tools/quake_view.py OUT_DIR` serves it at http://localhost:8320/
-  for a Windows browser. JTAG's pace: a few frames a second.
+- **Live**: the relay streams the display to a laptop (section 7).
 - **Temperature**: the AMS's sensors, read with xsdb, change nothing:
 
   ```tcl
@@ -258,7 +255,7 @@ board's real Ethernet.
    tools/relay/build.sh build/relay
    make quake_play
    ~/Xilinx/2026.1/Vivado/bin/xsdb tools/quake_board.tcl tcp:localhost:3121 build/vivado/quake_board_dc \
-       build/quake_play 0 build/quake_board/play build/relay/relay.bin
+       build/quake_play build/quake_board/play build/relay/relay.bin
    ```
 
    The script prints the relay's state after it starts and at the end: its

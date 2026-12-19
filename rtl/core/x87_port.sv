@@ -302,9 +302,9 @@ module x87_port
                              .bounded(to_normalize.bounded), .normalized(normalized.normalized),
                              .exponent(normalized.exponent), .unbounded(normalized.unbounded));
   always_ff @(posedge clk) if (e_valid && e_iterative) iterative_tag <= e_tag;
-  // the microcoded x87's fixed-point micro-ops: a one-clock one's result now, a table's word the clock after (in
-  // the write stage, a block RAM's), MULX's and FLOATX's two clocks after
-  x87_word_t   flow_quick, flow_table_word, flow_long;
+  // the microcoded x87's fixed-point micro-ops: a one-clock one's result now, TABLEX's (a block RAM's word,
+  // registered), MULX's, FLOATX's and REDUCEX's two clocks after
+  x87_word_t   flow_quick, flow_long;
   x87_raised_t flow_quick_raised, flow_raised;
   logic        flow_special;
   always_ff @(posedge clk) begin
@@ -315,8 +315,7 @@ module x87_port
   x87_flow u_flow (.clk, .operation(x87_flow_t'(e_uop.function_code)), .immediate(e_uop.immediate),
                    .a(operand_word[0]), .b(operand_word[1]), .rounding, .overflow_masked(control[3]),
                    .underflow_masked(control[4]), .quick(flow_quick), .quick_raised(flow_quick_raised),
-                   .special(flow_special), .table_word(flow_table_word),
-                   .long_result(flow_long), .long_raised(flow_raised));
+                   .special(flow_special), .long_result(flow_long), .long_raised(flow_raised));
   assign iterative_busy = issue_valid && x87_iterative(issue_uop) || e_valid && e_iterative || divider_busy || bcd_busy
                        || function_busy;
   assign iterative_claim = divider_claim || bcd_claim || function_claim;
@@ -337,16 +336,10 @@ module x87_port
                        : quotient_finishing || converted_finishing || evaluated_finishing ? iterative_tag : e_tag;
 
   // ---- write ----
-  // (a TABLEX's word is its block RAM's, read here: w_result that word or the stage's own)
-  logic      long_finishing, w_table;
-  x87_word_t w_word;
-  assign long_finishing = sum_finishing || adjusted_finishing || flow_finishing || product_finishing
-                       || quotient_finishing || converted_finishing || evaluated_finishing;
   always_ff @(posedge clk) begin
     w_valid <= !reset && !flush && finishing_valid;
     w_tag <= finishing_tag;
-    w_table <= !long_finishing && e_flows && e_uop.function_code == 4'(FLOW_TABLEX);
-    w_word <= sum_finishing ? x87_word(sum) : adjusted_finishing ? x87_word(adjusted) : flow_finishing ? flow_long
+    w_result <= sum_finishing ? x87_word(sum) : adjusted_finishing ? x87_word(adjusted) : flow_finishing ? flow_long
             : product_finishing ? x87_word(product) : quotient_finishing ? x87_word(quotient)
             : converted_finishing ? x87_word(converted) : evaluated_finishing ? x87_word(evaluated)
             : e_flows ? flow_quick : x87_word(result);
@@ -356,5 +349,4 @@ module x87_port
               : e_flows ? flow_quick_raised : compares ? compared
               : e_uop.function_code == 4'(X87_STACK_FAULT) ? faulted : pushes_one ? tangent_one_raised : '0;
   end
-  assign w_result = w_table ? flow_table_word : w_word;
 endmodule

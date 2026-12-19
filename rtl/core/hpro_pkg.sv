@@ -750,14 +750,15 @@ package hpro_pkg;
   // does), and their immediates' bits
   typedef enum logic [3:0] {FLOW_ADDX, FLOW_SHIFTX, FLOW_NORMX, FLOW_SELECTX,   // one clock
                             FLOW_STEP,                                         // ... a flow's own (x87_step_t)
-                            FLOW_TABLEX,                                       // one (its word read in the write stage)
+                            FLOW_TABLEX,                                       // three (a block RAM, its output registered)
                             FLOW_MULX, FLOW_FLOATX, FLOW_REDUCEX               // three, the adder's
                            } x87_flow_t;
   // a flow's own steps (FLOW_STEP's immediate, its low five bits), each a flow's: FPATAN's, the sine's and
   // cosine's (docs/notes/m8_flows.md)
   typedef enum logic [4:0] {STEP_ATAN_CLASS, STEP_ATAN_P, STEP_ATAN_Q, STEP_ATAN_K, STEP_ATAN_NUM, STEP_ATAN_NORM,
                             STEP_ATAN_BASE, STEP_ATAN_DONE,
-                            STEP_TRIG_CLASS, STEP_TRIG_X, STEP_TRIG_T, STEP_TRIG_LEAD
+                            STEP_TRIG_CLASS, STEP_TRIG_X, STEP_TRIG_T, STEP_TRIG_LEAD,
+                            STEP_TAN_NORM
                            } x87_step_t;
   // TABLEX's tables (its immediate): the reciprocal seed (RECIPROCAL_TABLE), the arctangent's A_k
   // (ARCTANGENT_TABLE, k = a's bits 82:70, to 4096), the sine's and cosine's S' and C' (SINE_TABLE and
@@ -771,7 +772,7 @@ package hpro_pkg;
   localparam int FLOW_COSINE = 5;               // TRIG_CLASS, REDUCEX: the function the cosine (else the sine)
   localparam int FLOW_BRANCHES = 6;             // TRIG_CLASS: its class answers the sequencer (x87_port's `classed`)
   // the instructions the sequencer gives as flows (x87_flows.sv)
-  typedef enum logic [1:0] {FLOWS_FPATAN, FLOWS_FSIN, FLOWS_FCOS, FLOWS_FSINCOS} x87_flows_t;
+  typedef enum logic [2:0] {FLOWS_FPATAN, FLOWS_FSIN, FLOWS_FCOS, FLOWS_FSINCOS, FLOWS_FPTAN} x87_flows_t;
   localparam int FLOW_COMPLEMENT = 0;           // MULX: b as 2 - b
   localparam int FLOW_HALVED = 1;               // ... both factors halved
   localparam int FLOW_CONSTANT_B = 2;           // ... b a constant (bits 7:4 which, 8 negated: flow_constant_t)
@@ -1030,14 +1031,14 @@ package hpro_pkg;
     raises_x87 = uop.kind == KIND_X87 || uop.x87_format != X87_FORMAT_NONE
               || uop.kind == KIND_X87_FLOW && (uop.function_code == 4'(FLOW_FLOATX) || flow_classes(uop));
   endfunction
-  // an x87 micro-op's latency: the clocks from its grant to its consumer's (the adder's 3, the flows' MULX,
-  // FLOATX and REDUCEX 3, the multiplier's 5, else 1); a long one's (more than 1) consumers are woken by the port, three
+  // an x87 micro-op's latency: the clocks from its grant to its consumer's (the adder's 3, the flows' TABLEX,
+  // MULX, FLOATX and REDUCEX 3, the multiplier's 5, else 1); a long one's (more than 1) consumers are woken by the port, three
   // clocks before it writes. The iterative units' (x87_iterative: the divider's, the BCD unit's, the
   // transcendental unit's) are known only in the port: they claim their writes there
   function automatic logic [2:0] x87_latency(input uop_t uop);
     if (uop.kind == KIND_X87_FLOW)
-      x87_latency = uop.function_code == 4'(FLOW_MULX) || uop.function_code == 4'(FLOW_FLOATX)
-                    || uop.function_code == 4'(FLOW_REDUCEX) ? 3'd3 : 3'd1;
+      x87_latency = uop.function_code == 4'(FLOW_TABLEX) || uop.function_code == 4'(FLOW_MULX)
+                    || uop.function_code == 4'(FLOW_FLOATX) || uop.function_code == 4'(FLOW_REDUCEX) ? 3'd3 : 3'd1;
     else if (uop.kind != KIND_X87) x87_latency = 3'd1;
     else
       case (uop.function_code)
