@@ -2644,3 +2644,9 @@ programs in core_random, D21's rows, mutants.
   trusted network, a tunnel gives HTTPS. Checked with two signed-in clients and the board's port listened to:
   refusals before sign-in and to the non-holder, the hand-over, the releases at release and at the timeout,
   and a frame through.
+  *Checked on the board (2026-12-19): the long steps at 150 MHz* (build/vivado/quake_board_guarded, slack
+  +0.037 ns, its worst path the gshare's read into the return stack's: the x87 port's no longer among them):
+  `timedemo demo1` 969 frames, 21.4 seconds, **45.3 fps**, in 3,365,335,953 clocks (M8d's 3,336,876,354: the
+  long steps 0.85% more clocks; the unit's run before M8 3,360,933,270). M8 is whole on the board at 150 MHz.
+  *Decided: the 200 MHz campaign starts from a bitstream at 200 MHz* (QUAKE_BOARD_DIVIDE=6): its failing paths,
+  counted by block, say which to cut first, as the flow unit's did at 150.
