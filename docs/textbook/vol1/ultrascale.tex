@@ -2,11 +2,641 @@
 \chapter{The Zynq UltraScale+ ZU7EV}
 \label{ch:ultrascale}
 
+\Cref{ch:fpga} took the fabric apart one resource at a time, as if an FPGA were nothing but its LUTs,
+flip-flops, RAMs and wires. The chip HPro runs in is more than that. It is a \term{Zynq UltraScale+
+MPSoC} (multiprocessor system on chip): one die that holds, beside the programmable fabric, a complete
+computer made of hard silicon, with ARM processors, a DDR4 memory controller and the usual peripherals.
+The two halves have names that every document about the part uses: the \term{programmable logic} (PL) is
+the fabric, and the \term{processing system} (PS) is the computer. This chapter describes both and the
+ports by which they talk, and ends with the part's numbers and how HPro uses them.
+
+The part on HPro's board, the ZCU104, is the \texttt{xczu7ev-ffvc1156-2-e}. Its name reads from left to
+right. \texttt{xc} marks a Xilinx (now AMD) commercial part. \texttt{zu7} is the Zynq UltraScale+ family
+member 7, which fixes the size of its fabric. \texttt{ev} is the variant: the CG parts have two A53
+application cores and no graphics processor, the EG parts four A53s and a graphics processor, and the EV
+parts add to the EG a hard video codec unit. \texttt{ffvc1156} is the package, a flip-chip ball grid array
+with 1156 balls. \texttt{-2} is the speed grade: the same design is faster in a \texttt{-3} part and slower
+in a \texttt{-1}, and every delay in this book's timing reports is a \texttt{-2}'s. The last letter,
+\texttt{e}, is the temperature range, extended, for which the delays are characterized. The die is made in
+a \SI{16}{\nano\meter} FinFET process.
+
 \section{The programmable logic}
+\label{sec:us-pl}
+
+\subsection{Columns and clock regions}
+
+The fabric of \cref{ch:fpga} is not a uniform sea of CLBs. Each kind of resource is built as a
+\emph{column}: a strip that runs the height of the die, made of one kind of tile repeated. A column of
+CLBs is followed by a few more CLB columns, then a column of block RAMs, more CLBs, a column of DSP
+slices, and so on across the die, with the UltraRAM columns, the I/O columns and the columns of clock
+managers in between (\cref{fig:columns}). Columns are why the carry chain of \cref{sec:fpga-carry} runs
+upwards, why a cascade of block RAMs or DSP slices joins neighbours above and below, and why a design
+that needs many block RAMs in one place cannot have them: the RAMs it gets are in their columns, at fixed
+distances from the logic that uses them, and the wires in between are part of every path through them.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1cm, y=1cm, lbl/.style={font=\scriptsize},
+    col/.style={draw=black!50, minimum width=4mm, minimum height=60mm, inner sep=0pt, anchor=south west}]
+  % columns, left to right: I/O, clocking, CLB, block RAM, DSP, UltraRAM, ...
+  \foreach \f [count=\n from 0] in {black!25, violet!25, hprolight, hprolight, warn!25, hprolight, hprolight,
+      green!25, hprolight, hprolight, orange!40, hprolight, hprolight, warn!25, hprolight, hprolight, green!25,
+      hprolight, hprolight, hprolight, warn!25, hprolight, hprolight, green!25, hprolight, black!25} {
+    \node[col, fill=\f] at ({\n*0.4},0) {};
+  }
+  % clock regions: horizontal bands
+  \foreach \y in {2,4} \draw[thick, hpro, densely dashed] (-0.1,\y) -- (10.5,\y);
+  \node[lbl, anchor=west, text=hpro, align=left] at (10.6,3.0) {a clock region:\\a band of rows,\\cut into a few\\regions across};
+  \draw[decorate, decoration={brace, amplitude=3pt}] (10.5,3.95) -- (10.5,2.05);
+  % legend
+  \begin{scope}[shift={(1.6,-0.9)}]
+    \foreach \f/\t/\x/\y in {hprolight/CLB/0/0, warn!25/block RAM/2.6/0, green!25/DSP/5.2/0,
+                             orange!40/UltraRAM/0/-0.5, black!25/I{/}O/2.6/-0.5, violet!25/clocking/5.2/-0.5} {
+      \fill[\f] (\x,\y) rectangle ++(0.3,0.3);
+      \draw[black!50] (\x,\y) rectangle ++(0.3,0.3);
+      \node[lbl, anchor=west] at (\x+0.35,\y+0.15) {\t};
+    }
+  \end{scope}
+  \draw[->, >={Stealth[length=1.4mm]}] (1.2,6.3) -- (1.2,6.9) node[above, lbl] {a carry chain or a cascade runs up a column};
+\end{tikzpicture}
+\caption{The fabric is built in columns, each of one kind of tile repeated the height of the die. The
+order and the proportions here are schematic, not the ZU7EV's actual floorplan. The die is also divided
+into clock regions, each with its own share of the clock network.}
+\label{fig:columns}
+\end{figure}
+
+The die is also divided the other way, into \term{clock regions}: rectangles a fixed number of rows tall
+(60 CLBs in UltraScale+) and a few columns wide, numbered \(X\)\,\(Y\) from the bottom left. Each region
+has its own horizontal clock routing and distribution (\cref{sec:fpga-clocking}), and a clock reaches a
+region only if some flip-flop there needs it. Vivado's report on HPro's clock lists where its loads are
+(\signal{build/vivado/quake\_board\_guarded/clockInfo.txt}): the core's clock starts from the rectangle
+\texttt{X0Y0:X3Y5}, four regions across and six up, and has loads in twenty of those twenty-four. The four
+it does not reach, \texttt{X0Y0} to \texttt{X0Y3}, are a column of the bottom-left corner; on a Zynq
+UltraScale+ die that corner is where the processing system sits, so there is no fabric there to clock.
+
+Distances in the column grid are what the routed timing reports of \cref{ch:timing} measure. Every site
+has coordinates of its own kind: \texttt{SLICE\_X64Y311} is the slice in CLB column 64, row 311;
+\texttt{RAMB36\_X3Y14} is the fourteenth block RAM up the fourth block RAM column. A path whose report
+shows its slices jumping from \texttt{X18} to \texttt{X78} (the \texttt{quake\_board\_200b} build's worst
+path, \cref{tab:hprowns}) has crossed a large part of the die, and its route delay says so.
+
+\subsection{UltraRAM}
+\label{sec:us-uram}
+
+UltraScale+ adds one memory that \cref{ch:fpga} did not describe, because only some parts have it: the
+\term{UltraRAM}, primitive \texttt{URAM288}. It is a larger, simpler RAM than the block RAM:
+\begin{itemize}
+\item \num{288} Kb, organized as \num{4096} words of 72 bits, a fixed shape: no other widths;
+\item two ports, A and B, each doing one read or one write a clock, but both on \emph{one} clock;
+\item nine byte write enables, one for each 8 of the 72 bits, and an optional error-correcting code (64
+data bits and 8 check bits);
+\item optional pipeline registers on its output, and dedicated cascade wires up its column, so that many
+UltraRAMs can form one deep memory without fabric multiplexers;
+\item no initial contents: it starts at zero after configuration (``the RAM's at configuration'', in the
+words of HPro's wrapper below), whatever the design asks for.
+\end{itemize}
+The UltraRAM is eight times a \texttt{RAMB36E2}, and its single clock and fixed width are the price. A
+cache's data, a large frame buffer or a deep FIFO in one clock domain fits it well; a ROM, a RAM that needs
+initial contents or a crossing between two clocks does not.
+
+\begin{inhpro}[breakable]
+HPro's L2 cache (\signal{rtl/bringup/l2\_cache.sv}) is the largest memory in the fabric: 1~MB of
+32-byte lines, four ways of \num{8192} lines, its data ``in UltraRAM as two 128-bit halves'' through the
+wrapper \signal{rtl/lib/ultra\_ram.sv}, its tags in block RAM. The wrapper describes ``a simple dual-port
+RAM of 128-bit words with byte enables'', whose read data is ``the captured word two clocks later (the
+RAM's own register, then its output register: UltraRAM's timing at the core's clock)''.
+
+The arithmetic of the fit: each way holds \(8192 \times 2 = \num{16384}\) words of 128 bits. A
+\texttt{URAM288} is \num{4096} deep and 72 bits wide, so one way takes \(\num{16384}/\num{4096} = 4\)
+UltraRAMs deep and \(\lceil 128/72 \rceil = 2\) wide, eight in all, and the four ways 32. The routed board
+design uses 33 of the device's 96 (\signal{build/vivado/quake\_board\_guarded/quake\_top.util}). In block
+RAM the same 8~Mb would have taken \(8 \times 1024 / 36 \approx 228\) \texttt{RAMB36E2}s, more than the 213
+block RAM tiles the whole design uses now.
+\end{inhpro}
+
+\subsection{I/O banks}
+
+The pins of the PL are grouped in \term{I/O banks}, each with its own supply voltage, so that one bank can
+drive \SI{1.2}{\volt} DDR4 signals while another drives \SI{3.3}{\volt} LEDs. UltraScale+ has two kinds.
+\term{High-performance} (HP) banks run at up to \SI{1.8}{\volt} and are built for speed: memory interfaces,
+fast differential links, with serializers and fine delay lines in every pin (the \texttt{BITSLICE}s).
+\term{High-density} (HD) banks run at up to \SI{3.3}{\volt} and are slower and simpler: LEDs, switches,
+connectors to older logic. The ZU7EV in its 1156-ball package bonds 360 PL pins: 312 in HP banks and 48 in
+HD banks (\signal{quake\_top.util} lists 144 \texttt{HPIOB\_M}, 144 \texttt{HPIOB\_S} and 24
+\texttt{HPIOB\_SNGL}, and 24 each of \texttt{HDIOB\_M} and \texttt{HDIOB\_S}).
+
+\begin{inhpro}
+HPro uses five of the 360 (\signal{quake\_top.util}: \texttt{Bonded IOB} 5). Its constraints
+(\signal{rtl/bringup/zcu104.xdc}) put the board's \SI{300}{\mega\hertz} clock, a differential pair, on pins
+\texttt{AH18} and \texttt{AH17} of HP bank 64 with the standard \texttt{DIFF\_SSTL12} at \SI{1.2}{\volt},
+and three LEDs in HD bank 88 with \texttt{LVCMOS33} at \SI{3.3}{\volt}. Everything else the core talks to
+(memory, the network, the host) it reaches through the processing system, whose pins are its own.
+\end{inhpro}
+
+\subsection{The hard blocks}
+
+Around the fabric sit hard blocks that a design may use or ignore: 20 \term{GTH transceivers}, serial
+links of up to \SI{16.3}{\giga\bit\per\second} each for PCI Express, Ethernet or video; two PCI Express
+blocks (\texttt{PCIE40E4}); one system monitor (\texttt{SYSMONE4}) that measures the die's temperature and
+supplies; and, the EV's distinction, the \term{video codec unit} (VCU), which encodes and decodes H.264 and
+H.265 video. HPro uses none of them (\signal{quake\_top.util}: all at zero). The screen it streams to a
+browser (\cref{ch:interfacing}) leaves through the PS's Ethernet, not through a codec.
 
 \section{The processing system: A53, R5, the DDR controller}
+\label{sec:us-ps}
+
+\subsection{What is in it}
+
+The processing system is a complete computer in hard silicon, fixed when the die was made
+(\cref{fig:mpsoc}). Its parts:
+\begin{itemize}
+\item the \term{application processing unit} (APU): four ARM \term{Cortex-A53} cores, 64-bit (ARMv8-A),
+each with \SI{32}{\kilo\byte} instruction and data caches, sharing a \SI{1}{\mega\byte} L2 cache. These are
+in-order, dual-issue cores, a class below HPro in their pipeline but clocked several times faster;
+\item the \term{real-time processing unit} (RPU): two ARM \term{Cortex-R5F} cores, 32-bit, for
+deterministic control, each with its own caches and tightly coupled memory (TCM), able to run in lockstep
+as one checked core;
+\item a \term{graphics processing unit}, an ARM Mali-400 MP2, for 2D and 3D rendering;
+\item the \term{DDR memory controller}, with its PHY, for DDR4, LPDDR4, DDR3, DDR3L or LPDDR3 memory, 32 or
+64 bits wide, with an optional ECC;
+\item \SI{256}{\kilo\byte} of on-chip memory (OCM), at \texttt{FFFC0000h};
+\item peripherals: four Ethernet MACs (\term{GEM}s), USB 3.0, SD, UARTs, SPI, I\textsuperscript{2}C, CAN, a
+DisplayPort output, DMA engines, and the PS's own serial transceivers;
+\item the \term{platform management unit} (PMU) and the \term{configuration security unit} (CSU), which
+boot the chip, load the bitstream, and manage its power and security.
+\end{itemize}
+The PS is split into power domains: the \term{full-power domain} (FPD) holds the A53s, the GPU, the DDR
+controller and the fast interconnect; the \term{low-power domain} (LPD) holds the R5s, the OCM and most
+peripherals. The domains reappear in the names of the PS-PL ports (\cref{sec:us-axi}).
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[x=1cm, y=1cm, >={Stealth[length=1.3mm]}, lbl/.style={font=\scriptsize},
+    blk/.style={draw, thick, fill=hprolight, align=center, font=\scriptsize, inner sep=2pt},
+    port/.style={font=\tiny, inner sep=1pt}]
+  % the PS
+  \draw[thick, rounded corners=3pt, fill=black!3] (0,3.2) rectangle (12.4,8.6);
+  \node[font=\small\bfseries, anchor=north west] at (0.1,8.55) {Processing system (PS)};
+  % FPD
+  \draw[densely dashed, black!50] (0.2,3.4) rectangle (7.3,7.9);
+  \node[lbl, anchor=north west, text=black!60] at (0.25,7.85) {full-power domain};
+  \node[blk, minimum width=30mm, minimum height=13mm] (apu) at (1.95,6.7)
+    {APU: 4 \(\times\) Cortex-A53\\32 KB I + 32 KB D each\\1 MB shared L2};
+  \node[blk, minimum width=18mm, minimum height=13mm] (gpu) at (5.5,6.7) {GPU\\Mali-400 MP2};
+  \node[blk, minimum width=40mm, minimum height=6mm] (cci) at (2.45,5.1) {coherent interconnect (CCI)};
+  \node[blk, minimum width=18mm, minimum height=13mm, fill=warn!12] (ddrc) at (6.1,4.35) {DDR\\controller\\and PHY};
+  \node[blk, minimum width=18mm, minimum height=6mm] (fsw) at (2.45,4.0) {FPD switch};
+  \draw[thick] (apu.south) -- (apu.south |- cci.north);
+  \draw[thick] (cci.east) -- (4.85,5.1) |- (ddrc.west);
+  \draw[thick] (gpu.south) -- (gpu.south |- ddrc.north);
+  \draw[thick] (fsw.north) -- (fsw.north |- cci.south);
+  % LPD
+  \draw[densely dashed, black!50] (7.5,3.4) rectangle (12.2,7.9);
+  \node[lbl, anchor=north west, text=black!60] at (7.55,7.85) {low-power domain};
+  \node[blk, minimum width=20mm, minimum height=13mm] (rpu) at (8.75,6.7) {RPU: 2 \(\times\)\\Cortex-R5F\\with TCM};
+  \node[blk, minimum width=17mm, minimum height=13mm] (ocm) at (11.05,6.7) {OCM\\256 KB};
+  \node[blk, minimum width=44mm, minimum height=6mm] (per) at (9.85,5.1) {GEM 0--3, USB, UART, SD, \ldots};
+  \node[blk, minimum width=44mm, minimum height=6mm] (pmu) at (9.85,4.0) {PMU, CSU: boot, power, security};
+  % DDR4
+  \node[blk, fill=white, minimum width=18mm, minimum height=7mm] (ddr) at (6.75,9.35) {DDR4, 2 GB};
+  \draw[thick, <->] ([xshift=6.5mm]ddrc.north) -- ([xshift=6.5mm]ddrc.north |- ddr.south);
+  % the PL
+  \draw[thick, rounded corners=3pt, fill=hprolight!40] (0,-1.6) rectangle (12.4,1.2);
+  \node[font=\small\bfseries, anchor=south west] at (0.1,-1.55) {Programmable logic (PL)};
+  \foreach \t/\x in {CLBs/1.3, block RAM/3.1, UltraRAM/4.9, DSP/6.6, I{/}O banks/8.3, GTH/10.0} {
+    \node[blk, fill=white, minimum width=14mm, minimum height=6mm] at (\x,-0.4) {\t};
+  }
+  \node[blk, fill=white, minimum width=10mm, minimum height=6mm] at (11.5,-0.4) {VCU};
+  % ports between the halves: PL->PS (up), PS->PL (down)
+  \foreach \x/\n/\c in {0.7/HPC0/black, 1.4/HPC1/black, 2.2/ACP/black, 2.9/ACE/black} {
+    \draw[->, thick, \c] (\x,1.2) -- (\x,3.2);
+    \node[port, rotate=90, anchor=south, fill=white] at (\x,2.2) {\n};
+  }
+  \foreach \x/\n/\c in {4.6/HP0/warn, 5.3/HP1/black, 6.0/HP2/black, 6.7/HP3/black} {
+    \draw[->, thick, \c] (\x,1.2) -- (\x,3.2);
+    \node[port, rotate=90, anchor=south, fill=white, text=\c] at (\x,2.2) {\n};
+  }
+  \foreach \x/\n/\c in {7.7/HPM0\_FPD/warn, 8.4/HPM1\_FPD/black, 10.4/HPM0\_LPD/black} {
+    \draw[<-, thick, \c] (\x,1.2) -- (\x,3.2);
+    \node[port, rotate=90, anchor=south, fill=white, text=\c] at (\x,2.2) {\n};
+  }
+  \draw[->, thick] (11.2,1.2) -- (11.2,3.2);
+  \node[port, rotate=90, anchor=south, fill=white] at (11.2,2.2) {LPD};
+  \node[lbl, align=center] at (3.75,2.2) {PL\\\(\to\)\\PS};
+  \node[lbl, align=center] at (9.4,2.2) {PS\\\(\to\)\\PL};
+  % clocks, interrupts
+  \draw[<-, thick, black!60] (12.0,1.2) -- (12.0,3.2);
+  \node[port, rotate=90, anchor=south, fill=white, text=black!60] at (12.0,2.2) {pl\_clk0};
+\end{tikzpicture}
+\caption{The Zynq UltraScale+ MPSoC, simplified: the processing system above, the programmable logic
+below, and the AXI ports between them, named for the side that starts the transactions (arrow: from master
+to slave). HPro uses the two in red: \texttt{HP0}, by which the core reaches DDR4, and \texttt{HPM0\_FPD},
+by which the PS reaches the board's host window (\signal{docs/board\_guide.md}).}
+\label{fig:mpsoc}
+\end{figure}
+
+\subsection{The PS as configured on HPro's board}
+
+The PS is configured, not programmed: its clocks, its pin functions and its DDR4 timing are register
+settings that the first-stage boot code, or the debugger, writes before anything runs. In Vivado these
+settings live in the block design's PS block, starting from the ZCU104's preset, and Vivado exports them
+twice: inside the platform file, and as an initialization script, \signal{psu\_init.tcl}. HPro's build
+script (\signal{tools/quake\_board.sh}) extracts it, and its deploy script (\signal{tools/quake\_board.tcl})
+runs it from the debugger: ``the PS comes up as configured, DDR4 included''. The script's writes ``set the
+PLLs and clocks, the MIO pin functions, and above all the DDR4 controller and its PHY training. Without it
+the DDR4 is dead and the core has no memory'' (\signal{docs/board\_guide.md}).
+
+\begin{inhpro}[breakable]
+The settings of HPro's routed board design, read from the PS block Vivado generated for it (in
+\signal{build/vivado/quake\_board\_guarded}, the file
+\signal{bd/ps/ip/ps\_ps\_e\_0/hdl/zynq\_ultra\_ps\_e\_v3\_5\_9.v}):
+
+\smallskip
+\begin{tabular}{@{}ll@{}}
+\texttt{PSU\_\_CRF\_APB\_\_ACPU\_CTRL\_\_ACT\_FREQMHZ} & \texttt{1200} \quad (the A53s)\\
+\texttt{PSU\_\_CRL\_APB\_\_CPU\_R5\_CTRL\_\_ACT\_FREQMHZ} & \texttt{500} \quad (the R5s)\\
+\texttt{PSU\_\_CRF\_APB\_\_GPU\_REF\_CTRL\_\_ACT\_FREQMHZ} & \texttt{500} \quad (the GPU)\\
+\texttt{PSU\_\_CRL\_APB\_\_PL0\_REF\_CTRL\_\_ACT\_FREQMHZ} & \texttt{100} \quad (\texttt{pl\_clk0})\\
+\texttt{PSU\_\_DDRC\_\_SPEED\_BIN} & \texttt{DDR4\_2133P}\\
+\texttt{PSU\_\_DDRC\_\_BUS\_WIDTH} & \texttt{64}\\
+\texttt{PSU\_\_DDRC\_\_DRAM\_WIDTH}, \texttt{DEVICE\_CAPACITY} & \texttt{16}, \texttt{4096}\\
+\texttt{PSU\_\_DDRC\_\_CL}, \texttt{CWL} & \texttt{15}, \texttt{14}\\
+\texttt{PSU\_\_DDRC\_\_ECC} & \texttt{Disabled}\\
+\end{tabular}
+
+\smallskip
+The A53s run at \SI{1.2}{\giga\hertz}, which the relay confirms by its cycle counter (``the CPU's cycle
+counter, 1.2 GHz'', \signal{docs/arm\_bridge.md}).
+\end{inhpro}
+
+\begin{example}
+What memory is on the board, and how fast can it be? The bus is 64 bits wide and each DRAM chip 16
+(\texttt{DRAM\_WIDTH}), so there are \(64/16 = 4\) chips side by side. Each holds \num{4096} Mb
+(\texttt{DEVICE\_CAPACITY}), so the memory is \(4 \times 4096 = \num{16384}\) Mb \(= 2\)~GB, the board's
+2~GB of \signal{docs/board\_guide.md}. DDR4-2133 moves \num{2133} million transfers a second on each data
+pin (two a clock of \SI{1066}{\mega\hertz}), so the peak is
+\[
+  \num{2133e6} \times 8~\text{bytes} \approx \SI{17.1}{\giga\byte\per\second}.
+\]
+The \texttt{CL} of 15 is the CAS latency in memory clocks: \(15 / \SI{1066}{\mega\hertz} \approx
+\SI{14.1}{\nano\second}\) from a read command to its first data, to which the controller, the
+interconnect and, on a closed row, the row's activation add their own time. That is why a DRAM is fast in
+bursts and slow to answer: a read of one line costs tens to a hundred nanoseconds, its data then streams.
+\end{example}
+
+\subsection{What HPro uses the PS for}
+
+HPro's core does not run on the ARMs; it \emph{is} the processor, built in the PL. The PS serves it in
+three ways (\signal{docs/board\_guide.md}, \signal{docs/arm\_bridge.md}):
+\begin{itemize}
+\item its \textbf{DDR4 controller} is the core's main memory: the core's address 0 is DDR4's
+\texttt{10000000h} (\texttt{DDR\_BASE} in \signal{rtl/bringup/quake\_board.sv}), reached through the port
+\texttt{HP0};
+\item its \textbf{A53 core 0} runs the relay, ``a bare-metal program \ldots{} no operating system, no
+library, one C file'', loaded into the OCM at \texttt{FFFC0000h}, ``with the MMU and the data cache off, so
+every load and store goes straight to the device or memory it names'';
+\item its \textbf{GEM3} Ethernet MAC, driven by the relay, carries the core's network frames, keyboard and
+mouse bytes, and the screen (\cref{ch:interfacing}).
+\end{itemize}
+The other three A53s, the R5s and the GPU are not used by HPro's current board design (as far as its
+scripts and documents show: none of them starts a program there).
+
+\begin{onthebench}
+The relay measured what crossing from the PS into the fabric costs (\signal{docs/arm\_bridge.md}):
+``a read through the host window takes about 120 ns, an OCM read 87 ns, an OCM write 16 ns.'' At
+\SI{1.2}{\giga\hertz}, \SI{120}{\nano\second} is about 144 of the A53's clocks for one 32-bit word from the
+fabric. A write is cheaper than a read because it is \emph{posted}: the core hands it to the interconnect
+and goes on, while a read must wait for its data to come back. With such a bus a bare-metal loop moves a
+\num{1514}-byte Ethernet frame ``in about 50 us''.
+\end{onthebench}
 
 \section{AXI and the PS-PL ports}
+\label{sec:us-axi}
+
+\subsection{AXI in one page}
+
+Every port between the PS and the PL, and most buses inside the PS, speak \term{AXI} (Advanced eXtensible
+Interface), ARM's on-chip bus protocol, in its fourth version, AXI4. A transaction runs between a
+\term{master}, which starts it, and a \term{slave}, which answers. AXI4 splits it over five independent
+\term{channels}, each a bundle of signals flowing one way:
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+channel & direction & carries \\
+\midrule
+read address (\texttt{AR}) & master \(\to\) slave & address, length, size, burst type, ID \\
+read data (\texttt{R}) & slave \(\to\) master & data, response, last-beat flag, ID \\
+write address (\texttt{AW}) & master \(\to\) slave & address, length, size, burst type, ID \\
+write data (\texttt{W}) & master \(\to\) slave & data, byte strobes, last-beat flag \\
+write response (\texttt{B}) & slave \(\to\) master & response, ID \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Every channel has the same \term{handshake}. The sender raises \signal{VALID} when its signals hold a
+transfer; the receiver raises \signal{READY} when it can take one; a transfer happens at every rising clock
+edge at which both are high. Two rules make the handshake safe to build: a sender must not wait for
+\signal{READY} before raising \signal{VALID} (otherwise two sides that each wait for the other would
+deadlock), and once \signal{VALID} is up the sender must hold it, and its signals unchanged, until the
+transfer happens. The receiver, on the other hand, may raise and drop \signal{READY} as it likes. Because
+\signal{READY} is the only signal that flows backwards, each channel can be cut by a register stage (a
+\emph{register slice}) without changing its behaviour: this is how long AXI connections are pipelined for
+timing (\cref{sec:timing-pipe}).
+
+A transaction moves a \term{burst} of one or more \emph{beats}, one data transfer each. The address channel
+says how many (\signal{AxLEN}, the number of beats minus one), how many bytes each beat carries
+(\signal{AxSIZE}, as a power of two), and how the address advances (\signal{AxBURST}): \texttt{FIXED} keeps
+it (a FIFO's port), \texttt{INCR} adds the beat size each beat, and \texttt{WRAP} adds it but wraps around
+at a boundary of (beats \(\times\) size) bytes, which is what a cache line fill needs: the word the
+processor asked for first, the rest of the line after it. An \texttt{INCR} burst may have up to 256 beats,
+a \texttt{WRAP} burst 2, 4, 8 or 16, and no burst may cross a 4~KB boundary. A write's data channel adds
+\signal{WSTRB}, one bit per byte lane, which says which bytes of the beat to write, so a narrow write
+travels on a wide bus.
+
+The channels are independent, and ordering is only promised among transactions of the same ID in the same
+direction: reads with one ID come back in order, writes with one ID are answered in order, but nothing
+orders a read after an earlier write. A master that reads what it has just written must wait for the
+write's response first, or keep track itself.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[x=1cm, y=1cm, lbl/.style={font=\scriptsize}, sig/.style={font=\scriptsize\ttfamily, anchor=east}]
+  \def\T{1.2}
+  % clock
+  \node[sig] at (-0.2,6.0) {ACLK};
+  \foreach \i in {0,...,6} {
+    \draw (\i*\T,5.8) -- (\i*\T,6.2) -- (\i*\T+\T/2,6.2) -- (\i*\T+\T/2,5.8) -- (\i*\T+\T,5.8);
+  }
+  \foreach \i in {1,...,6} \draw[black!25] (\i*\T,-0.3) -- (\i*\T,5.8);
+  % ARVALID: high from 0.5T to edge 2 (handshake at edge 2)
+  \node[sig] at (-0.2,5.2) {ARVALID};
+  \draw (0,5.0) -- (0.6*\T,5.0) -- (0.6*\T,5.4) -- (2.1*\T,5.4) -- (2.1*\T,5.0) -- (7*\T,5.0);
+  \node[sig] at (-0.2,4.5) {ARREADY};
+  \draw (0,4.3) -- (1.6*\T,4.3) -- (1.6*\T,4.7) -- (2.1*\T,4.7) -- (2.1*\T,4.3) -- (7*\T,4.3);
+  % ARADDR etc.
+  \node[sig] at (-0.2,3.8) {ARADDR};
+  \draw (0,3.8) -- (0.55*\T,3.8);
+  \draw (0.55*\T,3.8) -- (0.65*\T,4.0) -- (2.05*\T,4.0) -- (2.15*\T,3.8) -- (2.05*\T,3.6) -- (0.65*\T,3.6) -- cycle;
+  \draw (2.15*\T,3.8) -- (7*\T,3.8);
+  \node[font=\tiny\ttfamily] at (1.35*\T,3.8) {...30h};
+  \node[sig] at (-0.2,3.1) {ARLEN/BURST};
+  \draw (0,3.1) -- (0.55*\T,3.1);
+  \draw (0.55*\T,3.1) -- (0.65*\T,3.3) -- (2.05*\T,3.3) -- (2.15*\T,3.1) -- (2.05*\T,2.9) -- (0.65*\T,2.9) -- cycle;
+  \draw (2.15*\T,3.1) -- (7*\T,3.1);
+  \node[font=\tiny\ttfamily] at (1.35*\T,3.1) {1, WRAP};
+  % R channel: beats at edges 5 and 6
+  \node[sig] at (-0.2,2.2) {RVALID};
+  \draw (0,2.0) -- (4.6*\T,2.0) -- (4.6*\T,2.4) -- (6.1*\T,2.4) -- (6.1*\T,2.0) -- (7*\T,2.0);
+  \node[sig] at (-0.2,1.5) {RREADY};
+  \draw (0,1.7) -- (7*\T,1.7);
+  \node[sig] at (-0.2,0.8) {RDATA};
+  \draw (0,0.8) -- (4.55*\T,0.8);
+  \draw (4.55*\T,0.8) -- (4.65*\T,1.0) -- (5.05*\T,1.0) -- (5.15*\T,0.8) -- (5.05*\T,0.6) -- (4.65*\T,0.6) -- cycle;
+  \draw (5.15*\T,0.8) -- (5.25*\T,1.0) -- (6.05*\T,1.0) -- (6.15*\T,0.8) -- (6.05*\T,0.6) -- (5.25*\T,0.6) -- cycle;
+  \draw (6.15*\T,0.8) -- (7*\T,0.8);
+  \node[font=\tiny\ttfamily] at (4.85*\T,0.8) {30h};
+  \node[font=\tiny\ttfamily] at (5.65*\T,0.8) {20h};
+  \node[sig] at (-0.2,0.1) {RLAST};
+  \draw (0,-0.1) -- (5.6*\T,-0.1) -- (5.6*\T,0.3) -- (6.1*\T,0.3) -- (6.1*\T,-0.1) -- (7*\T,-0.1);
+  % edges of transfer
+  \foreach \i/\t in {2/address taken, 5/beat 1, 6/beat 2} {
+    \fill[warn] (\i*\T,6.2) circle (1.3pt);
+    \node[lbl, text=warn, anchor=south] at (\i*\T,6.25) {\t};
+  }
+  \node[lbl, align=center, anchor=north] at (3.5*\T,-0.45) {the DDR4 behind the port answers some clocks later};
+\end{tikzpicture}
+\caption{An AXI read as HPro's L2 makes it (\signal{rtl/bringup/l2\_cache.sv}): one address transfer with
+\texttt{ARLEN} = 1 (two beats), \texttt{ARSIZE} = 4 (16 bytes a beat) and a \texttt{WRAP} burst, then two
+data beats, the asked-for half of the 32-byte line first. A transfer happens at each edge where
+\texttt{VALID} and \texttt{READY} are both high (red dots). The latency drawn is illustrative.}
+\label{fig:axiread}
+\end{figure}
+
+\begin{inhpro}[breakable]
+HPro's board is an AXI master on \texttt{HP0}. Its L2 reads a missing 32-byte line ``as one WRAP burst of
+two 128-bit beats, the asked-for half first'' (\signal{rtl/bringup/l2\_cache.sv}):
+\begin{lstlisting}[language=SystemVerilog, numbers=none, basicstyle=\ttfamily\scriptsize]
+assign m_axi_araddr = DDR_BASE + {6'd0, line, 4'd0};
+assign m_axi_arlen = 8'd1;                        // two beats
+assign m_axi_arburst = 2'b10;                     // WRAP: the asked-for half first
+assign m_axi_arsize = 3'd4;                       // 16 bytes a beat
+\end{lstlisting}
+A write, in the words of \signal{rtl/bringup/quake\_board.sv}, is ``one beat to DDR4 with its dword's
+strobes'': the core's 32-bit dword is copied into all four lanes of the 128-bit beat, and \signal{WSTRB} picks the bytes:
+\begin{lstlisting}[language=SystemVerilog, numbers=none, basicstyle=\ttfamily\scriptsize]
+assign m_axi_wdata = {4{bus_d_out}};
+assign m_axi_wstrb = {12'd0, write_lanes} << (4 * dword[1:0]);
+\end{lstlisting}
+Up to eight writes (\texttt{POSTED}) await their responses, all with one ID, so in order. And because, in
+the file's words, ``AXI orders no read after a write, the L2 asks DDR4 for no line one of them is to'': the
+ordering rule of the previous page, kept by the master.
+\end{inhpro}
+
+\subsection{The PS-PL ports}
+
+The PS offers the fabric a set of AXI ports, each named for the side that is master and for the domain it
+enters (\cref{tab:psports}). The ports whose name begins with \texttt{S\_AXI} are slaves in the PS: the PL
+is master and reaches the PS's memory through them. The ports whose name begins with \texttt{M\_AXI} are
+masters in the PS: the PS's processors reach the PL through them, at fixed windows of their address map.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}llp{7.3cm}@{}}
+\toprule
+port & master & what it is for \\
+\midrule
+\texttt{S\_AXI\_HP0..3\_FPD} & PL & high performance: four ports into DDR4 and the PS, not cache-coherent \\
+\texttt{S\_AXI\_HPC0..1\_FPD} & PL & as HP, but through the coherent interconnect: coherent with the A53s' caches \\
+\texttt{S\_AXI\_ACP\_FPD} & PL & accelerator coherency port: into the A53s' L2 cache itself \\
+\texttt{S\_AXI\_ACE\_FPD} & PL & a full coherent master: the PL may hold cached copies of its own \\
+\texttt{S\_AXI\_LPD} & PL & into the low-power domain (OCM, R5s' memory) \\
+\texttt{M\_AXI\_HPM0..1\_FPD} & PS & the A53s (and the PS's other masters) to the PL, two windows \\
+\texttt{M\_AXI\_HPM0\_LPD} & PS & the same from the low-power domain, the R5s' natural port \\
+\bottomrule
+\end{tabular}
+\caption{The Zynq UltraScale+ PS-PL AXI ports. The HP, HPC and HPM ports are 32, 64 or 128 bits wide as
+configured. In Vivado's configuration names the PL-to-PS ports are \texttt{SAXIGP0} to \texttt{SAXIGP6}
+(\texttt{SAXIGP2} is \texttt{HP0}) and the PS-to-PL ports \texttt{MAXIGP0} to \texttt{MAXIGP2}
+(\texttt{MAXIGP0} is \texttt{HPM0\_FPD}).}
+\label{tab:psports}
+\end{table}
+
+Each port has its own clock, supplied by the PL, so the fabric decides the port's clock and the PS crosses
+into its own clocks inside the port with asynchronous FIFOs (\cref{sec:seq-cdc}). The PS also offers the
+fabric up to four clocks of its own (\texttt{pl\_clk0} to \texttt{pl\_clk3}), interrupts in both directions,
+and resets. And until the PS releases them, the PS-PL signals are \emph{isolated}: the debugger or the boot
+code must remove the isolation after loading the bitstream, which HPro's deploy script does with
+\texttt{psu\_ps\_pl\_isolation\_removal}: before it, ``AXI traffic between the halves goes nowhere''
+(\signal{docs/board\_guide.md}).
+
+\begin{inhpro}[breakable]
+HPro opens two ports (\signal{tools/quake\_board.sh}), ``\texttt{S\_AXI\_HP0\_FPD} of 128 bits and
+\texttt{M\_AXI\_HPM0\_FPD} of 32 made external, their clocks the core's'':
+\begin{lstlisting}[language=Tcl, numbers=none, basicstyle=\ttfamily\scriptsize]
+set_property -dict {CONFIG.PSU__USE__S_AXI_GP2 1 CONFIG.PSU__SAXIGP2__DATA_WIDTH 128
+                    CONFIG.PSU__USE__M_AXI_GP0 1 CONFIG.PSU__MAXIGP0__DATA_WIDTH 32
+                    CONFIG.PSU__USE__M_AXI_GP1 0} [get_bd_cells ps_e]
+...
+set_property CONFIG.FREQ_HZ [expr {int(1200e6 / $divide)}] [get_bd_ports saxihp0_fpd_aclk]
+...
+set_property range 256K [get_bd_addr_segs {ps_e/Data/SEG_M_AXI_HPM0_FPD_0_Reg}]
+set_property offset 0xA0000000 [get_bd_addr_segs {ps_e/Data/SEG_M_AXI_HPM0_FPD_0_Reg}]
+\end{lstlisting}
+\texttt{HP0} is the core's memory: ``every line its L2 reads, every dword it writes, goes into DDR4 here''
+(\signal{docs/board\_guide.md}). \texttt{HPM0\_FPD} is the host window: \SI{256}{\kilo\byte} at
+\texttt{A0000000h} in the PS's address map, through which the debugger and the relay read and write the
+board's control block, VRAM, palette, console and network slots. Its slave in the fabric takes ``one
+transaction at a time, INCR bursts'' (\signal{rtl/bringup/quake\_board.sv}). Both ports run on the core's
+clock, \(\SI{1200}{\mega\hertz}/O_0\) as \cref{sec:fpga-clocking} derived. The PS's own \texttt{pl\_clk0}
+is enabled at \SI{100}{\mega\hertz} and appears in the timing report as \texttt{clk\_pl\_0}, but HPro's
+logic runs on its MMCM.
+\end{inhpro}
+
+\subsection{The port as a timing endpoint}
+
+To the timing analysis of \cref{ch:timing} a PS port is a hard block with setup and hold requirements on
+its pins, like a block RAM's. It has limits of its own: the timing report of HPro's board checks the
+\texttt{HPM0\_FPD} port's clock pin \texttt{PS8/MAXIGP0ACLK} against a minimum period of
+\SI{3.000}{\nano\second} (\SI{333}{\mega\hertz}), with HPro's \SI{6.666}{\nano\second} leaving
+\SI{3.666}{\nano\second} of slack (\signal{quake\_top.timing}). And the PS sits in one corner of the die,
+so a path into it may be long even with no logic at all.
+
+\begin{inhpro}
+Of the failing endpoints that the \SI{200}{\mega\hertz} build lists, 83 end at the PS's pins, 74 of
+them with zero logic levels (\signal{build/vivado/paths\_200/paths.txt}). The worst is
+\begin{lstlisting}[language={}, numbers=none, basicstyle=\ttfamily\scriptsize]
+-1.429 0 u_system/u_core/u_data_memory/u_biu/data_reg[7]/C
+         u_ps/ps_i/ps_e/inst/PS8_i/SAXIGP2WDATA[103]
+\end{lstlisting}
+a flip-flop of the core's bus interface driving bit 103 of \texttt{HP0}'s write data directly, and missing
+by \SI{1.429}{\nano\second}. With no logic on the path, the clock's \SI{5}{\nano\second} went in the
+flip-flop's clock-to-output, the wire from where the placer put it to the PS's pins, and the port's own
+requirement. In the \texttt{200b} build, placed differently, the same path missed by only
+\SI{0.041}{\nano\second} (\signal{paths\_b.txt}). Bit 7 of the dword reaches four lanes (bits
+7, 39, 71 and 103, the \texttt{\{4\{bus\_d\_out\}\}} above), so one flip-flop drives pins spread along the
+port. The cure is the one of \cref{sec:timing-pipe}: a register next to the port, or a register slice, so
+that the wire to the corner has a clock of its own.
+\end{inhpro}
+
+\begin{example}
+How fast can HPro's memory port be? \texttt{HP0} is 128 bits, 16 bytes a beat, and at HPro's
+\SI{150}{\mega\hertz} it can take at most one beat a clock on each data channel:
+\[
+  16~\text{bytes} \times \SI{150e6}{\per\second} = \SI{2.4}{\giga\byte\per\second}
+\]
+for reads, and as much again for writes, about a seventh of the DDR4's \SI{17.1}{\giga\byte\per\second}.
+The core needs far less on average: an L2 line is 32 bytes, two beats, so even \num{10} million misses a
+second take \SI{320}{\mega\byte\per\second}. What hurts is the latency of each miss, not the bandwidth:
+``on the ZCU104's DDR4 a frame took about a third more (tb/quake\_board's first frames); with the L2 (M7c)
+about 6.5\% more'' (\signal{docs/book/20-area-timing.md}).
+\end{example}
 
 \section{The ZU7EV's numbers}
+\label{sec:us-numbers}
 
+\Cref{tab:zu7ev} gives the PL's resources as Vivado counts them, with what HPro's routed board design uses
+of each. The ``available'' column is Vivado's own count for the part, from the utilization report of the
+guarded \SI{150}{\mega\hertz} build, the file \signal{quake\_top.util} in
+\signal{build/vivado/quake\_board\_guarded}.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+resource & available & HPro uses & \% \\
+\midrule
+CLB LUTs & \num{230400} & \num{165135} & 71.67 \\
+\quad of them usable as memory & \num{101760} & \num{6593} & 6.48 \\
+CLB flip-flops & \num{460800} & \num{54214} & 11.77 \\
+CLBs & \num{28800} & \num{26516} & 92.07 \\
+\texttt{CARRY8} & \num{28800} & \num{2672} & 9.28 \\
+\texttt{MUXF7} / \texttt{MUXF8} / \texttt{MUXF9} & \num{115200} / \num{57600} / \num{28800}
+  & \num{9022} / \num{1623} / 0 & \\
+control sets & \num{57600} & \num{1041} & 1.81 \\
+block RAM tiles (\texttt{RAMB36E2}) & 312 & 213 & 68.27 \\
+UltraRAM (\texttt{URAM288}) & 96 & 33 & 34.38 \\
+DSP slices (\texttt{DSP48E2}) & \num{1728} & 50 & 2.89 \\
+MMCM / PLL & 8 / 16 & 1 / 0 & \\
+global clock buffers (\texttt{BUFGCE}) & 208 & 4 & 1.92 \\
+bonded PL I/O (HP + HD) & 312 + 48 & 5 & 1.39 \\
+GTH transceivers & 20 & 0 & \\
+PCIe blocks / VCU / SYSMON & 2 / 1 / 1 & 0 & \\
+PS (\texttt{PS8}) & 1 & 1 & 100 \\
+\bottomrule
+\end{tabular}
+\caption{The ZU7EV's programmable logic as Vivado counts it, and HPro's routed board design at
+\SI{150}{\mega\hertz}. A block RAM tile is one \texttt{RAMB36E2} or two \texttt{RAMB18E2}s; HPro's 213 are
+184 of the first and 58 of the second (\signal{build/vivado/quake\_board\_guarded/quake\_top.util}).}
+\label{tab:zu7ev}
+\end{table}
+
+The counts hang together, and checking them is a good way to learn the fabric. Each CLB has eight LUTs and
+sixteen flip-flops and one \texttt{CARRY8} (\cref{sec:fpga-lut}), so \(\num{28800} \times 8 = \num{230400}\)
+LUTs, \(\num{28800} \times 16 = \num{460800}\) flip-flops and \num{28800} \texttt{CARRY8}s. Each CLB has
+four \texttt{MUXF7}s, two \texttt{MUXF8}s and one \texttt{MUXF9}: \num{115200}, \num{57600}, \num{28800}.
+Each half of a CLB can have one clock, one set/reset and two clock enables, and the report allows
+\(\num{28800} \times 2 = \num{57600}\) control sets. The memory-capable LUTs are those of the SLICEMs:
+\(\num{101760}/8 = \num{12720}\) of the CLBs are SLICEMs, 44\% of them, and the other \num{16080} SLICELs.
+
+The memory adds up the same way:
+\begin{align*}
+  \text{block RAM:}\quad & 312 \times 36~\text{Kb} = \num{11232}~\text{Kb} \approx 11.0~\text{Mb},\\
+  \text{UltraRAM:}\quad & 96 \times 288~\text{Kb} = \num{27648}~\text{Kb} = 27.0~\text{Mb},\\
+  \text{distributed RAM:}\quad & \num{101760} \times 64~\text{b} = \num{6512640}~\text{b} \approx 6.2~\text{Mb},
+\end{align*}
+about 44~Mb, or 5.5~MB, of memory in the fabric, three fifths of it in UltraRAM. The data sheets give the
+logic as ``system logic cells'', a marketing unit of about 2.19 per LUT: \(\num{230400} \times 2.1875 =
+\num{504000}\), the ZU7EV's ``504K''.
+
+Two of HPro's figures stand out. The design uses 72\% of the LUTs but only 12\% of the flip-flops: an
+out-of-order core is wide combinational logic (renaming, wakeup and select, bypass multiplexers) between
+relatively few registers, and its memories are in LUT RAM and block RAM, not flip-flops. And it uses 92\%
+of the CLBs for 72\% of the LUTs, since a CLB counts as used when any of its LUTs or flip-flops is: the
+placer spreads logic to shorten wires, which leaves room in many CLBs. The DSP slices, 50 of \num{1728},
+are almost idle, because a processor's arithmetic is mostly adds and compares, which the carry chains do
+(\cref{sec:fpga-dsp}).
+
+\begin{inhpro}[breakable]
+The part was chosen by the design, not the reverse. The history, from
+\signal{docs/book/20-area-timing.md}: the DE10-Nano's
+Cyclone~V (\num{41910} ALMs) ``could not hold the core with the Pentium Pro's widths''; a Cyclone~V A9
+(\num{113560} ALMs) took its first fit at 44,497 ALMs and \SI{34.9}{\mega\hertz}; the Kria KV260's XCK26
+(``about 117K LUTs, 144 BRAM36, 64 UltraRAMs, 1,248 DSPs'') is the ZU7EV's fabric in a smaller size. ``At
+138.9K LUTs'', with the cuts that cost no clocks done, the core no longer fitted the XCK26, and rather than
+cut the number of instructions per clock, a larger part was chosen and a clock of \SI{200}{\mega\hertz}
+set as the target: ``the ZCU104 (XCZU7EV-2), bought the same day''. With \num{230400} LUTs the ZU7EV holds
+the whole core and its board at 72\%, leaving the placer the room that timing closure needs.
+\end{inhpro}
+
+\begin{pitfall}
+A utilization below 100\% is not room to spare. Timing closure gets harder well before the fabric is full:
+at high utilization the placer can no longer keep related logic together, and routes detour around
+congested regions (\cref{sec:fpga-routing}). HPro's board design, at 72\% of the LUTs and 92\% of the CLBs,
+is already in the range where the placer's choices decide the worst path: the path into the PS's
+port above missed by \SI{1.429}{\nano\second} in one \SI{200}{\mega\hertz} build and by
+\SI{0.041}{\nano\second} in another.
+\end{pitfall}
+
+\section*{Summary}
+\begin{itemize}
+\item The ZU7EV is a Zynq UltraScale+ MPSoC: programmable logic (PL) and a hard processing system (PS) on
+one \SI{16}{\nano\meter} die. Its name gives the family member (7), the variant (EV: with a video codec),
+the package (1156 balls), the speed grade (\texttt{-2}) and the temperature range.
+\item The PL is built in columns of CLBs, block RAMs, DSP slices, UltraRAMs and I/O, and cut into clock
+regions. Paths are long when the resources they join are far apart in the column grid.
+\item The UltraRAM is a \num{4096}\,\(\times\)\,72 RAM of 288~Kb with two ports on one clock and no initial
+contents; 32 of them hold HPro's 1~MB L2.
+\item The PS has four Cortex-A53s, two Cortex-R5Fs, a Mali GPU, a DDR controller, 256~KB of OCM and the
+peripherals. On HPro's board the A53s run at \SI{1.2}{\giga\hertz} and the DDR4 is 2~GB, 64 bits, DDR4-2133;
+HPro uses the DDR4 as the core's memory, A53 core 0 for the relay and GEM3 for the network.
+\item AXI4 has five channels with a \signal{VALID}/\signal{READY} handshake, bursts of \texttt{FIXED},
+\texttt{INCR} or \texttt{WRAP} type, byte strobes, and ordering only within one ID and direction.
+\item The PS-PL ports are \texttt{S\_AXI} ports (the PL is master) and \texttt{M\_AXI} ports (the PS is
+master); HPro uses \texttt{HP0} for memory and \texttt{HPM0\_FPD} for the host window, both at the core's
+clock. A path to the PS's pins may fail with no logic at all, from distance alone.
+\item The ZU7EV has \num{230400} LUTs, \num{460800} flip-flops, 312 block RAMs, 96 UltraRAMs and
+\num{1728} DSP slices; HPro's board design uses 72\% of the LUTs and 12\% of the flip-flops.
+\end{itemize}

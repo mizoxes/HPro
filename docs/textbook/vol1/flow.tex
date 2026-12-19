@@ -2,15 +2,731 @@
 \chapter{From source to bitstream}
 \label{ch:flow}
 
+\Cref{ch:hdl} wrote hardware as Verilog text. This chapter follows that text to the chip: how a tool turns it
+into a netlist of the FPGA's primitives, finds a place for each primitive among the hundreds of thousands
+of sites of the device (\cref{ch:fpga,ch:ultrascale}), connects them through the programmable wiring, checks
+that every signal arrives in time, and writes the file that configures the chip. The tool is AMD's Vivado,
+and every example is HPro's: the bitstream that runs Quake on the ZCU104, its reports, and the timing problems
+its designers met and solved on the way to it.
+
+\Cref{fig:flow-tools} is the whole journey. Each step reads the design as the previous one left it, improves
+it, and can write a \term{checkpoint}, a snapshot of the design in that state, from which the flow can be
+resumed or examined; and each writes reports. The steps are commands of Vivado's Tcl interpreter. A designer
+can click through them in Vivado's project mode, but HPro runs them as a script, in a \emph{non-project}
+flow: one Vivado process, the design kept in memory, no project files on disk (\cref{ch:vivado}).
+\Cref{lst:flow-tcl} is the heart of the script that \signal{tools/quake\_board.sh} writes for the board's
+bitstream.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[node distance=4mm and 5mm, fstep/.style={block, minimum width=24mm, font=\small},
+                    ffile/.style={draw, fill=white, font=\scriptsize\ttfamily, align=center, inner sep=2.5pt,
+                    minimum height=6mm}, rout/.style={-{Stealth[length=1.6mm]}, black!55}]
+  \node[ffile] (src) {Verilog sources\\constraints (.xdc)\\block design (PS)};
+  \node[fstep, right=of src] (syn) {synth\_design};
+  \node[fstep, below=of syn] (opt) {opt\_design};
+  \node[fstep, below=of opt] (pl) {place\_design};
+  \node[fstep, below=of pl] (po) {phys\_opt\_design};
+  \node[fstep, below=of po] (rt) {route\_design};
+  \node[fstep, below=of rt] (po2) {phys\_opt\_design};
+  \node[fstep, below=of po2] (bit) {write\_bitstream};
+  \node[ffile] (bitf) at (src |- bit) {quake\_top.bit};
+  \draw[wire] (src) -- (syn);
+  \foreach \a/\b in {syn/opt, opt/pl, pl/po, po/rt, rt/po2, po2/bit} \draw[wire] (\a) -- (\b);
+  \draw[wire] (bit) -- (bitf);
+  % what each step works on
+  \node[font=\scriptsize, anchor=west, align=left, text=hpro] at ([xshift=4mm]syn.east)
+    {elaborate, optimize, map to LUTs, flip-flops,\\carry chains, RAMs, DSPs: a netlist};
+  \node[font=\scriptsize, anchor=west, align=left, text=hpro] at ([xshift=4mm]opt.east)
+    {simplify the netlist};
+  \node[font=\scriptsize, anchor=west, align=left, text=hpro] at ([xshift=4mm]pl.east)
+    {give every cell a site};
+  \node[font=\scriptsize, anchor=west, align=left, text=hpro] at ([xshift=4mm]po.east)
+    {replicate, move, rewire the critical cells};
+  \node[font=\scriptsize, anchor=west, align=left, text=hpro] at ([xshift=4mm]rt.east)
+    {connect every net through switch boxes};
+  \node[font=\scriptsize, anchor=west, align=left, text=hpro] at ([xshift=4mm]bit.east)
+    {the configuration frames};
+  % reports and checkpoints, in a column under the sources
+  \node[ffile, anchor=north] (sr) at ([yshift=-11mm]src.south) {.synth.util\\.synth.paths};
+  \node[ffile, below=2mm of sr] (sd) {.synth.dcp};
+  \draw[rout] ([yshift=-2mm]syn.west) -- ++(-0.25,0) |- (sr.east);
+  \draw[rout] ([yshift=-2mm]syn.west) -- ++(-0.25,0) |- (sd.east);
+  \node[ffile] (rr) at (sr |- rt) {.util\\.timing\\.paths};
+  \node[ffile, below=2mm of rr] (rd) {.routed.dcp};
+  \draw[rout] (po2.west) -- ++(-0.5,0) |- (rr.east);
+  \draw[rout] (po2.west) -- ++(-0.5,0) |- (rd.east);
+  \node[font=\scriptsize, text=black!60] at ([yshift=3mm]sr.north) {reports, checkpoint};
+  \node[font=\scriptsize, text=black!60] at ([yshift=3mm]rr.north) {reports, checkpoint};
+\end{tikzpicture}
+\caption{The flow from Verilog to a bitstream, as HPro's scripts run it (\signal{tools/vivado.sh},
+\signal{tools/quake\_board.sh}). Each step is a Vivado Tcl command; reports (utilization, timing, the worst
+paths) and checkpoints (\texttt{.dcp}, the design saved in that state) come out after synthesis and after
+routing.}
+\label{fig:flow-tools}
+\end{figure}
+
+\begin{lstlisting}[language=tcl, basicstyle=\ttfamily\scriptsize, firstnumber=57,
+                   caption={Synthesis to bitstream, as \signal{tools/quake\_board.sh} writes the Tcl for
+                   Vivado. \texttt{\$divide} is the clock generator's divider, 8 for
+                   \SI{150}{\mega\hertz}.}, label={lst:flow-tcl}]
+synth_design -top quake_top -part xczu7ev-ffvc1156-2-e -generic CLOCK_DIVIDE=$divide.0 \
+  -include_dirs {$(realpath rtl) $(realpath rtl/core)}
+set_param general.maxThreads ${VIVADO_THREADS:-4}
+opt_design -directive Explore
+place_design -directive ExtraTimingOpt
+phys_opt_design -directive AggressiveExplore
+route_design -directive AggressiveExplore
+phys_opt_design -directive AggressiveExplore
+report_utilization -file quake_top.util
+report_timing_summary -file quake_top.timing
+write_checkpoint -force quake_top.routed.dcp
+write_bitstream -force quake_top.bit
+\end{lstlisting}
+
+The numbers in this chapter come from one run of this script, the board's bitstream at
+\SI{150}{\mega\hertz} built on 2026-12-19 (\signal{build/vivado/quake\_board\_guarded}), the one that ran
+Quake's \texttt{timedemo demo1} at 45.3 frames a second; and from the runs at \SI{200}{\mega\hertz} that
+followed it.
+
 \section{Synthesis}
+\label{sec:flow-synthesis}
+
+\term{Synthesis} turns the Verilog into a \term{netlist}: a graph whose nodes are the device's primitives,
+its \emph{cells}, and whose edges are \emph{nets}, the wires between them. It works in three stages.
+
+\paragraph{Elaboration.} The tool reads the sources, builds the hierarchy from the top module down
+(\cref{fig:hdl-hierarchy}), gives every instance its parameters, unrolls the generate loops and evaluates
+every constant (\cref{sec:hdl-generate}). The result is a generic circuit of adders, multiplexers,
+comparators, registers and memories, still in the design's own terms. \texttt{synth\_design -top quake\_top}
+names the top; \texttt{-generic} sets its parameters, here the clock divider; \texttt{-part} names the
+device, the ZU7EV in its package and speed grade (\texttt{-2}).
+
+\paragraph{Optimization.} The generic circuit is simplified: constants propagated, logic that drives
+nothing removed, equivalent registers merged, state machines recognized and re-encoded, arithmetic
+restructured. Much of a design's apparent size disappears here. This is where an unused register vanishes,
+the mechanism behind both the parameter guards of \cref{sec:hdl-generate} and the signed-index bug of
+\cref{sec:hdl-synth}.
+
+\paragraph{Technology mapping.} Finally the circuit is mapped onto the primitives of the device: the 6-input
+\term{LUT}s (\texttt{LUT1} to \texttt{LUT6}), the multiplexers that join them (\texttt{MUXF7},
+\texttt{MUXF8}), the carry chains (\texttt{CARRY8}, eight bits a slice), the flip-flops (\texttt{FDRE}, a D
+flip-flop with a clock enable and a synchronous reset, and \texttt{FDSE} with a set), the LUTs used as
+memory (\texttt{RAMD32}, \texttt{RAM64M8}) or shift registers, the block RAMs (\texttt{RAMB18E2},
+\texttt{RAMB36E2}), the UltraRAMs and the \texttt{DSP48E2} multipliers (\cref{ch:fpga}). Every memory the
+design describes gets a primitive in this step, by the rules of \cref{sec:hdl-synth}, and the log says
+which: for the board, a table of the block RAMs found, such as the branch predictor's sixteen columns of
+\(4\text{K} \times 2\) counters, one \texttt{RAMB18} each, and a table of the distributed RAMs.
+
+\paragraph{Constraints.} Synthesis already needs to know the clock, because it chooses between faster and
+smaller structures by the time each path has. Constraints are written in Xilinx Design Constraints
+(\texttt{.xdc}), a set of Tcl commands. HPro's board needs few:
+\begin{lstlisting}[language=tcl, basicstyle=\ttfamily\footnotesize]
+set_property -dict {PACKAGE_PIN AH18 IOSTANDARD DIFF_SSTL12} [get_ports clk_300_p]
+set_property -dict {PACKAGE_PIN AH17 IOSTANDARD DIFF_SSTL12} [get_ports clk_300_n]
+create_clock -name clk_300 -period 3.333 [get_ports clk_300_p]
+set_property -dict {PACKAGE_PIN D5 IOSTANDARD LVCMOS33} [get_ports {led[0]}]
+set_property -dict {PACKAGE_PIN D6 IOSTANDARD LVCMOS33} [get_ports {led[1]}]
+set_property -dict {PACKAGE_PIN A5 IOSTANDARD LVCMOS33} [get_ports {led[2]}]
+set_false_path -to [get_ports {led[*]}]
+\end{lstlisting}
+The first lines tie the top module's ports to package pins and their electrical standard: the board's
+\SI{300}{\mega\hertz} differential clock and three LEDs (\signal{rtl/bringup/zcu104.xdc}). Then the one
+clock that enters from outside is declared with its period, \SI{3.333}{\nano\second}, and the LEDs are
+excused from timing: their paths are \emph{false paths}, since nobody cares when an LED changes to the
+nanosecond. The core's own clock needs no line: Vivado follows the \SI{300}{\mega\hertz} clock through the
+clock generator, an MMCM multiplying it by 4 and dividing by 8 (\cref{sec:seq-cdc}), and derives the
+\SI{150}{\mega\hertz} clock, which the reports call \texttt{clk\_mmcm}, by itself.
+
+\paragraph{Hierarchy.} By default Vivado optimizes across module boundaries, flattening the hierarchy where
+that helps and rebuilding it for the reports (\texttt{-flatten\_hierarchy rebuilt}). The option
+\texttt{none} keeps every module apart, optimizing each alone: less memory, worse logic, but every cell
+still where its module put it, which helps when hunting a path.
+
+\paragraph{Out of context.} A design can also be synthesized a block at a time. HPro's
+\signal{tools/vivado.sh} builds any module alone, \emph{out of context}: ``no I/O buffers, no pin limits,
+one clock'', so that a block of a few hundred ports, far more than the chip has pins, can be measured. ``A
+block measured this way should register its inputs and outputs, so its Fmax is its own register-to-register
+paths: the clock's period less its worst slack.'' The script can stop after synthesis, for a quick ranking
+of a block's paths before any placement, or time a combinational block as if registers drove its inputs and
+took its outputs. Both turned out to be essential tools for timing closure (\cref{sec:flow-closure}).
+
+\begin{onthebench}
+Synthesis of a design this size is heavy. For the board, \texttt{synth\_design} took 13 minutes 46 seconds
+on one thread, and Vivado's memory peaked at about 8.3 GB
+(\signal{build/vivado/quake\_board\_guarded/quake\_board.vivado.log}). HPro's scripts synthesize on a single
+thread because Vivado's parallel synthesis forks a process for each thread, each needing gigabytes, and the
+whole core ran out of memory with four; they also cap Vivado's virtual memory at 12 GB on a machine of 15,
+so that a run past the limit fails instead of freezing the machine (\signal{tools/vivado.sh}).
+\end{onthebench}
+
+\paragraph{What it costs.} \Cref{tab:flow-util} is the board's utilization after routing. Flip-flops are
+plentiful in this fabric and LUTs are not: the design uses 72\% of the LUTs but 12\% of the flip-flops, and
+92\% of the CLBs have something in them, which leaves placement little room to move.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{lrrr}
+\toprule
+resource & used & available & \% \\
+\midrule
+CLB LUTs & 165,135 & 230,400 & 71.67 \\
+\quad as logic & 158,542 & & \\
+\quad as distributed RAM & 6,484 & & \\
+CLB registers (flip-flops) & 54,214 & 460,800 & 11.77 \\
+CARRY8 & 2,672 & 28,800 & 9.28 \\
+CLBs with any cell used & 26,516 & 28,800 & 92.07 \\
+block RAM tiles (36 Kb) & 213 & 312 & 68.27 \\
+UltraRAM & 33 & 96 & 34.38 \\
+DSP48E2 & 50 & 1,728 & 2.89 \\
+\bottomrule
+\end{tabular}
+\caption{The board's bitstream on the ZU7EV: the core, its L2 cache and the chipset, after routing
+(\signal{build/vivado/quake\_board\_guarded/quake\_top.util}).}
+\label{tab:flow-util}
+\end{table}
+
+\paragraph{Netlist optimization.} \texttt{opt\_design} cleans the mapped netlist before placement: it
+retargets cells to better primitives, propagates constants, sweeps away cells that drive nothing, and
+inserts global clock buffers where needed. On the board's netlist, the \texttt{Explore} directive's
+retargeting ``created 27 cells and removed 893 cells''; the whole step took 24 seconds.
 
 \section{Placement}
+\label{sec:flow-placement}
+
+\term{Placement} gives every cell of the netlist a \emph{site}: each LUT a LUT position in a particular
+slice, each flip-flop one of the slice's flip-flops, each block RAM one of the block RAM columns' sites.
+The device is a grid (\cref{ch:fpga}): columns of CLBs, interleaved with columns of block RAMs and DSPs, and
+every site has coordinates. In the reports, \texttt{SLICE\_X53Y278} is the slice in column 53, row 278, and
+\texttt{RAMB18\_X1Y123} a block RAM site in the block RAMs' own grid.
+
+The goal is that connected cells sit close together, because in an FPGA the wire, not the gate, is most of
+the delay (\cref{sec:flow-routing}). With 165,000 LUTs, no exact answer is possible, and placers work in
+stages. \emph{Global placement} spreads the cells over the device by solving for positions that minimize a
+weighted total of wire length, cells pulled toward the cells they connect to, the nets on critical paths
+weighted more, and the cells then spread out so that no region holds more than it can. \emph{Detailed
+placement} moves the cells to legal sites, packs LUTs and flip-flops into slices under the slices' rules
+(a slice's flip-flops share their clock and, in groups, their control signals), and improves locally by
+swapping. Vivado's log for the board shows these phases, \texttt{Global Placement} and
+\texttt{Detail Placement}, with physical optimizations inside them.
+
+\paragraph{Physical synthesis.} Once cells have positions, the tool knows roughly how long each wire will
+be, and can change the netlist to suit. This is \term{physical synthesis}: during placement, and again in
+\texttt{phys\_opt\_design}, Vivado replicates a flip-flop that drives cells all over the chip, so that each
+copy drives a nearby group (\emph{fanout} optimization); moves a critical cell, or several; rewires a
+LUT's inputs so the late signal takes the fastest pin; and replicates the cells on a critical path whose
+outputs go in different directions. The replicas keep their original's name with a suffix such as
+\texttt{\_rep\_\_1}, and they appear in the reports.
+
+\paragraph{The board's placement in numbers.} After \texttt{place\_design} (10 minutes), Vivado's estimate
+of the worst setup slack, which \cref{sec:flow-timing} defines, was \SI{-0.545}{\nano\second}: the
+placement, with estimated wires, did not yet meet \SI{150}{\mega\hertz}. \texttt{phys\_opt\_design} then
+worked for 13 minutes. Its summary credits fanout optimization with \SI{0.065}{\nano\second} of the
+worst slack (177 cells added), moving single cells with 0.052, moving groups of cells with 0.024, and
+replicating critical cells with 0.091 (62 cells added), and it left the estimate at
+\SI{-0.058}{\nano\second} (\signal{quake\_board.vivado.log}). The router finished the job.
+
+\Cref{fig:flow-placed} shows where placement put the cells of two real paths, each the worst of its build:
+the \SI{150}{\mega\hertz} board's, from the branch predictor's block RAM through the branch target buffer to
+the return stack, and the \SI{200}{\mega\hertz} build's, from a register of the data memory through its TLB's
+logic to the load port. The first runs mostly down one column region of the chip; the second wanders,
+and two of its nets, \SI{1.394}{\nano\second} and \SI{0.605}{\nano\second} long, cross a good part of the
+device to reach the load port's flip-flop. That one path already shows why the second build failed.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.92\textwidth, height=8.2cm, xmin=0, xmax=100, ymin=130, ymax=335,
+             xlabel={slice column (X)}, ylabel={slice row (Y)}, tick label style={font=\scriptsize},
+             label style={font=\small}, grid=major, grid style={black!8},
+             legend style={font=\scriptsize, at={(0.5,-0.2)}, anchor=north, draw=none}, legend cell align=left]
+  \addplot[hpro, thick, mark=*, mark size=1.6pt] coordinates {
+    (53,278) (55,272) (55,246) (55,242) (56,235) (57,231) (59,203) (64,151) (65,152) (69,146)};
+  \addlegendentry{150 MHz board: gshare to return stack, slack \(+0.037\) ns}
+  \addplot[warn, thick, mark=square*, mark size=1.5pt] coordinates {
+    (18,312) (16,315) (12,297) (12,295) (13,311) (3,317) (6,319) (31,319) (34,324) (38,322) (42,321)
+    (78,263) (93,238)};
+  \addlegendentry{200 MHz build: data memory to load port, slack \(-1.999\) ns}
+  \node[font=\scriptsize, anchor=east, text=hpro, align=right] at (axis cs:52,280)
+    {from RAMB18\_X1Y123\\(the gshare's column)};
+  \node[font=\scriptsize, anchor=west, text=hpro] at (axis cs:70,143) {returns\_reg[1][14]};
+  \node[font=\scriptsize, anchor=south west, text=warn] at (axis cs:61,298) {1.394 ns};
+  \node[font=\scriptsize, anchor=west, text=warn] at (axis cs:87,253) {0.605 ns};
+  \node[font=\scriptsize, anchor=north east, text=warn] at (axis cs:97,234) {failed\_reg\_rep\_\_1};
+  \node[font=\scriptsize, anchor=west, text=hpro] at (axis cs:62,180) {0.794 ns};
+\end{axis}
+\end{tikzpicture}
+\caption{Two placed paths on a window of the ZU7EV's slice grid: each point is a LUT, multiplexer or carry
+cell of the path, at the slice where placement put it, joined in the order the signal passes them. The
+labels on the lines are the routed delays of the longest nets. The \SI{200}{\mega\hertz} path has twelve
+logic levels and spends 84\% of its time in wires (\signal{quake\_top.timing} of
+\signal{build/vivado/quake\_board\_guarded} and \signal{quake\_board\_200b}).}
+\label{fig:flow-placed}
+\end{figure}
 
 \section{Routing}
+\label{sec:flow-routing}
+
+\term{Routing} connects the placed cells. An FPGA's wires are fixed segments of several lengths, single,
+double, quad, long, joined by programmable switches in the switch boxes beside each tile (\cref{ch:fpga}). A
+route is a chain of segments and switches from a net's driver to each of its loads, and the router must
+find one for every net, hundreds of thousands of them, with no segment used by two nets.
+
+Routers work by \emph{negotiation}. In a first pass, every net takes its fastest route as if it were alone,
+and many segments end up claimed by several nets. Then the router rips up and reroutes, raising the price of
+every overused segment a little each round, so that the nets that can go round a congested area do, and the
+segment goes to the net that needs it most. Timing joins the price: a net on a critical path pays less for a
+fast segment. Vivado's log shows the phases: \texttt{Router Initialization}, \texttt{Global Routing},
+\texttt{Initial Routing}, \texttt{Rip-up And Reroute}, \texttt{Delay and Skew Optimization} and
+\texttt{Post Hold Fix}. With the \texttt{AggressiveExplore} directive the board's run went through them
+twice, and took 31 minutes.
+
+\paragraph{Hold fixing.} Routing also has to meet the hold constraint of \cref{eq:hold}: a path can be too
+\emph{fast}. When a flip-flop's output reaches the next flip-flop through a short route and little logic, and
+the clock reaches the second one a little late, the new value can arrive before the hold time is over. The
+cure is the opposite of everything else in this chapter: the router deliberately lengthens such a route with
+detours. During the board's routing the worst hold slack was briefly \SI{-0.047}{\nano\second}; the final
+\texttt{Post Hold Fix} phases left it at \SI{+0.006}{\nano\second}.
+
+\paragraph{Clocks.} Clock nets are routed separately, on the device's dedicated clock network: global
+buffers, a clock root, and a balanced tree into every clock region (\cref{ch:fpga}). The board's core clock
+is one net driving 65,753 loads (``fo=65753'' in the reports), from the global buffer \texttt{BUFGCE\_X1Y38}
+through the clock root \texttt{X1Y2}.
+
+\paragraph{Wires dominate.} In the \SI{150}{\mega\hertz} board's worst path, the logic, thirteen levels of
+it, takes \SI{2.112}{\nano\second} and the routes \SI{4.219}{\nano\second}: two thirds of the delay is wire.
+In the \SI{200}{\mega\hertz} build's worst path the logic takes \SI{1.091}{\nano\second} and the wires
+\SI{5.776}{\nano\second}, 84\%. In an ASIC the gates dominate; in an FPGA the programmable switches between
+the gates do, which is why FPGA designs count logic levels (\cref{ch:timing}) and why placement matters so
+much.
 
 \section{Timing reports and how to read them}
+\label{sec:flow-timing}
+
+After routing every delay is known, and \term{static timing analysis} (\cref{ch:timing}) checks every path
+of the design against its constraints. \texttt{report\_timing\_summary} writes the result. It is long, and
+it is the most important file the flow produces. This section reads the board's, section by section.
+
+\paragraph{The header and the checks.} The report begins with the tool's version, the design, the device
+(\texttt{xczu7ev-ffvc1156}, speed file \texttt{-2}) and the design's state, \texttt{Physopt postRoute}:
+the analysis is of the final, routed design. The timer's settings follow; among them, the analysis runs at two
+\emph{corners}, \texttt{Slow} and \texttt{Fast}, the extremes of process, voltage and temperature, and checks
+both setup and hold at both. Then comes \texttt{check\_timing}, twelve checks that the
+constraints cover the design: no flip-flop without a clock, no path left unconstrained, no input or output
+without a delay, no combinational loop. A clean design has zeros here. The board's report has one entry,
+three ports ``with no output delay but user has a false path constraint'': the LEDs, as intended.
+
+\paragraph{The summary.} Then the line every run is judged by, the \emph{Design Timing Summary}
+(\cref{tab:flow-summary}).
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{llrrr}
+\toprule
+check & worst slack (ns) & total negative (ns) & failing endpoints & endpoints \\
+\midrule
+setup & WNS \(+0.037\) & TNS 0.000 & 0 & 183,834 \\
+hold & WHS \(+0.006\) & THS 0.000 & 0 & 183,834 \\
+pulse width & WPWS \(+0.500\) & TPWS 0.000 & 0 & 65,471 \\
+\bottomrule
+\end{tabular}
+\caption{The Design Timing Summary of the board's \SI{150}{\mega\hertz} bitstream, followed in the report by
+``All user specified timing constraints are met.''
+(\signal{build/vivado/quake\_board\_guarded/quake\_top.timing}).}
+\label{tab:flow-summary}
+\end{table}
+
+\begin{definition}
+The \term{slack} of a path is the time by which it meets its constraint: for setup, the required time less
+the arrival time; for hold, the arrival time less the required time. Negative slack is a violation. The
+\term{worst negative slack} (WNS) is the smallest setup slack of any endpoint, the \term{total negative
+slack} (TNS) the sum of the negative setup slacks over all endpoints, each endpoint counted once by its worst
+path; WHS and THS are the same for hold.
+\end{definition}
+
+WNS says how far the worst path is from meeting timing, TNS how much work there is: a TNS of
+\SI{-1}{\nano\second} spread over two endpoints is a different problem from the same WNS over fifty thousand.
+For comparison, the \SI{200}{\mega\hertz} build of \cref{sec:flow-closure} reports a WNS of
+\SI{-1.999}{\nano\second} and a TNS of \SI{-46120.320}{\nano\second} over 55,539 failing endpoints of
+185,847 (\signal{build/vivado/quake\_board\_200b/quake\_top.timing}). The pulse-width check (WPWS) is about
+the clock pins themselves: each clocked primitive has a minimum period and minimum high and low times, and
+the worst here is the MMCM's input, whose \SI{1.667}{\nano\second} low phase has \SI{0.500}{\nano\second}
+to spare over the \SI{1.167}{\nano\second} it needs.
+
+\paragraph{The clocks.} The \emph{Clock Summary} lists every clock with its waveform, period and
+frequency. The board has \texttt{clk\_300}, \SI{3.333}{\nano\second}; \texttt{clk\_mmcm}, indented under it
+as derived from it, \SI{6.666}{\nano\second} and 150.015 MHz (the period rounded to the picosecond); and
+\texttt{clk\_pl\_0}, a \SI{100}{\mega\hertz} clock of the processing system's. The \emph{Intra Clock Table}
+then gives the summary's figures per clock, and the \emph{Inter Clock Table} the paths between clocks: empty
+here, since everything the core touches runs on \texttt{clk\_mmcm}.
+
+\paragraph{A path, line by line.} Last come the details: for each clock, its worst setup path and its
+worst hold path, in full. The worst setup path of the board opens with a header:
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{6.3}{7.6}\selectfont, numbers=none]
+Slack (MET) :           0.037ns  (required time - arrival time)
+  Source:               u_system/u_core/u_front_end/u_gshare/g_column[1].column_reg_bram_0/CLKBWRCLK
+      (rising edge-triggered cell RAMB18E2 clocked by clk_mmcm  {rise@0.000ns fall@3.333ns period=6.666ns})
+  Destination:          u_system/u_core/u_front_end/returns_reg[1][14]/D
+      (rising edge-triggered cell FDRE clocked by clk_mmcm  {rise@0.000ns fall@3.333ns period=6.666ns})
+  Path Group:           clk_mmcm
+  Path Type:            Setup (Max at Slow Process Corner)
+  Requirement:          6.666ns  (clk_mmcm rise@6.666ns - clk_mmcm rise@0.000ns)
+  Data Path Delay:      6.331ns  (logic 2.112ns (33.359%)  route 4.219ns (66.641%))
+  Logic Levels:         13  (CARRY8=2 LUT2=1 LUT4=2 LUT5=2 LUT6=4 MUXF7=2)
+  Clock Path Skew:      -0.264ns (DCD - SCD + CPR)
+    Destination Clock Delay (DCD): 3.505ns = ( 10.171 - 6.666 )
+    Source Clock Delay      (SCD): 3.286ns
+    Clock Pessimism Removal (CPR): -0.483ns
+  Clock Uncertainty:    0.059ns  ((TSJ^2 + DJ^2)^1/2) / 2 + PE
+    Total System Jitter     (TSJ): 0.071ns
+    Discrete Jitter          (DJ): 0.093ns
+    Phase Error              (PE): 0.000ns
+\end{lstlisting}
+The path starts at the clock pin of a block RAM in the branch predictor, \texttt{u\_gshare}, one of the
+sixteen columns its generate loop made (\texttt{g\_column[1]}), and ends at the \(D\) input of bit 14 of the
+return stack's entry 1 in the front end. The \emph{requirement} is one clock period, from the launching edge
+at 0 to the capturing edge at \SI{6.666}{\nano\second}. The data took \SI{6.331}{\nano\second}, through
+thirteen levels of logic, counted by kind. The rest of the header is about the clock.
+
+\begin{itemize}
+\item \emph{Clock path skew.} The clock does not reach every flip-flop at once (\cref{sec:seq-timing}). Here
+it reached the source \SI{3.286}{\nano\second} after its edge at the board's pin, and the destination
+\SI{3.505}{\nano\second} after, its next edge's. The analysis is deliberately pessimistic: it takes the
+launching clock's path at its slowest, which makes the data late, and the capturing clock's at its fastest,
+which makes the capture early. For the part of the path the two clocks share, from the pin to the point
+where their branches part, that is impossible, since one wire cannot be slow and fast at once, and the
+\emph{clock pessimism removal}, \SI{-0.483}{\nano\second}, takes it back. The skew is
+\(3.505 - 3.286 - 0.483 = \SI{-0.264}{\nano\second}\): the capturing clock is effectively that much early.
+\item \emph{Clock uncertainty.} Jitter, the clock edges' wobble from cycle to cycle, is budgeted as an
+uncertainty that shortens the period: the MMCM's discrete jitter and the system's, combined as the formula
+says, \(\sqrt{0.071^2 + 0.093^2}/2 = \SI{0.059}{\nano\second}\).
+\end{itemize}
+
+Then the path itself, cell by cell. Each cell is a line with its site, its kind and its delay, followed by
+a line for the net to the next cell, with its fanout and its routed delay. \Cref{tab:flow-path} gives the
+data part of the board's worst path with each cell and its output net on one row; the report's full
+hierarchical names are cut to the block each cell belongs to. The clock's own path, from the pin through the
+input buffer, the MMCM and the global buffer to the block RAM, comes first in the report and ends at
+\SI{3.286}{\nano\second}, where the table starts.
+
+\begin{table}[ht]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llrrrl}
+\toprule
+site & cell & cell (ns) & net (ns), fanout & arrival (ns) & block \\
+\midrule
+RAMB18\_X1Y123 & RAMB18E2 & 0.944 & 0.470, 12 & 4.701 & gshare: a column read \\
+SLICE\_X53Y278 & LUT4 & 0.037 & 0.255, 1 & 4.993 & gshare \\
+SLICE\_X55Y272 & LUT6 & 0.050 & 0.009, 1 & 5.052 & gshare \\
+SLICE\_X55Y272 & MUXF7 & 0.063 & 0.413, 2 & 5.527 & gshare \\
+SLICE\_X55Y246 & LUT5 & 0.123 & 0.218, 10 & 5.869 & BTB, way 3 \\
+SLICE\_X55Y242 & LUT4 & 0.051 & 0.305, 2 & 6.225 & BTB, way 3 \\
+SLICE\_X56Y235 & LUT6 & 0.037 & 0.256, 15 & 6.518 & BTB, way 7 \\
+SLICE\_X57Y231 & LUT6 & 0.145 & 0.360, 70 & 7.023 & BTB, way 7 \\
+SLICE\_X59Y203 & LUT6 & 0.051 & 0.010, 1 & 7.084 & BTB, way 7 \\
+SLICE\_X59Y203 & MUXF7 & 0.064 & 0.794, 4 & 7.942 & BTB, way 7 \\
+SLICE\_X64Y151 & LUT2 & 0.038 & 0.013, 1 & 7.993 & fetch: a return address \\
+SLICE\_X64Y151 & CARRY8 & 0.226 & 0.327, 1 & 8.546 & fetch \\
+SLICE\_X65Y152 & CARRY8 & 0.233 & 0.740, 8 & 9.520 & fetch \\
+SLICE\_X69Y146 & LUT5 & 0.050 & 0.048, 1 & 9.618 & fetch \\
+SLICE\_X69Y146 & FDRE & & & & front end: \texttt{returns\_reg[1][14]} \\
+\midrule
+ & sum & 2.112 & 4.219 & & \\
+\bottomrule
+\end{tabular}
+\caption{The data path of the board's worst setup path at \SI{150}{\mega\hertz}, from the report's lines
+(\signal{build/vivado/quake\_board\_guarded/quake\_top.timing}). Arrival times count from the clock's edge
+at the board's input pin.}
+\label{tab:flow-path}
+\end{table}
+
+Read it as a story. A column of the branch predictor's counters comes out of its block RAM
+\SI{0.944}{\nano\second} after the clock reaches it, the slowest single cell on the path. Three levels of
+logic follow in the predictor, six in the branch target buffer's ways (BTB, \cref{ch:prediction}), and four
+in fetch, two of them carry chains computing a return address (\texttt{turn\_return\_address}, in the
+report's net names) on its way into the return stack. Notice the fanouts: the net with 70 loads, and the \SI{0.794}{\nano\second}
+net that carries the decision from the BTB to the fetch logic 52 rows away (\cref{fig:flow-placed}).
+
+The report ends the path with the capture side: the next clock edge at \SI{6.666}{\nano\second}, the clock's
+path to the destination flip-flop (arriving at \SI{10.171}{\nano\second}), the pessimism removal, the
+uncertainty and the flip-flop's setup figure, giving the \emph{required time}; then the required time less
+the \emph{arrival time} of the data, the slack:
+\begin{lstlisting}[basicstyle=\ttfamily\fontsize{6.3}{7.6}\selectfont, numbers=none]
+                  clock pessimism       -0.483     9.688    <hidden>
+                  clock uncertainty     -0.059     9.630    <hidden>
+SLICE_X69Y146     FDRE (Setup_GFF_SLICEL_C_D)
+                                         0.025     9.655    u_system/u_core/u_front_end/returns_reg[1][14]
+-------------------------------------------------------------
+                  required time                    9.655    <hidden>
+                  arrival time                    -9.618    <hidden>
+-------------------------------------------------------------
+                  slack                            0.037    <hidden>
+\end{lstlisting}
+\Cref{fig:flow-slack} draws the same arithmetic on a time line. The setup line adds
+\SI{0.025}{\nano\second}: this flip-flop's setup requirement is slightly negative at this corner, so the data
+may arrive just after the (adjusted) edge.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[lbl/.style={font=\scriptsize}, dim/.style={{Stealth[length=1.3mm]}-{Stealth[length=1.3mm]},
+                    thin}, adj/.style={-{Stealth[length=1.5mm]}, thick}]
+  % the main time line: 1.1 cm a nanosecond
+  \begin{scope}[x=1.05cm, y=1cm]
+    \draw[->] (-0.2,0) -- (11.0,0) node[right, lbl] {ns};
+    \foreach \t in {0,2,4,6,8,10} \draw (\t,0.08) -- (\t,-0.08) node[below, lbl] {\t};
+    \draw[thick, hpro] (0,1.6) -- (0,2.3) node[above, lbl] {launching edge, at the board's pin};
+    \fill[hprolight] (0,1.65) rectangle (3.286,1.95);
+    \node[lbl] at (1.64,1.8) {clock path 3.286};
+    \fill[hpro!35] (3.286,1.65) rectangle (9.618,1.95);
+    \node[lbl] at (6.45,1.8) {data: logic 2.112 + route 4.219 = 6.331};
+    \draw[thick, hpro] (6.666,0.55) -- (6.666,1.25);
+    \node[lbl, anchor=east] at (6.62,1.1) {capturing edge, a period later: 6.666};
+    \fill[hprolight] (6.666,0.6) rectangle (10.171,0.9);
+    \node[lbl] at (8.42,0.75) {clock path 3.505};
+    \draw[dashed, black!60] (9.5,0.4) rectangle (10.3,2.1);
+    \coordinate (zl) at (9.5,0.4);
+    \coordinate (zr) at (10.3,0.4);
+  \end{scope}
+  % the magnified end: t maps to 1.5 + 12 (t - 9.55) cm
+  \begin{scope}[x=1cm, y=1cm, yshift=-1.3cm]
+    \newcommand{\zat}[1]{(1.5+12*((#1)-9.55))}
+    \draw[black!40] (zl) -- (1.0,0.05);
+    \draw[black!40] (zr) -- (9.9,0.05);
+    \draw[dashed, black!60] (1.0,0.05) rectangle (9.9,-4.1);
+    \draw[->] (1.2,-3.5) -- (9.7,-3.5);
+    \foreach \t in {9.6, 9.8, 10.0, 10.2} \draw ({\zat{\t}},-3.43) -- ({\zat{\t}},-3.57) node[below, lbl] {\t};
+    \fill[hpro!35] (1.0,-0.65) rectangle ({\zat{9.618}},-0.95);
+    \node[lbl, anchor=south east] at ({\zat{9.618} - 0.08},-0.62) {data arrives 9.618};
+    \fill[hprolight] (7.2,-1.15) rectangle ({\zat{10.171}},-1.45);
+    \node[lbl, anchor=east] at (7.15,-1.3) {capturing clock at the flip-flop};
+    \node[lbl, anchor=west] at ({\zat{10.171}},-1.3) {10.171};
+    \draw[adj] ({\zat{10.171}},-1.8) -- node[below, lbl] {pessimism removed, \(-0.483\)} ({\zat{9.688}},-1.8);
+    \draw[adj] ({\zat{9.688}},-2.4) -- ({\zat{9.630}},-2.4);
+    \node[lbl, anchor=west] at ({\zat{9.688} + 0.1},-2.4) {uncertainty \(-0.059\)};
+    \draw[adj] ({\zat{9.630}},-2.8) -- ({\zat{9.655}},-2.8);
+    \node[lbl, anchor=west] at ({\zat{9.688} + 0.1},-2.8) {setup \(+0.025\)};
+    \draw[dashed, thick, hpro] ({\zat{9.655}},-0.45) -- ({\zat{9.655}},-3.4);
+    \node[lbl, hpro, anchor=south west] at ({\zat{9.655} + 0.08},-0.62) {required 9.655};
+    \draw[dashed, black!60] ({\zat{9.618}},-0.95) -- ({\zat{9.618}},-3.4);
+    \draw[dim, hpro, thick] ({\zat{9.618}},-3.15) -- ({\zat{9.655}},-3.15);
+    \node[lbl, hpro, anchor=east] at ({\zat{9.618} - 0.05},-3.15) {slack \(+0.037\)};
+  \end{scope}
+\end{tikzpicture}
+\caption{The setup check of \cref{tab:flow-path} on a time line. The data leaves the block RAM when the
+launching edge reaches it and arrives at \SI{9.618}{\nano\second}. The capturing edge, a period later,
+reaches the flip-flop at \SI{10.171}{\nano\second}; less the pessimism the two clock paths share, less the
+jitter, plus the flip-flop's (here negative) setup time, that gives a required time of
+\SI{9.655}{\nano\second}, and the data is \SI{37}{\pico\second} early.}
+\label{fig:flow-slack}
+\end{figure}
+
+\begin{example}
+Check the slack from the header alone. The data must arrive within one period, adjusted for the clock's
+skew and uncertainty, less the flip-flop's setup time:
+\begin{align*}
+\text{slack} &= T + t_\text{skew} - t_\text{unc} - t_\text{data} - t_\text{su} \\
+&= 6.666 - 0.264 - 0.059 - 6.331 - (-0.025) = \SI{0.037}{\nano\second}.
+\end{align*}
+The same sum for the worst path of the \SI{200}{\mega\hertz} build: period \SI{4.999}{\nano\second}, skew
+\SI{-0.100}{\nano\second}, uncertainty 0.057, data 6.867 (logic 1.091, route 5.776), setup \(-0.025\):
+\(4.999 - 0.100 - 0.057 - 6.867 + 0.025 = \SI{-2.000}{\nano\second}\), the report's \SI{-1.999}{} after
+rounding. That data path alone is longer than the period.
+\end{example}
+
+\paragraph{The hold path.} The report then gives the worst hold path, which looks the same but asks the
+opposite question. It runs between two flip-flops of the integer queue through one LUT: a clock-to-output of
+\SI{0.058}{\nano\second}, a net, a LUT, a net, \SI{0.177}{\nano\second} in all. The capturing flip-flop's
+clock edge is the \emph{same} edge, and its clock, once the shared path's pessimism is removed, arrives
+\SI{0.111}{\nano\second} after the source's; with the flip-flop's hold time, the data must not arrive
+before \SI{3.971}{\nano\second}. It arrives at \SI{3.977}{\nano\second}, \SI{6}{\pico\second} to
+spare. Short
+paths are where hold fails, and the router's hold fixing is what keeps them safe.
+
+\begin{onthebench}
+The summary report shows one path a clock. To see more, \signal{tools/vivado.sh} also writes
+\texttt{report\_timing -max\_paths 1000 -nworst 1 -unique\_pins}: the thousand worst endpoints, one path each,
+which grouped by the blocks they join show where the trouble is. And a checkpoint can be opened again later to
+ask about any path at all, from one cell to another, without rerunning anything: that is how the path of
+\cref{sec:flow-closure} was traced cell by cell.
+\end{onthebench}
 
 \section{Timing closure, with HPro's own cases}
+\label{sec:flow-closure}
+
+\term{Timing closure} is the work of making every path meet its constraint. The tools can be asked to try
+harder, and the script of \cref{lst:flow-tcl} already does: \texttt{Explore}, \texttt{ExtraTimingOpt} and
+\texttt{AggressiveExplore} are directives that spend about twice the run time on optimization, and the
+second \texttt{phys\_opt\_design}, after routing, works on what is left (\signal{tools/vivado.sh}). But tools
+recover tenths of a nanosecond. When a path has a nanosecond too many, the design has to change:
+\cref{ch:timing} gives the methods, pipelining, precomputation, retiming, replication. This section follows
+HPro's own cases, in order, because each taught something about how to \emph{find} the path to change, which
+is half the work.
+
+\paragraph{The first measurement: depth.} On 2026-12-13 the core was first routed on the ZU7EV, with a
+\SI{7}{\nano\second} constraint: 175,352 LUTs, \SI{53.8}{\mega\hertz}. The synthesized netlist's paths had
+suggested about 75. The worst path was 18.4 ns long, 38 levels deep, in the first decode stage: an
+instruction's shape, about \SI{5}{\nano\second} of decoding, then nine adders in a row, from 5.2 to
+\SI{12.3}{\nano\second} (\signal{docs/notes/step4\_plan.md}). To see those adders, \signal{tools/vivado.sh}
+was taught to write the synthesized netlist's worst paths, net by net, with the hierarchy kept. The next day
+the core reached \SI{120.5}{\mega\hertz} with the same clocks for every instruction. The fixes, its design
+notes say, ``share one pattern: steps that ran in a row are made side by side, and one is chosen at the
+end'' (\signal{docs/book/20-area-timing.md}): rounding each way at once and choosing, counting leading zeros
+beside a negation instead of after it.
+
+\paragraph{A block RAM used in the clock it is read.} On 2026-12-18 the bitstream with the microcoded x87's
+tables in block RAM missed \SI{150}{\mega\hertz} by \SI{2.027}{\nano\second}. The worst path started at the
+arctangent table's block RAM, its word unregistered, and went through the choice of table, the port's write,
+the bypass into the next micro-op's normalization and back to the port's write: 30 levels,
+\SI{8.58}{\nano\second}. A block RAM's clock-to-output is the slowest cell in the fabric (0.944 ns in
+\cref{tab:flow-path}), and ``a block RAM read and its word used in the same clock is too much''. The table
+read became three clocks: the read, the block RAM's own output register, the choice of result. The next
+bitstream met \SI{150}{\mega\hertz} with \SI{+0.002}{\nano\second}, and on the board ran Quake at
+45.3 frames a second. The cost was paid in clocks, and counted: the instruction FPATAN went from 39 to 44
+clocks: the Pentium Pro's 44 exactly, and no more is allowed, since HPro requires that no instruction be
+slower than on the Pentium Pro (its requirement D21, checked by \texttt{core\_latency}).
+
+\paragraph{Measuring each operation alone.} The next build, with more flow steps and the old unit removed,
+missed \SI{150}{\mega\hertz} by \SI{0.819}{\nano\second} on 7,976 endpoints. Rather than chase the worst
+path, the flow unit was built alone, out of context, at \SI{5}{\nano\second}, once for each one-clock
+operation, the others held constant by case analysis. That ranked them: TRIG\_LEAD \SI{-2.48}{\nano\second}
+(38 levels), EXP\_FIX \(-2.32\), LOG\_ARGUMENT \(-2.21\), TAN\_NORM \(-2.20\), ATAN\_NORM \(-2.10\), down to
+operations with room to spare, ADDX \(+2.77\), LOG\_HALVE \(+2.88\). The deep ones all normalized ``an 86-bit
+negation, the leading one, the shift'' beside other arithmetic in one clock. So each step that normalizes,
+reads a value's class or shifts beside an add became a \emph{long} step of three clocks, its operands analyzed
+in the first, the step done in the second, the result chosen in the third; meanwhile the board was checked
+at \SI{133}{\mega\hertz}, where it met timing. Then came the mistake of \cref{sec:hdl-generate}: the two
+instances of the step block each built every step, the guards being signals; with the guards made constant
+the unit alone met \SI{5}{\nano\second}. The board's bitstream met \SI{150}{\mega\hertz} with
+\SI{+0.037}{\nano\second}, its worst path no longer in the x87 at all but the front end's of
+\cref{tab:flow-path}, and Quake ran at 45.3 frames a second, in 0.85\% more clocks
+(\signal{docs/notes/step4\_plan.md}, 2026-12-19).
+
+\paragraph{\SI{200}{\mega\hertz}: why the routed report misleads.} The board's target is
+\SI{200}{\mega\hertz}. Built at that clock (the MMCM dividing by 6), the bitstream missed by
+\SI{1.507}{\nano\second}, with 41,157 of 183,974 endpoints failing, ``the failure spread evenly from -1.5 to
+0 over every block'': the front end 11.8K endpoints, the reorder buffer 5.2K, the memory queue 3.6K, the
+data memory 3.5K, and so on, and thousands of the failing paths only 0 to 3 levels deep. A routed design
+that misses its target does not show which paths are deep. Placement and routing, straining at the
+critical paths, crowd the logic and stretch the wires of every other path, until the shallow ones fail too,
+and every block looks equally guilty. The decision: ``rank the core's paths by depth on its synthesized
+netlist alone, at 5 ns (no placement to spread them), cut the deep ones first'', then route again.
+
+\paragraph{Ranking by depth.} The core synthesized alone at \SI{5}{\nano\second} told a different story:
+4,611 endpoints failing, the worst at \SI{-2.457}{\nano\second} and 34 levels, from three sources only, and
+3,649 of them from one: the load queue. ``The load queue's were one chain'': whether the retry it was about
+to choose was a head access, into the interrupt logic's decision to hold retirement, then retirement's
+three slots, the event, its delivery and the delivery's address arithmetic. Three cuts followed, each
+keeping every instruction's clocks:
+\begin{enumerate}
+\item the retry takes a ready head access first, so whether it is one is \texttt{|(ready \& at\_head)},
+from flip-flops, not from the choice (\cref{lst:hdl-retry} is this logic);
+\item the instruction breakpoints are compared as each instruction enters the reorder buffer, which keeps
+the result, not at retirement;
+\item the reorder buffer computes each event's next instruction address for every retirement slot beside
+retirement's choice, not after it.
+\end{enumerate}
+The worst path then measured \SI{-1.733}{\nano\second}, 29 levels. Its cells, traced one by one from the
+synthesized checkpoint (\signal{build/vivado/paths\_200/detail.txt}), show what is left: from a flip-flop
+of the reorder buffer (\texttt{born\_entry\_reg}) through five LUTs of its trap logic, one in the load
+queue, two in the interrupt logic's \texttt{hold}, six through retirement's slots (\texttt{committing}), a
+carry chain, four more LUTs to the event's vector, five in the interrupt logic choosing the delivery's code
+and address, a last LUT, and finally four \texttt{CARRY8}s in a row adding the delivery's 32-bit address
+into \texttt{commit\_delivery\_reg[eip]}: 29 levels.
+Each name in that list is a signal of the Verilog, which is why the trace can be read at all.
+
+\paragraph{Routing at an unreachable target.} Routed again at \SI{200}{\mega\hertz}, the three cuts did not
+show: the worst slack was \SI{-1.999}{\nano\second}, worse than before, with 55,539 endpoints failing, and
+the failure again even over every block, ``paths of 9 to 12 levels among the worst'': ``wires, not logic''.
+The worst path is the one of \cref{fig:flow-placed}, twelve levels with 84\% of its delay in routing, ending
+at a flip-flop named \texttt{failed\_reg\_rep\_\_1}, a replica that physical optimization made to shorten
+its wires. ``A design routed at a target it cannot reach spreads and replicates until every route is long, so
+its slack measures congestion, not the cuts (which gained 1 ns synthesized).'' The decision was to route at a
+reachable target instead, \SI{171.4}{\mega\hertz} (the \SI{1200}{\mega\hertz} VCO divided by 7), for a real
+step and an honest worst path, and to keep ranking depth on the synthesized netlist
+(\signal{docs/notes/step4\_plan.md}, 2026-12-19).
+
+\begin{keyidea}
+Measure before cutting, and measure the right thing. A routed design that meets timing tells you its worst
+path truthfully; one that misses by a lot spreads its failure over everything. To find depth, rank paths on
+the synthesized netlist, a block at a time, out of context, before placement blurs them; to find what an
+operation costs, time it alone. Then cut the deep paths by making steps that run in a row run side by side,
+by registering a slow primitive's output, by computing a decision from flip-flops instead of from another
+decision, and by making sure constant conditions are constants.
+\end{keyidea}
 
 \section{Bitstreams and configuration}
+\label{sec:flow-bitstream}
 
+\paragraph{What a bitstream is.} An SRAM-based FPGA is configured by writing its \term{configuration
+memory}: the truth table of every LUT, the setting of every routing switch, every multiplexer and option
+of every slice, the initial value of every flip-flop and the contents of every block RAM. That memory is
+organized in \emph{frames}, the smallest units written at once, and a \term{bitstream} is the sequence of
+commands and frame data that loads it. \texttt{write\_bitstream} produces it from the routed design, after a
+last design-rule check that refuses, for instance, an I/O pin without a standard or a combinational loop.
+The board's \texttt{quake\_top.bit} is 19,311,301 bytes (\signal{build/vivado/quake\_board\_guarded}),
+whatever the design: the bitstream configures the whole device, used or not.
+
+The configuration memory is volatile: the FPGA forgets its design when power goes. Each power-up needs a
+configuration, from a flash memory, an SD card through the processing system, or a cable from a computer.
+When it is loaded, a global reset sets every flip-flop to its initial value and the device starts. Those
+initial values are part of the bitstream, zero unless the design gives others, which is why HPro's memories
+can rely on ``the words start at zero (as the FPGA's configuration leaves them)'' (\cref{sec:hdl-synth}).
+
+\paragraph{The processing system goes first.} On a Zynq UltraScale+ the programmable logic is configured
+through the processing system (\cref{ch:ultrascale}), and HPro's design uses the processing system's
+DDR4 controller and ports. So with the bitstream, the flow exports a \emph{hardware platform}
+(\texttt{write\_hw\_platform}, a \texttt{.xsa} file) whose \texttt{psu\_init.tcl} sets up the processing
+system: its clocks, its DDR4 controller, and the ports between it and the fabric. HPro loads both over the
+board's JTAG connection (\cref{ch:jtag}) with AMD's debugger \texttt{xsdb}, running
+\signal{tools/quake\_board.tcl}:
+\begin{lstlisting}[language=tcl, basicstyle=\ttfamily\footnotesize, firstnumber=31]
+connect -url $url
+targets -set -nocase -filter {name =~ "*PSU*"}
+rst -system
+after 1000
+fpga -file $work/quake_top.bit
+targets -set -nocase -filter {name =~ "*PSU*"}
+source $work/psu_init.tcl
+psu_init
+after 1000
+psu_ps_pl_isolation_removal
+psu_ps_pl_reset_config
+\end{lstlisting}
+It connects to the hardware server, selects the processing system, resets the whole system, loads the
+bitstream into the fabric (\texttt{fpga -file}), runs \texttt{psu\_init} to bring up the processing system
+and its DDR4, and then removes the isolation between the processing system and the fabric and releases the
+fabric's resets. The script goes on to load Quake, its arguments and its data files into DDR4 with
+\texttt{dow}, and to start the core by writing a control register of the board through the processing
+system's port (\cref{ch:bringup}). The design that started as text is running.
+
+\begin{onthebench}
+A full build of the board's bitstream, from \texttt{synth\_design} to \texttt{write\_bitstream}, took
+about 70 minutes of wall-clock time in the run of this chapter, not counting the block design's: synthesis 14, placement 10, physical
+optimization 13, routing 31, the rest a few (\signal{quake\_board.vivado.log}). That is the cost of one
+experiment, and it is why HPro measures most timing questions on a block alone, out of context, or on the
+synthesized netlist, and builds the whole bitstream only when it means to run it.
+\end{onthebench}
+
+\section*{Summary}
+\begin{itemize}
+\item Synthesis elaborates the Verilog, optimizes it and maps it onto the device's primitives: LUTs, carry
+chains, flip-flops, LUT RAM, block RAM, UltraRAM and DSPs. Constraints give it the clocks; out-of-context
+runs measure a block alone.
+\item Placement gives every cell a site, globally then in detail; physical synthesis replicates and moves
+cells once their positions are known. Routing connects every net through the switch boxes by negotiation,
+and lengthens paths that are too fast for hold.
+\item In an FPGA the wires take most of the delay: two thirds of the board's worst path, 84\% of the
+\SI{200}{\mega\hertz} build's.
+\item A timing report gives WNS, TNS, WHS and the worst paths in full: each path's requirement, skew,
+uncertainty, every cell and net with its delay, and the required and arrival times whose difference is the
+slack.
+\item Timing closure is finding the right path, then changing the design: HPro registered a block RAM's
+output, made deep steps long, guarded instances with constants, and ranked paths on the synthesized netlist
+when the routed report spread its failures everywhere.
+\item A bitstream writes the FPGA's volatile configuration memory; on the ZCU104 the processing system is
+initialized and the bitstream loaded over JTAG, before the core is started.
+\end{itemize}

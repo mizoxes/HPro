@@ -2,17 +2,1092 @@
 \chapter{The x86 instruction set as the 486 knew it}
 \label{ch:isa}
 
+% a register or table entry drawn field by field, in a tikzpicture with x=1mm, y=1mm:
+% \regrow{y}{row name}{width/label/high bit/low bit/fill, ...}; a one-bit field gives its bit once
+\newcommand{\regrow}[3]{%
+  \node[font=\scriptsize, anchor=east] at (-1.5, #1+3.5) {#2};
+  \foreach \w/\l/\hi/\lo/\f [remember=\xe as \xs (initially 0)] in {#3} {
+    \pgfmathsetmacro{\xe}{\xs+\w}
+    \draw[fill=\f] (\xs, #1) rectangle (\xe, #1+7);
+    \node[font=\scriptsize, inner sep=0pt] at ({(\xs+\xe)/2}, #1+3.5) {\l};
+    \ifx\hi\lo
+      \node[font=\tiny, above, inner sep=1pt] at ({(\xs+\xe)/2}, #1+7) {\hi};
+    \else
+      \node[font=\tiny, above right, inner sep=1pt] at (\xs, #1+7) {\hi};
+      \node[font=\tiny, above left, inner sep=1pt] at (\xe, #1+7) {\lo};
+    \fi
+  }}
+
+An \term{instruction set architecture} (ISA) is a contract. On one side stand all the programs written for a
+machine; on the other, all the processors that will run them. The contract says what registers there are,
+what each instruction does to them and to memory, how instructions are written as bytes, and what happens
+when something goes wrong. It says nothing about how fast any of this happens, nor about how the processor
+is built. That freedom is what lets a 486 of 1989 and HPro, shaped inside like a Pentium Pro, run the same
+Quake.
+
+The x86 contract grew by accretion. The 8086 of 1978 had 16-bit registers and a 1 MB address space; the
+80286 added protected mode; the 80386 widened everything to 32 bits and added paging; the i486 of 1989 put
+the floating-point unit and a cache on the chip and added six instructions (\insn{bswap}, \insn{cmpxchg},
+\insn{xadd}, \insn{invd}, \insn{wbinvd} and \insn{invlpg}). Late 486s, the DX4 among them, added
+\insn{cpuid}. Each step kept the programs of the steps before running, and so the 486 still carries the
+8086 inside it. This chapter describes the 486's instruction set as Intel's manuals define it, and marks,
+as it goes, where HSoC, the 486-class processor whose specification HPro follows exactly, changes it.
+
+\begin{keyidea}
+HPro's instruction set is HSoC's, and HSoC's is the i486's with a few changes (HSoC's
+\signal{docs/spec.md}, \S2). It is always in protected mode, with no real mode and no virtual-8086 mode.
+It has one descriptor table, the GDT, and no call gates, task gates or task switching. The decimal
+instructions (\insn{daa}, \insn{das}, \insn{aaa}, \insn{aas}, \insn{aam}, \insn{aad}), \insn{bound},
+\insn{lldt}, \insn{sldt}, \insn{lmsw}, \insn{smsw} and the \texttt{67h} address-size prefix decode as
+invalid opcodes. \insn{rdtsc} and \insn{cpuid} are added. Everything else is the 486's, down to its error
+codes and its rules for loading a segment register.
+\end{keyidea}
+
 \section{Registers and flags}
+\label{sec:isa-registers}
+
+\paragraph{The general registers.} The 486 has eight 32-bit \term{general registers}. Their names are
+history: the 8086's AX was the \emph{accumulator}, CX the \emph{count} for loops and strings, DX the
+\emph{data} register that held a product's high half and an I/O port number, BX a \emph{base} for
+addresses, SP the \emph{stack pointer}, BP the \emph{base pointer} of a stack frame, and SI and DI the
+\emph{source} and \emph{destination index} of the string instructions. The 386 extended each to 32 bits and
+put an E before its name. Most instructions now take any of the eight for any purpose, but the old roles
+survive in the instructions that use a register implicitly: \insn{mul} writes EDX:EAX, \insn{loop} counts
+in ECX, \insn{push} and \insn{pop} move ESP, and \insn{movs} copies from ESI to EDI.
+
+The low half of each register has the 8086's 16-bit name, and the two bytes of the first four's low halves
+have names of their own (\cref{fig:isa-regs}). Writing AL changes bits 7--0 of EAX and leaves the other 24
+alone; writing AX changes bits 15--0. The upper half of a 32-bit register has no name: it is reached only by
+writing the whole register or by shifting.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1mm, y=1mm, lbl/.style={font=\scriptsize}, cell/.style={draw, fill=hprolight,
+                    minimum height=7mm, inner sep=0pt, font=\small}]
+  % EAX, 32 bits, 2.4 mm a bit
+  \node[cell, minimum width=38.4mm, anchor=south west, fill=white] at (0,0) {(no name of its own)};
+  \node[cell, minimum width=19.2mm, anchor=south west] at (38.4,0) {AH};
+  \node[cell, minimum width=19.2mm, anchor=south west] at (57.6,0) {AL};
+  \foreach \x/\b in {0/31, 38.4/15, 57.6/7} \node[lbl, anchor=south west, inner sep=1pt] at (\x,7) {\b};
+  \foreach \x/\b in {38.4/16, 57.6/8, 76.8/0} \node[lbl, anchor=south east, inner sep=1pt] at (\x,7) {\b};
+  \draw[decorate, decoration={brace, mirror, amplitude=4pt}] (38.4,-1) -- (76.8,-1)
+    node[midway, below=5pt, lbl] {AX};
+  \draw[decorate, decoration={brace, mirror, amplitude=4pt}] (0,-8) -- (76.8,-8)
+    node[midway, below=5pt, lbl] {EAX};
+  \node[font=\small, anchor=east] at (-2,3.5) {EAX};
+  % the segment registers: a visible selector and a hidden part
+  \begin{scope}[yshift=-30mm]
+    \foreach \n [count=\i from 0] in {CS, SS, DS, ES, FS, GS} {
+      \node[font=\small, anchor=east] at (-2,-\i*8.5+3.5) {\n};
+      \node[cell, minimum width=19.2mm, anchor=south west, fill=white] at (0,-\i*8.5) {selector};
+      \node[cell, minimum width=55.8mm, anchor=south west, fill=black!8, dashed]
+        at (21,-\i*8.5) {base \qquad limit \qquad attributes};
+    }
+    \node[lbl, anchor=south] at (9.6,7.5) {visible, 16 bits};
+    \node[lbl, anchor=south] at (48.9,7.5) {hidden: the descriptor cache};
+  \end{scope}
+  % EIP
+  \node[font=\small, anchor=east] at (-2,-82.5) {EIP};
+  \node[cell, minimum width=76.8mm, anchor=south west, fill=white] at (0,-86)
+    {offset of the next instruction in CS};
+\end{tikzpicture}
+\caption{The 486's application registers. Top: a general register and its 16- and 8-bit parts (EAX; ECX,
+EDX and EBX have the same parts, ESP, EBP, ESI and EDI only the 16-bit one). Middle: the six segment
+registers, each a visible selector and a hidden copy of its segment's descriptor
+(\cref{sec:isa-segmentation}). Bottom: the instruction pointer.}
+\label{fig:isa-regs}
+\end{figure}
+
+Instructions name registers by a 3-bit number, and the same number means a different register at each
+width (\cref{tab:isa-regnum}). Numbers 4 to 7 at byte width are AH, CH, DH and BH, not the low bytes of
+ESP, EBP, ESI and EDI, which have no byte names at all.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{cllll}
+\toprule
+number & 32 bits & 16 bits & 8 bits & segment register \\
+\midrule
+0 & EAX & AX & AL & ES \\
+1 & ECX & CX & CL & CS \\
+2 & EDX & DX & DL & SS \\
+3 & EBX & BX & BL & DS \\
+4 & ESP & SP & AH & FS \\
+5 & EBP & BP & CH & GS \\
+6 & ESI & SI & DH & --- \\
+7 & EDI & DI & BH & --- \\
+\bottomrule
+\end{tabular}
+\caption{Register numbers, as the reg and r/m fields of an instruction give them (\cref{sec:isa-modrm}).
+Whether a number names a 32-, 16- or 8-bit register depends on the opcode and the operand-size prefix; the
+segment registers' numbers are used only by the instructions that move them.}
+\label{tab:isa-regnum}
+\end{table}
+
+\paragraph{The instruction pointer.} EIP holds the offset, within the code segment, of the next instruction
+to run. No instruction names it as an operand. Jumps, calls, returns and interrupts change it; every other
+instruction adds its own length to it.
+
+\paragraph{The segment registers.} CS, SS, DS, ES, FS and GS each hold a 16-bit \term{selector} that picks
+the segment an address falls in: CS the code, SS the stack, DS the data by default, and ES, FS and GS other
+data. Behind each stands a hidden part, a copy of the segment's base, limit and attributes that the
+processor loads when the selector is loaded. \Cref{sec:isa-segmentation} explains both.
+
+\paragraph{EFLAGS.} The 32-bit flags register holds three kinds of bit (\cref{fig:isa-eflags}).
+\begin{itemize}
+\item The six \term{status flags}, CF, PF, AF, ZF, SF and OF, describe the last arithmetic result.
+\Cref{sec:flags} defined them.
+\item One \term{control flag}, DF, sets the direction of the string instructions: with DF clear, \insn{movs}
+and its kind step ESI and EDI upwards; with DF set, downwards. \insn{cld} and \insn{std} clear and set it.
+\item The \term{system flags} belong to the operating system. IF enables external interrupts
+(\cref{sec:isa-interrupts}). TF makes the processor trap after every instruction, for single-stepping.
+IOPL, two bits, is the privilege level an I/O instruction needs. NT marks a nested task. RF suppresses a
+debug fault for one instruction, so that a breakpoint's handler can return to the instruction without
+hitting the breakpoint again. VM selects virtual-8086 mode. AC enables alignment checking. And ID is a bit
+that software can change only if the processor has \insn{cpuid}, which is how a program finds out.
+\end{itemize}
+Bit 1 always reads 1, and the bits the 486 does not define read 0.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1mm, y=1mm]
+  \regrow{0}{EFLAGS}{7.5/0/31/22/white, 5.5/ID/21/21/hprolight, 5.5/0/20/20/white, 5.5/0/19/19/white,
+    5.5/AC/18/18/hprolight, 5.5/VM/17/17/hprolight, 5.5/RF/16/16/hprolight, 5.5/0/15/15/white,
+    5.5/NT/14/14/hprolight, 11/IOPL/13/12/hprolight, 5.5/OF/11/11/hprolight, 5.5/DF/10/10/hprolight,
+    5.5/IF/9/9/hprolight, 5.5/TF/8/8/hprolight, 5.5/SF/7/7/hprolight, 5.5/ZF/6/6/hprolight,
+    5.5/0/5/5/white, 5.5/AF/4/4/hprolight, 5.5/0/3/3/white, 5.5/PF/2/2/hprolight, 5.5/1/1/1/white,
+    5.5/CF/0/0/hprolight}
+  \regrow{-16}{CR0}{5.5/PG/31/31/hprolight, 5.5/CD/30/30/hprolight, 5.5/NW/29/29/hprolight,
+    23.5/reserved/28/19/white, 5.5/AM/18/18/hprolight, 5.5//17/17/white, 5.5/WP/16/16/hprolight,
+    23.5/reserved/15/6/white, 5.5/NE/5/5/hprolight, 5.5/ET/4/4/hprolight, 5.5/TS/3/3/hprolight,
+    5.5/EM/2/2/hprolight, 5.5/MP/1/1/hprolight, 5.5/PE/0/0/hprolight}
+\end{tikzpicture}
+\caption{Top: EFLAGS on the 486. Bottom: CR0. In HSoC, NT, VM and AC read 0; CR0's PE, ET and NE read 1,
+and AM is absent.}
+\label{fig:isa-eflags}
+\end{figure}
+
+\paragraph{The control registers.} Three registers, read and written only at privilege level 0 by
+\insn{mov} to and from \texttt{CR}\(n\), steer the processor as a whole.
+\begin{itemize}
+\item \term{CR0} (\cref{fig:isa-eflags}, bottom) holds the mode bits: PE (protection enable) turns on
+protected mode, PG turns on paging, and WP makes the supervisor respect read-only pages. MP, EM, TS and NE
+govern the floating-point unit (\cref{sec:isa-x87}); CD and NW control the cache; AM enables, with
+EFLAGS.AC, the alignment check.
+\item \term{CR2} receives the linear address that caused a page fault.
+\item \term{CR3} holds the physical address of the page directory, the root of the page tables
+(\cref{ch:caches}).
+\end{itemize}
+CR1 is reserved, and the i486's data book and programmer's reference define no CR4; the Pentium made it standard. Four more registers point at the system's
+tables: GDTR and IDTR hold the base and limit of the global descriptor table and of the interrupt descriptor
+table, and LDTR and TR hold selectors for the local descriptor table and the current task's state segment.
+The debug registers DR0--DR3 hold breakpoint addresses, DR7 enables them, and DR6 reports which one fired.
+
+\begin{inhpro}
+Inside HPro the flags are not one register. The six status flags are renamed together as one register, as
+the eight general registers are, so an instruction that only writes flags never waits for one that reads
+them. DF and ID are not renamed at all: they live in the decoders, which pass them from one instruction to
+the next (\signal{docs/book/05-micro-ops.md}, 5.5). A write of AL or AH is a partial write: the micro-op
+reads EAX's old value as a third source and merges its byte in, which costs no extra clock, as on the
+Pentium Pro (5.4).
+\end{inhpro}
 
 \section{Addressing modes and the ModRM byte}
+\label{sec:isa-modrm}
+
+An x86 instruction takes its operands from three places: an \term{immediate}, a constant written in the
+instruction itself; a register; or memory. Most instructions take two operands, the first both a source and
+the destination (\texttt{add eax, ecx} sets EAX to EAX + ECX), and at most one of the two may be in memory.
+
+\paragraph{The effective address.} A memory operand's offset within its segment, its \term{effective
+address}, is a sum of up to three parts:
+\begin{equation}
+\label{eq:isa-ea}
+\text{effective address} = \text{base} + \text{index} \times \text{scale} + \text{displacement} ,
+\end{equation}
+where the base is any general register, the index any general register but ESP, the scale 1, 2, 4 or 8, and
+the displacement a signed constant of 8 or 32 bits. Each part may be absent. The combinations cover the
+data structures of a compiled program: \texttt{[ebx]} a pointer, \texttt{[ebp-8]} a local variable,
+\texttt{[ebx+12]} a field of a structure, \texttt{[esi+ecx*4]} an element of an array of dwords, and
+\texttt{[ebx+ecx*4+8]} a field of an element. The sum is taken modulo \(2^{32}\).
+
+\paragraph{The default segment.} The effective address is an offset in a segment, and the instruction
+chooses which. An address whose base is ESP or EBP is in SS, because those two point into the stack; every
+other address is in DS. A segment prefix (\cref{sec:isa-encoding}) overrides the choice. The string
+instructions' destination is always ES:EDI, whatever the prefix, and instructions are always fetched from
+CS:EIP.
+
+\paragraph{The ModRM byte.} Most instructions with operands carry a \term{ModRM byte} after the opcode
+(\cref{fig:isa-format}). Its three fields are:
+\begin{itemize}
+\item \textbf{mod} (bits 7--6): 11 means the r/m field names a register; 00, 01 and 10 mean it names a
+memory operand with no displacement, an 8-bit displacement or a 32-bit displacement.
+\item \textbf{reg} (bits 5--3): a register operand, by \cref{tab:isa-regnum}. In instructions with only one
+operand, or one operand and an immediate, it is instead an \term{opcode extension}, three more bits of
+opcode, written \texttt{/0} to \texttt{/7} in Intel's tables.
+\item \textbf{r/m} (bits 2--0): the other operand, a register when mod is 11 and otherwise the base
+register of a memory operand.
+\end{itemize}
+Two r/m values in memory form are taken for other purposes (\cref{tab:isa-modrm}). r/m = 100, which would
+be ESP as a base, means instead that a \term{SIB byte} follows, holding a scale, an index and a base. And
+r/m = 101 with mod = 00, which would be \texttt{[ebp]}, means instead a 32-bit displacement alone, an
+absolute address.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{ccccl}
+\toprule
+r/m & mod = 00 & mod = 01 & mod = 10 & mod = 11 \\
+\midrule
+000 & \texttt{[eax]} & \texttt{[eax+d8]} & \texttt{[eax+d32]} & EAX / AX / AL \\
+001 & \texttt{[ecx]} & \texttt{[ecx+d8]} & \texttt{[ecx+d32]} & ECX / CX / CL \\
+010 & \texttt{[edx]} & \texttt{[edx+d8]} & \texttt{[edx+d32]} & EDX / DX / DL \\
+011 & \texttt{[ebx]} & \texttt{[ebx+d8]} & \texttt{[ebx+d32]} & EBX / BX / BL \\
+100 & SIB & SIB \(+\) \texttt{d8} & SIB \(+\) \texttt{d32} & ESP / SP / AH \\
+101 & \texttt{[d32]} & \texttt{[ebp+d8]} & \texttt{[ebp+d32]} & EBP / BP / CH \\
+110 & \texttt{[esi]} & \texttt{[esi+d8]} & \texttt{[esi+d32]} & ESI / SI / DH \\
+111 & \texttt{[edi]} & \texttt{[edi+d8]} & \texttt{[edi+d32]} & EDI / DI / BH \\
+\bottomrule
+\end{tabular}
+\caption{The ModRM byte's r/m field with 32-bit addressing. \texttt{d8} is a signed 8-bit displacement,
+\texttt{d32} a 32-bit one; ``SIB'' means the address comes from a SIB byte.}
+\label{tab:isa-modrm}
+\end{table}
+
+\paragraph{The SIB byte.} Its fields are \textbf{scale} (bits 7--6: 00, 01, 10, 11 for \(\times 1\),
+\(\times 2\), \(\times 4\), \(\times 8\)), \textbf{index} (bits 5--3) and \textbf{base} (bits 2--0), each
+register by its number. Two values are again special. An index of 100, which would be ESP, means no index:
+ESP can never be scaled. A base of 101 with mod = 00 means no base register, and a 32-bit displacement
+instead, which gives the form \texttt{[index*scale+d32]} that indexes a table at a fixed address.
+
+\begin{example}[title={Worked example: encoding \texttt{mov eax, [ebx+ecx*4+8]}}]
+The opcode for ``move a 32-bit register or memory operand into a register'' is \texttt{8Bh}. The
+destination EAX goes in reg; the address has a base, an index and a displacement that fits in a byte, so it
+needs a SIB byte and mod = 01.
+\begin{center}
+\begin{tabular}{llll}
+\toprule
+byte & bits & field & meaning \\
+\midrule
+\texttt{8B} & & opcode & \insn{mov} r32, r/m32 \\
+\texttt{44} & \texttt{01 000 100} & mod, reg, r/m & 8-bit displacement; EAX; SIB follows \\
+\texttt{8B} & \texttt{10 001 011} & scale, index, base & \(\times 4\); ECX; EBX \\
+\texttt{08} & & displacement & \(+8\) \\
+\bottomrule
+\end{tabular}
+\end{center}
+The instruction is the four bytes \texttt{8B 44 8B 08}. That the third byte equals the first is a
+coincidence: the same value means different things in different places, and only its position tells a
+decoder which.
+\end{example}
+
+The special cases cost bytes in three common situations, and a compiler knows them all:
+\begin{center}
+\small
+\begin{tabular}{lll}
+\toprule
+instruction & bytes & why \\
+\midrule
+\texttt{mov eax, [ebp]} & \texttt{8B 45 00} & \texttt{[ebp+0]}: a zero \texttt{d8} \\
+\texttt{mov eax, [esp]} & \texttt{8B 04 24} & ESP as base needs a SIB \\
+\texttt{mov eax, [ecx*4+100h]} & \texttt{8B 04 8D 00 01 00 00} & no base: SIB base 101, \texttt{d32} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{Sixteen-bit addressing.} With 16-bit addresses, as in real mode or after a \texttt{67h} prefix
+(\cref{sec:isa-encoding}), the 486 decodes r/m as the 8086 did, with no SIB byte and only eight
+combinations: \texttt{[bx+si]}, \texttt{[bx+di]}, \texttt{[bp+si]}, \texttt{[bp+di]}, \texttt{[si]},
+\texttt{[di]}, \texttt{[bp]} and \texttt{[bx]}, each with an optional 8- or 16-bit displacement, and with
+mod = 00, r/m = 110 meaning a 16-bit displacement alone. HSoC has no 16-bit code segments and no
+\texttt{67h} prefix, so its programs never use these forms.
+
+\begin{pitfall}
+\insn{lea} computes an effective address and writes it to a register without touching memory, and compilers
+use it as a three-operand adder: \texttt{lea esi, [esi+esi*2]} (\texttt{8D 34 76}) multiplies ESI by three.
+It is still an address computation, so on the 486 its base and index are read early, in the second decode
+stage, and a register written by the instruction just before it costs a clock (\cref{sec:pipe-486}). An
+\insn{add} would not.
+\end{pitfall}
 
 \section{Instruction encoding}
+\label{sec:isa-encoding}
+
+An x86 instruction is between one and fifteen bytes long and has up to six parts, in a fixed order
+(\cref{fig:isa-format}): prefixes, the opcode, a ModRM byte, a SIB byte, a displacement and an immediate.
+Only the opcode is always there. Which of the others follow, and how long they are, is decided by the
+opcode, by the ModRM byte, and by the prefixes. A decoder must therefore read the bytes in order to find
+where the instruction ends, and finding the length of an x86 instruction is the first hard problem in
+building one (\cref{ch:pipelines}). An instruction longer than fifteen bytes, which only redundant prefixes
+can make, raises a general-protection fault.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[part/.style={draw, fill=hprolight, minimum height=9mm, align=center, font=\small,
+                    inner sep=2pt}, lbl/.style={font=\scriptsize, align=center}]
+  \node[part, minimum width=21mm] (p) at (0,0) {prefixes};
+  \node[part, minimum width=21mm, right=0pt of p] (o) {opcode};
+  \node[part, minimum width=17mm, right=0pt of o] (m) {ModRM};
+  \node[part, minimum width=17mm, right=0pt of m] (s) {SIB};
+  \node[part, minimum width=25mm, right=0pt of s] (d) {displacement};
+  \node[part, minimum width=25mm, right=0pt of d] (i) {immediate};
+  \node[lbl, below=1mm of p] {0 to 4 bytes};
+  \node[lbl, below=1mm of o] {1 or 2 bytes};
+  \node[lbl, below=1mm of m] {0 or 1};
+  \node[lbl, below=1mm of s] {0 or 1};
+  \node[lbl, below=1mm of d] {0, 1 or 4};
+  \node[lbl, below=1mm of i] {0, 1, 2 or 4};
+\end{tikzpicture}
+
+\vspace{5mm}
+\bytefieldsetup{bitwidth=7mm, bitheight=7mm, boxformatting={\centering\small}}%
+\begin{bytefield}{8}
+  \bitheader[endianness=big, bitformatting={\scriptsize}]{0-7} \\
+  \bitbox{2}{mod} & \bitbox{3}{reg} & \bitbox{3}{r/m}
+\end{bytefield}%
+\hspace{14mm}%
+\begin{bytefield}{8}
+  \bitheader[endianness=big, bitformatting={\scriptsize}]{0-7} \\
+  \bitbox{2}{scale} & \bitbox{3}{index} & \bitbox{3}{base}
+\end{bytefield}\par
+\makebox[56mm]{\scriptsize the ModRM byte}\hspace{14mm}\makebox[56mm]{\scriptsize the SIB byte}
+\caption{The x86 instruction format. Below, the ModRM and SIB bytes bit by bit. Displacements and
+immediates are stored little-endian, low byte first.}
+\label{fig:isa-format}
+\end{figure}
+
+\paragraph{Prefixes.} A \term{prefix} is a byte that changes the instruction after it. There are four
+groups, and an instruction may carry one of each:
+\begin{center}
+\small
+\begin{tabular}{lll}
+\toprule
+group & bytes & effect \\
+\midrule
+lock and repeat & \texttt{F0} & \insn{lock}: an atomic read-modify-write \\
+ & \texttt{F3}, \texttt{F2} & \insn{rep} (\insn{repe}), \insn{repne}: repeat a string instruction \\
+segment & \texttt{26 2E 36 3E 64 65} & ES, CS, SS, DS, FS or GS, not the default \\
+operand size & \texttt{66} & a 16-bit operand, not a 32-bit one \\
+address size & \texttt{67} & 16-bit addressing (HSoC: an invalid opcode) \\
+\bottomrule
+\end{tabular}
+\end{center}
+The operand-size prefix is how 32-bit code reaches the 8086's 16-bit instructions: \texttt{8B 06} is
+\texttt{mov eax, [esi]}, and \texttt{66 8B 06} is \texttt{mov ax, [esi]}. The 8-bit forms need no prefix,
+because they have opcodes of their own. A segment prefix applies to the instruction's memory operand:
+\texttt{26 88 07} is \texttt{mov es:[edi], al}.
+
+\paragraph{The opcode.} The opcode is one byte, or two when the first is \texttt{0Fh}, the escape to the
+second opcode map, where the 286, 386 and 486 put their additions. Inside the one-byte map, regular patterns
+save bits.
+\begin{itemize}
+\item \textbf{A register in the opcode.} Some one-operand instructions put a register number in the opcode's
+low three bits: \texttt{40}+\(r\) is \insn{inc}, \texttt{48}+\(r\) \insn{dec}, \texttt{50}+\(r\)
+\insn{push}, \texttt{58}+\(r\) \insn{pop}, \texttt{B8}+\(r\) \insn{mov} r32, imm32, and \texttt{0F C8}+\(r\)
+the 486's \insn{bswap}. So \texttt{inc eax} is the single byte \texttt{40}, and \texttt{mov eax, 12345678h}
+is \texttt{B8 78 56 34 12}.
+\item \textbf{Width and direction.} The eight two-operand arithmetic instructions occupy
+\texttt{00}--\texttt{3F} in blocks of eight: \insn{add} at \texttt{00}, \insn{or} \texttt{08}, \insn{adc}
+\texttt{10}, \insn{sbb} \texttt{18}, \insn{and} \texttt{20}, \insn{sub} \texttt{28}, \insn{xor}
+\texttt{30}, \insn{cmp} \texttt{38}. In each block, bit 0 of the opcode, \(w\), selects byte (0) or full
+size (1), and bit 1, \(d\), says which operand is the destination: 0 the r/m operand, 1 the reg operand.
+\item \textbf{Groups.} With an immediate there is only one other operand, and the reg field becomes the
+operation: \texttt{80} (byte, imm8), \texttt{81} (full size, imm32) and \texttt{83} (full size, imm8
+sign-extended) are the same eight operations in the same order, \texttt{/0} \insn{add} to \texttt{/7}
+\insn{cmp}. Other groups work alike: \texttt{F7 /2} is \insn{not}, \texttt{/3} \insn{neg}, \texttt{/4}
+\insn{mul}, \texttt{/6} \insn{div}; \texttt{FF /0} is \insn{inc}, \texttt{/2} \insn{call} and \texttt{/4}
+\insn{jmp} through a register or memory; the shifts \texttt{C1}, \texttt{D1} and \texttt{D3} are \texttt{/0}
+\insn{rol} to \texttt{/7} \insn{sar}.
+\end{itemize}
+
+\paragraph{Displacement and immediate.} After the ModRM and SIB bytes come the displacement and then the
+immediate, each little-endian. An immediate is 8 bits for byte operations and for the sign-extended forms,
+16 bits under a \texttt{66h} prefix, and otherwise 32.
+
+\paragraph{Relative branches.} A jump or call to a fixed place encodes its target as a signed distance from
+the end of the branch, the address of the instruction after it. \texttt{EB} is \insn{jmp} with an 8-bit
+distance, \texttt{E9} with a 32-bit one, and \texttt{E8} a \insn{call}; \texttt{70}--\texttt{7F} are the
+sixteen conditional jumps with an 8-bit distance, and \texttt{0F 80}--\texttt{0F 8F} the same with 32 bits.
+The loop \texttt{back: dec ecx; jnz back} is \texttt{49 75 FD}: the \insn{jnz} starts at offset 1 and ends
+at 3, and \(3 + (-3) = 0\), \texttt{FDh} being \(-3\) as an 8-bit two's complement number.
+
+\begin{example}[title={Worked example: encoding \texttt{add dword ptr [ebx+8], 1}}]
+The immediate, 1, fits in a signed byte, so the short group form applies: \texttt{83 /0}, \insn{add}
+r/m32, imm8. The address is EBX plus a displacement that fits in a byte: mod = 01, r/m = 011. reg holds the
+extension, 000. So ModRM is \texttt{01 000 011} = \texttt{43h}, and the instruction is
+\[
+\underbrace{\texttt{83}}_{\text{opcode}}\;\;\underbrace{\texttt{43}}_{\text{ModRM}}\;\;
+\underbrace{\texttt{08}}_{\text{disp}}\;\;\underbrace{\texttt{01}}_{\text{imm}} .
+\]
+With an immediate of 1000 it would need \texttt{81 /0} and four immediate bytes:
+\texttt{81 43 08 E8 03 00 00}, three bytes longer.
+\end{example}
+
+\begin{example}[title={Worked example: decoding \texttt{66 C7 44 24 04 34 12}}]
+Read from the left.
+\begin{itemize}
+\item \texttt{66}: a prefix, operand size: the operand is 16 bits.
+\item \texttt{C7}: \insn{mov} r/m, imm, full size (here 16 bits). It has a ModRM byte whose reg must be
+\texttt{/0}.
+\item \texttt{44} = \texttt{01 000 100}: mod = 01, an 8-bit displacement; reg = 000, the extension; r/m =
+100, a SIB byte follows.
+\item \texttt{24} = \texttt{00 100 100}: scale \(\times 1\); index 100, none; base 100, ESP. The address is
+in SS.
+\item \texttt{04}: the displacement, \(+4\).
+\item \texttt{34 12}: the immediate, 16 bits because of the prefix: \texttt{1234h}.
+\end{itemize}
+The instruction is \texttt{mov word ptr [esp+4], 1234h}, seven bytes, whose length the decoder knew only
+after reading the fourth.
+\end{example}
+
+\paragraph{Two encodings, one instruction.} The \(d\) bit gives every register-to-register operation two
+encodings: \texttt{add eax, ecx} is \texttt{01 C8} (ECX in reg, EAX in r/m as destination) or \texttt{03 C1}
+(EAX in reg as destination, ECX in r/m). Assemblers pick one; a decoder must accept both, and they behave
+identically.
+
+\paragraph{The 486's additions and HSoC's.} All are in the \texttt{0Fh} map:
+\begin{center}
+\small
+\begin{tabular}{lll}
+\toprule
+instruction & encoding & what it does \\
+\midrule
+\insn{bswap} r32 & \texttt{0F C8}+\(r\) & reverses a register's four bytes \\
+\insn{xadd} r/m, r & \texttt{0F C0}, \texttt{0F C1} & exchanges, then adds \\
+\insn{cmpxchg} r/m, r & \texttt{0F B0}, \texttt{0F B1} & compares with EAX, and exchanges if equal \\
+\insn{invd}, \insn{wbinvd} & \texttt{0F 08}, \texttt{0F 09} & empty the cache, without or with writing it back \\
+\insn{invlpg} m & \texttt{0F 01 /7} & drops a page from the TLB (\cref{ch:caches}) \\
+\insn{cpuid} & \texttt{0F A2} & the processor's family and features \\
+\insn{rdtsc} & \texttt{0F 31} & the 64-bit clock count into EDX:EAX (HSoC's) \\
+\bottomrule
+\end{tabular}
+\end{center}
+So \texttt{bswap eax} is \texttt{0F C8}, and \texttt{xadd [ebx], eax} is \texttt{0F C1 03}. \insn{cmpxchg}
+compares EAX with its first operand; if they are equal it writes its second operand there, and otherwise it
+loads the first operand into EAX. With \insn{lock} it is the 486's atomic compare-and-swap: \texttt{lock cmpxchg [esi], ecx} is
+\texttt{F0 0F B1 0E}, its ModRM \texttt{0E} = \texttt{00 001 110} naming ECX and \texttt{[esi]}. HSoC's
+\insn{cpuid} reports family 4, with the floating-point unit and the time-stamp counter among its features,
+and \insn{rdtsc} runs at any privilege level (\signal{docs/spec.md}, \S2).
+
+\begin{inhpro}
+HPro finds lengths before it decodes. As each 16-byte block of code arrives from the code cache, a
+predecoder works out, for every byte, the length and shape of an instruction that would start there; the
+aligner then finds two instructions a clock by following those lengths, with no adder in its loop
+(\signal{docs/book/08-decode.md}, 8.2). A prefix alone gives no micro-op, and each prefix past the first
+costs a clock, as on the Pentium Pro. Where a test needs an instruction its assembler does not write, HPro's
+latency test writes the bytes: \texttt{db 66h, 8Dh, 40h, 04h} is \texttt{lea ax, [eax+4]}
+(\signal{tools/latency.py}).
+\end{inhpro}
 
 \section{Real mode, protected mode, virtual-8086}
+\label{sec:isa-modes}
+
+The 486 runs in one of three modes, and each forms addresses differently (\cref{fig:isa-translation}).
+
+\paragraph{Real mode} is the 8086. A segment register holds a \emph{paragraph number}, and the address is
+\begin{equation}
+\label{eq:isa-real}
+\text{address} = 16 \times \text{segment} + \text{offset},
+\end{equation}
+both parts 16 bits, so a segment is 64 KB and the whole space a little over 1 MB: \texttt{1234h:0010h} is
+\(\texttt{12340h} + \texttt{0010h} = \texttt{12350h}\). Many segment-and-offset pairs name the same byte.
+There is no protection: any program may write anywhere, change any register, and disable interrupts. The
+486 starts in real mode after reset, with CS's selector \texttt{F000h} but its hidden base set to
+\texttt{FFFF0000h}, and EIP \texttt{FFF0h}, so that its first instruction is fetched from
+\texttt{FFFFFFF0h}, sixteen bytes below the top of the 4 GB space, where the board puts its boot ROM.
+
+\paragraph{Protected mode} is entered by setting CR0.PE. A segment register then holds a selector, an index
+into a table of \term{descriptors}, and each descriptor gives its segment's base, limit, type and privilege
+level (\cref{sec:isa-segmentation}). The address is the base plus the offset, a 32-bit \term{linear
+address}, after a check that the offset is within the limit and that the access suits the type. With CR0.PG
+also set, paging then translates the linear address into a physical one (\cref{ch:caches}). Protection
+rests on \term{privilege levels}: code runs at one of four levels, from 0 (the kernel) to 3
+(applications), and the descriptors say what each level may touch.
+
+\paragraph{Virtual-8086 mode} runs 8086 programs as tasks under a protected-mode operating system. It is
+selected by EFLAGS.VM. Addresses are formed as in real mode, by \cref{eq:isa-real}, but the program runs at
+privilege level 3 under paging, so each virtual 8086 can have its own megabyte. The instructions that touch
+the interrupt flag (\insn{cli}, \insn{sti}, \insn{pushf}, \insn{popf}, \insn{int} \(n\), \insn{iret}) fault
+when IOPL is below 3, and the operating system's monitor imitates them. This is how Windows ran DOS
+programs.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[box/.style={draw, fill=hprolight, minimum height=7mm, font=\small, align=center},
+                    lbl/.style={font=\scriptsize, align=center}, op/.style={draw, circle, inner sep=1pt,
+                    font=\small, fill=white}]
+  % real mode
+  \node[font=\small\bfseries, anchor=west] at (-1.0,1.0) {Real mode};
+  \node[box, minimum width=20mm] (rs) at (0,0) {segment};
+  \node[box, minimum width=24mm] (rsh) at (3.6,0) {segment \(\times 16\)};
+  \node[box, minimum width=20mm] (ro) at (0,-1.2) {offset};
+  \node[op] (ra) at (6.4,-0.6) {\(+\)};
+  \node[box, minimum width=27mm] (rp) at (9.2,-0.6) {20-bit address};
+  \draw[wire] (rs) -- node[above, lbl] {shift 4} (rsh);
+  \draw[wire] (rsh.east) -| (ra.north);
+  \draw[wire] (ro.east) -| (ra.south);
+  \draw[wire] (ra) -- (rp);
+  % protected mode
+  \begin{scope}[yshift=-3.4cm]
+    \node[font=\small\bfseries, anchor=west] at (-1.0,1.0) {Protected mode};
+    \node[box, minimum width=20mm] (sel) at (0,0) {selector};
+    \node[box, minimum width=20mm] (gdtr) at (0,-1.6) {GDTR base};
+    \node[op] (ia) at (2.3,-0.8) {\(+\)};
+    \node[draw, minimum width=20mm, minimum height=26mm, fill=white] (gdt) at (4.3,-0.8) {};
+    \node[lbl, above] at (gdt.north) {GDT};
+    \foreach \k in {1,...,4} \draw[black!30] ($(gdt.north west)+(0,-\k*0.52)$) -- ++(2.0,0);
+    \node[draw, fill=hprolight, minimum width=20mm, minimum height=5.2mm, font=\scriptsize] (desc)
+      at ($(gdt.north)+(0,-1.3)$) {descriptor};
+    \draw[wire] (sel.east) -| node[pos=0.3, above, lbl] {index \(\times 8\)} (ia.north);
+    \draw[wire] (gdtr.east) -| (ia.south);
+    \draw[wire] (ia.east) -- (desc.west);
+    \node[box, minimum width=32mm, fill=black!8, dashed] (cache) at (8.9,-0.8)
+      {descriptor cache:\\ base, limit, attributes};
+    \draw[wire] (desc.east) -- node[above, lbl] {at the load} (cache.west);
+    \node[box, minimum width=20mm] (off) at (0,-3.2) {offset};
+    \node[op] (la) at (8.5,-3.2) {\(+\)};
+    \node[box, minimum width=28mm] (chk) at (4.3,-4.6) {offset \(\le\) limit?\\ access allowed?};
+    \draw[wire] (off.east) -- (la.west);
+    \draw[wire] (1.6,-3.2) |- (chk.west);
+    \draw[wire] (cache.south -| la.north) -- node[right, lbl] {base} (la.north);
+    \draw[wire] (cache.south -| 7.6,0) |- node[pos=0.75, below, lbl] {limit, type} (chk.east);
+    \draw[wire] (chk.south) -- ++(0,-0.5) node[below, lbl] {else \#GP or \#SS};
+    \node[box, minimum width=22mm] (lin) at (11.0,-3.2) {linear address};
+    \draw[wire] (la.east) -- (lin.west);
+    \node[lbl, below=1mm of lin] {paging (\cref{ch:caches})\\ \(\to\) physical};
+  \end{scope}
+\end{tikzpicture}
+\caption{Forming an address. In real mode (and in virtual-8086 mode) the segment register's value, shifted
+four places, is added to the offset. In protected mode the selector picks a descriptor once, when the
+segment register is loaded; every access then adds the cached base and checks the cached limit and type.}
+\label{fig:isa-translation}
+\end{figure}
+
+\paragraph{Getting there.} A PC's boot code runs in real mode, builds a global descriptor table, loads GDTR
+with \insn{lgdt}, sets CR0.PE, and jumps far to load CS with a protected-mode selector; from there the
+operating system takes over. A DOS program like Quake reached protected mode through a DOS extender that
+did all of this for it, and then ran in a flat 32-bit space.
+
+\begin{inhpro}
+HSoC, and so HPro, has no real mode and no virtual-8086 mode: CR0.PE reads 1 always
+(\signal{docs/book/01-the-goal.md}, 1.1; HSoC's \signal{docs/spec.md}, \S2). It leaves reset already in
+protected mode, flat, at level 0: the six segment registers hold selector 0 with flat descriptors (base 0,
+limit 4 GB, CS a 32-bit code segment), GDTR and IDTR have limit 0, paging and interrupts are off, and the
+first instruction is fetched from the reset vector, \texttt{FFFFFFF0h}, the last sixteen bytes of the boot
+ROM at \texttt{FFFF0000h}--\texttt{FFFFFFFFh} (HSoC's \signal{board/chipset.md}, 0.1). The boot code
+starts in the flat space a DOS extender would have built.
+\end{inhpro}
 
 \section{Segmentation and descriptors}
+\label{sec:isa-segmentation}
+
+\paragraph{Selectors and tables.} In protected mode a segment register holds a \term{selector}
+(\cref{fig:isa-descriptor}, top): a 13-bit index, a table indicator TI, and a 2-bit \term{requested
+privilege level}, RPL. TI = 0 selects the \term{global descriptor table} (GDT), shared by every program, and
+TI = 1 the current \term{local descriptor table} (LDT), which a system may give each task. The descriptor
+sits at the table's base plus eight times the index: the selector with its low three bits cleared is the
+descriptor's byte offset. GDTR holds the GDT's linear base and its limit, the offset of its last byte, and a
+selector whose descriptor lies past the limit faults. Entry 0 of the GDT is never used: a selector with
+index 0 and TI = 0 is the \term{null selector}, which may be loaded into DS, ES, FS or GS to mark them
+unused, but whose use for an access raises \#GP(0).
+
+\paragraph{The descriptor.} A segment descriptor is eight bytes (\cref{fig:isa-descriptor}). Its layout is
+scattered because the 286's descriptor had 24-bit bases and 16-bit limits, and the 386 found room for the
+rest in the two bytes the 286 had left zero.
+\begin{itemize}
+\item The \textbf{base}, 32 bits, in bytes 2, 3, 4 and 7: where the segment starts in the linear space.
+\item The \textbf{limit}, 20 bits, in bytes 0 and 1 and the low half of byte 6: the offset of the segment's
+last byte. With the \textbf{granularity} bit G = 0 it counts bytes, so a segment is up to 1 MB; with G = 1
+it counts 4 KB pages, and the byte limit is \(\text{limit} \times 4096 + 4095\), up to 4 GB.
+\item The \textbf{access byte}, byte 5: P, \emph{present}, which must be 1 for the segment to be used; DPL,
+the \term{descriptor privilege level}; S, 1 for a code or data segment and 0 for a system descriptor; and
+the 4-bit \textbf{type}.
+\item \textbf{D/B} (byte 6, bit 6): in a code segment, 1 means 32-bit code, whose operands and addresses are
+32 bits unless prefixed; in a stack segment, 1 means a 32-bit stack pointer. AVL is free for software.
+\end{itemize}
+For a code or data segment the type's top bit says which: 0 data, 1 code. A data segment's other three bits
+are E (\emph{expand-down}: the valid offsets are those \emph{above} the limit, for stacks that grow
+downwards), W (writable) and A (accessed); a code segment's are C (\emph{conforming}, below), R (readable as
+data) and A. The processor sets A when it loads a segment whose A is clear, so an operating system can tell
+which segments are in use. A system descriptor's type names what it is: 2 an LDT, 9 an available 32-bit
+task-state segment (TSS), B a busy one, C a 32-bit call gate, 5 a task gate, E a 32-bit interrupt gate and
+F a 32-bit trap gate. The 286's 16-bit versions have the other small numbers.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1mm, y=1mm]
+  \regrow{20}{selector}{60/index/15/3/hprolight, 6.5/TI/2/2/hprolight, 10/RPL/1/0/hprolight}
+  \regrow{0}{\(+4\)}{22/base 31:24/31/24/hprolight, 7/G/23/23/hprolight, 7/{D/B}/22/22/hprolight,
+    7/0/21/21/white, 7/AVL/20/20/hprolight, 16/limit 19:16/19/16/hprolight, 7/P/15/15/hprolight,
+    10/DPL/14/13/hprolight, 7/S/12/12/hprolight, 18/type/11/8/hprolight, 24/base 23:16/7/0/hprolight}
+  \regrow{-13}{\(+0\)}{66/base 15:0/31/16/hprolight, 66/limit 15:0/15/0/hprolight}
+\end{tikzpicture}
+\caption{Top: a selector. Bottom: a segment descriptor, as two little-endian dwords; the one at offset
+\(+4\) is drawn above the one at \(+0\), as in Intel's manuals. Byte 5 (bits 15--8 of the upper dword) is
+the access byte, and the high half of byte 6 holds G, D/B and AVL.}
+\label{fig:isa-descriptor}
+\end{figure}
+
+\begin{example}[title={Worked example: a flat code descriptor}]
+The two dwords \texttt{0000FFFFh} (at \(+0\)) and \texttt{00CF9B00h} (at \(+4\)) make a descriptor whose
+eight bytes, in memory order, are \texttt{FF FF 00 00 00 9B CF 00}.
+\begin{itemize}
+\item Bytes 0--1, \texttt{FFFFh}, and the low half of byte 6, \texttt{Fh}: the limit is \texttt{FFFFFh}.
+\item Bytes 2, 3, 4 and 7 are all zero: the base is 0.
+\item Byte 5, \texttt{9Bh} = \texttt{1 00 1 1011}: present; DPL 0; a code or data segment; type
+\texttt{1011}, code, not conforming, readable, accessed.
+\item The high half of byte 6, \texttt{Ch} = \texttt{1100}: G = 1, D = 1, AVL = 0. The limit counts pages:
+\(\texttt{FFFFFh} \times 4096 + 4095 = \texttt{FFFFFFFFh}\).
+\end{itemize}
+This is a 32-bit, level-0, readable code segment covering all 4 GB from address 0: a \term{flat} segment,
+whose offsets are linear addresses. Changing byte 5 to \texttt{93h} (type \texttt{0011}: data, writable,
+accessed) gives the matching flat data segment.
+\end{example}
+
+\paragraph{The descriptor cache.} Reading eight bytes from a table on every access would double the cost of
+memory. So the processor reads the descriptor once, when a segment register is loaded (by \insn{mov},
+\insn{pop}, \insn{lds} and its kind, a far jump, call or return, or an interrupt), checks it, and keeps the
+base, limit and attributes in the segment register's hidden part (\cref{fig:isa-regs}), its
+\term{descriptor cache}. Every access then adds the cached base and checks the cached limit and type, which
+is cheap enough to do for every load and store. The cache is not kept coherent with the table: changing a
+descriptor in memory changes nothing until the segment register is loaded again.
+
+\begin{pitfall}
+Because the hidden part outlives the mode that filled it, a 486 that loads a segment register with a 4 GB
+limit in protected mode and then returns to real mode keeps the 4 GB limit until the register is reloaded.
+DOS programs used this undocumented ``unreal mode'' to reach all of memory from real mode. It is a reminder
+that a segment register's architectural state is its hidden part, not just its selector.
+\end{pitfall}
+
+\paragraph{The checks.} When a segment register is loaded, the processor checks the selector and its
+descriptor: that the index is inside the table's limit, that the descriptor's type suits the register (a
+writable data segment for SS; a data or readable code segment for DS, ES, FS and GS), that the privilege
+levels agree (below), and that the segment is present. A failure raises \#GP with the selector as its error
+code, except that a segment not present raises \#NP, or \#SS for SS. On every access it checks the offset
+against the limit, all bytes of the operand included, and the access against the type: no writes to a code
+segment or a read-only data segment, no data reads from an execute-only one. A failure raises \#GP(0), or
+\#SS(0) for an access through SS.
+
+\paragraph{Privilege.} Three levels meet in every check. The \term{current privilege level}, CPL, is the
+level of the running code, the low two bits of CS. A descriptor's DPL is the level its segment requires. A
+selector's RPL is the level its user claims; it lets a kernel act on a pointer passed by an application with
+only the application's rights. The rules, the lower number being the more privileged:
+\begin{itemize}
+\item a data segment may be loaded when \(\max(\text{CPL}, \text{RPL}) \le \text{DPL}\);
+\item SS may be loaded only when \(\text{RPL} = \text{DPL} = \text{CPL}\): a program's stack is at its own
+level;
+\item a far jump or call may enter a non-conforming code segment only at the same level (\(\text{DPL} =
+\text{CPL}\) and \(\text{RPL} \le \text{CPL}\)), and a conforming one, which runs at its caller's level,
+when \(\text{DPL} \le \text{CPL}\).
+\end{itemize}
+Moving to a more privileged level is allowed only through a gate: a call gate on the 486, or an interrupt or
+trap gate (\cref{sec:isa-interrupts}). Each level has its own stack, and the TSS holds the SS:ESP of levels
+0, 1 and 2, which the processor loads when it enters one of them. Some instructions are privileged outright
+and need CPL 0: \insn{lgdt}, \insn{lidt}, \insn{ltr}, \insn{mov} to and from the control and debug
+registers, \insn{hlt}, \insn{clts}, \insn{invd}, \insn{wbinvd} and \insn{invlpg}. \insn{cli} and \insn{sti}
+need \(\text{CPL} \le \text{IOPL}\), and so do \insn{in} and \insn{out} unless the TSS's I/O permission
+bitmap allows the port.
+
+\paragraph{HSoC's segmentation} keeps the 486's rules and drops the machinery around them (HSoC's
+\signal{docs/spec.md}, \S2). There is only the GDT: a selector with TI = 1 raises \#GP with the selector.
+Code segments must be 32-bit, and SS must have B = 1. The only system descriptor is the 32-bit TSS, and the
+only parts of it used are the SS:ESP pairs for a change of level: there is no task switching and no I/O
+permission bitmap, so IOPL alone governs \insn{in} and \insn{out}. There are no call gates and no task
+gates: far jumps, calls and returns name code segments directly, and interrupts are the only way inwards.
+Setting a descriptor's accessed bit is a locked read-modify-write, as on the 486.
+
+\begin{inhpro}
+HPro's latency test builds the smallest useful GDT before it times a segment load
+(\signal{tools/latency.py}, \texttt{SEGMENTS}). At \texttt{3100h} it writes a flat data descriptor at
+selector \texttt{8} (\texttt{0000FFFFh}, \texttt{00CF9300h}), a flat code descriptor at \texttt{10h}
+(\texttt{0000FFFFh}, \texttt{00CF9B00h}, the worked example's), and an available TSS at \texttt{18h}
+(\texttt{67h}, \texttt{8900h}: limit 103, access byte \texttt{89h}, present, type 9). The table's pointer,
+its limit and base for \insn{lgdt}, is stored over the unused null descriptor. A descriptor read for the
+null selector, or for one outside the GDT, reads nothing at all, as HSoC's model does
+(\signal{docs/book/17-paging.md}, 17.4).
+\end{inhpro}
 
 \section{Interrupts, exceptions and the IDT}
+\label{sec:isa-interrupts}
+
+Three kinds of event stop the normal flow of instructions and run a handler instead:
+\begin{itemize}
+\item \term{exceptions}, which the processor raises itself when an instruction cannot complete: a divide by
+zero, a page not present, a protection violation;
+\item \term{software interrupts}, raised by an instruction on purpose: \insn{int} \(n\) (\texttt{CD}
+\(n\)), \insn{int3} (\texttt{CC}, the one-byte breakpoint) and \insn{into} (\texttt{CE}, which interrupts if
+OF is set);
+\item \term{external interrupts}, from a device through the INTR pin, or from the non-maskable NMI pin.
+\end{itemize}
+Each is identified by a \term{vector}, a number from 0 to 255. Intel reserves 0 to 31 for exceptions
+(\cref{tab:isa-vectors}); the rest are free for interrupts.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{rllcl}
+\toprule
+vector & name & class & code & cause \\
+\midrule
+0 & \#DE & fault & no & divide error: by zero, or quotient too large \\
+1 & \#DB & fault, trap & no & debug: breakpoints, single step \\
+2 & NMI & interrupt & no & the non-maskable interrupt pin \\
+3 & \#BP & trap & no & \insn{int3} \\
+4 & \#OF & trap & no & \insn{into} with OF set \\
+5 & \#BR & fault & no & \insn{bound} out of range \\
+6 & \#UD & fault & no & invalid opcode \\
+7 & \#NM & fault & no & no x87: CR0.EM or TS set \\
+8 & \#DF & abort & yes (0) & double fault \\
+9 & --- & & & (the 386's; not raised by the 486) \\
+10 & \#TS & fault & yes & invalid TSS \\
+11 & \#NP & fault & yes & segment not present \\
+12 & \#SS & fault & yes & stack: limit, or SS not present \\
+13 & \#GP & fault & yes & general protection: all other checks \\
+14 & \#PF & fault & yes & page fault; CR2 holds the linear address \\
+16 & \#MF & fault & no & x87 error, with CR0.NE set \\
+17 & \#AC & fault & yes (0) & alignment check \\
+\bottomrule
+\end{tabular}
+\caption{The 486's exceptions; 15 and 18--31 are reserved. In HSoC neither \#BR (\insn{bound} is removed)
+nor \#AC (EFLAGS.AC reads 0) can occur.}
+\label{tab:isa-vectors}
+\end{table}
+
+\paragraph{Faults, traps and aborts.} Exceptions come in three classes, by where the processor resumes. A
+\term{fault} is reported \emph{before} the instruction that caused it changes anything: the saved EIP points
+at that instruction, so the handler can repair the cause (bring the page in) and return to run it again. A
+\term{trap} is reported \emph{after} its instruction completes, and the saved EIP points at the next one:
+\insn{int3} and single-step are traps. An \term{abort} reports a failure so serious that the program cannot
+be resumed. The fault's promise, that a faulting instruction leaves the machine as it found it, is what
+makes exceptions \term{precise}, and keeping it while running instructions out of order is one of the
+hardest jobs in HPro's design (\cref{ch:outoforder}).
+
+\paragraph{Error codes.} Some exceptions push a 32-bit \term{error code} for the handler. For the
+segment-related ones it is a selector: bits 15--3 the index, bit 2 TI, bit 1 IDT (the index is a vector, not
+a descriptor), and bit 0 EXT (the event was external to the program, as when an interrupt's delivery
+failed). A page fault's code describes the access instead: bit 0, P, is 0 for a page not present and 1 for
+a protection violation; bit 1 is 1 for a write; bit 2 is 1 for an access at level 3.
+
+\paragraph{The IDT.} The \term{interrupt descriptor table} holds one 8-byte \term{gate} per vector, at IDTR's
+base plus eight times the vector (\cref{fig:isa-idt}). A gate names the handler: a code segment's selector
+and a 32-bit offset in it. Its type says how to enter it. An \term{interrupt gate} (type E) clears IF, so the
+handler starts with interrupts off; a \term{trap gate} (type F) leaves IF alone; a task gate switches tasks,
+which HSoC does not have. The gate's DPL matters only to software interrupts: \insn{int} \(n\) from a level
+less privileged than the gate's DPL raises \#GP, so applications can be allowed some vectors (a system call)
+and refused others (the page-fault vector).
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[box/.style={draw, fill=hprolight, minimum height=7mm, font=\small, align=center},
+                    lbl/.style={font=\scriptsize, align=center}, op/.style={draw, circle, inner sep=1pt,
+                    font=\small, fill=white}]
+  \node[box, minimum width=24mm] (vec) at (0,0.3) {vector \(n\)};
+  \node[box, minimum width=24mm] (idtr) at (0,-1.3) {IDTR base};
+  \node[op] (a) at (2.4,-0.5) {\(+\)};
+  \draw[wire] (vec.east) -| node[pos=0.3, above, lbl] {\(\times 8\)} (a.north);
+  \draw[wire] (idtr.east) -| (a.south);
+  % the IDT
+  \node[draw, minimum width=22mm, minimum height=36mm, fill=white] (idt) at (4.6,-0.8) {};
+  \node[lbl, above] at (idt.north) {IDT};
+  \foreach \k in {1,...,5} \draw[black!30] ($(idt.north west)+(0,-\k*0.6)$) -- ++(2.2,0);
+  \node[lbl, anchor=west] at ($(idt.north west)+(0.05,-0.3)$) {gate 0};
+  \node[lbl, anchor=west] at ($(idt.south west)+(0.05,0.3)$) {gate 255};
+  \node[draw, fill=hprolight, minimum width=22mm, minimum height=6mm, font=\scriptsize] (g)
+    at ($(idt.north)+(0,-1.5)$) {gate \(n\)};
+  \draw[wire] (a.east) -- (g.west |- a.east);
+  % the GDT and the handler
+  \node[draw, minimum width=24mm, minimum height=20mm, fill=white] (gdt) at (9.0,-0.2) {};
+  \node[lbl, above] at (gdt.north) {GDT};
+  \node[draw, fill=hprolight, minimum width=24mm, minimum height=6mm, font=\scriptsize] (cd)
+    at (9.0,-0.38) {code descriptor};
+  \draw[wire] ($(g.east)+(0,0.12)$) -- node[above, lbl] {selector} (cd.west |- 0,-0.38);
+  \node[box, minimum width=24mm] (h) at (9.0,-2.7) {handler};
+  \draw[wire] (cd.south) -- node[right, lbl] {base} (h.north);
+  \draw[wire] ($(g.east)+(0,-0.12)$) -- (6.6,-0.62) -- node[right, lbl, pos=0.4] {offset} (6.6,-2.7) -- (h.west);
+\end{tikzpicture}
+
+\vspace{5mm}
+\begin{tikzpicture}[x=1mm, y=1mm]
+  \regrow{0}{\(+4\)}{66/offset 31:16/31/16/hprolight, 6.5/P/15/15/hprolight, 10/DPL/14/13/hprolight,
+    6.5/0/12/12/white, 19/type/11/8/hprolight, 10/000/7/5/white, 14/reserved/4/0/white}
+  \regrow{-13}{\(+0\)}{66/selector/31/16/hprolight, 66/offset 15:0/15/0/hprolight}
+\end{tikzpicture}
+\caption{Top: delivering vector \(n\). The gate at IDTR's base plus \(8n\) gives a code segment's selector
+and an offset; the handler starts at that segment's base plus the offset. Bottom: a 32-bit interrupt or
+trap gate, of type \texttt{1110} or \texttt{1111}.}
+\label{fig:isa-idt}
+\end{figure}
+
+\paragraph{Delivery.} To deliver vector \(n\), the 486:
+\begin{enumerate}
+\item reads gate \(n\) (\#GP if it lies past IDTR's limit or is not a gate), checks its DPL against CPL for
+a software interrupt, and checks that it is present;
+\item loads the handler's code descriptor by the gate's selector, which must be a present code segment with
+\(\text{DPL} \le \text{CPL}\);
+\item if the handler's level is more privileged than CPL, switches stacks: it loads the new level's SS:ESP
+from the TSS, and pushes the old SS and ESP on the new stack;
+\item pushes EFLAGS, CS and EIP, and the error code if the exception has one;
+\item clears TF, and for an interrupt gate IF, and jumps to the handler.
+\end{enumerate}
+The frame the handler finds is, from ESP upwards, one dword a slot:
+\begin{center}
+\begin{tikzpicture}[slot/.style={draw, minimum width=30mm, minimum height=5.5mm, font=\scriptsize},
+                    lbl/.style={font=\scriptsize}]
+  \foreach \t [count=\i from 0] in {error code (some), EIP, CS, EFLAGS}
+    \node[slot, fill=hprolight] (s\i) at (0,\i*0.55) {\t};
+  \foreach \t [count=\i from 4] in {ESP (old), SS (old)}
+    \node[slot, fill=black!8] (s\i) at (0,\i*0.55) {\t};
+  \node[lbl, anchor=east] at (s0.west) {ESP \(\rightarrow\)};
+  \draw[decorate, decoration={brace, amplitude=4pt}] ($(s5.north east)+(0.1,0)$) -- ($(s4.south east)+(0.1,0)$)
+    node[midway, right=5pt, lbl] {only on a change of level};
+  \node[lbl, anchor=east] at ($(s5.west)+(-0.1,0)$) {higher addresses \(\uparrow\)};
+\end{tikzpicture}
+\end{center}
+\insn{iret} undoes it: it pops EIP, CS and EFLAGS, and, when returning to a less privileged level, ESP and
+SS.
+
+\paragraph{Double faults.} An exception can strike while the processor is delivering another: a page fault
+on the stack while pushing a frame, say. Some pairs can be handled one after the other; others leave nothing
+sensible to do, and the 486 raises a \term{double fault} instead, vector 8, an abort with error code 0. The
+rule divides exceptions into three classes. \emph{Contributory}: \#DE, \#TS, \#NP, \#SS and \#GP.
+\emph{Page faults}: \#PF. \emph{Benign}: all the others, and all interrupts.
+\begin{center}
+\small
+\begin{tabular}{lccc}
+\toprule
+first \(\backslash\) second & benign & contributory & page fault \\
+\midrule
+benign & one after the other & one after the other & one after the other \\
+contributory & one after the other & \#DF & one after the other \\
+page fault & one after the other & \#DF & \#DF \\
+\bottomrule
+\end{tabular}
+\end{center}
+A further exception while delivering the double fault is a \term{triple fault}: the 486 stops, signals a
+\emph{shutdown} cycle on its bus, and waits for NMI or reset. A PC's board answers it with a reset, which is
+how a crashing kernel reboots a PC.
+
+\paragraph{External interrupts.} A device raises an interrupt through an interrupt controller, which drives
+the processor's INTR pin. When IF is set, the processor finishes its current instruction, runs two
+\emph{interrupt-acknowledge} (INTA) bus cycles, and reads the vector from the data bus in the second.
+\insn{cli} and \insn{sti} clear and set IF. Two \emph{shadows} delay the check by one instruction: after
+\insn{sti}, so that \texttt{sti; hlt} cannot lose an interrupt between the two, and after a load of SS, so
+that the next instruction, a load of ESP, completes the switch of stacks before any interrupt can push onto
+it. NMI ignores IF, and further NMIs are held off until the handler's \insn{iret}.
+
+\paragraph{The HIC.} A PC uses two Intel 8259A controllers in cascade for fifteen lines. HSoC's board has the
+\term{HIC} instead, one controller with 32 lines (HSoC's \signal{board/chipset.md}, \S1). It keeps the
+8259's two INTA cycles exactly, its request, in-service and mask registers (IRR, ISR and IMR, now 32 bits),
+and its fixed priority, line 0 highest. It gives line \(n\) the vector \(\text{VBASE} + n\), and VBASE
+resets to \texttt{20h}, so the lines arrive as vectors 32 to 63, just above the exceptions. Its registers
+are dwords at I/O ports \texttt{20h}--\texttt{3Fh}: IRR at \texttt{20h}, ISR at \texttt{24h}, IMR at
+\texttt{28h}, and at \texttt{2Ch} an end-of-interrupt register that a handler writes when it is done. On
+HSoC's board line 0 is the HIT timer's system tick, line 4 the display's vertical blank and line 5 the
+keyboard.
+
+\begin{pitfall}
+The original PC's BIOS put the first 8259's eight lines on vectors 8 to 15, which Intel had reserved and the
+286 and 386 then used for exceptions: on a PC in protected mode, vector 8 could be a double fault or the
+timer's tick. Every protected-mode PC system first reprograms the 8259s to move the lines above 31. The
+HIC's VBASE starts there.
+\end{pitfall}
+
+\begin{inhpro}
+HPro delivers every event, fault, trap or external interrupt, the same way: it flushes the work behind the
+event and puts a \emph{pseudo instruction} straight into the first decoder, with \insn{int} \(n\)'s bytes
+and the vector, error code and EIP to push beside them, so that delivery is \insn{int} \(n\)'s own
+micro-op routine (\signal{docs/book/15-restarts.md}, 15.5). That routine reads the gate's selector and type
+as one dword at the gate's byte 2, then the handler's descriptor, then pushes the frame; \insn{iret} is the
+same routine run backwards. \insn{int} \(n\) with \insn{iret} takes 22 clocks an instruction, against the
+i486's 32. The shadows after \insn{sti} and a load of SS, and NMI's block until \insn{iret}, are kept
+exactly (15.6).
+\end{inhpro}
 
 \section{The x87}
+\label{sec:isa-x87}
 
+The 8086's floating point lived in a separate chip, the 8087, which watched the instruction stream and took
+the instructions meant for it. The 486DX put the same unit, by then the 387's, on the processor's own chip.
+Its programming model is still a coprocessor's: eight registers of its own, a status word and a control
+word, and a set of instructions whose first byte is one of \texttt{D8}--\texttt{DF}, the \emph{escape}
+opcodes. \Cref{ch:floating} described its numbers: the 80-bit format, rounding and the six exceptions. This
+section describes the machine that holds them.
+
+\paragraph{The register stack.} The eight data registers, R0 to R7, are 80 bits each, in the extended format
+of \cref{fig:extended}. Instructions do not name them directly. They name \term{ST(i)}, the register \(i\)
+places from the top of a stack, and a 3-bit field \term{TOP} in the status word says which physical register
+is the top:
+\begin{equation}
+\label{eq:isa-st}
+\text{ST}(i) = R_{(\text{TOP} + i) \bmod 8} .
+\end{equation}
+A load \emph{pushes}: it decrements TOP, modulo 8, and writes the new ST(0). A store-and-pop \emph{pops}: it
+marks ST(0) empty and increments TOP. So the stack grows towards lower register numbers, and wraps around
+(\cref{fig:isa-x87stack}).
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[r/.style={draw, minimum width=24mm, minimum height=5.5mm, font=\scriptsize},
+                    lbl/.style={font=\scriptsize}]
+  \foreach \x/\top in {0/5, 7.0/4} {
+    \foreach \k in {0,...,7} {
+      \pgfmathtruncatemacro{\st}{mod(\k - \top + 8, 8)}
+      \ifnum\k<\top
+        \node[r, fill=white, text=black!50] at (\x+1.2, -\k*0.55) {empty};
+      \else
+        \node[r, fill=hprolight] at (\x+1.2, -\k*0.55) {};
+      \fi
+      \node[lbl, anchor=east] at (\x-0.05, -\k*0.55) {ST(\st)};
+      \node[lbl, anchor=west] at (\x+2.45, -\k*0.55) {R\k};
+    }
+    \draw[-{Stealth[length=2mm]}, thick, hpro] (\x-1.65, -\top*0.55) -- (\x-0.95, -\top*0.55);
+    \node[lbl, text=hpro, anchor=east] at (\x-1.65, -\top*0.55) {TOP};
+  }
+  \node[font=\small] at (1.2, 0.75) {before: TOP = 5};
+  \node[font=\small] at (8.2, 0.75) {after \insn{fld} \(y\): TOP = 4};
+  \foreach \k/\v in {5/a, 6/b, 7/c} \node[font=\scriptsize] at (1.2, -\k*0.55) {\(\v\)};
+  \foreach \k/\v in {4/y, 5/a, 6/b, 7/c} \node[font=\scriptsize] at (8.2, -\k*0.55) {\(\v\)};
+\end{tikzpicture}
+\caption{The x87's register stack. Left: three values, with ST(0) in R5. Right: \insn{fld} has decremented
+TOP and written R4, so every value's ST number has grown by one, though none has moved. The empty registers
+have ST numbers too: on the left, ST(3) to ST(7) are R0 to R4.}
+\label{fig:isa-x87stack}
+\end{figure}
+
+\paragraph{Tags.} Each physical register has a 2-bit \term{tag} in the \emph{tag word}: 00 valid, 01 zero,
+10 special (a NaN, an infinity, a denormal or an unsupported format), 11 empty. The empty tag is what makes
+the stack checkable. Reading an empty register, or pushing when the register that would become the new ST(0)
+is not empty, is a \term{stack fault}: the invalid exception IE, with the stack-fault flag SF set and C1 set
+to 1 for an overflow or 0 for an underflow. Masked, as it almost always is, it gives the indefinite NaN.
+
+\paragraph{Instructions.} Most arithmetic instructions come in a memory form and in register forms, all with
+ST(0) as one operand.
+\begin{center}
+\small
+\begin{tabular}{lll}
+\toprule
+form & example & bytes \\
+\midrule
+load a single from memory, push & \texttt{fld dword ptr [esi]} & \texttt{D9 06} \\
+ST(0) \(\leftarrow\) ST(0) op memory & \texttt{fadd dword ptr [ebx]} & \texttt{D8 03} \\
+ST(0) \(\leftarrow\) ST(0) op ST(\(i\)) & \texttt{fadd st, st(3)} & \texttt{D8 C3} \\
+ST(\(i\)) \(\leftarrow\) ST(\(i\)) op ST(0) & \texttt{fmul st(2), st} & \texttt{DC CA} \\
+the same, then pop & \texttt{faddp st(1), st} & \texttt{DE C1} \\
+exchange ST(0) and ST(\(i\)) & \texttt{fxch st(1)} & \texttt{D9 C9} \\
+store ST(0) to memory, pop & \texttt{fstp dword ptr [edi]} & \texttt{D9 1F} \\
+\bottomrule
+\end{tabular}
+\end{center}
+The escape byte and the ModRM byte share the work. In a memory form the ModRM byte is an ordinary address,
+and its reg field with the escape byte's low three bits selects the operation and the operand's format:
+\texttt{D8} single, \texttt{DC} double, \texttt{DA} and \texttt{DE} 32- and 16-bit integers. In a register
+form (mod = 11), r/m is the \(i\) of ST(\(i\)). Integer, decimal and 80-bit loads and stores have forms of
+their own: \insn{fild}, \insn{fistp}, \insn{fbld}, \insn{fbstp}, and \insn{fld} and \insn{fstp} with a
+ten-byte (\texttt{tbyte}) operand.
+
+\begin{example}[title={Worked example: \(\sqrt{x^2 + y^2}\)}]
+With \(x\) at \texttt{[esi]} and \(y\) at \texttt{[esi+4]}, both singles, the result going to \texttt{[edi]},
+and starting from an empty stack with TOP = 0:
+\begin{center}
+\small
+\begin{tabular}{llcl}
+\toprule
+instruction & bytes & TOP & the stack afterwards \\
+\midrule
+\texttt{fld dword ptr [esi]} & \texttt{D9 06} & 7 & ST(0) = \(x\) (R7) \\
+\texttt{fmul st, st(0)} & \texttt{D8 C8} & 7 & ST(0) = \(x^2\) \\
+\texttt{fld dword ptr [esi+4]} & \texttt{D9 46 04} & 6 & ST(0) = \(y\) (R6), ST(1) = \(x^2\) \\
+\texttt{fmul st, st(0)} & \texttt{D8 C8} & 6 & ST(0) = \(y^2\), ST(1) = \(x^2\) \\
+\texttt{faddp st(1), st} & \texttt{DE C1} & 7 & ST(0) = \(x^2 + y^2\) (R7); R6 empty \\
+\texttt{fsqrt} & \texttt{D9 FA} & 7 & ST(0) = \(\sqrt{x^2+y^2}\) \\
+\texttt{fstp dword ptr [edi]} & \texttt{D9 1F} & 0 & empty \\
+\bottomrule
+\end{tabular}
+\end{center}
+Every value stays in the 80-bit format between instructions; only the final store rounds to single
+precision.
+\end{example}
+
+\paragraph{The status word} (\cref{fig:isa-x87words}, top) holds the six exception flags of
+\cref{ch:floating} (IE, DE, ZE, OE, UE, PE), the stack-fault flag SF, ES, the summary of any unmasked
+exception, the four condition codes C0--C3, TOP, and B, a busy bit kept for the 8087's sake. The comparisons
+set the condition codes: after \insn{fcom}, C3, C2 and C0 are 000 when ST(0) is greater, 001 when it is less,
+100 when the two are equal, and 111 when they are \emph{unordered} (a NaN is involved). The integer unit
+cannot branch on them directly, so programs copy them across:
+\begin{center}
+\texttt{fcomp dword ptr [ebx]} (\texttt{D8 1B}) \quad \texttt{fnstsw ax} (\texttt{DF E0}) \quad
+\texttt{sahf} (\texttt{9E}) \quad \texttt{jb} \ldots{} (\texttt{72} \(d\))
+\end{center}
+\insn{fnstsw} copies the status word to AX, and \insn{sahf} copies AH into the low byte of EFLAGS: C0 lands in
+CF, C2 in PF, C3 in ZF. The x87's ``less'' becomes CF = 1, and the unsigned branches \insn{jb}, \insn{jbe},
+\insn{ja} and \insn{jae} then compare floating-point numbers.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1mm, y=1mm]
+  \regrow{0}{status}{8/B/15/15/hprolight, 8/C3/14/14/hprolight, 24/TOP/13/11/hprolight,
+    8/C2/10/10/hprolight, 8/C1/9/9/hprolight, 8/C0/8/8/hprolight, 8/ES/7/7/hprolight, 8/SF/6/6/hprolight,
+    8/PE/5/5/hprolight, 8/UE/4/4/hprolight, 8/OE/3/3/hprolight, 8/ZE/2/2/hprolight, 8/DE/1/1/hprolight,
+    8/IE/0/0/hprolight}
+  \regrow{-14}{control}{24/reserved/15/13/white, 8/IC/12/12/hprolight, 16/RC/11/10/hprolight,
+    16/PC/9/8/hprolight, 16/reserved/7/6/white, 8/PM/5/5/hprolight, 8/UM/4/4/hprolight,
+    8/OM/3/3/hprolight, 8/ZM/2/2/hprolight, 8/DM/1/1/hprolight, 8/IM/0/0/hprolight}
+\end{tikzpicture}
+\caption{Top: the x87 status word. Bottom: the control word. A mask bit set (IM to PM) masks the matching
+exception. \insn{fninit} sets the control word to \texttt{037Fh}: every exception masked, 64-bit precision,
+rounding to nearest.}
+\label{fig:isa-x87words}
+\end{figure}
+
+\paragraph{The control word} (\cref{fig:isa-x87words}, bottom) holds the six exception masks, the precision
+control PC (00 for 24 bits, 10 for 53, 11 for 64; 01 is reserved), the rounding control RC (00 to nearest,
+01 down, 10 up, 11 towards zero), and IC, an 8087 bit that the 387 and the 486 ignore. \insn{fninit} sets the
+control word to \texttt{037Fh}, the status word to 0, and the tag word to \texttt{FFFFh}, all empty.
+
+\paragraph{Exceptions and the processor.} The x87 reports an unmasked exception late: it records it, sets ES,
+and raises \#MF (vector 16) when the \emph{next} x87 instruction that waits, or \insn{wait} itself
+(\texttt{9B}), starts. That is the coprocessor's legacy: the 8087 ran beside the 8086 and could report only
+at the next point where the two met. Instructions spelled with an N (\insn{fninit}, \insn{fnstsw}) do not
+wait; the spellings without the N (\insn{finit}, \insn{fstsw}) are the same instruction after a
+\insn{wait}: \texttt{fstsw ax} is \texttt{9B DF E0}. CR0.NE selects how an unmasked exception is reported:
+set, by \#MF; clear, by the PC's old route through an external pin and an interrupt line. CR0.EM makes every
+x87 instruction raise \#NM, so software can emulate a missing unit; TS (with MP, for \insn{wait} too) does
+the same once, so an operating system can save the x87's state lazily, only when a new task first uses it.
+\insn{clts} clears TS.
+
+The 486's x87 runs beside the integer unit: an integer instruction can start while a long floating-point one
+completes. Its clocks are long by later standards; HSoC's specification gives the 486 data book's as
+\insn{fadd} 8--20, \insn{fmul} 16, \insn{fdiv} 73 and \insn{fsqrt} 83--87 (\signal{docs/spec.md}, \S7). In
+HSoC CR0.NE reads 1, so an unmasked exception is always \#MF.
+
+\begin{inhpro}
+HPro removes the stack before the out-of-order machinery sees it. Each decoder keeps TOP, the empty slots and
+the value name each of the eight slots holds, in program order, and turns every ST(\(i\)) into a register
+number before rename (\signal{docs/book/18-x87.md}, 18.1). \insn{fxch} then only swaps two slots' names, and
+is done at allocation without going to a port, as on the Pentium Pro. A stack fault is known at decode. The
+adder takes 3 clocks and the multiplier 5, the Pentium Pro's 3 and 5 (18.3), and \texttt{fcom; fnstsw ax;
+sahf} takes 2.3 clocks against the Pentium Pro's 2.7 (18.2).
+\end{inhpro}
+
+\section*{Summary}
+\begin{itemize}
+\item The 486 has eight general registers with 16- and 8-bit parts, six segment registers each with a hidden
+descriptor cache, EIP, EFLAGS (status, control and system flags), and the control registers CR0, CR2 and
+CR3.
+\item A memory operand's address is base \(+\) index \(\times\) scale \(+\) displacement, in a segment chosen
+by default or by a prefix. The ModRM byte names a register and a register-or-memory operand; a SIB byte adds
+an index and a scale.
+\item An instruction is prefixes, an opcode of one or two bytes, ModRM, SIB, displacement and immediate, up
+to fifteen bytes; its length is known only by decoding it in order.
+\item Real mode adds sixteen times the segment to the offset; protected mode adds a descriptor's base after
+checking its limit, type and privilege; virtual-8086 mode runs real-mode code under protection. HSoC, and so
+HPro, is always in protected mode.
+\item A selector indexes the GDT (or an LDT, absent in HSoC); a descriptor gives base, limit, type and DPL,
+and is cached when its segment register is loaded. CPL, DPL and RPL decide what may be loaded.
+\item Exceptions are faults, traps or aborts; the IDT's gates lead to the handlers; a contributory fault or
+page fault during delivery can make a double fault, and one more a shutdown. HSoC's interrupt controller,
+the HIC, gives its 32 lines vectors above the exceptions.
+\item The x87 has a stack of eight 80-bit registers addressed relative to TOP, a tag for each, and status and
+control words; its exceptions are reported at the next x87 instruction that waits.
+\end{itemize}

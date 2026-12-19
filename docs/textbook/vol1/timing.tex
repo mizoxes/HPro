@@ -2,13 +2,928 @@
 \chapter{Static timing analysis}
 \label{ch:timing}
 
+% a flip-flop for this chapter's figures: D on the left, Q on the right, the clock's triangle below
+\tikzset{taff/.pic={
+  \node[draw, thick, fill=white, minimum width=9mm, minimum height=12mm] (-box) at (0,0) {};
+  \node[font=\scriptsize, anchor=west] at ([xshift=0.5mm, yshift=2mm]-box.west) {D};
+  \node[font=\scriptsize, anchor=east] at ([xshift=-0.5mm, yshift=2mm]-box.east) {Q};
+  \draw ([xshift=-1.6mm]-box.south) -- ([yshift=2.2mm]-box.south) -- ([xshift=1.6mm]-box.south);
+  \coordinate (-d) at ([yshift=2mm]-box.west);
+  \coordinate (-q) at ([yshift=2mm]-box.east);
+  \coordinate (-clk) at (-box.south);
+}}
+
+\Cref{ch:sequential} wrote down the two inequalities every flip-flop-to-flip-flop path must satisfy: the
+value launched at one clock edge must arrive a setup time before the next, and must not arrive before the
+hold time after the same one. \Cref{ch:delay} added what the clock itself takes away, its skew and its
+jitter. A processor has not one such path but hundreds of thousands: HPro's board design, routed for its
+\SI{150}{\mega\hertz} clock, has 183,834 timing endpoints, and each is reached by many paths. This chapter
+is about how all of them are checked at once.
+
+\term{Static timing analysis} (STA) checks a design's timing without simulating it. It does not ask what
+values flow through the logic; it asks only how long the logic could possibly take, on every path, and
+compares that with what the clock allows. It is \emph{static} because it needs no test inputs, and so it
+cannot miss a slow path that no test happened to exercise. It is also fast: as the first section shows, its
+work grows with the size of the circuit, not with its number of paths, which grows exponentially. Every
+FPGA and chip tool runs it after every step, and its report holds the number a hardware designer checks
+most often. The later sections turn to what to do when that number is negative: how deep a path may be, and
+the three ways of making a path fit its clock, which are to cut it with registers, to move the registers it
+already has, and to copy its drivers.
+
 \section{Paths, arrival and required times}
+\label{sec:timing-paths}
+
+\subsection{The timing graph}
+
+A synchronous design is flip-flops (and memories, which behave like them at their clock pins) separated by
+combinational logic. STA sees it as a directed graph, the \term{timing graph}. Its nodes are the pins of
+the cells: every input and output of every LUT, flip-flop, block RAM and DSP slice. Its edges are delays of
+two kinds. A \emph{cell arc} runs from an input pin of a cell to an output pin and carries the cell's delay;
+a \emph{net arc} runs from a driver's output pin to each pin the net feeds and carries the wire's delay.
+
+\begin{definition}
+A \term{startpoint} is where a timed path begins: the clock pin of a flip-flop or memory (the data leaves
+it a clock-to-output delay after the edge), or an input port of the design. An \term{endpoint} is where a
+timed path ends: the data input of a flip-flop or memory, or an output port. A \term{timing path} is a chain
+of arcs from a startpoint to an endpoint.
+\end{definition}
+
+The arcs into a flip-flop's D pin stop there; the flip-flop's output is a new startpoint at the next edge.
+So the combinational logic between the registers is a directed graph \emph{without cycles}, since every
+cycle in a synchronous design passes through a register. (A combinational loop is an error, and the tools
+look for one: HPro's report says \texttt{There are 0 combinational loops in the design}.) That one fact makes
+the whole analysis possible.
+
+Paths fall into four groups: register to register, input port to register, register to output port, and
+input to output. Inside a processor almost every path is of the first kind, and in this chapter ``path''
+means it unless said otherwise.
+
+\subsection{Arrival times}
+
+The \term{arrival time} of a node is the latest time, after the launching clock edge, at which a change can
+reach it. A startpoint's arrival time is the moment its flip-flop's output changes. Every other node's is
+found from the nodes that drive it: a change reaches node \(v\) along each arc \(u \to v\) at the arrival
+time of \(u\) plus the arc's delay, and the latest of these is the one that matters,
+\begin{equation}
+\label{eq:arrival}
+\mathrm{AT}(v) = \max_{u \to v} \bigl( \mathrm{AT}(u) + d(u, v) \bigr) .
+\end{equation}
+Because the graph has no cycles, its nodes can be put in an order in which every node comes after all the
+nodes that drive it (a \term{topological order}), and \cref{eq:arrival} evaluated once per node in that
+order gives every arrival time. Each arc is looked at once. The work is proportional to the number of arcs,
+although the number of distinct paths can be astronomically larger: a chain of \(n\) stages in which each
+stage offers two parallel routes has \(2^n\) paths and only \(4n\) arcs. This is the trick of STA. It never
+lists the paths; it keeps, at each node, only the worst arrival over all of them.
+
+\subsection{Required times and slack}
+
+The endpoint has a deadline: the data must be there a setup time before the capturing edge. That deadline
+is the endpoint's \term{required time}. Working backwards from the endpoints, the required time of any node
+is the latest it may change and still let every endpoint it feeds meet its deadline,
+\begin{equation}
+\label{eq:required}
+\mathrm{RT}(u) = \min_{u \to w} \bigl( \mathrm{RT}(w) - d(u, w) \bigr) ,
+\end{equation}
+evaluated in reverse topological order. The difference
+\begin{equation}
+\label{eq:slack}
+\text{slack}(v) = \mathrm{RT}(v) - \mathrm{AT}(v)
+\end{equation}
+is the node's \term{slack}: how much later its signal could arrive before some endpoint fails. A positive
+slack is time to spare; a negative one, a path that fails. Every node on the worst path through it has
+the same slack, so the nodes with the least slack trace out the \term{critical path}.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=2.55cm, y=1.35cm, >={Stealth[length=1.8mm]},
+    nd/.style={draw, thick, rounded corners=2pt, fill=hprolight, minimum width=17mm, minimum height=9mm,
+               align=center, font=\scriptsize},
+    ff/.style={nd, fill=white},
+    dl/.style={font=\scriptsize, fill=white, inner sep=1pt},
+    crit/.style={->, very thick, warn}]
+  \node[ff] (a) at (0,2)  {\textbf{A}\\0.4\,/\,1.0};
+  \node[ff] (b) at (0,1)  {\textbf{B}\\0.4\,/\,0.8};
+  \node[ff] (c) at (0,0)  {\textbf{C}\\0.4\,/\,0.7};
+  \node[nd] (g1) at (1,1.55) {\textbf{g1}\\1.1\,/\,1.5};
+  \node[nd] (g2) at (1,0.45) {\textbf{g2}\\1.3\,/\,1.6};
+  \node[nd] (g3) at (2,1.0)  {\textbf{g3}\\1.8\,/\,2.1};
+  \node[ff] (x) at (3,1.0)  {\textbf{X}\\2.6\,/\,2.9};
+  \node[ff] (y) at (3,-0.1) {\textbf{Y}\\2.3\,/\,2.9};
+  \draw[->, thick] (a) -- node[dl, above, sloped] {0.5} (g1);
+  \draw[->, thick] (b) -- node[dl, below, sloped] {0.7} (g1);
+  \draw[->, thick] (b) -- node[dl, above, sloped] {0.4} (g2);
+  \draw[crit] (c) -- node[dl, below, sloped] {0.9} (g2);
+  \draw[->, thick] (g1) -- node[dl, above, sloped] {0.6} (g3);
+  \draw[crit] (g2) -- node[dl, below, sloped] {0.5} (g3);
+  \draw[crit] (g3) -- node[dl, above] {0.8} (x);
+  \draw[->, thick] (g2) -- node[dl, below, sloped] {1.0} (y);
+\end{tikzpicture}
+\caption{A small timing graph. Each node shows its arrival time and its required time (in ns, AT\,/\,RT);
+each arc its delay. A, B and C are flip-flops whose outputs change \SI{0.4}{\nano\second} after the edge;
+X and Y are flip-flops needing their data by \SI{2.9}{\nano\second}. The critical path, C to g2 to g3 to X,
+is drawn heavy: every node on it has the least slack, \SI{0.3}{\nano\second}.}
+\label{fig:tgraph}
+\end{figure}
+
+\begin{example}
+\Cref{fig:tgraph} is a small graph worked by hand, with a clock period of \SI{3.0}{\nano\second} and a
+setup time of \SI{0.1}{\nano\second}, so that both endpoints are required at \SI{2.9}{\nano\second}.
+
+\emph{Forwards.} The three startpoints have \(\mathrm{AT} = 0.4\). Then
+\(\mathrm{AT}(g1) = \max(0.4 + 0.5,\; 0.4 + 0.7) = 1.1\);
+\(\mathrm{AT}(g2) = \max(0.4 + 0.4,\; 0.4 + 0.9) = 1.3\);
+\(\mathrm{AT}(g3) = \max(1.1 + 0.6,\; 1.3 + 0.5) = 1.8\);
+\(\mathrm{AT}(X) = 1.8 + 0.8 = 2.6\) and \(\mathrm{AT}(Y) = 1.3 + 1.0 = 2.3\).
+
+\emph{Backwards.} \(\mathrm{RT}(X) = \mathrm{RT}(Y) = 2.9\). Then
+\(\mathrm{RT}(g3) = 2.9 - 0.8 = 2.1\);
+\(\mathrm{RT}(g2) = \min(2.1 - 0.5,\; 2.9 - 1.0) = 1.6\);
+\(\mathrm{RT}(g1) = 2.1 - 0.6 = 1.5\);
+\(\mathrm{RT}(A) = 1.5 - 0.5 = 1.0\), \(\mathrm{RT}(B) = \min(1.5 - 0.7,\; 1.6 - 0.4) = 0.8\),
+\(\mathrm{RT}(C) = 1.6 - 0.9 = 0.7\).
+
+\emph{Slacks.} C, g2, g3 and X have slack \(0.3\); B and g1 have \(0.4\); A and Y have \(0.6\). The
+critical path is C, g2, g3, X, whose delay \(0.4 + 0.9 + 0.5 + 0.8 = 2.6\) is indeed \(0.3\) inside the
+deadline. Notice that g2 lies on two paths, to X and to Y, and its slack is that of the worse one: the
+minimum in \cref{eq:required} chose it. To speed this design up, only the four nodes with the least slack
+are worth working on; making A's path faster gains nothing.
+\end{example}
+
+\subsection{Launch, capture and the clock in the path}
+
+The example measured time from ``the edge''. In a real design the clock edge reaches each flip-flop at a
+different moment, after its own trip through the clock network (\cref{ch:delay}), and that trip belongs in
+the analysis. \Cref{fig:tpath} shows the full picture. The \term{launch edge} leaves the clock source at
+time 0 and reaches the launching flip-flop A after the \term{source clock latency} \(L_A\). A's output
+changes \(t_{cq}\) later, and the data takes \(t_{\text{data}}\), the sum of the cell and net delays along
+the path, to reach B. Its arrival time is therefore
+\begin{equation}
+\label{eq:at-full}
+\mathrm{AT} = L_A + t_{cq} + t_{\text{data}} .
+\end{equation}
+The \term{capture edge} is the next edge, which leaves the source at time \(T\) and reaches B after the
+\term{destination clock latency} \(L_B\). B needs its data a setup time before that, and the analysis also
+takes off the clock uncertainty \(t_{\text{unc}}\), the jitter and the other effects it cannot compute
+path by path (\cref{eq:budget}). So
+\begin{equation}
+\label{eq:rt-full}
+\mathrm{RT} = T + L_B - t_{su} - t_{\text{unc}} .
+\end{equation}
+With \(\delta = L_B - L_A\), the condition \(\mathrm{RT} - \mathrm{AT} \ge 0\) is exactly the setup
+inequality of \cref{eq:budget}, \(t_{cq} + t_{\text{data}} + t_{su} \le T + \delta - t_{\text{unc}}\).
+Nothing new has been assumed; STA is that inequality, evaluated with the delays the tools have computed for
+every pin.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1.2cm, y=1cm, >={Stealth[length=1.6mm]}, lbl/.style={font=\scriptsize},
+    sig/.style={thick}, dim/.style={{Stealth[length=1.4mm]}-{Stealth[length=1.4mm]}, thin}]
+  % --- the circuit ---
+  \pic (fa) at (0.6,5.6) {taff};
+  \pic (fb) at (8.4,5.6) {taff};
+  \node[block, minimum width=36mm, minimum height=10mm, font=\small] (lg) at (4.5,5.8)
+    {combinational logic\\[-1pt]{\scriptsize\(t_{\text{data}}\): cells and nets}};
+  \draw[wire] (fa-q) -- (lg.west |- fa-q);
+  \draw[wire] (lg.east |- fb-d) -- (fb-d);
+  \node[lbl, above] at (fa-box.north) {launch A};
+  \node[lbl, above] at (fb-box.north) {capture B};
+  \node[draw, thick, fill=hprolight, font=\scriptsize, align=center, minimum width=13mm, minimum height=7mm]
+    (src) at (4.5,3.9) {clock\\source};
+  \draw[wire] (src.west) -| node[lbl, pos=0.3, above] {latency \(L_A\)} (fa-clk);
+  \draw[wire] (src.east) -| node[lbl, pos=0.3, above] {latency \(L_B\)} (fb-clk);
+  % --- the waveforms ---
+  \def\ya{1.6} \def\yb{0.4} \def\yd{-0.8}
+  \node[lbl, anchor=east] at (-0.1,\ya+0.2) {clock at A};
+  \draw[sig] (0,\ya) -- (1.0,\ya) -- (1.0,\ya+0.4) -- (4.0,\ya+0.4) -- (4.0,\ya) -- (7.0,\ya) -- (7.0,\ya+0.4) -- (9.0,\ya+0.4);
+  \node[lbl, anchor=east] at (-0.1,\yb+0.2) {clock at B};
+  \draw[sig, hpro] (0,\yb) -- (1.6,\yb) -- (1.6,\yb+0.4) -- (4.6,\yb+0.4) -- (4.6,\yb) -- (7.6,\yb) -- (7.6,\yb+0.4) -- (9.0,\yb+0.4);
+  \fill[hpro, opacity=0.15] (7.25,\yb) rectangle (7.6,\yb+0.4);
+  \node[lbl, anchor=east] at (-0.1,\yd+0.2) {data at B};
+  \draw[sig] (0,\yd) -- (6.25,\yd) -- (6.4,\yd+0.4) -- (9.0,\yd+0.4);
+  \draw[sig] (0,\yd+0.4) -- (6.25,\yd+0.4) -- (6.4,\yd) -- (9.0,\yd);
+  \node[lbl] at (3.0,\yd+0.2) {old value};
+  \node[lbl] at (8.5,\yd+0.2) {new value};
+  % edges at the source
+  \draw[densely dotted] (0,2.75) -- (0,-1.6);
+  \draw[densely dotted] (6.0,2.75) -- (6.0,-1.6);
+  \node[lbl, above] at (0,2.75) {launch edge, 0};
+  \node[lbl, above] at (6.0,2.75) {capture edge, \(T\)};
+  % dimensions
+  \draw[dim] (0,2.3) -- node[lbl, above] {\(L_A\)} (1.0,2.3);
+  \draw[dim] (6.0,1.0) -- node[lbl, above] {\(L_B\)} (7.6,1.0);
+  \draw[densely dotted] (1.0,\ya) -- (1.0,-1.6);
+  \draw[densely dotted] (7.6,\yb) -- (7.6,-1.6);
+  \draw[densely dotted] (6.9,\yb) -- (6.9,-1.6);
+  \draw[dim] (1.0,-1.25) -- node[lbl, below] {\(t_{cq} + t_{\text{data}}\)} (6.33,-1.25);
+  \draw[dim] (6.9,-1.25) -- node[lbl, below] {\(t_{su} + t_{\text{unc}}\)} (7.6,-1.25);
+  \draw[->, warn, thick] (6.33,-1.95) node[below left, lbl, text=warn, inner sep=1pt] {arrival} -- (6.33,\yd-0.05);
+  \draw[->, hpro, thick] (6.9,-1.95) node[below right, lbl, text=hpro, inner sep=1pt] {required} -- (6.9,\yd-0.05);
+  \draw[dim, warn] (6.33,0.05) -- (6.9,0.05) node[lbl, right, text=warn] {slack};
+\end{tikzpicture}
+\caption{A timing path with its clocks. The launch edge leaves the clock source at 0 and reaches A after
+\(L_A\); the data arrives at B after \(t_{cq} + t_{\text{data}}\) more. The capture edge leaves at \(T\) and
+reaches B after \(L_B\); the data is required \(t_{su} + t_{\text{unc}}\) before that (the shaded band is
+the uncertainty). The slack is the gap between the arrival and the required time.}
+\label{fig:tpath}
+\end{figure}
+
+One more correction remains. The two clock paths share their beginning: the clock pin, the clock-management
+tile, the global buffer and the trunk of the clock tree are the same wires for A and for B. To be safe the
+analysis takes the \emph{latest} possible \(L_A\) and the \emph{earliest} possible \(L_B\), since a late
+launch and an early capture are the worst case for setup. But the shared part cannot be slow for A and fast
+for B at the same instant; it is one piece of metal. The difference between its slow and fast delays is
+therefore given back to the path, a credit called \term{clock pessimism removal} (CPR). Tools report the net
+effect of the clock paths as the \term{clock path skew},
+\[
+\text{skew} = L_B - L_A + \text{CPR} .
+\]
+
+\begin{inhpro}[breakable]
+Here is the worst setup path of HPro's board design at \SI{150}{\mega\hertz}, the bitstream that ran Quake
+at 45.3 frames a second. Vivado's summary of it, from the report
+\signal{build/vivado/quake\_board\_guarded/quake\_top.timing}, reads:
+\begin{lstlisting}[language={}, numbers=none, basicstyle=\ttfamily\scriptsize]
+Slack (MET) :             0.037ns  (required time - arrival time)
+  Source:       u_system/u_core/u_front_end/u_gshare/g_column[1].column_reg_bram_0/CLKBWRCLK
+  Destination:  u_system/u_core/u_front_end/returns_reg[1][14]/D
+  Requirement:            6.666ns  (clk_mmcm rise@6.666ns - clk_mmcm rise@0.000ns)
+  Data Path Delay:        6.331ns  (logic 2.112ns (33.359%)  route 4.219ns (66.641%))
+  Logic Levels:           13  (CARRY8=2 LUT2=1 LUT4=2 LUT5=2 LUT6=4 MUXF7=2)
+  Clock Path Skew:        -0.264ns (DCD - SCD + CPR)
+    Destination Clock Delay (DCD):    3.505ns = ( 10.171 - 6.666 )
+    Source Clock Delay      (SCD):    3.286ns
+    Clock Pessimism Removal (CPR):    -0.483ns
+  Clock Uncertainty:      0.059ns  ((TSJ^2 + DJ^2)^1/2) / 2 + PE
+\end{lstlisting}
+The path starts at a block RAM of the gshare branch predictor and ends at a flip-flop of the return stack.
+Following \cref{eq:at-full,eq:rt-full} with the report's own numbers:
+\begin{itemize}
+\item \emph{Arrival.} The launch edge reaches the RAM's clock pin at \(L_A = \SI{3.286}{\nano\second}\);
+the RAM's word appears \SI{0.944}{\nano\second} later, at 4.230; thirteen levels of logic and their nets
+take the rest of the \SI{6.331}{\nano\second} data path. Arrival: \SI{9.618}{\nano\second}.
+\item \emph{Required.} The capture edge leaves at \(T = 6.666\) and reaches the flip-flop at
+\(6.666 + 3.505 = 10.171\). The pessimism removal (here a debit, \(-0.483\)) brings it to 9.688, the
+uncertainty \(0.059\) to 9.630, and the flip-flop's setup line adds back \SI{0.025}{\nano\second}: as
+characterised at this corner, this flip-flop's setup time is slightly negative. Required:
+\SI{9.655}{\nano\second}.
+\item \emph{Slack:} \(9.655 - 9.618 = \SI{0.037}{\nano\second}\). The path meets its clock with 37
+picoseconds to spare, less than the delay of one LUT.
+\end{itemize}
+The uncertainty is computed from the clock's jitter: \(\sqrt{0.071^2 + 0.093^2}\,/\,2 = 0.059\), the
+system's total jitter and the MMCM's own discrete jitter (\cref{ch:fpga}) combined as independent random
+quantities. The clock latencies are large, over \SI{3}{\nano\second}, but they nearly cancel: the skew is
+only \SI{-0.264}{\nano\second}.
+\end{inhpro}
+
+\subsection{Hold: the same edge}
+
+A hold check compares the \emph{earliest} arrival with the capture at the \emph{same} edge. It is the mirror
+image of the setup check: minimum delays everywhere, the earliest launch and the latest capture,
+\[
+\mathrm{AT}_{\min} = L_A + t_{cq,\min} + t_{\text{data},\min}, \qquad
+\mathrm{RT}_{\text{hold}} = L_B + t_h ,
+\]
+and the hold slack is \(\mathrm{AT}_{\min} - \mathrm{RT}_{\text{hold}}\), which must not be negative. The
+period does not appear, as \cref{ch:sequential} showed: a hold failure is a failure at every frequency.
+
+\begin{example}
+The same report lists the design's tightest hold path, between two flip-flops of the integer queue one LUT
+apart. The launch edge reaches the source at \SI{3.800}{\nano\second}; then a clock-to-output of
+\SI{0.058}{\nano\second}, a net, a LUT6 of \SI{0.023}{\nano\second} and another net: arrival at
+\SI{3.977}{\nano\second}. The capture edge reaches the destination at 3.512, pessimism removal adds 0.399,
+and the flip-flop's hold time 0.060: required at \SI{3.971}{\nano\second}. Hold slack:
+\SI{0.006}{\nano\second}. On an FPGA, hold is met by the router, which lengthens a short path's route when
+it must. In the routing log of the same build the worst hold slack was \SI{-0.047}{\nano\second} (on a total
+of \SI{-9.836}{\nano\second}) after the router's first pass, and \SI{+0.006}{\nano\second} at the end, with
+no help from the designer.
+\end{example}
+
+\subsection{Corners and constraints}
+
+A cell's delay depends on its manufacture (a fast or a slow die), its supply voltage and its temperature
+(\cref{ch:transistor}). The tools characterise the device at a few \term{corners}, combinations of the
+three, and check each path at each one. Vivado's report for HPro says \texttt{Enable Multi Corner Analysis:
+Yes}, with a \texttt{Slow} and a \texttt{Fast} corner, each analysed for both setup and hold: setup usually
+fails at the slow corner and hold at the fast one, but not always, so both are checked.
+
+Finally, STA checks only what it is told about. The designer's \term{timing constraints} say what the clocks
+are and which paths are not ordinary one-clock paths:
+\begin{itemize}
+\item \textbf{Clocks.} \texttt{create\_clock} declares a clock at a port, with its period. HPro's whole
+constraint file has one (\signal{rtl/bringup/zcu104.xdc}): \texttt{create\_clock -name clk\_300 -period
+3.333 [get\_ports clk\_300\_p]}. The clock the MMCM makes from it, \texttt{clk\_mmcm} at
+\SI{6.666}{\nano\second}, is derived by the tool automatically, a \term{generated clock}.
+\item \textbf{False paths.} \texttt{set\_false\_path} removes paths that need no timing, such as HPro's
+LEDs (\texttt{set\_false\_path -to [get\_ports \{led[*]\}]}), which only a person watches.
+\item \textbf{Multicycle paths.} A path that is given several clocks to settle, by design, can be declared
+so, and is then checked against \(kT\) instead of \(T\).
+\item \textbf{Asynchronous clocks.} Paths between unrelated clocks cannot be timed (\cref{sec:seq-cdc}) and
+are declared as such; the circuits that cross between them are checked by other means.
+\end{itemize}
+
+\begin{pitfall}[breakable]
+An unconstrained path always ``meets timing'', because nothing is required of it. A missing clock, a
+wildcard in a false path that matches too much, a multicycle declared on a path that is not one, each gives
+a clean report on a design that fails on the board. Vivado's \texttt{check\_timing} lists the unconstrained
+endpoints, and HPro's report begins with it (\texttt{There are 0 register/latch pins with no clock},
+\texttt{There are 0 pins that are not constrained for maximum delay}). Read that section before the slack.
+\end{pitfall}
 
 \section{Slack, WNS and TNS}
+\label{sec:timing-wns}
+
+\subsection{Three numbers for a whole design}
+
+STA computes a slack for every endpoint, hundreds of thousands of numbers. Three summaries of them are what
+designers quote.
+
+\begin{definition}
+The \term{worst negative slack} (WNS) is the smallest setup slack over all endpoints. The \term{total
+negative slack} (TNS) is the sum of the negative setup slacks, one per failing endpoint (each endpoint
+counted once, with its worst path). The \term{failing endpoints} are those with negative slack. The same
+three for hold are the WHS, the THS and the failing hold endpoints.
+\end{definition}
+
+A design \emph{meets timing} when its WNS and WHS are both non-negative; its TNS and THS are then zero.
+Despite its name, the WNS is reported even when positive (it is then the smallest slack of all), and it is
+the one number that says whether the clock can be raised, and by how much.
+
+\begin{inhpro}[breakable]
+\Cref{tab:hprowns} collects the summaries of six of HPro's routed board designs, each from the
+\signal{quake\_top.timing} of its directory under \signal{build/vivado/}. They tell a story that the rest of
+this chapter follows: the flow unit's one-clock steps missing \SI{150}{\mega\hertz}, the same design meeting
+\SI{133}{\mega\hertz}, the long steps that at first built every arm, the guarded version that met, and the
+first two attempts at \SI{200}{\mega\hertz} (\cref{sec:timing-pipe,sec:timing-retime}).
+\end{inhpro}
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+build & clock & WNS (ns) & TNS (ns) & failing / all endpoints & levels \\
+\midrule
+\signal{quake\_board\_m8d}      & \SI{150}{\mega\hertz} & \(-0.819\) & \(-1{,}862.339\)  & 7,976 / 184,833  & 25 \\
+\signal{quake\_board\_m8d\_133} & \SI{133}{\mega\hertz} & \(+0.050\) & 0                 & 0 / 184,876      & 14 \\
+\signal{quake\_board\_long}     & \SI{150}{\mega\hertz} & \(-1.410\) & \(-6{,}610.911\)  & 14,258 / 182,739 & 32 \\
+\signal{quake\_board\_guarded}  & \SI{150}{\mega\hertz} & \(+0.037\) & 0                 & 0 / 183,834      & 13 \\
+\signal{quake\_board\_200}      & \SI{200}{\mega\hertz} & \(-1.507\) & \(-25{,}267.070\) & 41,157 / 183,974 & 17 \\
+\signal{quake\_board\_200b}     & \SI{200}{\mega\hertz} & \(-1.999\) & \(-46{,}120.320\) & 55,539 / 185,847 & 12 \\
+\bottomrule
+\end{tabular}
+\caption{Timing summaries of HPro's routed board designs (Vivado's \texttt{report\_timing\_summary};
+``levels'' is the logic depth of the single worst path). The clocks are the MMCM's
+\SI{1200}{\mega\hertz} divided by 8, 9 and 6.}
+\label{tab:hprowns}
+\end{table}
+
+\subsection{From slack to frequency}
+
+If the worst path has slack \(s\) at period \(T\), it would just meet at period \(T - s\): a negative slack
+lengthens the period, a positive one shortens it. So the highest frequency the design reaches \emph{as
+placed and routed} is about
+\begin{equation}
+\label{eq:fmax}
+f_{\max} \approx \frac{1}{T - \text{WNS}} .
+\end{equation}
+
+\begin{example}
+HPro's M8d bitstream at \SI{150}{\mega\hertz} (\(T = \SI{6.666}{\nano\second}\)) had a WNS of
+\SI{-0.819}{\nano\second}, so by \cref{eq:fmax}
+\[
+f_{\max} \approx \frac{1}{(6.666 + 0.819)\,\text{ns}} = \frac{1}{7.485\,\text{ns}} \approx
+\SI{133.6}{\mega\hertz} .
+\]
+The MMCM's nearest lower setting is \(1200 / 9 = \SI{133.3}{\mega\hertz}\), and the same design built for
+it met with \SI{+0.050}{\nano\second} (\cref{tab:hprowns}). HPro's notes record that it ran Quake's
+\texttt{timedemo demo1} on the board at that clock, at 40.6 frames a second, while its long paths were being
+fixed (\signal{docs/notes/step4\_plan.md}). Likewise the guarded build's \SI{+0.037}{\nano\second} at
+\SI{6.666}{\nano\second} says that it would reach \(1 / 6.629\,\text{ns} = \SI{150.8}{\mega\hertz}\), and
+no more.
+\end{example}
+
+\Cref{eq:fmax} is only an estimate, for a reason that becomes important below: the tools place and route a
+design \emph{for} its clock. Given a shorter period they work harder on more paths, and the result is a
+different layout with different delays. The estimate is good when the failing paths are few and the two
+clocks close, as in the example; far from the target it can mislead in either direction.
+
+\subsection{What TNS adds}
+
+WNS describes one path. TNS and the failing count describe the rest, and two designs with the same WNS can
+be very different problems. A WNS of \SI{-0.5}{\nano\second} with ten failing endpoints is one deep piece of
+logic to restructure; the same WNS with forty thousand is a design whose clock is too fast for its
+structure, or a device too full to route it well. The average failing slack, TNS over the number of failing
+endpoints, is a useful third number. For HPro's two \SI{200}{\mega\hertz} builds it is
+\(-25{,}267 / 41{,}157 = \SI{-0.61}{\nano\second}\) and \(-46{,}120 / 55{,}539 = \SI{-0.83}{\nano\second}\).
+
+The full picture is the \emph{distribution} of the slacks. \Cref{fig:slackhist} plots it for those two
+builds, from the lists of failing paths HPro extracted from the routed designs
+(\signal{build/vivado/paths\_200/paths.txt} and \signal{paths\_b.txt}, a path per line: its slack, its logic
+levels, its startpoint and its endpoint).
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.92\textwidth, height=0.46\textwidth, ymin=0, ymax=6000, xmin=-2.05, xmax=0.05,
+    xlabel={setup slack (ns), in bins of \SI{0.1}{\nano\second}}, ylabel={failing endpoints},
+    xtick={-2.0,-1.8,...,0.0}, xticklabel style={/pgf/number format/fixed, /pgf/number format/precision=1},
+    tick label style={font=\footnotesize}, label style={font=\small},
+    scaled y ticks=false, yticklabel style={/pgf/number format/1000 sep={,}},
+    legend style={font=\footnotesize, at={(0.03,0.97)}, anchor=north west, draw=black!30},
+    legend cell align=left, grid=major, grid style={black!8}]
+  \addplot[ybar interval, fill=hpro!45, draw=hpro, area legend] coordinates {
+    (-1.6,49) (-1.5,1138) (-1.4,1579) (-1.3,2317) (-1.2,2631) (-1.1,2335) (-1.0,2166) (-0.9,2216)
+    (-0.8,2439) (-0.7,2637) (-0.6,2670) (-0.5,2810) (-0.4,2968) (-0.3,3551) (-0.2,4490) (-0.1,5161) (0.0,5161)};
+  \addlegendentry{\signal{quake\_board\_200}: 41,157 failing, WNS \(-1.507\)}
+  \addplot[const plot, thick, warn] coordinates {
+    (-2.0,453) (-1.9,842) (-1.8,1169) (-1.7,1690) (-1.6,2157) (-1.5,2529) (-1.4,2872) (-1.3,3358)
+    (-1.2,3777) (-1.1,3198) (-1.0,3262) (-0.9,3247) (-0.8,2886) (-0.7,2985) (-0.6,3128) (-0.5,3381)
+    (-0.4,3543) (-0.3,3694) (-0.2,3658) (-0.1,3712) (0.0,3712)};
+  \addlegendentry{\signal{quake\_board\_200b}: 55,539 failing, WNS \(-1.999\)}
+\end{axis}
+\end{tikzpicture}
+\caption{The slacks of the failing endpoints of HPro's two routed \SI{200}{\mega\hertz} board designs,
+binned by \SI{0.1}{\nano\second} (\signal{build/vivado/paths\_200/paths.txt} and \signal{paths\_b.txt}).
+Neither has a tail of a few bad paths: the failures fill the whole range from 0 to the worst slack, almost
+evenly.}
+\label{fig:slackhist}
+\end{figure}
+
+A design with a few deep paths would show a tall bar near zero and a thin tail of bad paths reaching out to
+the WNS. HPro's \SI{200}{\mega\hertz} builds show nothing of the kind: the failing endpoints fill the range
+from 0 to the WNS nearly evenly, and they come from every block. HPro's notes count them for the first build:
+the front end 11.8K, the ROB 5.2K, the memory queue 3.6K, the data memory 3.5K, the board 3.2K, the integer
+queue 3.1K, the store queue 2.3K, the x87 port 1.6K, ``and thousands of them 0 to 3 levels deep''
+(\signal{docs/notes/step4\_plan.md}). The list confirms it: 6,098 of the 41,157 failing paths have three
+levels of logic or fewer. One of them, from the display controller's VRAM to the data memory's fill buffer,
+fails by \SI{1.502}{\nano\second} through three levels; another, from the bus interface to the processing
+system's AXI port, fails by \SI{1.429}{\nano\second} through none at all. No logic design shortens a path
+with no logic in it. Those are wires across the chip.
+
+\begin{keyidea}[breakable]
+A routed design that misses its clock spreads its failures. The placer and the router trade paths against
+one another until many of them fail by about as much, so the worst paths of a failing layout are not
+necessarily the deepest paths of the design. HPro's notes put it as ``a routed design that misses balances
+its failures, so it hides which paths are deep''. To find the deep ones, look where placement and routing
+have not yet blurred them: in the synthesized netlist (\cref{sec:timing-levels}).
+\end{keyidea}
 
 \section{Logic levels and their budget}
+\label{sec:timing-levels}
+
+\subsection{What a level costs}
+
+A path's \term{logic levels} are the cells it passes through between its startpoint and its endpoint. On an
+FPGA these are LUTs, carry chains and the slice's wide multiplexers (\cref{ch:fpga}). Vivado gives every
+path's count and its mix; the guarded build's worst path had \texttt{Logic Levels: 13 (CARRY8=2 LUT2=1
+LUT4=2 LUT5=2 LUT6=4 MUXF7=2)}. Levels are the FPGA's counterpart of a path's depth in FO4
+(\cref{ch:delay}): a count of the steps the signal must take, each with its own delay, whatever the step
+computes.
+
+Each level costs a cell delay and a net delay, and the report gives both, line by line. On that same path:
+\begin{itemize}
+\item the LUTs took between \SI{0.037}{\nano\second} and \SI{0.145}{\nano\second} each, depending on which
+input the signal entered by (a LUT's inputs are not equally fast);
+\item a \texttt{MUXF7}, which combines two LUTs of the same slice, took \SI{0.063}{\nano\second}, and the
+net into it \SI{0.009}{\nano\second}, since it never left the slice;
+\item the two \texttt{CARRY8}s took \SI{0.226}{\nano\second} and \SI{0.233}{\nano\second}, each from a
+propagate input to a sum output;
+\item the nets inside a slice took from \SI{0.009}{\nano\second} to \SI{0.048}{\nano\second}, and those
+between slices from \SI{0.218}{\nano\second} to \SI{0.794}{\nano\second}. The longest carried a signal
+from slice row 203 of the chip down to row 151, 52 rows, to the LUT that needed it.
+\end{itemize}
+In total, \SI{2.112}{\nano\second} of logic and \SI{4.219}{\nano\second} of routing: two thirds of the
+path's delay is wire. On average each of its thirteen levels cost \(6.331 / 13 = \SI{0.487}{\nano\second}\),
+\SI{0.162}{\nano\second} in its cell and \SI{0.325}{\nano\second} in its net. The other builds of
+\cref{tab:hprowns} are similar or worse: the worst path of \signal{quake\_board\_200} was 24\% logic, that
+of \signal{quake\_board\_200b} only 16\%.
+
+\subsection{The budget}
+
+A clock period pays first for the clock's own costs and the flip-flops' overheads, and whatever is left buys
+levels. With an average cost \(d_{\text{level}}\) per level, the deepest path a period \(T\) can hold is
+\begin{equation}
+\label{eq:levels}
+n_{\max} = \frac{T - t_{cq} - t_{su} - t_{\text{unc}} + \text{skew}}{d_{\text{level}}} .
+\end{equation}
+
+\begin{example}
+Take the overheads of the guarded build's worst path, but starting from a flip-flop instead of a block RAM:
+\(t_{cq} = \SI{0.080}{\nano\second}\) (a flip-flop's clock-to-output on the worst path of
+\signal{quake\_board\_long}), \(t_{su} = \SI{-0.025}{\nano\second}\),
+\(t_{\text{unc}} = \SI{0.059}{\nano\second}\) and a skew of \SI{-0.264}{\nano\second}: together
+\SI{0.378}{\nano\second}. With \(d_{\text{level}} = \SI{0.487}{\nano\second}\), \cref{eq:levels} gives
+\[
+n_{\max}(\SI{150}{\mega\hertz}) = \frac{6.666 - 0.378}{0.487} \approx 12.9, \quad
+n_{\max}(\SI{200}{\mega\hertz}) = \frac{5 - 0.378}{0.487} \approx 9.5 .
+\]
+At \SI{150}{\mega\hertz} about thirteen levels fit, and the 13-level path above met by 37 picoseconds. At
+\SI{200}{\mega\hertz}, about nine. Every path in the processor must be cut down to that, or its levels made
+cheaper.
+\end{example}
+
+The budget is a guide, not a law. Levels are not all equal: a carry chain's level is many bits of arithmetic
+at very little cost per bit (\cref{ch:fpga}), and a LUT whose inputs come from its own slice is far cheaper
+than one fed from across the chip. And the net delays are not known until the design is placed. A budget of
+nine levels assumes nets of average length; a design so full that its nets are long gets fewer.
+
+\begin{pitfall}[breakable]
+A block RAM's output is a startpoint with a large clock-to-output delay when its optional output register
+is not used: \SI{0.944}{\nano\second} on the guarded build's worst path, against \SI{0.080}{\nano\second}
+for a flip-flop. That is nearly two levels of a \SI{5}{\nano\second} budget gone before the first LUT.
+Reading a block RAM and using its word in the same clock makes a deep path even when the logic after it is
+shallow (\cref{sec:timing-pipe} has HPro's case).
+\end{pitfall}
+
+\subsection{Ranking paths by depth}
+
+When a routed design fails evenly everywhere, as in \cref{fig:slackhist}, its slacks say little about
+which logic to change. The synthesized netlist, before placement, says much more: its net delays are
+estimated from fan-out alone, alike everywhere, so its slacks rank the paths by their logic. That is the
+method HPro adopted for its \SI{200}{\mega\hertz} campaign: ``rank the core's paths by depth on its
+synthesized netlist alone, at \SI{5}{\nano\second} (no placement to spread them), cut the deep ones first
+\dots\ then route again'' (\signal{docs/notes/step4\_plan.md}).
+
+\begin{inhpro}[breakable]
+The core synthesized alone with a \SI{5}{\nano\second} clock had 4,611 failing endpoints, the worst at
+\SI{-2.457}{\nano\second} and 34 levels, and they came from three sources only: the load queue (3,649
+endpoints), the front end (944: a REP string's batch, from the front end's known ECX into the sequencer's
+phase) and the x87 port (18: the bypass into the divider's unpacking). The load queue's were one chain,
+which the notes describe: ``the retry choice's `a head access' bit into the interrupts' hold, then
+retirement's three slots, the event, the delivery and its EIP's adds''. Three cuts, described in the next
+section, brought it to \SI{-1.733}{\nano\second} at 29 levels, with 4,209 endpoints failing.
+
+Traced cell by cell (\signal{build/vivado/paths\_200/detail.txt}), the remaining worst path has 24 LUTs
+(14 LUT6s, 3 LUT5s, 4 LUT4s, 2 LUT3s and a LUT2) and 5 \texttt{CARRY8}s. It starts at a flip-flop of the
+ROB, passes through the load queue, the interrupt logic (the hold), the ROB's retirement offsets (the three
+slots), back through the ROB and the interrupt logic (the delivery), and ends in four \texttt{CARRY8}s, a
+32-bit add of the delivered EIP, at a flip-flop of the commit stage. It is three times as deep as the nine
+levels the budget allows.
+\end{inhpro}
+
+\Cref{fig:levelhist} compares the depths of the failing paths in the two views: routed, where the failures
+are spread over every depth from 0 to 26 levels, and synthesized after the cuts, where every failing path is
+18 levels deep or more. The first says that the routed design is congested; only the second says where the
+logic is too deep.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.92\textwidth, height=0.44\textwidth, ymin=0, ymax=52, xmin=-0.5, xmax=29.5,
+    ybar, bar width=4.2pt, xlabel={logic levels of the path}, ylabel={share of failing paths (\%)},
+    xtick={0,2,...,28}, tick label style={font=\footnotesize}, label style={font=\small},
+    legend style={font=\footnotesize, at={(0.03,0.97)}, anchor=north west, draw=black!30},
+    legend cell align=left, grid=major, grid style={black!8}]
+  \addplot[fill=hpro!45, draw=hpro] coordinates {
+    (0,0.94) (1,0.53) (2,2.45) (3,10.90) (4,7.63) (5,5.36) (6,2.01) (7,3.10) (8,5.16) (9,7.02)
+    (10,6.00) (11,11.39) (12,6.34) (13,7.36) (14,4.90) (15,1.64) (16,5.36) (17,1.54) (18,3.18)
+    (19,3.12) (20,3.85) (21,0.10) (22,0.04) (23,0.05) (24,0.01) (26,0.00)};
+  \addlegendentry{routed at \SI{200}{\mega\hertz}: 41,157 failing paths}
+  \addplot[fill=warn!55, draw=warn] coordinates {
+    (18,1.19) (19,0.90) (20,7.53) (21,6.72) (22,3.66) (23,27.89) (24,49.47) (25,1.12) (26,0.52)
+    (27,0.43) (28,0.38) (29,0.19)};
+  \addlegendentry{core synthesized at \SI{5}{\nano\second}, after the cuts: 4,209}
+\end{axis}
+\end{tikzpicture}
+\caption{The logic depth of failing paths, routed and synthesized, as a share of each list
+(\signal{build/vivado/paths\_200/paths.txt} and \signal{synth\_paths.txt}). Routed, paths of every depth
+fail, the shallow ones on long wires; synthesized, only the deep ones do.}
+\label{fig:levelhist}
+\end{figure}
+
+\begin{inhpro}[breakable]
+HPro also measures depth without any FPGA at all. Its FO4 flow (\cref{ch:delay}) synthesizes the whole core
+with Yosys and ABC into a standard-cell library and reports the slowest path in FO4, aiming at 20 to 25 FO4
+a stage (decision D10; \signal{docs/book/02-measuring.md}). The FO4 flow and Vivado's synthesized netlist
+answer the same question, how deep the logic is, from two independent directions. Neither replaces the
+routed report, which alone says whether the FPGA meets its clock.
+\end{inhpro}
 
 \section{Pipelining a path}
+\label{sec:timing-pipe}
+
+\subsection{Cutting a path in two}
+
+A path too deep for its clock can be cut: put a row of registers in its middle, and the logic before them
+has one clock, the logic after them another (\cref{fig:pipecut}). This is \term{pipelining}. If the path's
+logic takes \(D\) and each register adds an overhead \(o = t_{cq} + t_{su} + t_{\text{unc}}\) (with the
+skew folded in), then split into \(k\) equal stages it needs a period of
+\begin{equation}
+\label{eq:pipe}
+T_k = \frac{D}{k} + o ,
+\end{equation}
+and takes \(k\) clocks from input to output, a latency of
+\begin{equation}
+\label{eq:pipelat}
+k\,T_k = D + k\,o .
+\end{equation}
+The clock gets faster almost in proportion to \(k\), and a new input can enter every clock, so the
+\emph{throughput} rises nearly \(k\)-fold. The \emph{latency}, the time any one input takes, gets slightly
+worse: each cut adds one overhead. Pipelining buys rate with latency.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1cm, y=1cm, lbl/.style={font=\scriptsize}]
+  % before
+  \node[font=\small\bfseries, anchor=west] at (-0.5,1.35) {Before};
+  \pic (b1) at (0,0) {taff};
+  \pic (b2) at (9.6,0) {taff};
+  \node[block, minimum width=72mm, minimum height=9mm, font=\small] (bl) at (4.8,0.2)
+    {logic, \(D = \SI{8}{\nano\second}\)};
+  \draw[wire] (b1-q) -- (bl.west |- b1-q);
+  \draw[wire] (bl.east |- b2-d) -- (b2-d);
+  \draw[{Stealth[length=1.4mm]}-{Stealth[length=1.4mm]}] (0.45,-0.85) -- node[lbl, below]
+    {\(T \ge D + o = \SI{8.5}{\nano\second}\): \SI{118}{\mega\hertz}} (9.15,-0.85);
+  % after
+  \node[font=\small\bfseries, anchor=west] at (-0.5,-2.25) {After};
+  \pic (a1) at (0,-3.6) {taff};
+  \pic (am) at (4.8,-3.6) {taff};
+  \pic (a2) at (9.6,-3.6) {taff};
+  \node[block, minimum width=30mm, minimum height=9mm, font=\small] (l1) at (2.4,-3.4)
+    {logic, \(D/2\)};
+  \node[block, minimum width=30mm, minimum height=9mm, font=\small] (l2) at (7.2,-3.4)
+    {logic, \(D/2\)};
+  \draw[wire] (a1-q) -- (l1.west |- a1-q);
+  \draw[wire] (l1.east |- am-d) -- (am-d);
+  \draw[wire] (am-q) -- (l2.west |- am-q);
+  \draw[wire] (l2.east |- a2-d) -- (a2-d);
+  \node[lbl, above, text=warn] at (am-box.north) {the cut};
+  \draw[{Stealth[length=1.4mm]}-{Stealth[length=1.4mm]}] (0.45,-4.45) -- node[lbl, below]
+    {\(T \ge D/2 + o = \SI{4.5}{\nano\second}\)} (4.35,-4.45);
+  \draw[{Stealth[length=1.4mm]}-{Stealth[length=1.4mm]}] (5.25,-4.45) -- node[lbl, below]
+    {\(T \ge \SI{4.5}{\nano\second}\): \SI{222}{\mega\hertz}} (9.15,-4.45);
+\end{tikzpicture}
+\caption{A path cut by a pipeline register, with an overhead of \(o = \SI{0.5}{\nano\second}\) per
+register. The clock nearly doubles; each result now takes two clocks, \SI{9}{\nano\second} instead of
+\SI{8.5}{\nano\second}.}
+\label{fig:pipecut}
+\end{figure}
+
+\begin{example}
+A path has \(D = \SI{8}{\nano\second}\) of logic and each register costs \(o = \SI{0.5}{\nano\second}\).
+Unpipelined, \(T_1 = \SI{8.5}{\nano\second}\), \SI{118}{\mega\hertz}. Cut in two,
+\(T_2 = 4 + 0.5 = \SI{4.5}{\nano\second}\), \SI{222}{\mega\hertz}, with a latency of
+\SI{9}{\nano\second}. In four, \(T_4 = \SI{2.5}{\nano\second}\), \SI{400}{\mega\hertz}, and a latency of
+\SI{10}{\nano\second}. In sixteen, \(T_{16} = \SI{1.0}{\nano\second}\): the clock has stopped scaling,
+since half of every period is now overhead, and the latency has grown to \SI{16}{\nano\second}, twice the
+logic's. The useful range is where the logic of a stage is still several times the overhead.
+\end{example}
+
+\subsection{Where to cut}
+
+\Cref{eq:pipe} assumes equal stages. They rarely are, and the clock is set by the slowest: a cut in the
+wrong place gains little. Three rules guide where to put it.
+\begin{itemize}
+\item \textbf{Balance the stages.} The cut belongs where the arrival time is about half the path's delay.
+An STA report gives exactly this: the arrival time at every cell along the path.
+\item \textbf{Cut where the path is narrow.} The cut costs a register for every signal that crosses it. A
+path that fans out from a few signals into many should be cut before it widens; one that reduces many
+signals to a few, after.
+\item \textbf{Use the registers that are already there.} Block RAMs and DSP slices have optional registers
+of their own at their outputs (\cref{ch:fpga}). Turning one on adds a clock of latency but no logic and no
+routing, and takes the block's long clock-to-output delay out of the next stage.
+\end{itemize}
+
+\subsection{What a cut costs: latency and loops}
+
+In a processor, latency is not free. An instruction whose result the next one needs makes the next one wait
+for every clock of its latency. And some paths cannot be cut at all without changing what the circuit does:
+those that form a \emph{loop}, where a stage's output feeds back into its own input at the next clock. A
+counter, an accumulator, the wakeup and select of an out-of-order scheduler (\cref{ch:outoforder}): each
+computes this clock's state from the last clock's. A register added inside a loop does not pipeline it; it
+turns it into two interleaved loops that compute something else. Such a loop's whole delay must fit in its
+clocks, and its number of clocks is a property of the design, not a free choice. HPro's design rules name the
+loops that matter in its core, and make ``the whole core the timing judge from the first module''
+(\signal{docs/book/03-design-rules.md}).
+
+For HPro the cost of a cut has a firm limit, the requirement the project calls D21: no instruction may take
+more clocks than on the Pentium Pro. A latency check run on every change fails any that does
+(\signal{docs/book/02-measuring.md}). Each cut below was kept within it.
+
+\begin{inhpro}[breakable]
+\textbf{A block RAM read, and its word used in the same clock.} With the x87's transcendental instructions
+microcoded as flows, a bitstream at \SI{150}{\mega\hertz} missed by \SI{2.027}{\nano\second}. Its worst path
+``starts at the arctangent table's block RAM (its word unregistered), goes through TABLEX's choice of table,
+the port's write, the bypass into the next micro-op's magnitude and normalization, and ends at the port's
+write again: 30 levels, \SI{8.58}{\nano\second}'' (\signal{docs/notes/step4\_plan.md}). The cut: TABLEX,
+the micro-op that reads a table, takes three clocks, ``the read, the block RAM's output register, the long
+result's choice, so the word feeds nothing in the clock it is read''. The cost was counted in clocks: FPATAN
+went from 39 to 44, exactly the Pentium Pro's 44, inside D21 with no margin left. The next bitstream met
+\SI{150}{\mega\hertz} with \SI{+0.002}{\nano\second}, and ran Quake's \texttt{timedemo demo1} at 45.3 frames
+a second.
+\end{inhpro}
+
+\begin{inhpro}[breakable]
+\textbf{The flow unit's long steps.} When later flows added more one-clock micro-ops that normalize and
+shift, the next bitstream (M8d) missed \SI{150}{\mega\hertz} by \SI{0.819}{\nano\second}, its worst path ``a
+bypassed operand through a flow step's normalization into the port's write (25 levels)''. Each one-clock
+step was then timed alone, out of context at \SI{5}{\nano\second}: TRIG\_LEAD failed by
+\SI{2.48}{\nano\second} (38 levels), EXP\_FIX by 2.32, LOG\_ARGUMENT by 2.21, and twelve more by less, while
+others had room (ADDX \SI{+2.77}{\nano\second}). The deep ones all ``normalize (an 86-bit negation, the
+leading one, the shift) beside other arithmetic in the one clock''. The decision: ``a one-clock flow
+micro-op does one carry chain or one shift; a step that reads an x87 value's class or normal form,
+normalizes, or shifts beside an add takes three clocks''. Its first clock analyses the operands, the second
+runs the step, the third chooses the long result. The price, measured on the board: Quake took
+3,365,335,953 clocks for \texttt{demo1}, against M8d's 3,336,876,354, \(0.85\%\) more.
+\end{inhpro}
+
+\begin{pitfall}[breakable]
+A pipeline cut helps only if the logic in front of it is the logic you meant. HPro's long steps were built
+as one module instanced twice, one copy for the one-clock steps and one for the three-clock ones, and the
+first bitstream with them missed \SI{150}{\mega\hertz} by \SI{1.410}{\nano\second}: its worst path, 32
+levels with 13 \texttt{CARRY8}s, ran through a long step's normalization \emph{in the one-clock copy}.
+Each copy chose its arms by a signal saying whether the step was its own, one ``that synthesis could not
+fold'', so each copy built every step. Guarding each arm with a constant (the instance's own parameter) let
+synthesis remove the other copy's steps: the unit alone went from 23.0K to 16.2K LUTs and from
+\SI{162}{\mega\hertz} to \SI{207}{\mega\hertz}, and the board design met \SI{150}{\mega\hertz} with
+\SI{+0.037}{\nano\second} (\cref{tab:hprowns}). Synthesis removes only what it can prove unused; a constant
+proves it, a signal does not.
+\end{pitfall}
+
+\subsection{Shortening without cutting}
+
+A cut adds clocks. Before paying them, it is worth asking whether the path is deep because the work is
+deep, or because it is done in an order that makes it so. Two restructurings shorten a path at no cost in
+clocks.
+
+\emph{Side by side, then choose.} When a path computes A and then B from A's result, and A has only a few
+possible results, B can be computed for each of them in parallel with A, and A's result used only to choose
+among the B's (\cref{eq:shannon}, applied to words). HPro's design book records this as the pattern of its
+first timing campaign in Vivado: ``steps that ran in a row are made side by side, and one is chosen at the
+end'', for example FST's rounding (each way rounded, the increment made beside the round-up) and FILD's
+leading zeros (counted beside the negation). On the ZU7EV the core went from \SI{53.8}{\mega\hertz} to
+\SI{120.5}{\mega\hertz} with the same clocks for every instruction (\signal{docs/book/20-area-timing.md}).
+
+\emph{Earlier, from registers.} A decision computed late in a clock from signals that were known a clock
+before can often be computed in that earlier clock and held in a register. HPro's three cuts on the load
+queue's chain were of this kind: ``(1) the retry takes a ready head access first (the oldest load: at most
+one), so whether it is one is \texttt{|(ready \& at\_head)}, from flops; (2) the instruction breakpoints
+are compared as an instruction is allocated, the ROB keeping its four matches \dots, not at the head; (3)
+the ROB gives each event's next EIP, added per slot beside retirement's choice, not after it''. No
+instruction's clocks changed, and the synthesized worst path went from 34 levels to 29. HPro's design rules
+make the principle general: ``decisions are registered \dots\ nothing is decided in the clock it is found''
+(\signal{docs/book/03-design-rules.md}).
 
 \section{Retiming and replication}
+\label{sec:timing-retime}
 
+\subsection{Moving registers}
+
+Pipelining adds registers. \term{Retiming} moves the ones a design already has. A register in front of a
+block of logic can be moved to its output, or the other way, as long as every path through the block gains
+or loses a register at the same time, so that every signal still takes the same number of clocks from the
+inputs to the outputs. The circuit computes the same function with the same latency; only the division of
+the logic between the clocks has changed (\cref{fig:retime}). Leiserson and Saxe showed in 1991 how to find
+the retiming that minimises the clock period of any synchronous circuit, by treating the registers on each
+edge of the circuit's graph as a quantity to be shifted between its nodes.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1cm, y=1cm, lbl/.style={font=\scriptsize},
+    cell/.style={draw, thick, fill=hprolight, rounded corners=2pt, minimum height=9mm, align=center,
+                 font=\footnotesize}]
+  % before
+  \node[font=\small\bfseries, anchor=west] at (-0.5,1.9) {Before};
+  \pic (r0) at (0,0.2) {taff};
+  \node[cell, minimum width=16mm] (e) at (2.1,0.4) {\(e\)\\1.5 ns};
+  \pic (ra) at (4.1,1.0) {taff};
+  \pic (rb) at (4.1,-0.6) {taff};
+  \node[cell, minimum width=12mm] (g) at (6.0,0.4) {\(g\)\\1.0 ns};
+  \node[cell, minimum width=16mm] (h) at (8.1,0.4) {\(h\)\\2.5 ns};
+  \pic (rz) at (10.2,0.2) {taff};
+  \draw[wire] (r0-q) -- (e.west |- r0-q);
+  \draw[wire] ([yshift=2mm]e.east) -- ++(0.35,0) |- (ra-d);
+  \draw[wire] ([yshift=-2mm]e.east) -- ++(0.35,0) |- (rb-d);
+  \draw[wire] (ra-q) -- ++(0.3,0) |- ([yshift=2mm]g.west);
+  \draw[wire] (rb-q) -- ++(0.3,0) |- ([yshift=-2mm]g.west);
+  \draw[wire] (g) -- (h);
+  \draw[wire] (h.east |- rz-d) -- (rz-d);
+  \node[lbl] at (2.1,-1.45) {stage 1: 1.5 ns};
+  \node[lbl] at (7.0,-1.45) {stage 2: \(1.0 + 2.5 = 3.5\) ns};
+  % after
+  \node[font=\small\bfseries, anchor=west] at (-0.5,-2.3) {After};
+  \pic (s0) at (0,-3.6) {taff};
+  \node[cell, minimum width=16mm] (e2) at (2.1,-3.4) {\(e\)\\1.5 ns};
+  \node[cell, minimum width=12mm] (g2) at (4.2,-3.4) {\(g\)\\1.0 ns};
+  \pic (sm) at (6.0,-3.6) {taff};
+  \node[cell, minimum width=16mm] (h2) at (8.1,-3.4) {\(h\)\\2.5 ns};
+  \pic (sz) at (10.2,-3.6) {taff};
+  \draw[wire] (s0-q) -- (e2.west |- s0-q);
+  \draw[wire] ([yshift=2mm]e2.east) -- ([yshift=2mm]g2.west);
+  \draw[wire] ([yshift=-2mm]e2.east) -- ([yshift=-2mm]g2.west);
+  \draw[wire] (g2.east |- sm-d) -- (sm-d);
+  \draw[wire] (sm-q) -- (h2.west |- sm-q);
+  \draw[wire] (h2.east |- sz-d) -- (sz-d);
+  \node[lbl] at (3.1,-4.85) {stage 1: \(1.5 + 1.0 = 2.5\) ns};
+  \node[lbl] at (8.1,-4.85) {stage 2: 2.5 ns};
+\end{tikzpicture}
+\caption{Forward retiming. The two registers in front of gate \(g\) are replaced by one behind it. Every
+path from the first register to the last still crosses two registers, so the function and the latency are
+unchanged, but the stages are now balanced: the period falls from 3.5 to \SI{2.5}{\nano\second}, and a
+register is saved.}
+\label{fig:retime}
+\end{figure}
+
+Retiming is constrained in ways that pipelining is not. A register with a reset or an initial value can be
+moved only if an equivalent value exists on the other side of the logic: moving a register forward through
+an inverter must invert its reset value, and moving one backward through a gate with several inputs needs
+input values that produce the old one, which may not exist. A register that is visible outside its block,
+read by a testbench or a debugger, or marked to be kept, cannot move. And retiming cannot move registers
+into or out of block RAMs and DSP slices, except into the registers those blocks provide.
+
+Synthesis tools retime automatically when asked, and Vivado's placer tries it in its physical synthesis. In
+HPro's guarded build that line of the placer's summary reads \texttt{Retime \dots\ 0 \dots\ 0}: it found
+nothing worth moving. HPro retimes by design instead, as its rules require. Its load queue's \signal{room}
+signal, ``WIDTH entries are free'', is a flip-flop, computed the clock before it is needed
+(\cref{ch:memories}), and its design book lists ``every `room' a flop chosen late by the grants'' among the
+timing passes that shaped the design (\signal{docs/book/20-area-timing.md}). Each is a register moved, by
+hand, to where it balances the clock.
+
+\subsection{Copying drivers: replication}
+
+A net's delay grows with its load and its length (\cref{ch:delay}). A signal that drives seventy inputs
+spread across a region of the chip, a common thing for the select of a wide multiplexer or the stall of a
+pipeline, travels on a long net with a large capacitance. The cure is \term{replication}: make several
+copies of the register (or LUT) that drives the net, each driving a share of the loads and placed near them.
+Each copy's net is short and lightly loaded. The cost is the copies themselves, and a larger load on
+whatever drives \emph{them}, one stage further back, where there may be time to spare.
+
+\begin{example}
+On the guarded build's worst path, a LUT output with a fan-out of 70 took \SI{0.360}{\nano\second} to reach
+the next LUT on the path, while a fan-out-1 net between two cells of one slice took
+\SI{0.009}{\nano\second}. If the 70 loads lie in, say, five clusters, five copies of the driving LUT, each
+next to its cluster, turn one long net into five short ones; the copies all compute the same thing from the
+same inputs, so the logic does not change.
+\end{example}
+
+Vivado replicates at three points. Synthesis honours a \texttt{max\_fanout} limit, set on a signal or for
+the whole design, and its copies carry \texttt{\_rep} in their names: HPro's netlists are full of them, such
+as \signal{head\_reg[0]\_rep\_\_0} in the ROB. The placer replicates drivers whose loads are spread out and
+names the copies \texttt{\_replica}: in the guarded build's log, nets of a register of the board
+(\signal{dword\_reg}) were each ``Replicated 10 times''. And after placement, physical optimization tries
+again. Its summary for the same build:
+\begin{lstlisting}[language={}, numbers=none, basicstyle=\ttfamily\scriptsize]
+|  Optimization            |  WNS Gain (ns)  |  TNS Gain (ns)  |  Added Cells  | ...
+|  Fanout                  |          0.065  |         39.472  |          177  | ...
+|  Single Cell Placement   |          0.052  |         29.786  |            0  | ...
+|  Critical Cell           |          0.091  |         11.505  |           62  | ...
+|  Critical Pin            |          0.103  |          6.409  |            0  | ...
+|  Critical Path           |          0.152  |          6.747  |           15  | ...
+|  Total                   |          0.487  |        103.408  |          289  | ...
+\end{lstlisting}
+Replication for fan-out gained \SI{0.065}{\nano\second} of WNS and \SI{39.5}{\nano\second} of TNS with 177
+new cells; all the optimizations together gained \SI{0.487}{\nano\second}, taking the placed design from the
+placer's estimate of \SI{-0.545}{\nano\second} to \SI{-0.058}{\nano\second}, which routing and a last
+optimization brought to \SI{+0.037}{\nano\second}. The extreme of replication is a dedicated network: the
+placer moved three nets of very large fan-out (the board's core reset and two signals of the front end's
+micro-op logic) onto global clock buffers, whose low-skew wires reach the whole chip
+(\signal{build/vivado/quake\_board\_guarded/clockInfo.txt}, which lists four global buffers: the clock and
+those three).
+
+\subsection{When the tools cannot win}
+
+Replication and placement work by trading one path against another, and the trade needs room. When the
+target clock is beyond what the design's structure allows, the tools replicate and spread the logic until
+every route is long. The failing paths of HPro's first \SI{200}{\mega\hertz} build show it: 3,652 of them
+start or end at a \texttt{\_replica} register.
+
+\begin{inhpro}[breakable]
+HPro's three cuts gained \SI{0.7}{\nano\second} on the synthesized core (from \(-2.457\) to
+\SI{-1.733}{\nano\second}). Routed at \SI{200}{\mega\hertz} (\signal{quake\_board\_200b}), the design got
+\emph{worse}: a WNS of \SI{-1.999}{\nano\second}, from \SI{-1.507}{\nano\second}, and 55,539 failing
+endpoints, from 41,157 (\cref{tab:hprowns}). Its worst path had only 12 levels and was 84\% routing: it
+started at slice column 18, went west to column 3 and then east to column 78, and ended at a replicated
+register (\signal{failed\_reg\_rep\_\_1}). The notes draw the conclusion: ``a design routed at a target it
+cannot reach spreads and replicates until every route is long, so its slack measures congestion, not the
+cuts''. The decision that followed was to route at a reachable target, \(1200/7 =
+\SI{171.4}{\mega\hertz}\), ``for a real step (45.3 fps would be about 51.8) and an honest worst path'',
+while the synthesized netlist's ranking stays the guide to depth (\signal{docs/notes/step4\_plan.md}).
+\end{inhpro}
+
+\begin{keyidea}[breakable]
+Timing closure is done in two views. The synthesized netlist ranks the logic by depth, and is where paths
+are cut, restructured and retimed. The routed design says whether the chip meets its clock, and is judged
+at a target close enough to reach, so that its worst paths are real ones and not the debris of an
+impossible placement. Raise the clock in steps, each one met.
+\end{keyidea}
+
+\section*{Summary}
+\begin{itemize}
+\item Static timing analysis checks every path without simulation. It propagates the latest arrival time
+forwards and the earliest required time backwards through the acyclic timing graph, in time linear in its
+size; slack is required minus arrival, and the nodes of least slack form the critical path.
+\item A path's arrival time includes the launch clock's latency and the source's clock-to-output; its
+required time includes the capture clock's latency, less the setup time and the clock uncertainty, with the
+pessimism on the clock tree's shared part removed. Hold checks the same edge with minimum delays; routers
+fix hold automatically. Constraints define what is checked, and an unconstrained path always passes.
+\item WNS is the worst slack and TNS the sum of the negative ones; \(1/(T - \text{WNS})\) estimates the
+reachable clock near the target. A routed design that fails spreads its failures, so its slack distribution
+says ``congestion'' rather than ``this path''.
+\item On an FPGA a logic level costs a cell and a net. HPro's paths cost about half a nanosecond a level,
+two thirds of it wire, so a \SI{5}{\nano\second} clock holds about nine levels. Depth is best ranked on the
+synthesized netlist.
+\item Pipelining cuts a path with registers, trading latency for rate; it cannot cut a loop. Restructuring
+(side by side, then choose; decisions computed a clock early) shortens paths at no cost in clocks.
+Retiming moves the registers a design has; replication copies drivers to shorten nets, and cannot help when
+the target is beyond reach.
+\end{itemize}

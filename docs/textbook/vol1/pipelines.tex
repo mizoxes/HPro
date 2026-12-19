@@ -2,11 +2,517 @@
 \chapter{Pipelines}
 \label{ch:pipelines}
 
+% a pipeline diagram: instructions down, clocks across. \piperow{row}{first clock}{stage/style, ...}
+\tikzset{
+  pn/.style={draw, fill=hprolight, minimum width=9.5mm, minimum height=5.6mm, font=\scriptsize,
+             inner sep=0pt},
+  ps/.style={pn, fill=black!12, text=black!55},
+  px/.style={pn, fill=white, dashed, text=black!40},
+  fwd/.style={-{Stealth[length=1.8mm]}, thick, warn},
+}
+\newcommand{\pipeclocks}[1]{%
+  \foreach \c in {1,...,#1} \node[font=\scriptsize, text=black!60] at (\c*1.05, 0.55) {\c};
+  \node[font=\scriptsize, text=black!60, anchor=east] at (0.45, 0.55) {clock};}
+\newcommand{\pipeinsn}[2]{\node[font=\scriptsize\ttfamily, anchor=east] at (0.45, -#1*0.72) {#2};}
+\newcommand{\piperow}[3]{%
+  \foreach \s/\y [count=\k from 0] in {#3} {
+    \pgfmathtruncatemacro{\c}{#2+\k}
+    \node[\y] (r#1c\c) at (\c*1.05, -#1*0.72) {\s};
+  }}
+
+A processor runs one instruction after another, and each instruction takes several steps: fetch its bytes,
+decode them, read its operands, compute, perhaps touch memory, and write its result. Done one instruction at
+a time, most of the circuit sits idle most of the time: the adder waits while the next instruction is
+fetched, the fetch logic waits while the adder works. A \term{pipeline} gives each step its own stage and
+lets every stage work on a different instruction at once, like an assembly line. This chapter builds the
+classic five-stage pipeline, meets the hazards that stop it, and the forwarding that keeps it moving. It
+ends with the pipeline of the 486, which ran most simple x86 instructions in one clock, and which HSoC,
+HPro's in-order predecessor, rebuilt stage for stage.
+
 \section{The classic five stages}
+\label{sec:pipe-five}
+
+Take a simple machine with a register file of 32 registers, in which only loads and stores touch memory
+and every other instruction works on registers: a \term{load-store architecture}, like MIPS, the machine of
+Hennessy and Patterson's textbooks, whose notation we borrow. Its instructions take five steps.
+\begin{description}
+\item[IF, instruction fetch:] read the instruction at the program counter from the instruction memory, and
+add the instruction's length (four bytes) to the program counter.
+\item[ID, instruction decode:] work out what the instruction is, and read its source registers from the
+register file.
+\item[EX, execute:] the ALU computes the result, or a load's or store's address, or a branch's condition
+and target.
+\item[MEM, memory:] a load reads the data memory, a store writes it; other instructions pass through.
+\item[WB, write back:] the result, from the ALU or from memory, is written into the destination register.
+\end{description}
+
+\paragraph{Pipeline registers.} To let five instructions be in the five steps at once, put a register
+between each step and the next (\cref{fig:pipe-datapath}). At each clock edge, every \term{pipeline
+register} captures what its stage computed, and the stage after it works on that in the next clock. The
+registers are named after the stages they separate: IF/ID, ID/EX, EX/MEM and MEM/WB. Each carries
+everything the rest of the instruction's journey needs: its operands, its destination register's number,
+and control bits that say what the later stages should do. A stage sees only its pipeline register, never
+the instruction itself.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[st/.style={block, minimum width=19mm, minimum height=14mm, font=\small},
+                    preg/.style={draw, fill=black!15, minimum width=2.5mm, minimum height=22mm},
+                    lbl/.style={font=\scriptsize, align=center}]
+  \node[st] (if) at (0,0) {IF\\[-1pt]\scriptsize instruction\\[-3pt]\scriptsize memory};
+  \node[preg] (r1) at (1.55,0) {};
+  \node[st] (id) at (3.1,0) {ID\\[-1pt]\scriptsize decode,\\[-3pt]\scriptsize register read};
+  \node[preg] (r2) at (4.65,0) {};
+  \node[st] (ex) at (6.2,0) {EX\\[-1pt]\scriptsize ALU};
+  \node[preg] (r3) at (7.75,0) {};
+  \node[st] (mem) at (9.3,0) {MEM\\[-1pt]\scriptsize data\\[-3pt]\scriptsize memory};
+  \node[preg] (r4) at (10.85,0) {};
+  \node[st, minimum width=14mm] (wb) at (12.1,0) {WB};
+  \foreach \r/\n in {r1/{IF/ID}, r2/{ID/EX}, r3/{EX/MEM}, r4/{MEM/WB}} \node[lbl, above] at (\r.north) {\n};
+  \foreach \a/\b in {if/r1, r1/id, id/r2, r2/ex, ex/r3, r3/mem, mem/r4, r4/wb} \draw[wire] (\a) -- (\b);
+  % the result back into the register file
+  \draw[wire] (wb.south) -- (wb.south |- 0,-2.5) -| node[pos=0.25, below, lbl] {the result into the
+    register file} ($(id.south)+(0.4,0)$);
+  % forwarding into EX
+  \draw[fwd, dashed] (r3.south) -- (r3.south |- 0,-1.45) -| ($(ex.south)+(-0.25,0)$);
+  \draw[fwd, dashed] (r4.south) -- (r4.south |- 0,-1.95) -| node[pos=0.25, below, lbl, text=warn]
+    {forwarding} ($(ex.south)+(0.25,0)$);
+  % the branch target back to fetch
+  \draw[wire] (ex.north) -- ++(0,0.85) -| node[pos=0.25, above, lbl] {a taken branch's target} (if.north);
+\end{tikzpicture}
+\caption{The classic five-stage pipeline. Grey bars are the pipeline registers, all clocked together. The
+dashed paths, \cref{sec:pipe-forwarding}'s forwarding, bring a result back to the ALU before it reaches the
+register file.}
+\label{fig:pipe-datapath}
+\end{figure}
+
+\paragraph{The clock.} Each stage is now a register-to-register path of \cref{fig:regpath}, and the clock
+period must satisfy \cref{eq:setup} for the slowest:
+\begin{equation}
+\label{eq:pipe-period}
+T = \max_k \, t_k + t_\text{cq} + t_\text{su} ,
+\end{equation}
+where \(t_k\) is stage \(k\)'s logic delay. Without the pipeline registers the whole instruction is one path,
+and the period is the sum of the stages' delays plus one \(t_\text{cq} + t_\text{su}\).
+
+\begin{example}
+Let the five stages' logic take 2.0, 1.5, 2.0, 2.0 and 1.0 ns, and let \(t_\text{cq} + t_\text{su}\) be
+0.5 ns. Unpipelined, an instruction takes \(8.5 + 0.5 = \SI{9.0}{\nano\second}\), and the machine runs at
+\SI{111}{\mega\hertz}, one instruction a clock. Pipelined, \(T = 2.0 + 0.5 = \SI{2.5}{\nano\second}\), so it
+runs at \SI{400}{\mega\hertz}, still finishing one instruction a clock: 3.6 times the throughput, not five
+times, because the stages are unequal and every stage pays the registers' overhead. And each instruction
+now takes five clocks, \SI{12.5}{\nano\second}, longer than before.
+\end{example}
+
+\begin{keyidea}
+A pipeline raises \emph{throughput}, instructions finished per second, by overlapping them; it does not
+shorten, and usually lengthens, each instruction's \emph{latency}. Its gain is limited by the slowest stage
+and by the fixed cost of a register per stage. Splitting the work into more stages shortens the period, but
+the overhead becomes a larger share of it, and, as the next section shows, the penalty for every hazard
+grows with the depth.
+\end{keyidea}
+
+A program's run time is the product of three numbers, sometimes called the \term{iron law} of performance:
+\begin{equation}
+\label{eq:ironlaw}
+\text{time} = \text{instructions} \times \text{CPI} \times T ,
+\end{equation}
+where \term{CPI} is the average number of clocks per instruction. A pipeline lowers \(T\) and, ideally,
+keeps CPI at 1 (\cref{fig:pipe-ideal}): after the first four clocks fill it, one instruction finishes every
+clock. Everything in the rest of this chapter is about the clocks that make CPI larger than 1.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+  \pipeclocks{9}
+  \pipeinsn{1}{lw r1, 0(r2)}   \piperow{1}{1}{IF/pn, ID/pn, EX/pn, MEM/pn, WB/pn}
+  \pipeinsn{2}{add r3, r4, r5} \piperow{2}{2}{IF/pn, ID/pn, EX/pn, MEM/pn, WB/pn}
+  \pipeinsn{3}{sub r6, r7, r8} \piperow{3}{3}{IF/pn, ID/pn, EX/pn, MEM/pn, WB/pn}
+  \pipeinsn{4}{sw r9, 4(r2)}   \piperow{4}{4}{IF/pn, ID/pn, EX/pn, MEM/pn, WB/pn}
+  \pipeinsn{5}{or r10, r4, r5} \piperow{5}{5}{IF/pn, ID/pn, EX/pn, MEM/pn, WB/pn}
+  \begin{scope}[on background layer]
+    \fill[hpro!10] (5*1.05-0.52, 0.32) rectangle (5*1.05+0.52, -5*0.72-0.36);
+  \end{scope}
+  \node[below, font=\scriptsize, text=black!60] at (5*1.05, -5*0.72-0.36) {clock 5: five instructions in
+    flight};
+\end{tikzpicture}
+\caption{A pipeline diagram: instructions down, clocks across. With no hazards, one instruction enters and
+one leaves every clock. In clock 5 every stage is busy, each with a different instruction.}
+\label{fig:pipe-ideal}
+\end{figure}
 
 \section{Hazards: structural, data, control}
+\label{sec:pipe-hazards}
+
+A \term{hazard} is a situation in which the next instruction cannot do its next step in the next clock
+without giving a wrong result. There are three kinds.
+
+\paragraph{Structural hazards.} Two instructions need the same piece of hardware in the same clock. With
+one memory for both instructions and data, a load in MEM and an instruction in IF would both need it every
+time a load ran. The cure is to duplicate the resource: separate instruction and data memories (in practice,
+separate code and data caches, \cref{ch:caches}). The register file is read by ID and written by WB in the
+same clock, so it needs two read ports and one write port (\cref{sec:mem-regfile}); it is commonly written in
+the first half of the clock and read in the second, so that a value written in a clock can be read in the
+same one. A unit that takes several clocks and is not itself pipelined, a divider for instance, is a
+structural hazard for the next instruction that needs it, which must wait.
+
+\begin{keyidea}
+HSoC's design rules state the cure as a principle: one port, one user per clock, decided a clock ahead, and
+where two users need the same array in the same clock, the array gets a second port rather than an
+arbitration rule (HSoC's \signal{docs/spec.md}, \S3, rule 5). Its code cache has two read ports, one for
+sequential fetch and one for a branch's target, and its data cache a read port for loads and a write port for
+stores.
+\end{keyidea}
+
+\paragraph{Data hazards.} An instruction needs a value that an instruction ahead of it has not yet written.
+Take
+\begin{center}
+\ttfamily
+\begin{tabular}{l}
+add r1, r2, r3 \\
+sub r4, r1, r5 \\
+and r6, r1, r7 \\
+or \ r8, r1, r9
+\end{tabular}
+\end{center}
+\insn{add} writes r1 in its WB, clock 5; \insn{sub} reads r1 in its ID, clock 3, two clocks too early, and
+\insn{and} in clock 4, one too early. Only \insn{or}, reading in clock 5 as \insn{add} writes, gets the new
+value. This is a \term{read after write} (RAW) hazard, a \emph{true dependence}: the program means
+\insn{sub} to see \insn{add}'s result. Two other orderings exist on paper. A \term{write after read} (WAR)
+hazard would let a later instruction write a register before an earlier one has read its old value; a
+\term{write after write} (WAW) hazard would let two writes land in the wrong order. In this pipeline neither
+can happen, because every instruction reads in ID and writes in WB, and instructions pass through the
+stages in order. In an out-of-order machine both appear, and register renaming exists to remove them
+(\cref{ch:outoforder}).
+
+\paragraph{Interlocks.} The simplest answer to a RAW hazard is to wait. Hardware in ID compares each source
+register number of the instruction there with the destination numbers in ID/EX and EX/MEM; on a match, an
+\term{interlock} \term{stalls} the instruction. A stall holds the program counter and IF/ID, so the
+instruction in ID and the one in IF stay where they are, and puts a \term{bubble}, an instruction that does
+nothing, into ID/EX, so the stages ahead go on. For the sequence above, \insn{sub} stalls two clocks and the
+instructions behind it with it; CPI suffers accordingly.
+
+How a stall reaches the stages behind it is itself a timing problem: a stage must hold when the stage after
+it is holding, so the hold signal ripples backwards, and in a deep pipeline that ripple can become the
+slowest path in the machine. HSoC computes it from flip-flops only,
+\[
+\textit{hold}_k = \textit{busy}_k \lor (\textit{valid}_{k+1} \land \textit{hold}_{k+1}) ,
+\]
+where \(\textit{busy}_k\) depends only on stage \(k\)'s own registers and on registered signals from memory,
+so the chain across five stages is five gates and never waits for a datapath's result (HSoC's
+\signal{docs/spec.md}, \S3, rule 1).
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+  \pipeclocks{8}
+  \pipeinsn{1}{beq r1, r2, L}  \piperow{1}{1}{IF/pn, ID/pn, EX/pn, MEM/pn, WB/pn}
+  \pipeinsn{2}{(next)}         \piperow{2}{2}{IF/px, ID/px}
+  \pipeinsn{3}{(next + 4)}     \piperow{3}{3}{IF/px}
+  \pipeinsn{4}{L: add r3, r4, r5} \piperow{4}{4}{IF/pn, ID/pn, EX/pn, MEM/pn, WB/pn}
+  \draw[fwd] (r1c3.south east) -- node[pos=0.45, right=1pt, font=\scriptsize, text=warn]
+    {taken: fetch the target} (r4c4.north west);
+\end{tikzpicture}
+\caption{A taken branch, resolved in EX in clock 3. The two instructions fetched after it (dashed) are
+flushed, and the target is fetched in clock 4: two clocks lost.}
+\label{fig:pipe-branch}
+\end{figure}
+
+\paragraph{Control hazards.} A branch decides where the next instruction comes from, and in this pipeline it
+decides in EX. By then IF has fetched the two instructions after the branch. If the branch is not taken,
+they are the right ones. If it is taken, they must be \term{flushed}: turned into bubbles before they write
+anything, and fetch restarted at the target (\cref{fig:pipe-branch}). Every taken branch costs two clocks.
+Machines have answered this in several ways:
+\begin{itemize}
+\item stall fetch after every branch until it resolves, losing the clocks every time;
+\item predict \emph{not taken}: carry on fetching in sequence, and flush when wrong, losing the clocks only
+on taken branches;
+\item resolve earlier, with a comparator and an adder in ID, cutting the loss to one clock;
+\item the \term{delayed branch} of MIPS and SPARC: define the instruction after a branch to run whether or
+not the branch is taken, and let the compiler find something useful to put there;
+\item predict, from the branch's address and history, both whether it is taken and where it goes, before it
+is even decoded: \cref{ch:prediction}.
+\end{itemize}
+
+\begin{example}
+Suppose a quarter of all instructions are loads, and half of them are followed at once by an instruction
+that uses the loaded value, which (\cref{sec:pipe-forwarding}) costs one stall; and that 15\% are branches,
+two thirds of them taken, each costing two clocks under predict-not-taken. Then
+\[
+\text{CPI} = 1 + 0.25 \times 0.5 \times 1 + 0.15 \times \tfrac{2}{3} \times 2 = 1 + 0.125 + 0.2 = 1.325 .
+\]
+The branches cost more than the loads, and in a deeper pipeline, where a branch resolves many stages after
+fetch, they would cost far more. That is why prediction matters.
+\end{example}
 
 \section{Forwarding}
+\label{sec:pipe-forwarding}
+
+Look again at the \insn{add} and \insn{sub} of the last section. \insn{sub} does not need r1 in ID, where it
+reads the register file; it needs it in EX, at the ALU's input. And \insn{add} has r1 at the end of its EX,
+in the EX/MEM register, two clocks before it writes the register file. The value exists in time; it is in
+the wrong place. \term{Forwarding} (or \term{bypassing}) brings it to the right one: a multiplexer at each
+ALU input chooses among
+\begin{itemize}
+\item the value read from the register file, carried in ID/EX;
+\item the result in EX/MEM, from the instruction one ahead;
+\item the result in MEM/WB, from the instruction two ahead.
+\end{itemize}
+The choice is made by comparing register numbers. For the ALU's first input, with \(s\) the source register
+of the instruction in EX:
+\begin{itemize}
+\item if the instruction in MEM writes a register and its destination is \(s\), take EX/MEM's result;
+\item otherwise, if the instruction in WB writes a register and its destination is \(s\), take MEM/WB's;
+\item otherwise, take the register file's.
+\end{itemize}
+The order matters: when both of the instructions ahead write \(s\), the younger one's value, in EX/MEM, is
+the one the program means. With forwarding, the four instructions of the last section run without a stall.
+On the x86 the flags are forwarded the same way: nearly every arithmetic instruction writes them, and the
+conditional jump after a \insn{cmp} needs them at once.
+
+\paragraph{The load-use hazard.} Forwarding cannot reach back in time. A load's value exists only at the end
+of its MEM stage. If the very next instruction uses it, that instruction's EX is the same clock as the load's
+MEM, and the value is not yet there. One stall is unavoidable (\cref{fig:pipe-hazard}): the interlock holds
+the user in ID for a clock, and the value is then forwarded from MEM/WB into its EX. The interlock's test is
+narrow: the instruction in EX is a load, and its destination is a source of the instruction in ID. A
+compiler can often hide the stall by \term{scheduling}, putting an independent instruction between the load
+and its use.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+  \pipeclocks{9}
+  \pipeinsn{1}{lw r1, 0(r2)}   \piperow{1}{1}{IF/pn, ID/pn, EX/pn, MEM/pn, WB/pn}
+  \pipeinsn{2}{add r3, r1, r4} \piperow{2}{2}{IF/pn, ID/pn, ID/ps, EX/pn, MEM/pn, WB/pn}
+  \pipeinsn{3}{sub r5, r3, r6} \piperow{3}{3}{IF/pn, IF/ps, ID/pn, EX/pn, MEM/pn, WB/pn}
+  \pipeinsn{4}{or r7, r1, r5}  \piperow{4}{5}{IF/pn, ID/pn, EX/pn, MEM/pn, WB/pn}
+  \draw[fwd] (r1c4.south east) to[out=-60, in=120] (r2c5.north west);
+  \draw[fwd] (r2c5.south east) to[out=-60, in=120] (r3c6.north west);
+  \draw[fwd] (r3c6.south east) to[out=-60, in=120] (r4c7.north west);
+\end{tikzpicture}
+\caption{A load-use hazard. \insn{add} needs r1 in its EX, but the load has it only at the end of its MEM,
+clock 4: \insn{add} stalls one clock in ID (grey), and so does \insn{sub} in IF behind it. The arrows are
+forwarding: the load's value from MEM/WB into \insn{add}'s EX, then \insn{add}'s result from EX/MEM into
+\insn{sub}'s, and \insn{sub}'s into \insn{or}'s.}
+\label{fig:pipe-hazard}
+\end{figure}
+
+\paragraph{What forwarding costs.} The multiplexers sit in front of the ALU, in the same clock as the ALU,
+so the EX stage's path becomes \(t_\text{cq} + t_\text{mux} + t_\text{ALU} + t_\text{su} \le T\), and the
+wires that carry results back across the stages are long. With one result and two inputs, that is two
+three-way multiplexers. A machine that executes several instructions a clock must forward every unit's result
+to every unit's inputs: the \term{bypass network} grows with the square of the number of units, and in a
+wide out-of-order core it is among the largest and slowest structures there are.
+
+\begin{inhpro}
+In HPro, every port's result is written into the reorder buffer, and the micro-ops that consume it take
+it from the bypass (\signal{docs/book/04-overview.md}, 4.1). A load is a producer in the
+bypass, like an integer port: the micro-op that uses a load's value is woken \emph{speculatively}, two clocks
+before the value arrives, is granted the clock after, and takes the value from the load's result register as
+it executes. That makes load-to-use three clocks, the Pentium Pro's. If the load misses the cache, the woken
+micro-op is cancelled and waits again (4.2).
+\end{inhpro}
 
 \section{The 486's pipeline}
+\label{sec:pipe-486}
 
+The 386 needed at least two clocks for even the simplest instruction. The i486 of 1989 was the first x86 to
+run most simple instructions in one clock, register to register \emph{and} with a memory operand that hit
+its cache. It did so with a five-stage pipeline shaped for the x86 rather than for a load-store machine
+(\cref{fig:pipe-486}).
+
+\begin{description}
+\item[PF, prefetch.] Instruction bytes come from the cache 16 bytes at a time into a 32-byte
+\term{prefetch queue}. The queue decouples fetching, which works in lines, from decoding, which works in
+instructions of one to fifteen bytes.
+\item[D1, decode 1.] Decodes the opcode and finds the instruction's length, so that the queue's head can
+move to the next one. A prefix takes a D1 clock of its own. Instructions too complex for the pipeline's
+hardwired control start the microcode here (\cref{ch:microcode}).
+\item[D2, decode 2.] Finishes decoding: extracts the displacement and immediate, reads the address's base
+and index registers, and computes the memory operand's address, segment base plus base plus scaled index
+plus displacement. An address that adds a base, an index and a displacement takes a second D2 clock.
+\item[EX, execute.] The ALU, the shifter and the flags; the data cache's access for a load or store; a
+branch's condition and target.
+\item[WB, write back.] The result into the register file and the flags.
+\end{description}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[st/.style={block, minimum width=19mm, minimum height=13mm, font=\small},
+                    lbl/.style={font=\scriptsize, align=center}]
+  \node[st] (pf) at (0,0) {PF\\[-1pt]\scriptsize 32-byte\\[-3pt]\scriptsize queue};
+  \node[st] (d1) at (2.7,0) {D1\\[-1pt]\scriptsize opcode,\\[-3pt]\scriptsize length};
+  \node[st] (d2) at (5.4,0) {D2\\[-1pt]\scriptsize address,\\[-3pt]\scriptsize immediate};
+  \node[st] (ex) at (8.1,0) {EX\\[-1pt]\scriptsize ALU, cache\\[-3pt]\scriptsize access};
+  \node[st] (wb) at (10.8,0) {WB\\[-1pt]\scriptsize registers,\\[-3pt]\scriptsize flags};
+  \foreach \a/\b in {pf/d1, d1/d2, d2/ex, ex/wb} \draw[wire] (\a) -- (\b);
+  \node[block, minimum width=95mm, minimum height=7mm, font=\small, fill=white] (cache) at (5.4,-2.3)
+    {cache (8 KB; the DX4's 16 KB)};
+  \draw[wire] (cache.north -| pf) -- node[left, lbl] {16 bytes} (pf.south);
+  \draw[wire, {Stealth[length=2mm]}-{Stealth[length=2mm]}] (cache.north -| ex) -- node[right, lbl]
+    {load, store} (ex.south);
+  % forwarding: EX's result to the next EX, and to D2's address
+  \draw[fwd] ($(ex.north)+(0.55,0)$) -- ++(0,0.4) -| ($(ex.north)+(0.15,0)$);
+  \node[lbl, text=warn, anchor=west] at ($(ex.north)+(0.65,0.35)$) {to the next EX: no stall};
+  \draw[fwd] ($(ex.north)+(-0.35,0)$) -- ++(0,0.85) -| node[pos=0.25, above, lbl, text=warn]
+    {to the next D2's address: one clock (AGI)} (d2.north);
+\end{tikzpicture}
+\caption{The i486's five stages. The address is formed in D2 and the cache read in EX, so a load's value
+arrives with the ALU's results and is forwarded to the next instruction's EX at no cost; a result used for
+the next instruction's \emph{address}, in D2, arrives a clock late.}
+\label{fig:pipe-486}
+\end{figure}
+
+\paragraph{Memory in EX.} The classic pipeline computes an address in EX and reads memory in MEM, one stage
+later. The 486 moves both one stage earlier: the address in D2, the cache read in EX. That suits the x86,
+whose arithmetic instructions take memory operands, and it changes the hazards.
+\begin{itemize}
+\item \textbf{A load's value is used without a stall.} The loaded value arrives at the end of EX, like an
+ALU result, and is forwarded to the next instruction's EX. \texttt{mov eax, [ebx]} followed by
+\texttt{add ecx, eax} takes one clock each.
+\item \textbf{An address costs a clock instead.} The next instruction forms its address in D2, while the
+instruction ahead is in EX. If that address uses a register the instruction ahead writes, as base or index,
+the next instruction waits one clock in D2: the \term{address generation interlock}, AGI
+(\cref{fig:pipe-486grid}). It does not matter whether the register was loaded or computed.
+\item \textbf{A memory operand and an operation take two EX clocks.} \texttt{add eax, [ebx]} reads the cache
+in its first EX clock and adds in its second: 2 clocks. \texttt{add [ebx], eax} also writes the result
+back: 3 clocks.
+\end{itemize}
+HSoC's specification sums it up in one rule: EX's result and a load's data reach the next EX directly, and
+a register written by the instruction just ahead and used as an address costs one clock, the i486's AGI
+(\signal{docs/spec.md}, \S4).
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+  \pipeclocks{9}
+  \pipeinsn{1}{mov eax, [ebx]}   \piperow{1}{1}{PF/pn, D1/pn, D2/pn, EX/pn, WB/pn}
+  \pipeinsn{2}{add ecx, eax}     \piperow{2}{2}{PF/pn, D1/pn, D2/pn, EX/pn, WB/pn}
+  \pipeinsn{3}{mov edx, [ecx+4]} \piperow{3}{3}{PF/pn, D1/pn, D2/pn, D2/ps, EX/pn, WB/pn}
+  \pipeinsn{4}{inc esi}          \piperow{4}{4}{PF/pn, D1/pn, D1/ps, D2/pn, EX/pn, WB/pn}
+  \draw[fwd] (r1c4.south east) to[out=-60, in=120] (r2c5.north west);
+  \draw[fwd] (r2c5.south east) to[out=-60, in=120] (r3c6.north west);
+\end{tikzpicture}
+\caption{The 486's load-use rules. The loaded EAX is forwarded from \insn{mov}'s EX to \insn{add}'s EX in
+the next clock: no stall. \insn{add}'s ECX is the base of the next address, which D2 forms while \insn{add}
+is in EX: one extra clock of address generation interlock (grey, clock 6), and \insn{inc} waits a clock
+behind it in D1.}
+\label{fig:pipe-486grid}
+\end{figure}
+
+\paragraph{Branches.} A branch is resolved in EX. When it is taken, the target's bytes must be fetched and
+pass through D1 and D2 before the target can execute, and a taken jump costs 3 clocks; a conditional jump not
+taken costs 1, as the next instruction is already behind it. A return, whose target comes from the stack,
+costs 5.
+
+\paragraph{The 486's clocks.} \Cref{tab:pipe-clocks} sets some of the i486's clocks beside the Pentium
+Pro's. They measure different things, so read them with care. A 486 count is the clocks an instruction
+occupies the pipeline in a sequence that meets the data book's assumptions (cache hits, no interlocks); in an
+in-order machine that is both its cost and, for most instructions, the delay before its result can be used.
+A Pentium Pro figure is the \emph{latency} of the instruction in a chain of dependent copies, from Agner
+Fog's tables, the figures HPro's requirement D21 compares against.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lcc}
+\toprule
+instruction & i486 & Pentium Pro latency \\
+\midrule
+\texttt{add r, r} & 1 & 1 \\
+\texttt{mov r, m} (a load) & 1 & 3 \\
+\texttt{add r, m} & 2 & --- \\
+\texttt{add m, r} (read-modify-write) & 3 & 5 \\
+\texttt{imul r, r} (32 bits) & 13--42 & 4 \\
+\texttt{div r} (32 bits) & 40 & 39 \\
+\insn{jmp}, \insn{jcc} taken & 3 & 2\({}^*\) \\
+\insn{ret} & 5 & 2\({}^*\) \\
+\bottomrule
+\end{tabular}
+\caption{Some i486 clocks (the data book's, with cache hits) beside the Pentium Pro latencies that HPro's
+latency test checks (\signal{tools/latency.py}). \({}^*\)For the branches, Agner's throughput, a taken
+branch every two clocks, which the same test uses. The Pentium Pro is a deep, out-of-order pipeline: its load
+takes three times the 486's, its multiply a tenth.}
+\label{tab:pipe-clocks}
+\end{table}
+
+The data book's counts rest on a list of assumptions: the operands are in the cache, no interlock or
+prefetch delay intervenes, and so on. One of them warns that when an instruction has both a displacement and
+an immediate, one clock may be added (HSoC's \signal{docs/spec.md}, \S8, quotes it). A compiler for the 486
+therefore did more than choose instructions: it ordered them so that no register was used as an address just
+after it was written.
+
+\begin{example}[title={Worked example: a loop on the 486}]
+A loop that adds EBX to each dword of one array and stores the sums in another, written naively, steps each
+pointer just before using it:
+\begin{center}
+\small
+\begin{tabular}{lll@{\hspace{3em}}lll}
+\toprule
+\multicolumn{3}{l}{naive} & \multicolumn{3}{l}{scheduled} \\
+\midrule
+\texttt{top:} & \texttt{add esi, 4} & 1 & \texttt{top:} & \texttt{mov eax, [esi]} & 1 \\
+ & \texttt{mov eax, [esi]} & 1 + 1 AGI & & \texttt{add esi, 4} & 1 \\
+ & \texttt{add eax, ebx} & 1 & & \texttt{add eax, ebx} & 1 \\
+ & \texttt{add edi, 4} & 1 & & \texttt{mov [edi], eax} & 1 \\
+ & \texttt{mov [edi], eax} & 1 + 1 AGI & & \texttt{add edi, 4} & 1 \\
+ & \texttt{dec ecx} & 1 & & \texttt{dec ecx} & 1 \\
+ & \texttt{jnz top} & 3 (taken) & & \texttt{jnz top} & 3 (taken) \\
+\midrule
+ & & 11 & & & 9 \\
+\bottomrule
+\end{tabular}
+\end{center}
+On the left, each load and store uses a pointer the instruction just before it wrote: two address generation
+interlocks, 11 clocks an iteration. On the right the pointers are stepped after their use (and start four
+bytes lower): no instruction's address depends on the instruction just ahead, and the loop takes 9 clocks.
+The loaded EAX goes straight into \insn{add}, and the sum straight into the store, without a stall: on the
+486 a value is used by the next instruction at no cost, unless it is used as an address. The taken
+\insn{jnz} is a third of the loop.
+\end{example}
+
+\paragraph{From five stages to twelve.} The 486's pipeline is short, and that is its strength: a load's value
+is ready for the next instruction, and a taken branch costs three clocks. But each of its stages does a lot,
+and the fastest 486, the DX4, ran at 100 MHz. The Pentium Pro of 1995 split the work into many more,
+shorter stages for a faster clock, and paid for it in latency: three clocks from a load to its use, and many
+for a mispredicted branch. It paid that price back by running instructions \emph{out of order}, finding
+independent work to fill the clocks that an in-order pipeline would spend stalled (\cref{ch:outoforder}), and
+by predicting branches well enough that the long refill is rare (\cref{ch:prediction}).
+
+\begin{inhpro}
+HPro's pipeline has twelve stages of a clock each (\signal{docs/book/04-overview.md}, 4.1): fetch, arrive
+(the block enters the fetch ring, predecoded), align (two instructions found), decode (into micro-ops), queue
+(the 12-entry micro-op queue), rename, select (each queue grants its ports the oldest ready micro-op), read,
+execute, write, retire and commit. Its requirement D21 is that no instruction take more clocks than on the
+Pentium Pro, and \signal{tools/latency.py} checks it on every change, one row per test: the name, the
+prologue, one link of a dependent chain, the instructions in a link, and the Pentium Pro's clocks per
+instruction. Five of its rows:
+\begin{lstlisting}[language=Python, basicstyle=\ttfamily\fontsize{7}{8.5}\selectfont, numbers=none]
+("add r,r", "mov ecx, 1", "add eax, ecx", 1, 1),
+("mov r,m (load)", "mov eax, 1100h\n    mov dword ptr [eax], eax", "mov eax, dword ptr [eax]", 1, 3),
+("add m,r (memory)", "mov ebx, 1100h\n    mov dword ptr [ebx], 0", "add dword ptr [ebx], 1", 1, 5),
+("imul r,r", "mov ecx, 3", "imul eax, ecx", 1, 4),
+("div r32", "mov ecx, 7\n    mov edx, 0", "div ecx", 1, 39),
+\end{lstlisting}
+(the rows' alignment spaces are removed here). HPro's ALU takes one clock, a multiply four and a divide 10
+to 34 (4.1). A branch that went the wrong way costs its execution time plus the front end's depth, as on the
+Pentium Pro (\signal{docs/book/15-restarts.md}, 15.2).
+\end{inhpro}
+
+\section*{Summary}
+\begin{itemize}
+\item A pipeline splits an instruction's work into stages separated by registers, so that each stage works
+on a different instruction. It raises throughput; latency stays or grows. The clock is set by the slowest
+stage plus the registers' overhead.
+\item The classic pipeline has five stages, IF, ID, EX, MEM and WB, and ideally finishes one instruction a
+clock; run time is instructions times CPI times the period.
+\item Hazards raise CPI. Structural hazards are cured by more hardware (separate caches, more ports); data
+hazards (RAW, in an in-order pipeline) by interlocks and forwarding; control hazards by flushing,
+resolving early, or predicting.
+\item Forwarding routes results from the pipeline registers back to the ALU's inputs; a load's value used at
+once still costs one stall in the classic pipeline.
+\item The 486's five stages, PF, D1, D2, EX and WB, form the address in D2 and read the cache in EX: a load's
+value is used by the next instruction at no cost, but a result used in the next instruction's address costs
+one clock (the AGI). Simple instructions take one clock, a taken branch three.
+\item Deeper pipelines buy clock rate with latency; the Pentium Pro and HPro recover it by executing out of
+order.
+\end{itemize}

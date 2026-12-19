@@ -1,16 +1,933 @@
-% Volume I: Hardware description in SystemVerilog
-\chapter{Hardware description in SystemVerilog}
+% Volume I: Hardware description in Verilog
+\chapter{Hardware description in Verilog}
 \label{ch:hdl}
 
+% a two-input multiplexer as a trapezoid, its data entering on the left, its select from below
+\tikzset{hdlmux/.pic={
+  \draw[thick, fill=hprolight] (-0.28,0.55) -- (0.28,0.32) -- (0.28,-0.32) -- (-0.28,-0.55) -- cycle;
+  \node[font=\tiny] at (-0.15,0.3) {1};
+  \node[font=\tiny] at (-0.15,-0.3) {0};
+  \coordinate (-i1) at (-0.28,0.3);
+  \coordinate (-i0) at (-0.28,-0.3);
+  \coordinate (-o) at (0.28,0);
+  \coordinate (-s) at (0,-0.43);
+}}
+% a D flip-flop: D on the left, Q on the right, the clock's triangle below D
+\tikzset{hdlff/.pic={
+  \draw[thick, fill=white] (-0.4,-0.6) rectangle (0.4,0.6);
+  \draw (-0.4,-0.2) -- (-0.24,-0.32) -- (-0.4,-0.44);
+  \node[font=\tiny, anchor=west, inner sep=2pt] at (-0.4,0.3) {D};
+  \node[font=\tiny, anchor=east, inner sep=2pt] at (0.4,0.3) {Q};
+  \coordinate (-d) at (-0.4,0.3);
+  \coordinate (-q) at (0.4,0.3);
+  \coordinate (-clk) at (-0.4,-0.32);
+}}
+% Verilog-2005 listings: the listings package's Verilog
+\lstdefinestyle{hdlv}{language=Verilog, morekeywords={signed, localparam, genvar, generate, endgenerate}}
+
+The circuits of the last chapters were drawn: gates, multiplexers, adders, flip-flops, each a symbol on
+paper. That works for a counter. It does not work for a processor of a few hundred thousand lookup tables,
+and nobody designs one that way. Digital hardware is written instead, as text, in a \term{hardware
+description language} (HDL), and tools turn the text into a circuit. This chapter teaches the language this
+book uses for HPro, \term{Verilog}, in its 2005 standard (IEEE 1364-2005), and the discipline that makes a
+Verilog description mean the same thing to every tool that reads it.
+
+The most important fact about Verilog is that it is \emph{not} a programming language, although it looks
+like one. A C program is a list of steps that a processor carries out one after another. A Verilog
+description is a list of \emph{things that exist at the same time}: wires, gates, flip-flops, memories, all
+working at once. A line that says a wire is the AND of two others does not ``run''; it describes an AND
+gate, which is always there. The language does have statements that look like steps, \texttt{if} and
+\texttt{for} and assignment, but inside a hardware description they describe a circuit's function, and the
+tools build a circuit that has that function.
+
+Two kinds of tool read the same text. A \term{simulator} executes the description as a program, to see what
+the circuit would do: HPro's is Verilator (\cref{sec:hdl-verilator}). A \term{synthesis} tool turns it into
+a netlist of the target's primitives, for an FPGA its lookup tables, flip-flops, carry chains and block
+RAMs: HPro's is Vivado (\cref{ch:flow}). The art of writing Verilog is to write only what both read the same
+way. \Cref{sec:hdl-synth} collects the cases where HPro learned that the hard way.
+
 \section{Modules, ports and hierarchy}
+\label{sec:hdl-modules}
+
+\paragraph{The module.} The unit of a Verilog design is the \term{module}: a block with a name, a list of
+\term{ports} through which it connects to the outside, and a body that describes what is inside. A module
+is like a chip on a board, or a block in a block diagram. \Cref{lst:hdl-ram} is a complete one, a simple
+memory of the kind \cref{ch:memories} described: one write port and one read port on one clock.
+
+\begin{lstlisting}[style=hdlv, caption={A simple dual-port RAM: a complete Verilog module.}, label={lst:hdl-ram}]
+// simple_ram: WORDS words of WIDTH bits, one write port and one read port on
+// one clock. The read's address is taken at a clock edge and its word given
+// in the next clock, as it was before that edge's write.
+module simple_ram #(
+  parameter WORDS   = 256,
+  parameter WIDTH   = 32,
+  parameter ADDRESS = $clog2(WORDS)
+) (
+  input  wire               clk,
+  input  wire               write,
+  input  wire [ADDRESS-1:0] write_address,
+  input  wire [WIDTH-1:0]   write_data,
+  input  wire [ADDRESS-1:0] read_address,
+  output reg  [WIDTH-1:0]   read_data       // the word read at the last edge
+);
+  reg [WIDTH-1:0] words [0:WORDS-1];
+  always @(posedge clk) begin
+    if (write) words[write_address] <= write_data;
+    read_data <= words[read_address];
+  end
+endmodule
+\end{lstlisting}
+
+Read it from the top. The keyword \texttt{module} opens the description and \texttt{endmodule} closes it.
+After the name come two lists. The first, introduced by \texttt{\#(}, holds the module's
+\term{parameters}: numbers fixed when the module is used, here the number of words, their width, and the
+width of an address, computed from the number of words by the system function \texttt{\$clog2} (the base-2
+logarithm, rounded up: 8 bits for 256 words). \Cref{sec:hdl-generate} returns to them. The second list holds
+the ports, each with a \emph{direction} (\texttt{input}, \texttt{output}, or \texttt{inout} for a pin driven
+from both sides), a \emph{kind} (\texttt{wire} or \texttt{reg}, explained in \cref{sec:hdl-types}) and a
+\emph{width}. \texttt{[ADDRESS-1:0]} declares a bundle of \texttt{ADDRESS} bits, numbered from
+\texttt{ADDRESS-1} on the left, the most significant, down to 0. A port without a width is one bit.
+
+The body declares the memory itself, an array of \texttt{WORDS} words of \texttt{WIDTH} bits, and one
+process that runs at each rising edge of the clock, writing a word when \texttt{write} is high and reading
+another into \texttt{read\_data}. Those few lines are a block RAM: Vivado recognizes the pattern and builds
+one (\cref{sec:hdl-synth}).
+
+Comments begin with \texttt{//} and run to the end of the line, or sit between \texttt{/*} and
+\texttt{*/}. HPro's modules begin with a comment that says what the module does, what its ports mean, and
+what timing a user can rely on, as this one does; the comment is part of the design.
+
+\paragraph{Instances.} A module is used by \emph{instantiating} it inside another: writing its name, the
+parameters to give it, a name for this copy, the \term{instance}, and the signals its ports connect to.
+\begin{lstlisting}[style=hdlv]
+simple_ram #(.WORDS(4096)) u_console (
+  .clk(clk), .write(console_write), .write_address(console_head),
+  .write_data(console_character), .read_address(host_address[13:2]),
+  .read_data(console_word));
+\end{lstlisting}
+This builds one \texttt{simple\_ram} of 4096 words (the other parameters keep their defaults) and calls it
+\texttt{u\_console}. Each \texttt{.port(signal)} pair connects a port of the instance to a signal of the
+module around it. Connect by name like this, never by position: a list of twenty positional connections
+breaks silently when someone adds a port. HPro names its instances \texttt{u\_} and a word, a convention, not
+a rule; it makes instances easy to tell from signals in the tools' reports.
+
+Instantiation is not a call. Each instance is a separate piece of hardware: two instances of
+\texttt{simple\_ram} are two RAMs, side by side on the chip, working at once. A module with a dozen
+instances of an adder has a dozen adders.
+
+\paragraph{Hierarchy.} Instances contain instances, and a design becomes a tree, its \term{hierarchy}, with
+one \term{top module} at its root that nobody instantiates. \Cref{fig:hdl-hierarchy} shows HPro's, as the
+Quake board builds it. The FPGA's top, \texttt{quake\_top}, holds the clock generator, the processing
+system (\cref{ch:ultrascale}) and the system, \texttt{u\_system}; the system holds the processor core,
+\texttt{u\_core}, and the board around it, \texttt{u\_board}: the memory interface with its L2 cache and
+the chipset's devices. Inside the core are the blocks this book's later chapters describe: the front end,
+rename, the queues, the execution ports, the reorder buffer.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=4.2mm, y=-4.35mm, every node/.style={anchor=west, font=\footnotesize, inner sep=1pt},
+                    br/.style={draw=black!45}]
+  % \tn{column}{row}{instance}{module}; \tb{parent column}{parent row}{child row}: a branch to a child
+  \newcommand{\tn}[4]{\node at (#1,#2) {\texttt{#3}\,\textcolor{black!55}{#4}};}
+  \newcommand{\tb}[3]{\draw[br] (#1+0.4,#2+0.5) -- (#1+0.4,#3) -- (#1+1,#3);}
+  \tn{0}{0}{quake\_top}{}
+  \tb{0}{0}{1} \tn{1}{1}{u\_mmcm}{MMCME4\_BASE: the core clock}
+  \tb{0}{0}{2} \tn{1}{2}{u\_ps}{ps\_wrapper: the processing system}
+  \tb{0}{0}{3} \tn{1}{3}{u\_system}{quake\_system}
+  \tb{1}{3}{4} \tn{2}{4}{u\_core}{core}
+  \tb{2}{4}{5} \tn{3}{5}{u\_front\_end}{front\_end}
+  \tb{3}{5}{6} \tn{4}{6}{u\_btb, u\_gshare, u\_fetch, u\_align, u\_strings, \dots}{}
+  \tb{2}{4}{7} \tn{3}{7}{u\_rename}{rename}
+  \tb{2}{4}{8} \tn{3}{8}{u\_integer\_queue, u\_memory\_queue, u\_x87\_queue}{}
+  \tb{2}{4}{9} \tn{3}{9}{g\_integer[0].u\_port, g\_integer[1].u\_port}{integer\_port}
+  \tb{2}{4}{10} \tn{3}{10}{u\_load\_port, u\_store\_address\_port, u\_store\_data\_port}{}
+  \tb{2}{4}{11} \tn{3}{11}{u\_x87\_port}{x87\_port}
+  \tb{3}{11}{12} \tn{4}{12}{u\_flow}{x87\_flow}
+  \tb{4}{12}{13} \tn{5}{13}{u\_quick\_step, u\_long\_step}{x87\_flow\_step, LONG 0 and 1}
+  \tb{2}{4}{14} \tn{3}{14}{u\_load\_queue, u\_store\_queue}{}
+  \tb{2}{4}{15} \tn{3}{15}{u\_code\_tlb, u\_code\_cache, u\_data\_memory, u\_interrupts}{}
+  \tb{2}{4}{16} \tn{3}{16}{u\_rob}{rob: the reorder buffer}
+  \tb{3}{16}{17} \tn{4}{17}{u\_allocated}{multiport\_ram}
+  \tb{3}{16}{18} \tn{4}{18}{u\_offsets}{current\_ram}
+  \tb{1}{3}{19} \tn{2}{19}{u\_board}{quake\_board}
+  \tb{2}{19}{20} \tn{3}{20}{u\_l2}{l2\_cache}
+  \tb{2}{19}{21} \tn{3}{21}{u\_dc, u\_hic, u\_hit, u\_nic}{display, interrupts, timer, network}
+  \tb{2}{19}{22} \tn{3}{22}{u\_keyboard, u\_mouse}{kbc: the PS/2 controllers}
+  \tb{2}{19}{23} \tn{3}{23}{u\_keyboard\_device, u\_mouse\_device}{ps2\_device}
+  \tb{2}{19}{24} \tn{3}{24}{u\_palette, u\_console}{block\_ram}
+\end{tikzpicture}
+\caption{HPro's hierarchy on the ZCU104, from the FPGA's top module down (a selection: the core has more
+blocks than are shown, and every block has smaller ones). Each line is an instance, its name in black and
+its module in grey, as \signal{rtl/bringup/quake\_top}, \signal{quake\_system}, \signal{quake\_board} and
+\signal{rtl/core/core} instance them.}
+\label{fig:hdl-hierarchy}
+\end{figure}
+
+Every object in the design has a \term{hierarchical name}: the instance names from the top down to it,
+joined by a separator. Vivado uses a slash, so the front end's branch direction predictor is
+\texttt{u\_system/u\_core/u\_front\_end/u\_gshare}. These names are how you find your way in everything the
+tools report: \cref{ch:flow} reads a timing path that starts in exactly that block. Good instance names pay
+for themselves there.
+
+\paragraph{Continuous assignment.} The simplest thing a module body can say is that a wire is a function of
+other signals:
+\begin{lstlisting}[style=hdlv]
+assign carry_out = (a & b) | (cin & (a ^ b));
+assign sum       = a ^ b ^ cin;
+\end{lstlisting}
+This is a full adder (\cref{ch:combinational}). An \texttt{assign} is a \term{continuous assignment}: the
+left side follows the right side at all times, as the output of a gate follows its inputs. The order of
+\texttt{assign}s in a module does not matter, since they all hold at once. The operators are those of C,
+bit by bit (\texttt{\&}, \texttt{|}, \texttt{\^{}}, \texttt{\~{}}) and arithmetic (\texttt{+}, \texttt{-},
+\texttt{*}, \texttt{<<}, \texttt{>>}), with the comparisons and the logical \texttt{\&\&}, \texttt{||},
+\texttt{!}, the choice \texttt{c ? x : y} (a multiplexer), and three of Verilog's own: concatenation
+\texttt{\{a, b\}}, which joins bundles side by side, replication \texttt{\{4\{x\}\}}, which repeats one, and
+the \emph{reductions} \texttt{\&v}, \texttt{|v}, \texttt{\^{}v}, which combine all the bits of one bundle
+into one bit (\texttt{|v} is 1 if any bit of \texttt{v} is).
 
 \section{Combinational and sequential processes}
+\label{sec:hdl-processes}
 
-\section{Types: logic, structs, enums, packages}
+A continuous assignment describes one expression. Larger functions, with choices and loops, are written as
+\term{processes}: \texttt{always} blocks whose statements the simulator executes whenever something they
+depend on changes. Synthesizable Verilog uses two kinds, one for combinational logic and one for
+flip-flops, and the most useful habit in hardware design is never to mix them.
+
+\paragraph{Combinational processes.} A block that begins \texttt{always @(*)} runs whenever any signal it
+reads changes; the \texttt{*} asks the tools to work out that list, its \term{sensitivity list}, from the
+block's body. \Cref{lst:hdl-retry} uses one to pick an entry, as HPro's load queue picks the next blocked load
+to try again (\cref{ch:combinational}): among the entries that are ready, one that must be the oldest (a
+\emph{head access}) if there is one, else the lowest-numbered.
+
+\begin{lstlisting}[style=hdlv, caption={A combinational process: a priority choice among ready entries.},
+                   label={lst:hdl-retry}]
+// retry_choice: the entry to retry: a ready head access first (at most one is),
+// else the lowest-numbered ready entry. Combinational.
+module retry_choice #(
+  parameter ENTRIES = 16,
+  parameter INDEX   = $clog2(ENTRIES)
+) (
+  input  wire [ENTRIES-1:0] ready,
+  input  wire [ENTRIES-1:0] at_head,
+  output wire               head_access,      // the choice is a head access
+  output reg  [INDEX-1:0]   chosen
+);
+  assign head_access = |(ready & at_head);
+  wire [ENTRIES-1:0] candidates = head_access ? ready & at_head : ready;
+  integer i;
+  always @(*) begin
+    chosen = 0;
+    for (i = ENTRIES - 1; i >= 0; i = i - 1)
+      if (candidates[i]) chosen = i[INDEX-1:0];
+  end
+endmodule
+\end{lstlisting}
+
+Read the \texttt{always} block as a program first. It sets \texttt{chosen} to 0, then walks down from the
+top entry, and each candidate it meets overwrites \texttt{chosen}, so the last one written, the lowest
+candidate, wins. Now read it as hardware. There is no loop in the circuit and no variable that changes
+over time. The synthesis tool \emph{unrolls} the loop into sixteen \texttt{if}s and works out what value
+\texttt{chosen} has at the end for every combination of \texttt{candidates}; the answer is the priority
+encoder of \cref{sec:comb-encoders}. The statements describe a function, and their order inside the block
+is part of that function: the later assignment wins.
+
+Notice too that \texttt{head\_access} comes from the inputs \texttt{ready} and \texttt{at\_head}, which in
+the load queue are flip-flops, through one OR of ANDs, not through the choice. That is deliberate in HPro:
+its work toward \SI{200}{\mega\hertz} cut a long path by computing exactly this bit ``from flops'' instead
+of from the chosen entry (\signal{docs/notes/step4\_plan.md}, and \cref{sec:flow-closure}).
+
+Three rules make a combinational block safe.
+\begin{itemize}
+\item Use blocking assignment, \texttt{=}, in it (the difference from \texttt{<=} is the subject of the next
+pages).
+\item Assign every output on every path through the block. The easy way is the one above: give every output
+a default value at the top, and let the rest of the block overwrite it.
+\item Read nothing that the block itself writes before writing it. A block that reads its own output
+describes a loop of gates, which is either a latch or an oscillator.
+\end{itemize}
+
+\begin{pitfall}
+Leave an output unassigned on some path, and the block describes something other than what you meant:
+\begin{lstlisting}[style=hdlv]
+always @(*)
+  if (enable) q = d;        // and when enable is 0?
+\end{lstlisting}
+When \texttt{enable} is 0 nothing is assigned, so \texttt{q} must keep its old value. A circuit that keeps a
+value is a memory, and since nothing here mentions a clock, it is a level-sensitive latch
+(\cref{sec:seq-latches}), transparent while \texttt{enable} is 1. Synthesis builds exactly that, and says
+so in a warning that is easy to miss. HPro's builds have none: Vivado's utilization report for the board's
+bitstream counts 54,214 flip-flops and ``Register as Latch'' 0
+(\signal{build/vivado/quake\_board\_guarded/quake\_top.util}).
+\end{pitfall}
+
+\paragraph{Sequential processes.} A block that begins \texttt{always @(posedge clk)} runs only at the rising
+edges of \texttt{clk}, and everything it assigns becomes a flip-flop, clocked by \texttt{clk}, whose
+\(D\) input is the value the block computes for it. \Cref{lst:hdl-timer} is a modulo-\(N\) counter of the
+kind \cref{sec:seq-registers} described, the one with which HPro's FPGA top makes the interval timer's
+\SI{1}{\mega\hertz} reference from the \SI{150}{\mega\hertz} core clock: 75 clocks for each half period.
+
+\begin{lstlisting}[style=hdlv, caption={A sequential process: a modulo-75 counter and a toggle, as HPro's
+                   FPGA top makes its 1 MHz timer reference.}, label={lst:hdl-timer}]
+localparam TIMER_HALF = 75;            // core clocks in half a microsecond at 150 MHz
+reg [6:0] timer_count;
+reg       timer_clock;                 // the 1 MHz reference
+always @(posedge clk)
+  if (timer_count == TIMER_HALF - 1) begin
+    timer_count <= 0;
+    timer_clock <= !timer_clock;
+  end else
+    timer_count <= timer_count + 1;
+\end{lstlisting}
+
+The block describes eight flip-flops, seven for \texttt{timer\_count} and one for \texttt{timer\_clock},
+and the logic in front of them (\cref{fig:hdl-processes}): a comparator with 74, an incrementer, a
+multiplexer choosing between zero and the incremented count, and, for \texttt{timer\_clock}, an inverter
+and an \emph{enable}. That last is worth a second look: on the path where \texttt{timer\_clock} is not
+assigned, the flip-flop keeps its value. In a clocked block that is not a latch but the normal case, since a
+flip-flop keeps its value between edges anyway; the tools build it with the flip-flop's own clock enable
+(\cref{ch:fpga}).
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[circuit logic US, every circuit symbol/.style={thick, fill=hprolight},
+                    lbl/.style={font=\scriptsize}, dot/.style={circle, fill, inner sep=1.1pt},
+                    box/.style={draw, thick, fill=hprolight, font=\scriptsize, minimum width=7mm,
+                    minimum height=5mm}, code/.style={draw=black!20, fill=codebg, align=left,
+                    font=\ttfamily\scriptsize, anchor=north west}]
+  % (a) combinational
+  \node[code] at (-0.5,2.3) {always @(*)\\\ \ if (s) y = a \& b;\\\ \ else\ \ y = a | b;};
+  \node[and gate, inputs=nn] (and) at (1.4,0.1) {};
+  \node[or gate, inputs=nn] (or) at (1.4,-1.0) {};
+  \pic (m) at (2.9,-0.45) {hdlmux};
+  \draw (-0.2,0.25) node[left, lbl] {a} -- (and.input 1);
+  \draw (-0.2,-0.05) node[left, lbl] {b} -- (and.input 2);
+  \draw (0.3,0.25) node[dot] {} |- (or.input 1);
+  \draw (0.55,-0.05) node[dot] {} |- (or.input 2);
+  \draw (and.output) -| ($(m-i1) + (-0.3,0)$) -- (m-i1);
+  \draw (or.output) -| ($(m-i0) + (-0.3,0)$) -- (m-i0);
+  \draw (m-s) -- (2.9,-1.6) node[below, lbl] {s};
+  \draw[wire] (m-o) -- ++(0.6,0) node[right, lbl] {y};
+  \node[align=center] at (1.6,-2.7) {(a) \texttt{always @(*)}:\\gates only};
+  % (b) sequential: the timer
+  \begin{scope}[xshift=5.9cm]
+    \node[code] at (-0.6,2.3) {always @(posedge clk)\\\ \ if (timer\_count == 74) ...\\\ \ else
+      timer\_count <= ... + 1;};
+    \node[box] (inc) at (0.6,-0.6) {+1};
+    \node[box] (eq) at (0.6,-1.4) {=74};
+    \pic (m2) at (1.9,-0.3) {hdlmux};
+    \pic (q) at (3.3,-0.6) {hdlff};
+    \node[lbl, above] at (3.3,0.0) {timer\_count};
+    \draw (m2-i1) -- ++(-0.35,0) node[left, lbl] {0};
+    \draw (inc.east) -- (m2-i0);
+    \draw (eq.east) -- (5.4,-1.4) -- (5.4,-1.2);
+    \draw (1.9,-1.4) node[dot] {} -- (m2-s);
+    \draw[wire] (m2-o) -- (q-d);
+    \draw (q-q) -- (4.0,-0.3) -- (4.0,-2.1) -- (-0.2,-2.1) -- (-0.2,-0.6) -- (inc.west);
+    \draw (-0.2,-1.4) node[dot] {} -- (eq.west);
+    % the toggle, enabled by the compare
+    \pic (t) at (5.4,-0.6) {hdlff};
+    \node[lbl, anchor=west, inner sep=1pt] at (5.42,-1.3) {CE};
+    \node[not gate, circuit symbol unit=5pt, rotate=180] (n) at (5.4,0.45) {};
+    \draw (t-q) -- (6.1,-0.3) node[right, lbl] {timer\_clock};
+    \draw (6.0,-0.3) node[dot] {} |- (n.input);
+    \draw (n.output) -| (4.75,-0.3) -- (t-d);
+    % the clock
+    \draw (2.3,-1.75) node[left, lbl] {clk} -- (4.85,-1.75);
+    \draw (2.7,-1.75) node[dot] {} |- (q-clk);
+    \draw (4.85,-1.75) |- (t-clk);
+    \node[align=center] at (2.6,-2.75) {(b) \texttt{always @(posedge clk)}:\\logic before flip-flops};
+  \end{scope}
+\end{tikzpicture}
+\caption{What the two kinds of process describe. (a) A combinational block is a network of gates; the
+\texttt{if} became a multiplexer. (b) The timer of \cref{lst:hdl-timer}: every signal assigned at the clock
+edge is a flip-flop, and the statements describe the logic that computes its next value. The toggle's
+flip-flop is loaded only when the count reaches 74, through its clock enable (CE).}
+\label{fig:hdl-processes}
+\end{figure}
+
+\paragraph{Blocking and nonblocking assignment.} The sequential block used a different assignment,
+\texttt{<=}, the \term{nonblocking assignment}. The difference from \texttt{=}, the \term{blocking
+assignment}, is the single most important rule of Verilog, and it comes from how a simulator works.
+
+A simulator has many processes to run at each instant, every \texttt{always} block sensitive to the clock
+among them, and it runs them one at a time, in an order the language does not define. A blocking assignment
+\texttt{a = b} takes effect at once, before the next statement runs, exactly as in C. A nonblocking
+assignment \texttt{a <= b} only \emph{evaluates} its right side at once; the update of \texttt{a} is put
+off until every process that was triggered has run. The simulator's time step at a clock edge therefore has
+two phases: an \emph{active} phase in which every triggered process runs, reading the values from before
+the edge and computing new ones, and then a \emph{nonblocking-update} phase in which all the new values are
+written together.
+
+That is precisely what flip-flops do. At the edge, every flip-flop samples its \(D\) input, a value
+computed from the outputs of the flip-flops \emph{before} the edge, and only then do the outputs change,
+all at once (\cref{sec:seq-latches}). Nonblocking assignment gives the simulator the same two phases.
+
+\Cref{fig:hdl-race} shows what goes wrong without it. Two flip-flops should swap their values at each edge:
+\begin{lstlisting}[style=hdlv]
+always @(posedge clk) a = b;       // wrong: blocking, in a clocked block
+always @(posedge clk) b = a;
+\end{lstlisting}
+If the simulator happens to run the first block first, \texttt{a} takes \texttt{b}'s value, and the second
+block then copies that same value back into \texttt{b}: both end with the old \texttt{b}. Run in the other
+order, both end with the old \texttt{a}. Neither is a swap, and which one a simulation shows depends on the
+simulator, the order of the files, even its version. This is a \term{race}. Written with \texttt{<=}, both
+blocks read the values from before the edge, in whatever order they run, and the updates happen together
+afterwards: \texttt{a} and \texttt{b} swap, as two flip-flops wired to each other do.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1cm, y=1cm, lbl/.style={font=\scriptsize}, ev/.style={draw, fill=white, rounded
+                    corners=1.5pt, font=\ttfamily\scriptsize, inner sep=2pt, minimum height=4.5mm},
+                    res/.style={font=\scriptsize, anchor=west, align=left}]
+  \fill[hprolight] (1.3,0.55) rectangle (6.7,-3.75);
+  \fill[black!6] (6.7,0.55) rectangle (8.9,-3.75);
+  \node[lbl, anchor=south] at (4.0,0.55) {active phase: processes run};
+  \node[lbl, anchor=south, align=center] at (7.8,0.55) {nonblocking\\updates};
+  \draw[dashed, black!50] (1.3,0.9) -- (1.3,-3.9);
+  \node[lbl, anchor=north] at (1.3,-3.9) {rising edge of clk};
+  % blocking, block 1 first
+  \node[res, anchor=east] at (1.2,0) {\texttt{=}, order 1};
+  \node[ev] (r1a) at (2.75,0) {a = b \(\to\) a=1};
+  \node[ev] (r1b) at (5.25,0) {b = a \(\to\) b=1};
+  \draw[->] (r1a) -- (r1b);
+  \node[res] at (9.0,0) {a=1, b=1\\\textcolor{warn}{no swap}};
+  % blocking, block 2 first
+  \node[res, anchor=east] at (1.2,-1.2) {\texttt{=}, order 2};
+  \node[ev] (r2b) at (2.75,-1.2) {b = a \(\to\) b=0};
+  \node[ev] (r2a) at (5.25,-1.2) {a = b \(\to\) a=0};
+  \draw[->] (r2b) -- (r2a);
+  \node[res] at (9.0,-1.2) {a=0, b=0\\\textcolor{warn}{no swap}};
+  % nonblocking
+  \node[res, anchor=east, align=right] at (1.2,-2.65) {\texttt{<=},\\any order};
+  \node[ev] (r3a) at (2.75,-2.3) {a <= b: reads 1};
+  \node[ev] (r3b) at (5.25,-3.0) {b <= a: reads 0};
+  \node[ev] (u) at (7.8,-2.65) {a=1, b=0};
+  \draw[->] (r3a) -- (u);
+  \draw[->] (r3b) -- (u);
+  \node[res] at (9.0,-2.65) {swapped};
+\end{tikzpicture}
+\caption{A race, and its cure. Before the edge, \(a = 0\) and \(b = 1\), and two clocked blocks assign
+\(a\) from \(b\) and \(b\) from \(a\). With blocking assignments (\texttt{=}) the result depends on which
+block the simulator runs first, and neither order swaps. With nonblocking assignments (\texttt{<=}) both
+right sides are read before either update, and the two values swap, as two flip-flops do.}
+\label{fig:hdl-race}
+\end{figure}
+
+The same distinction matters inside one block. Write
+\begin{lstlisting}[style=hdlv]
+always @(posedge clk) begin
+  b <= a;
+  c <= b;      // the b from before the edge: a two-stage shift register
+end
+\end{lstlisting}
+and \texttt{c} takes the old \texttt{b}: two flip-flops in a row, a shift register. Write the same with
+\texttt{=} and \texttt{c} takes the \texttt{a} just assigned to \texttt{b}; \texttt{c} becomes a copy of
+\texttt{b}, one clock earlier than meant. The text still describes \emph{something}, but not a shift
+register, and a reader cannot tell at a glance which was meant.
+
+\begin{keyidea}
+In a clocked block, \texttt{always @(posedge clk)}, assign with \texttt{<=} only. In a combinational block,
+\texttt{always @(*)}, assign with \texttt{=} only. Never assign one variable from two blocks. Kept without
+exception, these three rules make every simulator agree with every other and with the hardware.
+\end{keyidea}
+
+Nonblocking assignment also makes a convenient idiom possible. In a clocked block, the last nonblocking
+assignment to a signal in one edge's run wins, so a block can give a signal its usual value first and
+override it below. HPro's PS/2 device model, \signal{rtl/chipset/ps2\_device}, which sends a keyboard's or a
+mouse's bytes down the PS/2 wire, begins its clocked block by clearing its one-clock pulses, \texttt{sent}
+and \texttt{taken}, and sets them only on the paths of its state machine where a byte has just been sent or
+received. Each is then 1 for exactly one clock.
+
+\paragraph{Resets.} A flip-flop starts with whatever value the FPGA's configuration gives it
+(\cref{sec:flow-bitstream}), and a design usually wants a known state after a reset as well. The reset is
+written into the clocked block like any other condition:
+\begin{lstlisting}[style=hdlv]
+always @(posedge clk)
+  if (reset) state <= IDLE;
+  else       state <= next_state;
+\end{lstlisting}
+This is a \term{synchronous reset}: it acts at a clock edge, so it is one more input of the logic in front
+of the flip-flop, and timing analysis treats it as data. HPro resets synchronously throughout: Vivado's
+report for the board's bitstream counts 53,635 flip-flops with a synchronous reset, 579 with a synchronous
+set, and none with an asynchronous one (\signal{build/vivado/quake\_board\_guarded/quake\_top.util}). The
+reset itself must be released synchronously, as \cref{sec:seq-meta} explained, and HPro's FPGA top does it
+with two flip-flops after the clock generator's \emph{locked} signal:
+\begin{lstlisting}[style=hdlv]
+reg [1:0] locked_sync;                 // (the reset leaves synchronously)
+always @(posedge clk) locked_sync <= {locked_sync[0], locked};
+assign reset = !locked_sync[1];
+\end{lstlisting}
+(An asynchronous reset is written by adding the reset to the sensitivity list,
+\texttt{always @(posedge clk or posedge reset)}, and testing it first.)
+
+\section{Types: wires, regs, vectors, and named constants}
+\label{sec:hdl-types}
+
+\paragraph{Nets and variables.} Verilog has two kinds of signal. A \texttt{wire} is a \term{net}: a
+connection, driven continuously by an \texttt{assign}, by an instance's output port, or by a module's input.
+A \texttt{reg} is a \term{variable}: it holds the last value a process assigned to it, and only processes
+assign to it. The rule for choosing is mechanical: whatever an \texttt{always} block assigns is a
+\texttt{reg}, everything else a \texttt{wire}.
+
+\begin{pitfall}
+\texttt{reg} does not mean register. In \cref{lst:hdl-retry}, \texttt{chosen} is a \texttt{reg} because an
+\texttt{always} block assigns it, but that block is combinational and \texttt{chosen} is the output of
+gates. Whether a \texttt{reg} becomes a flip-flop depends on the block that assigns it, never on its
+declaration. The name is a historical accident of the language, and the source of much confusion.
+\end{pitfall}
+
+\paragraph{Four values.} A Verilog bit has four values, not two: 0, 1, \texttt{x} (unknown) and
+\texttt{z} (high impedance, nothing driving). A simulator that implements all four shows an \texttt{x} on
+a flip-flop that was never set or on a signal two drivers fight over, and the \texttt{x} spreads through
+the logic that reads it, which makes such mistakes visible. Synthesis knows only 0 and 1: a \texttt{z}
+becomes a tri-state buffer, at a pin, and an \texttt{x} assigned in the design is a don't-care the tool may
+replace with whatever is cheapest (\cref{ch:boolean}). Verilator, HPro's simulator, models two values, and
+handles the unknown its own way (\cref{sec:hdl-verilator}).
+
+\paragraph{Vectors.} A signal of several bits is a \term{vector}, \texttt{wire [31:0] address}, and it is an
+unsigned number unless declared \texttt{signed}. Bits and fields are selected by index:
+\texttt{address[31]} is the top bit, \texttt{address[11:0]} the low twelve, and \texttt{address[i*8 +: 8]}
+the eight bits from \texttt{i*8} up, an \emph{indexed part-select}, whose width is a constant though its
+position need not be. Literals carry their width and base: \texttt{8'hFF}, \texttt{4'b1010},
+\texttt{32'd150}. An unsized literal is 32 bits, and an expression is computed at the width of its widest
+operand, or of the destination if that is wider, then truncated to the destination: \texttt{count + 1} on a
+7-bit \texttt{count} is a 32-bit sum, of which the assignment keeps seven bits. Verilator's \texttt{-Wall}
+warns about every such mismatch, which is why HPro's code spells its widths out.
+
+\paragraph{Arrays.} An array of vectors is declared with its range after the name:
+\texttt{reg [31:0] words [0:255]} is 256 words of 32 bits. An array is not a vector: it is read and written
+one element at a time, by an index, and it is how a memory is described. Whether the tool builds it from
+flip-flops, from LUTs used as memory, or from a block RAM depends on how it is read and written, the subject
+of \cref{sec:hdl-synth}. Verilog-2005 allows arrays only inside a module, not as ports; a module that passes
+several words through one port flattens them into one wide vector, word \(k\) in bits
+\texttt{[k*WIDTH +: WIDTH]}, as \cref{lst:hdl-copies} does.
+
+\paragraph{Named constants.} Numbers with a meaning deserve a name. A \texttt{localparam} declares one
+inside a module, computed if need be from parameters:
+\begin{lstlisting}[style=hdlv]
+localparam ROB_ENTRIES = 32;                   // the reorder buffer's entries
+localparam ROB_INDEX   = $clog2(ROB_ENTRIES);  // an entry's index, in bits
+\end{lstlisting}
+A state machine names its states the same way, with codes chosen by the designer. HPro's PS/2 device model,
+for example, has five states: idle, sending a frame, waiting after the host's request to send, taking a
+frame from the host, and acknowledging it:
+\begin{lstlisting}[style=hdlv]
+localparam IDLE = 3'd0, SEND = 3'd1, WAIT = 3'd2, TAKE = 3'd3, ACK = 3'd4;
+reg [2:0] state;
+\end{lstlisting}
+The width of the codes is the designer's too: three bits here. A synthesis tool that recognizes a state
+machine may re-encode it, one-hot on an FPGA (\cref{sec:seq-fsm}), without changing its behaviour.
+
+\paragraph{Fields.} A word with several fields is a vector, and its fields are bit ranges. Naming them
+keeps the ranges in one place. An x86 segment descriptor (\cref{ch:isa}) is two dwords, its 32-bit base
+scattered over three fields and its limit over two; a \term{function} gathers each:
+\begin{lstlisting}[style=hdlv]
+// a segment descriptor's base, and its limit in bytes (G, bit 55, counts the
+// limit in 4 KB pages); d is the descriptor, its high dword in bits 63:32
+function [31:0] descriptor_base;
+  input [63:0] d;
+  descriptor_base = {d[63:56], d[39:32], d[31:16]};
+endfunction
+function [31:0] descriptor_limit;
+  input [63:0] d;
+  descriptor_limit = d[55] ? {d[51:48], d[15:0], 12'hFFF}
+                           : {12'd0, d[51:48], d[15:0]};
+endfunction
+\end{lstlisting}
+A function in Verilog is a piece of combinational logic with a name: it has inputs, computes one value
+from them with the statements of a combinational block, and returns it in a variable of its own name.
+Called with signals, it is built where it is called, once for each call; called with constants, it is
+computed by the tool and builds nothing (\cref{sec:hdl-generate}). It has no clock and no memory.
+
+\paragraph{Headers.} Constants and functions that many modules share go in a \term{header} file, by
+convention ending in \texttt{.vh}, and each module that needs them includes it with the preprocessor:
+\begin{lstlisting}[style=hdlv]
+module load_queue (/* its ports */);
+  `include "core_defs.vh"    // the core's shared sizes, fields, functions
+\end{lstlisting}
+\texttt{`include} pastes the file's text in at that point, inside the module, so its \texttt{localparam}s
+and functions become the module's own. Two more preprocessor directives are in common use.
+\texttt{`define NAME text} defines a \term{macro}, used as \texttt{`NAME}; and \texttt{`ifdef NAME} \dots\
+\texttt{`endif} keeps or drops text. Prefer \texttt{localparam} to \texttt{`define} for constants: a
+macro is plain text substitution, global to everything compiled after it in whatever order the tool reads
+the files, and a name defined twice silently takes the later text, where a \texttt{localparam} belongs to its
+module and is checked like any other declaration.
+
+\begin{keyidea}
+Verilog has wires, regs, vectors and arrays, and nothing else. Every richer idea, a state's name, a
+field of a word, a shared size, is written with these and a name: \texttt{localparam}s for constants,
+bit ranges and functions for fields, a header \texttt{`include}d where it is needed.
+\end{keyidea}
+
+\begin{inhpro}
+\term{SystemVerilog} (IEEE 1800) extends Verilog with what this section built by hand: a \texttt{logic}
+type that serves for both \texttt{wire} and \texttt{reg}, \texttt{always\_comb} and \texttt{always\_ff}
+blocks that the tools check for latches and mixed assignments, \texttt{typedef}s, \texttt{struct}s with
+named fields, \texttt{enum}s, \texttt{package}s of shared declarations, \texttt{interface}s and much more.
+HPro was first written in SystemVerilog, and is being converted to Verilog-2005 with its logic unchanged,
+because Verilog's smaller language is easier to learn from and every tool reads it the same way. Everything in
+this chapter holds in SystemVerilog too.
+\end{inhpro}
 
 \section{Parameters and generate}
+\label{sec:hdl-generate}
+
+\paragraph{Parameters.} A module's parameters make one description serve many uses: the
+\texttt{simple\_ram} of \cref{lst:hdl-ram} is a RAM of any depth and width. Each instance gives its own values, as
+\texttt{\#(.NAME(value))} pairs, and every parameter not given keeps its default. Parameters are constants: they
+are fixed when the design is \term{elaborated}, the step in which the tools build the hierarchy and compute
+every parameter, before any logic exists. A \texttt{localparam} is a parameter that no instance can set.
+Simulators and synthesis tools can also set the top module's parameters from their command line
+(Verilator's \texttt{-G}, Vivado's \texttt{-generic}), which is how HPro builds the same source at different
+clocks and sizes.
+
+Because parameters are constants, logic that depends only on them costs nothing: the tools compute it during
+elaboration. That is the source of their power, and, as the example at the end of this section shows, a
+trap when a condition that looks constant is not.
+
+\paragraph{Generate loops.} A \texttt{for} loop inside an \texttt{always} block describes a function,
+unrolled. A \term{generate} loop outside any process does more: it replicates \emph{structure},
+declarations, processes and instances, once for each value of its index. Its index is a \texttt{genvar}, a
+constant in each copy, and each copy is a named block. \Cref{lst:hdl-copies} uses two nested generate loops
+for the heart of a multiported memory built from simple ones, the construction of \cref{fig:lvt}: a copy of
+the words for each pair of a write port and a read port, written by that write port and read by that read
+port. HPro's \signal{rtl/lib/multiport\_ram} is built this way, with a live value table in flip-flops that
+records which write port wrote each word last, and so which copy a read takes.
+
+\begin{lstlisting}[style=hdlv, basicstyle=\ttfamily\footnotesize, caption={Replicated structure: one copy of the words for each pair of a write
+                   port and a read port, the core of a multiported RAM with a live value table.},
+                   label={lst:hdl-copies}]
+genvar w, r;
+generate
+  for (w = 0; w < WRITES; w = w + 1) begin : g_write
+    for (r = 0; r < READS; r = r + 1) begin : g_read
+      reg [WIDTH-1:0] words [0:DEPTH-1];   // copy (w, r): written by w, read by r
+      reg [WIDTH-1:0] word;
+      always @(posedge clk) begin
+        if (write[w])
+          words[write_address[w*ADDRESS +: ADDRESS]] <= write_data[w*WIDTH +: WIDTH];
+        word <= words[read_address[r*ADDRESS +: ADDRESS]];
+      end
+      assign copy_data[(w*READS + r)*WIDTH +: WIDTH] = word;
+    end
+  end
+endgenerate
+\end{lstlisting}
+
+With three write ports and three read ports this builds nine memories and nine output registers. The block
+names matter: the copy for write port 0 and read port 1 is \texttt{g\_write[0].g\_read[1]}, and its
+memory \texttt{g\_write[0].g\_read[1].words}. These names survive into the netlist and into the tools'
+reports. In a path Vivado traced through HPro's reorder buffer, the last cell before the endpoint is
+\begin{center}
+\texttt{u\_rob/u\_allocated/g\_write[0].g\_read[1].words\_reg\_0\_31\_98\_111},
+\end{center}
+a 32-deep LUT RAM (\texttt{RAMD32}) holding bits 98 to 111 of one copy of the ROB's \texttt{u\_allocated} memory
+(\signal{build/vivado/paths\_200/detail.txt}). Name every generate block; an unnamed one gets a name the
+tool invents.
+
+A generate loop also builds instances. HPro's core makes its two integer execution ports with one, each
+instance of \texttt{integer\_port} given parameters computed from the loop's index, so that port 0 has the
+shifter and port 1 the divider:
+\begin{lstlisting}[style=hdlv]
+genvar p;
+generate
+  for (p = 0; p < PORTS; p = p + 1) begin : g_integer
+    integer_port #(.SHIFTER(p == 0), .DIVIDER(p == 1)) u_port (
+      .clk(clk), .reset(reset), .issue_valid(issue_valid[p]), /* ... */);
+  end
+endgenerate
+\end{lstlisting}
+
+\paragraph{Generate conditions.} An \texttt{if} at the level of a generate builds one structure or another,
+chosen by a constant:
+\begin{lstlisting}[style=hdlv]
+generate
+  if (SHIFTER) begin : g_shifter
+    shifter u_shifter (/* ... */);
+  end
+endgenerate
+\end{lstlisting}
+A port with \texttt{SHIFTER} 0 has no shifter at all; not a disabled one, none.
+
+\begin{example}[title={Worked example: a condition that must be constant}]
+Constant folding also works inside ordinary logic, where it is easy to lose. HPro's microcoded x87
+(\cref{ch:microcode}) has one block that carries out a flow's steps, some of them one clock long and some
+three. It is instanced twice, with a parameter \texttt{LONG}: the instance with \texttt{LONG} 0 should
+contain only the one-clock steps and the one with \texttt{LONG} 1 only the long ones. Here is the idea with
+three steps, one of them long:
+\begin{lstlisting}[style=hdlv]
+module step_unit #(parameter LONG = 0) (
+  input  wire [1:0]  step,
+  input  wire [31:0] a, b,
+  output reg  [31:0] result
+);
+  localparam ADD = 2'd0, SHIFT = 2'd1, MULTIPLY = 2'd2;
+  function long_step;                    // a step of three clocks
+    input [1:0] s;
+    long_step = s == MULTIPLY;
+  endfunction
+  always @(*) begin
+    result = 0;
+    case (step)
+      ADD:      if (long_step(ADD) == LONG)      result = a + b;
+      SHIFT:    if (long_step(SHIFT) == LONG)    result = a >> b[4:0];
+      MULTIPLY: if (long_step(MULTIPLY) == LONG) result = a * b;
+      default:  result = 0;
+    endcase
+  end
+endmodule
+\end{lstlisting}
+Each arm is guarded by \texttt{long\_step(X) == LONG}, a function of two constants. The tool computes it:
+in the \texttt{LONG} 0 instance the multiply's guard is false, the arm is empty, and no multiplier is built;
+in the \texttt{LONG} 1 instance the adder and the shifter vanish.
+
+Now suppose the arms were written without guards, and each instance kept its own steps by a choice made from
+the step, \texttt{long\_step(step) == LONG}. Logically it is the same: each instance still gives only its
+own steps. But \texttt{long\_step(step)} is a function of the \emph{signal} \texttt{step}, so the tool
+cannot compute it during elaboration; it builds every arm in both instances, and a multiplexer that throws
+half of them away. The unused arms cost area, and worse, they stay on the timing paths, since the analysis
+sees a path through every arm.
+
+HPro made exactly this mistake and measured it. Its first build with long steps chose each instance's arms
+``by a signal (the step is its own or not) that synthesis could not fold'', and its \SI{150}{\mega\hertz}
+bitstream missed timing by \SI{1.41}{\nano\second}, the worst path running through a long step's
+normalization inside the one-clock instance. With each arm guarded by a constant (a function named
+\texttt{ours}, comparing the step's kind with the instance's \texttt{LONG}), the flow unit alone at
+\SI{5}{\nano\second} met timing with \SI{0.177}{\nano\second} to spare, \SI{207}{\mega\hertz} where it
+had reached 162, in 16.2K LUTs instead of 23.0K (\signal{docs/notes/step4\_plan.md}, 2026-12-19).
+\end{example}
 
 \section{Writing for synthesis, writing for simulation}
+\label{sec:hdl-synth}
+
+Verilog was designed first as a simulation language, and much of it has no hardware meaning: delays
+written as \texttt{\#10}, \texttt{initial} blocks that run a test, \texttt{\$display} to print, file input
+and output, loops that wait for events. A testbench uses all of these. The part of the language that
+describes hardware, the \term{synthesizable subset}, is what this chapter has used: modules, \texttt{assign},
+\texttt{always @(*)} and \texttt{always @(posedge clk)}, functions, parameters and generate. A synthesis
+tool ignores delays and prints, and rejects what it cannot build.
+
+Staying inside the subset is necessary but not enough. Synthesis does not translate a description
+statement by statement; it recognizes \emph{patterns}, and builds the best primitive for each. Write the
+pattern it knows and you get a block RAM; write the same function another way and you may get eight thousand
+flip-flops. And where the language leaves room, the simulator and the synthesis tool can take different
+readings of the same text. The cases below are the ones HPro met.
+
+\paragraph{Memories are inferred from templates.} \Cref{lst:hdl-ram} becomes a block RAM because it matches
+the template every FPGA vendor documents: an array, written at a clock edge at one address, and read at a
+clock edge into a register. The register matters: a block RAM's output is registered inside the block
+(\cref{ch:fpga}), so a memory read combinationally, its word used in the same clock as its address, cannot
+be one, and becomes LUT RAM or flip-flops. The size matters too. Vivado's synthesis log for the board shows
+the branch predictor's sixteen \(4\text{K} \times 2\) columns each mapped to a RAMB18, the branch target
+buffer's \(64 \times 30\) ways to LUT RAM, and, of two instances of one RAM module, the 256-word palette
+``too shallow (depth = 256) to use URAM'' and the 4096-word console ``automatically implemented using URAM''
+(\signal{build/vivado/quake\_board\_guarded/quake\_board.vivado.log}). A memory with byte enables is a
+template of its own:
+\begin{lstlisting}[style=hdlv]
+reg [31:0] words [0:WORDS-1];
+always @(posedge clk) begin
+  if (write) begin
+    if (write_bytes[0]) words[write_address][7:0]   <= write_data[7:0];
+    if (write_bytes[1]) words[write_address][15:8]  <= write_data[15:8];
+    if (write_bytes[2]) words[write_address][23:16] <= write_data[23:16];
+    if (write_bytes[3]) words[write_address][31:24] <= write_data[31:24];
+  end
+  read_data <= words[read_address];
+end
+\end{lstlisting}
+one statement for each byte, writing a slice of a flat word. HPro's \signal{rtl/lib/block\_ram} is this RAM,
+and it was not always written so. Its first version declared each word as four separate bytes, and Vivado
+built it from 8,224 flip-flops and no block RAM at all, since it ``infers no RAM from a packed array's
+bytes''; rewritten with flat words written by byte slices, it became one RAMB18
+(\signal{docs/notes/step4\_plan.md}). Its comment records a second tool's rule as well: Quartus, the tool HPro
+used before Vivado, inferred no RAM from a loop over the bytes, only from a statement for each.
+
+\begin{onthebench}
+The utilization report is where a missing RAM shows. Look at it after every synthesis of a new memory:
+thousands of flip-flops more than expected, and no block RAM, mean the template was missed. HPro's code
+cache was caught this way: its tags, one memory of four ways written at a computed way, came out as 10,752
+flip-flops; written as one memory for each way, each became distributed RAM
+(\signal{docs/notes/step4\_plan.md}).
+\end{onthebench}
+
+\paragraph{One driver for each signal.} A variable assigned in two \texttt{always} blocks is two
+descriptions of one flip-flop's input, and no hardware has two. Some simulators take it anyway, the block
+that runs last winning at each edge; synthesis may not. HPro met this as ``Vivado rejects a flop written from
+two always blocks (Verilator takes it)'': a flip-flop named \texttt{negative} in the exponential unit of the
+old x87 was written from two blocks, simulated without complaint, and was refused by Vivado; it is now
+written in one (\signal{docs/notes/step4\_plan.md}).
+
+\paragraph{Declare before use.} Verilog lets a name be used before its declaration in some places, and
+creates an implicit one-bit wire for an undeclared name in others, a famous source of bugs (write
+\texttt{`default\_nettype none} at the top of each file to turn that off). Tools differ in how much they
+accept: when HPro's RTL was first given to Vivado's simulator, its elaborator refused 50 uses of a net before
+its declaration that Verilator had accepted and synthesis had only warned about
+(\signal{docs/notes/board\_hang.md}). Declare every signal before its first use.
+
+\paragraph{Signed values as indexes.} The subtlest difference HPro met hung its first bitstream on the
+board. The front end places the micro-ops of two decoded instructions into four slots: slot \(i\) takes the
+first instruction's micro-op \(i\) while it has one, then the second's micro-op \(i - c\), where \(c\) is
+the first's count. The index \(i - c\) was computed with integer arithmetic, which is \emph{signed}, and
+narrowed to two bits, keeping its sign. A signed 2-bit value runs from \(-2\) to 1, not from 0 to 3, so the
+patterns 10 and 11 meant \(-2\) and \(-1\), out of the array's range: by the language, no slot ever read the
+second instruction's micro-ops 2 and 3. Vivado followed the language and removed those registers as unused,
+saying so only in a warning past its limit of a hundred messages of a kind. Verilator read the same index's
+bits as unsigned and simulated what the designer meant. On the board a push instruction lost its third
+micro-op, the update of the stack pointer, and a test program hung 29 instructions in.
+
+The investigation (\signal{docs/notes/board\_hang.md}) is a lesson in method. Timing was clean, and a second
+bitstream placed quite differently hung at the same instruction, so it was not the placement. Simulation of
+the RTL, with random values in place of unknowns, did not hang, so it was not the logic as the simulator
+read it. The synthesized netlist of one module at a time was then put in place of its RTL in the Verilator
+simulation, the rest staying RTL. Every module ran as its source except the front end, which hung exactly as
+the board did, at the same clock; dumping the micro-ops it gave, against the RTL's, showed the missing
+registers; and a ten-line module reproduced the whole thing.
+
+In Verilog the trap opens whenever an index, or a value compared or extended, is signed: an
+\texttt{integer}, a loop variable, a \texttt{\$signed(\dots)}, or a vector declared \texttt{signed}.
+\begin{lstlisting}[style=hdlv]
+integer i;                         // signed, 32 bits
+wire signed [1:0] k = i - count;   // 10 and 11 mean -2 and -1
+... words[k] ...                   // words[2], words[3]: never read
+\end{lstlisting}
+The rule HPro adopted: no narrowing of a signed value where its sign counts. Compute indexes in unsigned
+arithmetic of the right width, \texttt{i[2:0] - count} with an unsigned \texttt{count}, or assign the value
+to an unsigned variable first and index with that.
+
+\begin{pitfall}
+Simulation cannot catch a mistake that the simulator reads the way you meant. The synthesis tool's warnings
+are then the only witness, and a large design produces thousands of them. Read them, with the tool's
+per-message limits lifted; after this hang HPro keeps every message of a synthesis run and checks them for
+both kinds of mistake above (\signal{docs/notes/step4\_plan.md}).
+\end{pitfall}
+
+\paragraph{Initial values.} An FPGA's configuration sets every flip-flop and every RAM bit to a known value,
+zero unless the design says otherwise (\cref{sec:flow-bitstream}), so on an FPGA a memory may rely on
+starting at zero, as HPro's RAM modules do, saying so in their headers: ``The words start at zero (as the
+FPGA's configuration leaves them, and Verilator's).'' An ASIC gives no such promise. Anything that must start
+at a particular value after a \emph{reset}, as opposed to after configuration, needs the reset written in.
+
+\paragraph{Two tools, one text.} HPro kept its RTL readable by several tools at once, first Verilator and
+Quartus, then Verilator and Vivado, and the source carries the marks: \signal{multiport\_ram} rounds its
+depth up to a power of two because ``Quartus makes no RAM of another depth''. The discipline costs little,
+and it pays: a description that two independent tools read the same way is far more likely to mean what its
+author thinks.
 
 \section{Verilator: simulating at speed}
+\label{sec:hdl-verilator}
 
+\paragraph{What Verilator is.} Most Verilog simulators are \emph{event-driven}: they keep a queue of events,
+run each process when something it is sensitive to changes, and model all four values and every delay.
+That is general and slow. \term{Verilator} takes another road. It reads the synthesizable subset, checks it
+far more strictly than a synthesis tool does (its \texttt{-Wall} flags width mismatches, unused signals,
+blocking assignments in clocked blocks and much else), and translates the whole design into a C++ class whose
+evaluation function computes every signal from the inputs and the flip-flops, in an order fixed at compile
+time. The class is compiled with an optimizing C++ compiler, and a \emph{testbench}, also in C++, drives it:
+it sets the inputs, calls the evaluation function, toggles the clock, reads the outputs. Verilator models
+two values, not four; the unknown has no place in it, and options choose whether uninitialized flip-flops and
+explicit \texttt{x} assignments become zeros or random values. The debugging of the hang above ran the RTL
+with random values, to make sure no behaviour hid behind a lucky zero.
+
+The gain is speed, many times an event-driven simulator's, and it is what makes HPro's verification
+possible. In simulation the core ran Quake's \texttt{demo1}, all 80 frames, 343.7 million instructions in
+393.6 million clocks, with an instruction-set model checking it at every retired instruction and every
+frame's screen compared with the model's to the pixel (\signal{docs/notes/step4\_plan.md}, M7a).
+
+\paragraph{Building a model.} One command translates, compiles and links:
+\begin{lstlisting}[language=bash]
+verilator --cc --exe --build -j 4 -O2 -Wall --top-module simple_ram \
+  -GWORDS=1024 -Mdir build/simple_ram simple_ram.v tb.cpp
+\end{lstlisting}
+\texttt{--cc} asks for C++; \texttt{--exe} and \texttt{--build} link the named testbench into an
+executable and build it, here on four compile jobs; \texttt{-O2} optimizes; \texttt{-Wall} turns on every
+warning; \texttt{--top-module} names the top; \texttt{-G} sets its parameters; \texttt{-Mdir} names the
+directory for the generated files. HPro's \signal{Makefile} builds every unit test this way, each with
+\begin{lstlisting}[language=bash]
+verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME \
+  -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM
+\end{lstlisting}
+and its own sources, top module and parameters: every warning on but three, about file names and unused
+signals and parameters. Some benches are built twice from the same source with different parameters: the x87
+flow unit, for instance, once combinational and once pipelined, by a \texttt{-G} each.
+
+\paragraph{A testbench.} The generated class is named after the top module with a \texttt{V} in front, and
+has a member for each port. A minimal bench for \cref{lst:hdl-ram} writes a word and reads it back:
+\begin{lstlisting}[language=C++]
+#include "Vsimple_ram.h"
+#include <cstdio>
+int main() {
+    Vsimple_ram *ram = new Vsimple_ram;
+    auto edge = [&] { ram->clk = 0; ram->eval(); ram->clk = 1; ram->eval(); };
+    ram->write = 1; ram->write_address = 5; ram->write_data = 0x12345678;
+    edge();                         // the write happens here
+    ram->write = 0; ram->read_address = 5;
+    edge();                         // the read address is taken
+    printf("%s\n", ram->read_data == 0x12345678 ? "ok" : "wrong");
+    delete ram;
+}
+\end{lstlisting}
+Each call of \texttt{eval()} brings every signal up to date with the inputs; a rising edge is the clock
+member going from 0 to 1 between two calls, and that is when the clocked blocks run. Ports wider than 64 bits
+are arrays of 32-bit words (Verilator's \texttt{VlWide}).
+
+HPro's unit benches go further: each drives a block with many random inputs and compares every output with
+a model written independently in C. \Cref{lst:hdl-bench} is the main loop of the x87 flow unit's bench. It
+runs a million random micro-ops through the unit, checking the one-clock results at once and, when the unit
+is built pipelined, each long result two clocks after its micro-op went in.
+
+\begin{lstlisting}[language=C++, basicstyle=\ttfamily\footnotesize, firstnumber=975,
+                   caption={The main loop of a Verilator bench: drive, evaluate, check against a model,
+                   clock (\signal{tb/core/x87\_flow.cpp}).}, label={lst:hdl-bench}]
+    int long_delay = pipelined ? 2 : 0;
+    for (long i = 0; i < n + long_delay; i++) {
+        const trial &t = trials[i < n ? i : n - 1];
+        put(c->a, t.a); put(c->b, t.b);
+        c->operation = t.op; c->immediate = t.imm; c->rounding = t.rc;
+        c->overflow_masked = !(t.unmasked & 0x08); c->underflow_masked = !(t.unmasked & 0x10);
+        c->clk = 0;
+        c->eval();
+        if (i < n && !check_special(t, c->special)) bad++;
+        if (i < n && !long_op(t.op, t.imm) && !check(t, c->quick, 0)) bad++;
+        long j = i - long_delay;
+        if (j >= 0 && j < n && long_op(trials[j].op, trials[j].imm) && !check(trials[j], c->long_result, c->long_raised))
+            bad++;
+        if (bad > 10) break;
+        c->clk = 1;
+        c->eval();
+    }
+\end{lstlisting}
+
+The shape is the one every bench shares: set the inputs (\texttt{put} packs a word into the wide ports),
+evaluate with the clock low, compare the outputs with the model (\texttt{check} runs the C model of the same
+micro-op, or, for the floating-point results, the host processor's own x87), raise the clock and evaluate
+again. A bench like this checks in seconds more cases than a person could write by hand in a year, and its
+failures print the inputs that caused them, ready to become a directed test.
+
+\begin{onthebench}
+HPro's suite, \texttt{make test}, builds dozens of such models and runs them, from single units to the
+whole core running programs against the instruction-set model. It runs six checks at once, each Verilator
+build compiling on one thread (\texttt{make -j6 -O test VERILATOR\_JOBS=1}), and caches the compiled C++
+with \texttt{ccache}, so that a rebuild of unchanged sources takes seconds (\signal{Makefile}).
+\end{onthebench}
+
+\section*{Summary}
+\begin{itemize}
+\item A Verilog description lists things that exist at once. A module has parameters, ports and a body;
+instances of modules form the design's hierarchy, and every object has a hierarchical name that the tools'
+reports use.
+\item \texttt{assign} describes a combinational function. \texttt{always @(*)} with blocking assignments
+(\texttt{=}) describes combinational logic, and every output must be assigned on every path or a latch is
+built. \texttt{always @(posedge clk)} with nonblocking assignments (\texttt{<=}) describes flip-flops.
+Never assign a signal from two blocks.
+\item Nonblocking assignment gives the simulator the flip-flop's two phases, sample then update, and removes
+the races that blocking assignment in clocked blocks creates.
+\item A \texttt{wire} is driven continuously, a \texttt{reg} by a process, and \texttt{reg} does not mean
+register. Vectors carry widths, arrays describe memories, and named constants (\texttt{localparam}),
+functions and \texttt{`include}d headers give names to sizes, codes and fields.
+\item Parameters and generate replicate and configure structure at elaboration. Logic that depends only on
+constants is free; logic that depends on a signal is built, even when the signal never changes.
+\item Synthesis recognizes templates: write memories as the tools expect, read the warnings, and avoid the
+constructs that simulators and synthesis read differently, signed indexes among them.
+\item Verilator translates a design into a fast C++ model, driven by a C++ testbench that compares it with an
+independent model: the basis of HPro's verification.
+\end{itemize}

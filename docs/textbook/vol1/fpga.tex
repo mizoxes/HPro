@@ -2,19 +2,931 @@
 \chapter{Inside an FPGA}
 \label{ch:fpga}
 
+A custom chip is built for one design: its transistors are placed and wired once, at the factory, to
+compute one thing. A \term{field-programmable gate array} (FPGA) is built for any design. It is a chip
+covered with small, identical pieces of logic and memory, and with a vast network of wires between them,
+and both the pieces and the network are configured by bits loaded after the chip is made. Load one set of
+bits and it is a network card; load another and it is an out-of-order x86. The configuration bits sit in
+SRAM cells (\cref{ch:memories}) spread all over the chip, each one setting a truth table, a multiplexer's
+select or a mode, and they are loaded at power-up from a file called the \term{bitstream} (\cref{ch:flow}).
+
+\Cref{ch:cmos} showed the idea behind it: an FPGA is, at bottom, multiplexers whose selects are held in
+configuration memory. This chapter takes the fabric apart piece by piece, using the one HPro runs on, the
+\term{UltraScale+} architecture of AMD (formerly Xilinx), as the concrete case. Its logic is the
+lookup table, with a carry chain beside it and flip-flops behind it; its memories are LUTs turned into RAM,
+and block RAMs; its arithmetic is the DSP slice; its wires are programmable routing; and its clocks come from
+dedicated clock managers. \Cref{ch:ultrascale} then counts all of them on HPro's own chip, the ZU7EV.
+
 \section{Configurable logic: the LUT}
+\label{sec:fpga-lut}
+
+\subsection{A truth table in memory}
+
+A \term{lookup table} (LUT) with \(k\) inputs holds the \(2^k\) rows of a truth table in \(2^k\)
+configuration cells, and its \(k\) inputs select one of them through a tree of two-input multiplexers
+(\cref{sec:comb-mux}). UltraScale+ uses six-input LUTs, the \term{LUT6} (\cref{fig:lut6}): 64 cells, and a
+tree of 63 multiplexers in six levels, the first controlled by input A1 and the last by A6. Any Boolean
+function of six inputs, however written, is one LUT6: synthesis computes its 64 output values and stores
+them. A two-input AND, a six-input parity and an arbitrary six-input function cost the same area and take
+the same time, the delay of six levels of multiplexers. This is the first thing that makes FPGA logic
+different from gates (\cref{ch:delay}): there is no notion of a ``simple'' or ``complex'' function below six
+inputs, and logic is measured in LUTs and in levels of LUTs, not in gates.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1mm, y=1mm, >={Stealth[length=1.4mm]}, lbl/.style={font=\scriptsize}]
+  % 64 cells, row 0 at the bottom; a cell holds 1 when its address has odd parity
+  \foreach \i in {0,...,63} {
+    \pgfmathtruncatemacro{\ones}{mod(\i,2) + mod(floor(\i/2),2) + mod(floor(\i/4),2) + mod(floor(\i/8),2)
+                                 + mod(floor(\i/16),2) + mod(floor(\i/32),2)}
+    \pgfmathtruncatemacro{\odd}{mod(\ones,2)}
+    \ifnum\odd=1 \filldraw[draw=black!50, fill=hpro!55] (0,\i*1.15) rectangle (5,\i*1.15+1.0);
+    \else \draw[black!50] (0,\i*1.15) rectangle (5,\i*1.15+1.0); \fi
+    \draw[black!60] (5,\i*1.15+0.5) -- (10,\i*1.15+0.5);
+  }
+  % the mux tree: level k has 2^(6-k) muxes, each over a group of 2^k cells
+  \foreach \k in {1,...,6} {
+    \pgfmathtruncatemacro{\last}{2^(6-\k) - 1}
+    \pgfmathsetmacro{\grp}{2^\k * 1.15}
+    \pgfmathsetmacro{\xx}{5 + 7*\k}
+    \pgfmathsetmacro{\hh}{min(0.32*\grp, 7)}
+    \foreach \m in {0,...,\last} {
+      \pgfmathsetmacro{\yc}{\m*\grp + \grp/2 - 0.075}
+      \filldraw[draw=black, fill=hprolight, thick] (\xx-2,\yc-\hh) -- (\xx-2,\yc+\hh) -- (\xx+2,\yc+0.55*\hh)
+        -- (\xx+2,\yc-0.55*\hh) -- cycle;
+      % the wire to the next level's mux, jogging to reach its input
+      \ifnum\k<6
+        \pgfmathsetmacro{\pgrp}{2*\grp}
+        \pgfmathsetmacro{\phh}{min(0.32*\pgrp, 7)}
+        \pgfmathsetmacro{\py}{floor(\m/2)*\pgrp + \pgrp/2 - 0.075}
+        \pgfmathsetmacro{\ty}{max(min(\yc, \py + 0.75*\phh), \py - 0.75*\phh)}
+        \draw[black!70] (\xx+2,\yc) -- (\xx+3.2,\yc) |- (\xx+5,\ty);
+      \fi
+    }
+    \node[lbl, below] at (\xx,-1.5) {A\k};
+  }
+  % outputs: O6 from the last level, O5 from the lower half's level-5 mux
+  \draw[->, thick] (49,36.725) -- (60,36.725) node[right, lbl] {O6};
+  \fill[warn] (43.2,18.325) circle (0.5);
+  \draw[->, thick, warn] (43.2,18.325) -- (46,18.325) |- (60,9) node[right, lbl, text=warn] {O5};
+  \node[lbl, anchor=south] at (2.5,75) {64 cells};
+  \node[lbl, anchor=south] at (29.5,75) {63 multiplexers in six levels};
+  \draw[decorate, decoration={brace, amplitude=3pt, mirror}] (-1.5,73.6) -- (-1.5,0)
+    node[midway, left=4pt, lbl, align=right] {the truth\\table, as\\configuration\\bits};
+\end{tikzpicture}
+\caption{A LUT6: a 64-bit truth table read by a tree of two-input multiplexers. Inputs A1 to A6 are the
+selects of the six levels. The shaded cells hold 1; here the LUT computes the parity of its six inputs.
+O6 is the six-input function; O5 is the output of the lower half's tree, a function of A1 to A5 alone.}
+\label{fig:lut6}
+\end{figure}
+
+\subsection{Two outputs: the fractured LUT}
+
+The tree has a natural midpoint. Its last multiplexer, selected by A6, chooses between two five-input
+functions of A1 to A5, the lower 32 cells and the upper 32. The UltraScale+ LUT brings the lower one out as a
+second output, \term{O5}, beside the full output \term{O6}. With A6 tied to 1, O6 is the upper half's
+function, and one LUT6 computes two different functions of the same five inputs, or of fewer: two functions
+of up to five inputs that share their inputs, or two of up to three inputs each that share none. Synthesis
+uses this to pack pairs of small functions into one LUT. In HPro's routed board design, 18,474 LUTs use both
+outputs, against 139,392 that use O6 alone (\signal{build/vivado/quake\_board\_guarded/quake\_top.util}).
+
+\begin{example}
+A one-bit full adder (\cref{ch:arithmetic}) has three inputs and two outputs, the sum \(a \oplus b \oplus
+c\) and the carry \(ab + ac + bc\). Both are functions of the same three inputs, so one fractured LUT6
+computes both: the upper 32 cells hold the sum's truth table, the lower 32 the carry's, and inputs A4 and A5
+are unused (each half then holds four copies of an eight-row table). In practice an FPGA adds on its carry
+chain instead (\cref{sec:fpga-carry}), but the LUT is what feeds the chain, and it uses both of its outputs
+to do so.
+\end{example}
+
+\subsection{Wider functions}
+
+A function of more than six inputs needs several LUTs. Shannon's expansion (\cref{eq:shannon}) splits it on
+one variable into two functions of one input fewer, joined by a multiplexer, and UltraScale+ provides those
+multiplexers in hardware beside the LUTs: \texttt{MUXF7}s join the outputs of two LUTs into any function of
+seven inputs, \texttt{MUXF8}s join two \texttt{MUXF7}s (eight inputs), and a \texttt{MUXF9} joins two
+\texttt{MUXF8}s. They are fast, because their wires never leave the block: on HPro's worst
+\SI{150}{\mega\hertz} path a \texttt{MUXF7} took \SI{0.063}{\nano\second}, and the wire into it
+\SI{0.009}{\nano\second} (\cref{ch:timing}).
+
+Multiplexers of data are the commonest use. A LUT6 is a 4:1 multiplexer (two selects, four data); two LUTs
+and a \texttt{MUXF7} make an 8:1 multiplexer, four LUTs and the muxes behind them a 16:1, and all eight
+LUTs of a block with its \texttt{MUXF9} a 32:1, all in one level of LUTs. Beyond that, functions need more
+levels.
+
+\begin{example}
+Compare two 32-bit words for equality. Each LUT6 can compare three pairs of bits and AND the three results:
+its function is \((a_0 \equiv b_0)(a_1 \equiv b_1)(a_2 \equiv b_2)\). Eleven LUTs cover the 32 pairs (the
+last one takes only two). Their eleven outputs must then be ANDed: two LUT6s take six and five of them, and a
+third LUT ANDs those two. That is 14 LUTs in three levels. \Cref{sec:fpga-carry} does it in two.
+\end{example}
+
+\subsection{The logic block}
+
+LUTs come in groups. UltraScale+ packs eight LUT6s, named A to H, with their sixteen flip-flops, a carry
+chain and the wide multiplexers into one \term{configurable logic block} (CLB), whose logic is called a
+\term{slice} (\cref{fig:clb}). The CLB is the unit the fabric repeats: tens of thousands of them, in
+columns, with routing between them (\cref{sec:fpga-routing}). Slices come in two kinds. In a
+\term{SLICEL} (L for logic) the LUTs are fixed after configuration; in a \term{SLICEM} (M for memory) they
+can also be written by the design while it runs, which makes them small RAMs and shift registers
+(\cref{sec:fpga-dram}). HPro's routed design used 26,516 CLBs, 14,737 of the logic kind and 11,779 of the
+memory kind; that is 92\% of the device's CLBs for 72\% of its LUTs, since a CLB counts as used when any of
+its LUTs or flip-flops is.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1cm, y=1cm, >={Stealth[length=1.2mm]}, lbl/.style={font=\scriptsize},
+    lut/.style={draw, thick, fill=hprolight, minimum width=13mm, minimum height=5.6mm, font=\scriptsize,
+                inner sep=1pt},
+    ffb/.style={draw, thick, fill=white, minimum width=6.5mm, minimum height=3.2mm, font=\tiny, inner sep=0.5pt}]
+  \foreach \r/\n in {0/A,1/B,2/C,3/D,4/E,5/F,6/G,7/H} {
+    \pgfmathsetmacro{\y}{\r*0.8 + (\r>3 ? 0.5 : 0)}
+    \node[lut] (l\r) at (0.8,\y) {\n\ LUT6};
+    \draw[thick] (-0.35,\y) -- (l\r.west);
+    \draw (-0.15,\y-0.07) -- (-0.05,\y+0.07);
+    \draw[->] (1.45,\y+0.12) -- (2.4,\y+0.12);
+    \draw[->] (1.45,\y-0.12) -- (2.4,\y-0.12);
+    \draw[->] (3.1,\y) -- (3.45,\y);
+    \draw (3.45,\y-0.2) -- (3.45,\y+0.2);
+    \node[ffb] (fa\r) at (4.05,\y+0.2) {FF};
+    \node[ffb] (fb\r) at (4.05,\y-0.2) {FF2};
+    \draw[->] (3.45,\y+0.2) -- (fa\r.west);
+    \draw[->] (3.45,\y-0.2) -- (fb\r.west);
+    \draw[->] (fa\r.east) -- ++(0.3,0);
+    \draw[->] (fb\r.east) -- ++(0.3,0);
+  }
+  \node[font=\tiny, anchor=south west, inner sep=0.5pt] at (1.5,6.1+0.12) {O6};
+  \node[font=\tiny, anchor=north west, inner sep=0.5pt] at (1.5,6.1-0.12) {O5};
+  \node[font=\tiny, anchor=south, inner sep=0.5pt] at (-0.1,6.1+0.08) {6};
+  % the carry chain
+  \node[draw, thick, fill=warn!10, minimum width=7mm, minimum height=69mm] (cy) at (2.75,3.05) {};
+  \node[lbl, rotate=90] at (2.75,3.05) {CARRY8: a stage per row, the carry going up};
+  \draw[->, thick, warn] (2.75,-0.95) node[below, lbl, text=warn] {CIN} -- (cy.south);
+  \draw[->, thick, warn] (cy.north) -- (2.75,7.05) node[above, lbl, text=warn] {COUT};
+  % halves
+  \draw[densely dashed, black!50] (-0.5,2.85) -- (4.8,2.85);
+  \draw[decorate, decoration={brace, amplitude=3pt}] (-0.55,-0.3) -- (-0.55,2.7)
+    node[midway, left=4pt, lbl, align=right] {lower half:\\one clock,\\one set/reset,\\two enables};
+  \draw[decorate, decoration={brace, amplitude=3pt}] (-0.55,3.0) -- (-0.55,6.4)
+    node[midway, left=4pt, lbl, align=right] {upper half:\\one clock,\\one set/reset,\\two enables};
+  % wide multiplexers: F7 over pairs of LUTs, F8 over pairs of F7s, F9 over the F8s
+  \begin{scope}[shift={(6.0,0)}]
+    \foreach \y/\a/\b in {0.4/A/B, 2.0/C/D, 4.1/E/F, 5.7/G/H} {
+      \draw[thick, fill=hprolight] (0,\y-0.32) -- (0,\y+0.32) -- (0.4,\y+0.18) -- (0.4,\y-0.18) -- cycle;
+      \draw (-0.3,\y-0.18) node[left, font=\tiny, inner sep=1pt] {\a} -- (0,\y-0.18);
+      \draw (-0.3,\y+0.18) node[left, font=\tiny, inner sep=1pt] {\b} -- (0,\y+0.18);
+      \node[font=\tiny, anchor=south] at (0.2,\y+0.32) {F7};
+    }
+    \foreach \y/\lo/\hi in {1.2/0.4/2.0, 4.9/4.1/5.7} {
+      \draw[thick, fill=hprolight] (0.9,\y-0.45) -- (0.9,\y+0.45) -- (1.3,\y+0.25) -- (1.3,\y-0.25) -- cycle;
+      \draw (0.4,\lo) -- (0.65,\lo) |- (0.9,\y-0.25);
+      \draw (0.4,\hi) -- (0.65,\hi) |- (0.9,\y+0.25);
+      \node[font=\tiny, anchor=south] at (1.1,\y+0.45) {F8};
+    }
+    \draw[thick, fill=hprolight] (1.8,3.05-0.55) -- (1.8,3.05+0.55) -- (2.2,3.05+0.3) -- (2.2,3.05-0.3) -- cycle;
+    \draw (1.3,1.2) -- (1.55,1.2) |- (1.8,2.75);
+    \draw (1.3,4.9) -- (1.55,4.9) |- (1.8,3.35);
+    \node[font=\tiny, anchor=south] at (2.0,3.6) {F9};
+    \draw[->] (2.2,3.05) -- (2.55,3.05);
+    \node[lbl, align=center, anchor=south] at (0.9,6.55) {wide multiplexers,\\fed by the LUTs' O6};
+  \end{scope}
+\end{tikzpicture}
+\caption{An UltraScale+ CLB. Eight LUT6s (A at the bottom, H at the top), each with two outputs; a
+\texttt{CARRY8} whose eight stages sit beside them; sixteen flip-flops, two per LUT; and, drawn apart on the
+right, four \texttt{MUXF7}s, two \texttt{MUXF8}s and a \texttt{MUXF9} that join the LUTs' outputs into wider
+functions. Each flip-flop takes, as configured, a LUT output, a carry stage's output, a wide multiplexer's
+output or a bypass input. The lower and upper halves each share one clock, one set/reset and two clock
+enables.}
+\label{fig:clb}
+\end{figure}
 
 \section{Carry chains}
+\label{sec:fpga-carry}
+
+\subsection{The CARRY8}
+
+Addition in LUTs alone would be slow. A ripple adder passes its carry through every bit (\cref{ch:arithmetic}),
+so a 32-bit add would be 32 levels of LUTs and their wires; a prefix adder cuts the levels to about
+\(\log_2 32 = 5\), but each still costs a LUT and a route. FPGAs instead put a dedicated ripple-carry circuit
+beside the LUTs. UltraScale+ has one \term{CARRY8} per CLB: eight stages, one per LUT, with hard-wired
+connections from each stage to the next and from the top of one CLB's chain to the bottom of the next one's,
+directly above it (\cref{fig:carry8}).
+
+Each stage \(i\) has two inputs from its LUT and one from the stage below, the carry \(c_i\):
+\begin{itemize}
+\item \(S_i\), the \emph{propagate} (or select) signal, from the LUT's O6;
+\item \(DI_i\), the \emph{data} (or generate) input, from the LUT's O5 or straight from a block input.
+\end{itemize}
+It computes
+\begin{equation}
+\label{eq:carry8}
+c_{i+1} = S_i\, ?\; c_i : DI_i , \qquad O_i = S_i \oplus c_i ,
+\end{equation}
+a multiplexer and an exclusive-OR, both built of a few transistors in the carry's own fast path. The block
+gives every \(c_{i+1}\) out as \texttt{CO[\(i\)]} and every \(O_i\) as \texttt{O[\(i\)]}.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1.6cm, y=1cm, >={Stealth[length=1.2mm]}, lbl/.style={font=\scriptsize}]
+  \def\dy{1.1}
+  \foreach \i in {0,...,7} {
+    \pgfmathsetmacro{\y}{\i*\dy}
+    % the mux: inputs at the bottom (0: DI, 1: carry), select from the left, output at the top
+    \filldraw[thick, fill=hprolight] (1.75,\y-0.15) -- (2.45,\y-0.15) -- (2.3,\y+0.12) -- (1.9,\y+0.12) -- cycle;
+    \node[font=\tiny] at (1.95,\y-0.05) {0};
+    \node[font=\tiny] at (2.25,\y-0.05) {1};
+    % S_i: to the mux's select, and over the chain to the XOR
+    \draw (0.2,\y) node[left, lbl] {\(S_{\i}\)} -- (1.82,\y);
+    \fill (1.4,\y) circle (1pt);
+    \draw (1.4,\y) -- (1.4,\y+0.36) -- (3.2,\y+0.36) -- (3.2,\y+0.21);
+    % DI_i into the mux's 0 input
+    \draw (0.2,\y-0.34) node[left, lbl] {\(DI_{\i}\)} -- (1.95,\y-0.34) -- (1.95,\y-0.15);
+    % the carry in, its tap to the XOR
+    \draw[warn, thick] (2.25,\y-0.56) -- (2.25,\y-0.15);
+    \fill[warn] (2.25,\y-0.44) circle (1.1pt);
+    \draw[warn] (2.25,\y-0.44) -- (3.2,\y-0.44) -- (3.2,\y-0.11);
+    % the XOR
+    \draw[thick, fill=white] (3.2,\y+0.05) circle (0.16);
+    \draw (3.1,\y+0.05) -- (3.3,\y+0.05) (3.2,\y-0.11) -- (3.2,\y+0.21);
+    \draw[->] (3.3,\y+0.05) -- (4.2,\y+0.05) node[right, lbl] {\texttt{O[\i]}};
+    % the mux's output: up the chain, and out as CO
+    \draw[warn, thick] (2.1,\y+0.12) -- (2.1,\y+0.22) -- (2.25,\y+0.22) -- (2.25,\y+\dy-0.56);
+    \fill[warn] (2.25,\y+0.52) circle (1.1pt);
+    \draw[->, warn] (2.25,\y+0.52) -- (4.2,\y+0.52) node[right, lbl, text=warn] {\texttt{CO[\i]}};
+  }
+  \draw[->, warn, thick] (2.25,-1.0) node[below, lbl, text=warn] {CI, from the CLB below} -- (2.25,-0.56);
+  \draw[->, warn, thick] (2.25,7*\dy+0.52) -- (2.25,7*\dy+0.95) node[right, lbl, text=warn] {to the CLB above};
+  \node[lbl, align=right, anchor=south east] at (0.2,7*\dy+0.45) {from the LUT\\of each row};
+\end{tikzpicture}
+\caption{The \texttt{CARRY8}. Each stage is a multiplexer that passes the carry up when its \(S_i\) is 1 and
+starts a new carry \(DI_i\) when it is 0, and an XOR that forms the sum \(S_i \oplus c_i\). The carry (in
+red) runs straight up through the eight stages and on into the next CLB. Where a line crosses another
+without a dot, they are not connected.}
+\label{fig:carry8}
+\end{figure}
+
+\subsection{Adding on the chain}
+
+For an adder, the LUT of bit \(i\) sets \(S_i = a_i \oplus b_i\), the propagate of \cref{eq:gp}, and
+\(DI_i = a_i\). When \(a_i\) and \(b_i\) differ, a carry coming in goes out, which is the multiplexer's
+choice of \(c_i\); when they are equal, the carry out is their common value, \(a_i\), whatever came in. And
+the sum \(a_i \oplus b_i \oplus c_i\) is \(S_i \oplus c_i\), the XOR. So \cref{eq:carry8} is exactly the
+ripple adder of \cref{ch:arithmetic}, with each bit costing one LUT and one stage. A 32-bit adder is 32 LUTs
+and four \texttt{CARRY8}s in a column. Subtraction is the same with \(b\) inverted inside the LUT and a
+carry-in of 1 (\cref{ch:arithmetic}); a comparison is a subtraction whose sum outputs are not used, only the
+final carry.
+
+\begin{inhpro}[breakable]
+How fast is the chain? The worst path of HPro's \signal{quake\_board\_long} build (\cref{ch:timing})
+contains the 64-bit magnitude \(|x|\) of an x87 operand, computed in eight \texttt{CARRY8}s stacked in one
+column of the chip, slice rows 311 to 318. Its report, trimmed (the columns are the cell's site, its
+type and timing arc, its delay and the arrival time, in ns):
+\begin{lstlisting}[language={}, numbers=none, basicstyle=\ttfamily\scriptsize]
+SLICE_X64Y311  CARRY8 (Prop_CARRY8_SLICEM_S[4]_CO[7])   0.156   4.233 r
+               net (fo=1, routed)                        0.026   4.259
+SLICE_X64Y312  CARRY8 (Prop_CARRY8_SLICEM_CI_CO[7])      0.015   4.274 r
+               net (fo=1, routed)                        0.026   4.300
+SLICE_X64Y313  CARRY8 (Prop_CARRY8_SLICEM_CI_CO[7])      0.015   4.315 r
+     ...
+SLICE_X64Y318  CARRY8 (Prop_CARRY8_SLICEM_CI_O[6])       0.103   4.608 r
+\end{lstlisting}
+The carry enters the first block at bit 4 and takes \SI{0.156}{\nano\second} to leave its top. Each further
+eight bits then cost \SI{0.015}{\nano\second} inside the \texttt{CARRY8} and \SI{0.026}{\nano\second} on the
+dedicated wire to the next one: about \SI{5}{\pico\second} a bit. From the first stage's input to the 64th
+bit's sum the whole chain took \(4.608 - 4.077 = \SI{0.531}{\nano\second}\), about what a single LUT and one
+ordinary net between slices cost on the same report.
+\end{inhpro}
+
+\subsection{Other uses of the chain}
+
+The chain computes any function of the form ``the first stage, counting down from the top, whose \(S_i\) is
+0 decides, through its \(DI_i\)''. That covers more than addition.
+\begin{itemize}
+\item \textbf{Wide AND.} Set every \(DI_i = 0\) and a carry-in of 1. The carry out is 1 only if every
+\(S_i\) is 1. Each \(S_i\) is a LUT6, which can AND six inputs itself, so one \texttt{CARRY8} ANDs 48 inputs
+at the cost of one level of LUTs and the chain.
+\item \textbf{Wide OR.} Set every \(DI_i = 1\), a carry-in of 0, and \(S_i\) the NOR of the LUT's inputs:
+the carry out is 1 if any input is 1.
+\item \textbf{Comparators.} \(a < b\) is the borrow of \(a - b\); \(a = b\) is a wide AND of bitwise
+equalities.
+\end{itemize}
+
+\begin{example}
+The 32-bit equality of \cref{sec:fpga-lut} took 14 LUTs in three levels. On the chain: the same eleven LUTs,
+each comparing three pairs of bits, drive \(S_0\) to \(S_{10}\) of two \texttt{CARRY8}s (the twelfth to
+sixteenth stages pass the carry, \(S_i = 1\)), with \(DI_i = 0\) and a carry-in of 1. The equality is the
+carry out: eleven LUTs, one level of LUTs and the chain.
+\end{example}
+
+The chain has two limits. It runs only upwards, through consecutive CLBs in one column, so a long chain
+fixes the placement of its LUTs; and every bit of the chain must come out of a LUT next to it. Long adds
+therefore cost little in delay but constrain the placer. A \texttt{CARRY8} can also be split into two
+independent four-bit chains, for small adders side by side. HPro's routed design used 2,672 of them.
 
 \section{Flip-flops and their controls}
+\label{sec:fpga-ff}
+
+\subsection{Two flip-flops per LUT}
+
+Each CLB has sixteen flip-flops, two behind each LUT, called \texttt{AFF} and \texttt{AFF2} up to
+\texttt{HFF} and \texttt{HFF2} (Vivado's timing reports name the one they use: \texttt{Prop\_DFF2\_SLICEM\_C\_Q}
+is the second flip-flop of LUT D in a SLICEM). A flip-flop's D input is chosen at configuration from the
+LUT's O6 or O5, the carry chain's sum or carry, a wide multiplexer's output, or a bypass input that comes
+straight from the routing, so a flip-flop can be used with or without the logic in front of it.
+
+Flip-flops are plentiful: twice as many as LUTs. The consequence for design is important. A register costs
+no LUT, and a row of pipeline registers (\cref{ch:timing}) behind a row of LUTs costs no area beyond the
+flip-flops that sit there anyway. HPro's routed design used 54,214 flip-flops, 11.8\% of the device's, while
+using 71.7\% of its LUTs; registers are the cheap resource on this fabric, and logic the scarce one.
+
+\subsection{Clock, enable and set or reset}
+
+Each flip-flop has, besides D and its clock, a \term{clock enable} (CE) and a \term{set/reset} (SR). With CE
+low the flip-flop keeps its value at the clock edge, which is how a register that is written only sometimes
+is built without gating its clock (\cref{ch:sequential}). SR forces the flip-flop to a configured value, 0
+or 1, either at the clock edge (a \emph{synchronous} reset or set) or at once (an \emph{asynchronous} one).
+The library names the four kinds: \texttt{FDRE} (synchronous reset), \texttt{FDSE} (synchronous set),
+\texttt{FDCE} (asynchronous clear) and \texttt{FDPE} (asynchronous preset). Every flip-flop also takes an
+initial value when the chip is configured.
+
+These controls are shared. In each half of a CLB the eight flip-flops share one clock and one set/reset, and
+have two clock enables between them. A set of signals \{clock, enable, set/reset\} is a \term{control set},
+and two flip-flops with different control sets cannot share a half-CLB. A design with many small control
+sets, each driving a few flip-flops, wastes flip-flops and constrains placement.
+
+\begin{inhpro}[breakable]
+HPro's flip-flops are all of one style. Its utilization report counts them by type: 53,635
+\texttt{FDRE}s and 579 \texttt{FDSE}s, every one with a clock enable and a synchronous reset or set, none
+asynchronous and no latches; and only 1,041 unique control sets for 54,214 flip-flops, against 57,600 the
+device could hold (\signal{build/vivado/quake\_board\_guarded/quake\_top.util}). The core's reset itself is
+synchronous: the board's top holds it while the MMCM's \signal{locked} signal, passed through two
+flip-flops, is low (\signal{rtl/bringup/quake\_top.sv}).
+\end{inhpro}
+
+Synchronous resets suit FPGAs better than asynchronous ones. A synchronous reset is just another input to
+the flip-flop's next-state logic: the tools time it like any other path, and can even fold it into the LUT
+in front of the flip-flop. An asynchronous reset is a path that STA treats specially, and its release must
+be synchronized to the clock in any case (\cref{sec:seq-meta}), since a reset that ends near a clock edge
+leaves some flip-flops reset and others not.
+
+\subsection{Timing}
+
+The reports give the flip-flop's own numbers (\cref{ch:timing}). On HPro's builds, at the slow corner, a
+flip-flop's clock-to-output was \SI{0.080}{\nano\second}; its setup time, as characterised, slightly
+negative (\SI{-0.025}{\nano\second}); its hold time \SI{0.060}{\nano\second}; and its fastest
+clock-to-output, the one hold analysis uses, \SI{0.058}{\nano\second}. Together they are a small fraction of
+a LUT and a net, which is why the budget of a clock on an FPGA is set by the logic and the wires, not by the
+registers.
 
 \section{Distributed RAM}
+\label{sec:fpga-dram}
+
+\subsection{LUTs that the design writes}
+
+A LUT is a 64-bit memory read by its six address inputs. In a SLICEM the design can also \emph{write} it,
+which makes every LUT of the slice a small RAM, \term{distributed RAM} (or LUT RAM), so called because it is
+spread over the fabric in small pieces rather than gathered in big blocks. Each LUT then has:
+\begin{itemize}
+\item a write port: a write address, a data bit and a write enable, written at the clock edge;
+\item a read port: its six ordinary inputs as the read address, and its output, read \emph{without} a clock,
+like any LUT.
+\end{itemize}
+One LUT holds 64 words of one bit, or, using both outputs, 32 words of two bits. The asynchronous read is
+what distinguishes distributed RAM from the block RAMs of the next section, and the reason it sits on the
+critical paths of so many designs: a read is one level of logic, with no clock in between.
+
+\subsection{Sharing the write address}
+
+Within a SLICEM the eight LUTs share one write address, taken from the address inputs of LUT H. Every
+LUT's own address inputs are its read address. So LUT H reads at the write address, and LUTs A to G can each
+read anywhere. This one fact sets the shapes in which LUT RAM is built.
+\begin{itemize}
+\item \textbf{Simple dual port.} One write port, one read port: LUTs A to G hold the data, read at the read
+address, while H supplies the write address. Using both outputs of each LUT, a SLICEM holds 32 words of 14
+bits (\texttt{RAM32M16}) or 64 words of 7 bits (\texttt{RAM64M8}).
+\item \textbf{More read ports.} The same word written into several LUTs and read at different addresses gives
+several read ports with one write port: replication (\cref{ch:memories}) inside one slice.
+\item \textbf{Deeper.} The wide multiplexers join LUTs into memories of 128, 256 or 512 words of one bit.
+\end{itemize}
+
+\begin{example}
+A file of 32 words of 38 bits with one write port and one read port. In distributed RAM: \(\lceil 38/14
+\rceil = 3\) SLICEMs as \texttt{RAM32M16}s, 24 LUTs. In flip-flops: \(32 \times 38 = 1{,}216\) flip-flops,
+plus a 32:1 multiplexer per bit for the read port, a whole CLB's eight LUTs with its wide multiplexers, so
+\(38 \times 8 = 304\) LUTs. Each further read port costs 24 more LUTs as distributed RAM (a copy), or 304
+more as flip-flops (another set of multiplexers).
+\end{example}
+
+\begin{inhpro}[breakable]
+HPro uses distributed RAM for the copies of its many-ported arrays (\signal{rtl/lib/multiport\_ram.sv},
+\cref{ch:memories}). On the synthesized core's worst path (\signal{build/vivado/paths\_200/detail.txt}) one
+appears by name, \signal{u\_rob/u\_allocated/g\_write[0].g\_read[1].words\_reg\_0\_31\_98\_111}: a copy of
+the ROB's allocation fields, 32 words, bits 98 to 111, exactly the 14 bits one \texttt{RAM32M16} holds, read
+through its address input \texttt{ADDRF3} to its output in one level. The routed board design uses 6,484
+LUTs as distributed RAM, of the 101,760 LUTs that sit in SLICEMs
+(\signal{build/vivado/quake\_board\_guarded/quake\_top.util}).
+\end{inhpro}
+
+\subsection{Shift registers}
+
+A SLICEM's LUT can also be a shift register of up to 32 bits (\texttt{SRLC32E}), with the shift on the
+clock edge and the output tap chosen by the LUT's address inputs, so the delay is variable at run time.
+Chained through the slice, they make longer ones. A 32-clock delay line, which would take 32 flip-flops,
+takes one LUT (\cref{ch:sequential}). Its limits: it has no reset, and only its last bit and the one chosen
+tap can be read. Vivado turns chains of flip-flops without resets into shift-register LUTs automatically;
+HPro's routed design has 109 LUTs used this way.
 
 \section{Block RAM}
+\label{sec:fpga-bram}
+
+\subsection{The RAMB36E2}
+
+For memories of thousands of words, LUTs are too small. FPGAs provide \term{block RAMs}: dedicated SRAM
+arrays (\cref{sec:mem-sram}) placed in columns among the CLBs. The UltraScale+ block RAM, the
+\texttt{RAMB36E2}, holds 36 Kb (\(36 \times 1024\) bits): 32 Kb of data and 4 Kb usually used for parity,
+one extra bit per byte. It has two independent ports, A and B (\cref{fig:bram}), each with its own clock,
+enable, address, write enables, data in and data out, so two different parts of a design, even in two clock
+domains, can use it at once. Each port can be configured as
+\[
+32\text{K} \times 1,\; 16\text{K} \times 2,\; 8\text{K} \times 4,\; 4\text{K} \times 9,\; 2\text{K}
+\times 18,\; 1\text{K} \times 36 ,
+\]
+the widths of 9, 18 and 36 including the parity bits, and the two ports can have different widths. In
+\emph{simple dual-port} mode, with port A only reading and port B only writing, both ports' data pins are
+joined into one 72-bit word, \(512 \times 72\). A \texttt{RAMB36E2} can also be split into two independent
+\texttt{RAMB18E2}s of 18 Kb, each with its own two ports.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1cm, y=1cm, >={Stealth[length=1.3mm]}, lbl/.style={font=\scriptsize}]
+  \node[draw, thick, fill=hprolight, minimum width=36mm, minimum height=50mm] (ram) at (0,0) {};
+  \node[font=\small\bfseries, align=center] at (0,1.8) {RAMB36E2};
+  \node[draw, fill=white, minimum width=22mm, minimum height=18mm, align=center, font=\scriptsize]
+    (arr) at (0,0.25) {memory array\\36 Kb\\(32 Kb data,\\4 Kb parity)};
+  % port A on the left
+  \foreach \t/\y in {clock/1.9, enable/1.4, {write enables (4)}/0.9, {address (15 bits)}/0.4, {data in (32 + 4)}/-0.1} {
+    \draw[->] (-3.6,\y) node[left, lbl] {\t} -- (-1.8,\y);
+  }
+  \node[draw, fill=white, minimum width=5mm, minimum height=7mm, font=\tiny, align=center] (ra) at (-1.35,-1.5)
+    {out\\reg};
+  \draw[->] (arr.south west) ++(0.3,0) |- (ra.east);
+  \draw[->] (ra.west) -- (-3.6,-1.5) node[left, lbl] {data out (32 + 4)};
+  \node[lbl, anchor=north] at (-2.7,2.55) {\textbf{port A}};
+  % port B on the right
+  \foreach \t/\y in {clock/1.9, enable/1.4, {write enables (4 or 8)}/0.9, {address (15 bits)}/0.4, {data in (32 + 4)}/-0.1} {
+    \draw[->] (3.6,\y) node[right, lbl] {\t} -- (1.8,\y);
+  }
+  \node[draw, fill=white, minimum width=5mm, minimum height=7mm, font=\tiny, align=center] (rb) at (1.35,-1.5)
+    {out\\reg};
+  \draw[->] (arr.south east) ++(-0.3,0) |- (rb.west);
+  \draw[->] (rb.east) -- (3.6,-1.5) node[right, lbl] {data out (32 + 4)};
+  \node[lbl, anchor=north] at (2.7,2.55) {\textbf{port B}};
+  % cascade
+  \draw[->, warn] (0,-3.3) node[below, lbl, text=warn] {cascade in, from the block below} -- (0,-2.5);
+  \draw[->, warn] (0,2.5) -- (0,3.1) node[above, lbl, text=warn] {cascade out, to the block above};
+\end{tikzpicture}
+\caption{A block RAM and its two ports. Each port has its own clock, enable, address, byte write enables and
+data; each read word passes an optional output register. In Vivado's reports the pins carry both a
+true-dual-port and a simple-dual-port name, such as \texttt{CLKBWRCLK} (port B's clock, or the write
+clock) and \texttt{DOUTBDOUT}.}
+\label{fig:bram}
+\end{figure}
+
+\subsection{A synchronous read}
+
+Unlike distributed RAM, a block RAM reads synchronously (\cref{ch:memories}): the address is captured at a
+clock edge, and the word appears after the RAM's clock-to-output delay, in the clock that follows. The write
+is synchronous too, with a write enable per byte. And when a port reads the address it is writing at the same
+edge, it can be configured to return the new word (\texttt{WRITE\_FIRST}), the old word
+(\texttt{READ\_FIRST}), or to leave its output unchanged (\texttt{NO\_CHANGE}). HPro's wrapper,
+\signal{rtl/lib/block\_ram.sv}, promises its users the old word: ``a read of the word being written at the
+same edge gives the old value''.
+
+Behind each port's data output is an optional \term{output register} (\texttt{DOA\_REG},
+\texttt{DOB\_REG}). Without it, the word comes straight off the array's sense amplifiers, late: on HPro's
+worst \SI{150}{\mega\hertz} path the RAM's clock-to-output was \SI{0.944}{\nano\second}, more than ten
+times a flip-flop's \SI{0.080}{\nano\second} (\cref{ch:timing}). With it, the read takes one clock more, and
+the word leaves the block at a register's speed. Most designs that run fast turn it on, and HPro's TABLEX
+fix was exactly that: the read, then ``the block RAM's output register'', then the use (\cref{ch:timing}).
+
+The block also contains what large memories need: built-in logic that makes it a FIFO (\cref{ch:memories})
+with its full and empty flags, error-correcting code over 64-bit words in simple dual-port mode (it
+corrects one bad bit and detects two), and dedicated cascade wires to the block above, so that deeper
+memories can be built from a column of blocks without general routing.
+
+\begin{example}
+A table of 1,024 words of 64 bits. As \(1\text{K} \times 36\), a \texttt{RAMB36E2} gives 36 bits a word,
+so two side by side give 72, of which 64 are used: two blocks. As \(512 \times 72\) (simple dual-port),
+each block holds half the words, so two again, one above the other, with the address's top bit choosing.
+Either way 64 Kb of data fill 72 Kb of blocks, the eight parity bits a word unused. A table of 4,096 words of
+9 bits, on the other hand, fits one block exactly, as \(4\text{K} \times 9\).
+\end{example}
+
+\begin{inhpro}[breakable]
+HPro's block RAM wrapper is ``a simple dual-port RAM of dwords with byte enables'', 256 words by default,
+``one write port and one read port on one clock: \dots\ the read data is the captured word in the next
+clock'' (\signal{rtl/lib/block\_ram.sv}). The design rules keep every RAM behind such a wrapper, so that the
+FO4 flow and every FPGA tool build the same design (\signal{docs/book/03-design-rules.md}, rule 11). The
+routed board design uses 184 \texttt{RAMB36E2}s and 58 \texttt{RAMB18E2}s, 213 block RAM tiles of the
+device's 312 (\signal{build/vivado/quake\_board\_guarded/quake\_top.util}). The ZU7EV also has a larger
+kind of block, the UltraRAM, described in \cref{ch:ultrascale}; HPro keeps its board's 1~MB second-level
+cache in it.
+\end{inhpro}
 
 \section{DSP slices}
+\label{sec:fpga-dsp}
+
+\subsection{The DSP48E2}
+
+Multipliers built from LUTs are large: an \(n \times n\) array multiplier is about \(n^2\) full adders
+(\cref{ch:arithmetic}), hundreds of LUTs and many levels for 32 bits. FPGAs therefore include hard
+arithmetic blocks, \term{DSP slices}, named for the signal processing they were first built for. The
+UltraScale+ block is the \term{DSP48E2} (\cref{fig:dsp}). In order, it contains:
+\begin{itemize}
+\item a 27-bit \textbf{pre-adder}, which can add or subtract two inputs (D and A) before they are multiplied,
+useful for filters whose coefficients are symmetric;
+\item a \(27 \times 18\) two's-complement \textbf{multiplier}, giving a 45-bit product;
+\item a 48-bit \textbf{ALU}, which adds, subtracts or combines logically the product, the C input, the
+block's own previous result P (an accumulator) and a result cascaded from the block below; it can also be
+used as two 24-bit or four 12-bit adders side by side;
+\item a \textbf{pattern detector} on the result, which can tell, for example, that a counter has reached a
+value or that a result has overflowed;
+\item \textbf{registers} at nearly every point: two on the A and B inputs (A1, A2, B1, B2), one on C, D and
+the pre-adder's output (AD), one on the product (M) and one on the result (P).
+\end{itemize}
+Dedicated cascade wires connect each DSP slice to the one above it, for both its inputs (A and B) and its
+result (P), so that a column of slices can form a long chain of multiply-adds without general routing.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1cm, y=1cm, >={Stealth[length=1.3mm]}, lbl/.style={font=\scriptsize},
+    rg/.style={draw, thick, fill=white, minimum width=3.5mm, minimum height=7mm, inner sep=0pt},
+    op/.style={draw, thick, fill=hprolight, align=center, font=\scriptsize}]
+  \draw[thick, rounded corners=3pt, fill=black!3] (-0.6,-2.95) rectangle (10.3,2.6);
+  % inputs
+  \draw[->] (-1.6,1.6) node[left, lbl] {D (27)} -- (0.15,1.6);
+  \draw[->] (-1.6,0.6) node[left, lbl] {A (30)} -- (0.15,0.6);
+  \draw[->] (-1.6,-0.6) node[left, lbl] {B (18)} -- (0.15,-0.6);
+  \draw[->] (-1.6,-1.8) node[left, lbl] {C (48)} -- (0.15,-1.8);
+  \node[rg] (rd) at (0.35,1.6) {};
+  \node[rg] (ra) at (0.35,0.6) {};
+  \node[rg] (rb) at (0.35,-0.6) {};
+  \node[rg] (rc) at (0.35,-1.8) {};
+  \node[lbl, above=0pt of rd] {D};
+  \node[lbl, below=0pt of ra] {A1, A2};
+  \node[lbl, below=0pt of rb] {B1, B2};
+  \node[lbl, below=0pt of rc] {C};
+  % pre-adder
+  \node[op, circle, minimum size=8mm] (pre) at (1.7,1.1) {\(\pm\)};
+  \node[lbl, above=1pt of pre] {pre-adder};
+  \draw[->] (rd.east) -- ++(0.35,0) |- ([yshift=1.5mm]pre.west);
+  \draw[->] (ra.east) -- ++(0.35,0) |- ([yshift=-1.5mm]pre.west);
+  \node[rg] (rad) at (2.7,1.1) {};
+  \node[lbl, above=0pt of rad] {AD};
+  \draw[->] (pre.east) -- (rad.west);
+  % multiplier
+  \node[op, minimum width=14mm, minimum height=14mm] (mul) at (4.0,0.25) {\(\times\)\\\(27 \times 18\)};
+  \draw[->] (rad.east) -- ++(0.2,0) |- ([yshift=3mm]mul.west);
+  \draw[->] (rb.east) -- (2.95,-0.6) |- ([yshift=-3mm]mul.west);
+  \node[rg] (rm) at (5.2,0.25) {};
+  \node[lbl, above=0pt of rm] {M};
+  \draw[->] (mul.east) -- (rm.west);
+  % muxes and ALU
+  \node[op, minimum width=8mm, minimum height=36mm, align=center] (xyz) at (6.3,-0.4)
+    {\rotatebox{90}{W, X, Y, Z multiplexers}};
+  \draw[->] (rm.east) -- ([yshift=6.5mm]xyz.west);
+  \draw[->] (rc.east) -- (xyz.west |- rc.east);
+  \draw[->] (3.4,-1.2) node[left, lbl] {A:B (48)} -- (xyz.west |- 0,-1.2);
+  \node[op, minimum width=12mm, minimum height=14mm] (alu) at (7.8,-0.4) {ALU\\48 bits};
+  \draw[->] ([yshift=3mm]xyz.east) -- ([yshift=3mm]alu.west);
+  \draw[->] ([yshift=-3mm]xyz.east) -- ([yshift=-3mm]alu.west);
+  \node[rg] (rp) at (9.0,-0.4) {};
+  \node[lbl, above=0pt of rp] {P};
+  \draw[->] (alu.east) -- (rp.west);
+  \draw[->] (rp.east) -- (10.9,-0.4) node[right, lbl] {P (48)};
+  \node[op, minimum width=17mm, minimum height=6mm] (pat) at (8.4,1.55) {pattern detect};
+  \draw[->] (rp.north) |- ++(0,0.5) -| (pat.south);
+  \draw[->] (pat.north) -- (8.4,3.2) node[above, lbl] {flags};
+  % feedback of P
+  \draw[->] (rp.south) -- (9.0,-2.4) -| ([xshift=1.5mm]xyz.south);
+  \node[lbl, anchor=north] at (7.9,-2.45) {P fed back (accumulate)};
+  % cascades
+  \draw[->, warn] (6.15,-3.6) node[below, lbl, text=warn] {PCIN (from below; may be shifted 17 places)} -- (6.15,-2.2);
+  \draw[->, warn] (9.6,-0.4) -- (9.6,3.2) node[above, lbl, text=warn, align=center] {PCOUT\\(to above)};
+  \draw[->, warn] (0.7,-3.6) node[below, lbl, text=warn] {ACIN, BCIN} -- (0.7,-2.95);
+  \draw[->, warn] (0.7,2.6) -- (0.7,3.2) node[above, lbl, text=warn] {ACOUT, BCOUT};
+\end{tikzpicture}
+\caption{The DSP48E2, simplified. A pre-adder, a \(27 \times 18\) multiplier and a 48-bit ALU in a row,
+with optional registers (white) at every stage; the ALU's inputs are chosen among the product, C, A and B
+concatenated, its own result P and the cascade from the slice below. Cascades (red) join slices in a column.}
+\label{fig:dsp}
+\end{figure}
+
+\subsection{Wider multiplications}
+
+The multiplier is \(27 \times 18\) in two's complement, so it multiplies unsigned numbers of up to
+\(26 \times 17\) bits. A wider product is built from pieces, as in long multiplication. Split each operand
+into chunks that fit the ports, multiply every chunk of one by every chunk of the other, and add the
+partial products, each shifted by the sum of its chunks' positions (\cref{ch:arithmetic}). The cascade helps
+twice: partial products of neighbouring slices are added in the ALUs as they pass up the chain, and the
+cascaded result can be shifted right by 17 places on the way in, the width of an 18-bit port's unsigned
+chunk, so that the chain does the alignment itself.
+
+\begin{example}
+Multiply two unsigned 64-bit significands, as an x87 multiplier must. Cut the first into chunks for the
+18-bit port, 17 bits each: \(64 = 17 + 17 + 17 + 13\), four chunks. Cut the second for the 27-bit port, 26
+bits each: \(64 = 26 + 26 + 12\), three chunks. Every pair is a product: \(4 \times 3 = 12\) DSP slices, and
+their 12 shifted partial products are added, partly in the slices' own ALUs and cascades, partly in LUTs.
+A 32-bit product would take far fewer: \(32 = 17 + 15\) and \(32 = 26 + 6\), \(2 \times 2 = 4\) slices.
+\end{example}
+
+\begin{inhpro}[breakable]
+HPro's multiplier wrapper, \signal{rtl/lib/multiplier.sv}, is ``a pipelined \(33 \times 33\) signed
+multiplier on the FPGA's DSP blocks'', registered at its operands, its product and its output, ``as the
+blocks' own registers'': a product three clock edges after its operands, and a new pair every clock. Its
+registers match the DSP48E2's input, M and P registers, so the multiplication runs inside the blocks and
+none of its stages is a long path. The routed board design uses 50 \texttt{DSP48E2}s of the device's 1,728
+(\signal{build/vivado/quake\_board\_guarded/quake\_top.util}). HPro's FO4 flow, which knows nothing of DSP
+slices, treats them as black boxes timed as flip-flops (\cref{ch:delay}).
+\end{inhpro}
 
 \section{Routing and switch boxes}
+\label{sec:fpga-routing}
+
+\subsection{An island-style fabric}
+
+The logic blocks are islands in a sea of wires. In the classic \term{island-style} FPGA (\cref{fig:routing})
+the blocks sit in a grid, and between their rows and columns run \term{routing channels}, bundles of
+parallel wire segments, or \term{tracks}. Two kinds of programmable switch join them.
+\begin{itemize}
+\item A \term{connection box} joins a block's pins to the tracks of the channel beside it: each input pin
+can be fed from some of the tracks, and each output pin can drive some.
+\item A \term{switch box}, at each crossing of a horizontal and a vertical channel, joins the tracks that meet
+there: a signal arriving on one track can continue straight on, or turn.
+\end{itemize}
+A signal from one block to another leaves through a connection box, travels along tracks, turning and
+continuing at switch boxes, and enters the far block through another connection box. Every switch is a
+multiplexer input (or, in older FPGAs, a pass transistor) set by a configuration bit, and every track
+segment a wire with its resistance and capacitance. Each switch a signal passes adds a delay, and its wire
+is a distributed RC line driven through a buffer (\cref{ch:delay}). This is why routing dominates an FPGA's
+delays.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1cm, y=1cm, lbl/.style={font=\scriptsize}]
+  \def\p{3.0}
+  % channels: three tracks in each horizontal and vertical channel
+  \foreach \c in {0,1,2,3} {
+    \foreach \t in {-0.2,0,0.2} {
+      \draw[black!35] (-0.5,\c*\p-0.75+\t) -- (3*\p-0.5,\c*\p-0.75+\t);
+      \draw[black!35] (\c*\p-0.75+\t,-0.5) -- (\c*\p-0.75+\t,3*\p-0.5);
+    }
+  }
+  % switch boxes at the crossings
+  \foreach \i in {0,1,2,3} \foreach \j in {0,1,2,3}
+    \draw[thick, fill=white, fill opacity=0.85] (\i*\p-1.05,\j*\p-1.05) rectangle (\i*\p-0.45,\j*\p-0.45);
+  % logic blocks
+  \foreach \i in {0,1,2} \foreach \j in {0,1,2}
+    \node[draw, thick, fill=hprolight, minimum size=15mm, font=\scriptsize] (b\i\j) at (\i*\p+0.75,\j*\p+0.75) {CLB};
+  % connection boxes: small marks where block pins meet tracks
+  \foreach \i in {0,1,2} \foreach \j in {0,1,2} {
+    \foreach \t in {0.35,0.75,1.15} {
+      \draw (\i*\p+\t,\j*\p) -- (\i*\p+\t,\j*\p-0.55);
+      \draw (\i*\p,\j*\p+\t) -- (\i*\p-0.55,\j*\p+\t);
+    }
+  }
+  % a route from block (0,0) to block (2,1), in red
+  \draw[warn, line width=1.4pt] (0.75,3.0) -- (0.75,2.25) -- (5.05,2.25) -- (5.05,3.75) -- (6.0,3.75);
+  \fill[warn] (0.75,2.25) circle (2pt) (5.05,2.25) circle (2pt) (5.05,3.75) circle (2pt);
+  \node[lbl, text=warn, align=left, anchor=west] at (9.0,5.55) {the red route: out of one\\block, through two switch\\boxes, into another};
+  % labels
+  \node[lbl, anchor=west, fill=white, inner sep=1pt] at (9.0,7.95) {switch box};
+  \draw[->, thin] (9.0,7.95) -- (8.6,8.05);
+  \node[lbl, anchor=west, fill=white, inner sep=1pt] at (9.0,6.75) {channel: 3 tracks};
+  \draw[->, thin] (9.0,6.75) -- (8.75,6.75);
+  % detail: a routing multiplexer
+  \begin{scope}[shift={(11.0,1.0)}]
+    \node[lbl, align=center] at (0.9,3.1) {inside a switch:\\a routing multiplexer};
+    \foreach \k in {0,...,3} \draw (-0.6,2.1-\k*0.45) node[left, font=\tiny] {track \k} -- (0.2,2.1-\k*0.45);
+    \draw[thick, fill=hprolight] (0.2,0.55) -- (0.2,2.35) -- (0.9,1.95) -- (0.9,0.95) -- cycle;
+    \draw[thick] (0.9,1.45) -- (1.2,1.45);
+    \draw[thick, fill=white] (1.2,1.25) -- (1.2,1.65) -- (1.55,1.45) -- cycle;
+    \draw[->] (1.55,1.45) -- (2.0,1.45) node[right, font=\tiny] {out};
+    \node[draw, fill=white, font=\tiny, minimum width=4mm, minimum height=3mm, inner sep=0.5pt] (c1) at (0.35,0.0) {1};
+    \node[draw, fill=white, font=\tiny, minimum width=4mm, minimum height=3mm, inner sep=0.5pt] (c0) at (0.8,0.0) {0};
+    \draw (c1.north) -- (0.35,0.62);
+    \draw (c0.north) -- (0.8,0.98);
+    \node[font=\tiny, align=center] at (0.6,-0.5) {configuration\\cells};
+  \end{scope}
+\end{tikzpicture}
+\caption{An island-style fabric. Logic blocks sit in a grid; channels of tracks run between them; connection
+boxes (the short stubs) join block pins to tracks, and switch boxes (white squares) join tracks where
+channels cross; the red route passes straight through one switch box and turns in the next. Every choice is a multiplexer whose select is held in configuration cells, followed by a
+buffer to drive the next wire (right).}
+\label{fig:routing}
+\end{figure}
+
+\subsection{Segments of several lengths}
+
+A route through many short segments passes many switches. Real fabrics therefore mix segments of several
+lengths: wires that reach the next block, wires that skip one or several, and long wires that cross a good
+part of the chip, each entered and left only at its ends. A signal going far takes a few long segments and
+few switches; one going next door takes a short one. Modern Xilinx fabrics also put an
+\term{interconnect tile} beside every CLB, a large switch matrix through which all of the CLB's pins and all
+the segments that start or end there connect, rather than separate connection and switch boxes; the idea is
+the same. The routing is by far the largest part of an FPGA, in area and in configuration bits, and the
+largest part of most paths' delay.
+
+\begin{inhpro}[breakable]
+The routed reports show routing's share directly (\cref{ch:timing}). On the worst path of HPro's guarded
+\SI{150}{\mega\hertz} build, nets inside a slice took 9 to 48 picoseconds; nets between slices
+\SI{0.218}{\nano\second} to \SI{0.794}{\nano\second}, the longest crossing 52 rows of CLBs; in all, 67\% of
+the path was routing. On the worst path of \signal{quake\_board\_200b}, which wandered across 75 columns of
+the chip, it was 84\%.
+\end{inhpro}
+
+\subsection{Congestion}
+
+The channels have a fixed number of tracks. Where many signals must pass through a small region, the
+demand for tracks can exceed the supply, and the router must send some signals around, on longer paths,
+or the design cannot be routed at all. This is \term{congestion}. It comes from logic that is both large and
+highly connected, packed into a small area, typically wide multiplexers and wide buses meeting in one
+place; and it gets worse as the device fills, since a full device leaves no empty area to spread into.
+
+Congestion is the reason a design's delays depend on the device's fullness, and the reason two designs with
+the same logic depth can reach different clocks. A routed design reports it as a spread of failing paths
+over every block, many of them shallow (\cref{ch:timing}), rather than as a few deep ones. HPro's guarded
+build occupies 92\% of the ZU7EV's CLBs, and Vivado's congestion reports for it fill a directory of their own
+(\signal{build/vivado/quake\_board\_guarded/cong}).
 
 \section{Clocking resources: MMCMs and PLLs}
+\label{sec:fpga-clocking}
 
+\subsection{The clock network}
+
+\Cref{ch:delay} explained why a clock needs a network of its own, balanced so that its edge reaches every
+flip-flop at nearly the same time, and that an FPGA has one prebuilt. In UltraScale+ the chip is divided into
+rectangular \term{clock regions}. A clock enters the network through a global buffer, a \texttt{BUFGCE}
+(a buffer with a glitch-free clock enable), whose output travels on dedicated \emph{routing} tracks to a
+\term{clock root} chosen near the middle of its loads, and from there on \emph{distribution} tracks out to
+every region that needs it, where the leaf branches reach the flip-flops. HPro's report shows both parts on
+every path: for the worst path's source, ``\texttt{Clock Net Delay (Source): 2.082ns (routing 0.686ns,
+distribution 1.396ns)}'', a single net of fan-out 65,753 (\cref{ch:timing}).
+
+Besides \texttt{BUFGCE}, the fabric has \texttt{BUFGCE\_DIV} (which divides by a small integer),
+\texttt{BUFGCTRL} (which multiplexes two clocks without glitches), and buffers for clocks that come from the
+transceivers (\texttt{BUFG\_GT}) and from the processing system (\texttt{BUFG\_PS}). Global buffers are a
+limited resource, but not a scarce one: the ZU7EV has 208 \texttt{BUFGCE}s, and HPro's design uses four.
+
+\subsection{Making a clock: the phase-locked loop}
+
+The board supplies one frequency; the design wants another. The circuit that makes it is a
+\term{phase-locked loop} (PLL), and it does not divide or multiply the input's edges directly. It runs an
+oscillator of its own, a \term{voltage-controlled oscillator} (VCO) whose frequency follows a control
+voltage, and steers it until a divided copy of its output keeps step with a divided copy of the input
+(\cref{fig:mmcm}).
+\begin{itemize}
+\item The input clock is divided by \(D\) and the VCO's output by \(M\) (the feedback divider).
+\item A \term{phase-frequency detector} compares the two divided clocks' edges and says which is early.
+\item A charge pump turns that into pulses of current, and a \term{loop filter}, essentially a capacitor,
+integrates them into the VCO's control voltage: an early VCO is slowed, a late one sped up.
+\end{itemize}
+When the loop has settled, the two divided clocks have equal frequencies and a fixed phase, so
+\[
+\frac{f_{\text{in}}}{D} = \frac{f_{\text{VCO}}}{M}, \qquad f_{\text{VCO}} = f_{\text{in}} \frac{M}{D},
+\]
+and each output divides the VCO by its own \(O_k\), giving \(f_k = f_{\text{in}} M / (D\, O_k)\), the formula
+of \cref{ch:delay}. A \texttt{LOCKED} output says when the loop has settled. Its outputs are new clocks, not
+the input's edges passed through, so their timing relative to the input is a matter of the loop's phase,
+which the tools model; it can even appear in a timing report as a negative delay.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=0.92cm, y=1cm, >={Stealth[length=1.4mm]}, lbl/.style={font=\scriptsize},
+    bx/.style={draw, thick, fill=hprolight, minimum height=9mm, minimum width=11mm, align=center,
+               font=\scriptsize}]
+  \node[bx] (d) at (0.9,0) {\(\div D\)};
+  \node[bx, minimum width=13mm] (pfd) at (2.75,0) {phase-\\frequency\\detector};
+  \node[bx] (cp) at (4.6,0) {charge\\pump};
+  \node[bx] (lf) at (6.2,0) {loop\\filter};
+  \node[bx, minimum width=13mm, fill=warn!12] (vco) at (8.0,0) {VCO\\800--1600\\MHz};
+  \draw[->] (-0.8,0) node[left, lbl, align=right] {CLKIN1\\300 MHz} -- (d);
+  \draw[->] (d) -- (pfd) node[midway, above, lbl] {};
+  \draw[->] (pfd) -- (cp);
+  \draw[->] (cp) -- (lf);
+  \draw[->] (lf) -- (vco) node[midway, above, lbl] {\(V\)};
+  % output dividers
+  \foreach \k/\y/\t in {0/1.6/{CLKOUT0}, 1/0.55/{CLKOUT1}, 6/-1.05/{CLKOUT6}} {
+    \node[bx, minimum width=10mm, minimum height=7mm] (o\k) at (10.2,\y) {\(\div O_{\k}\)};
+    \draw[->] (vco.east) -- ++(0.35,0) |- (o\k.west);
+    \draw[->] (o\k.east) -- ++(0.4,0) node[right, lbl] {\t};
+  }
+  \node[lbl] at (10.2,-0.25) {\(\vdots\)};
+  % feedback
+  \node[bx, minimum width=10mm, minimum height=7mm] (m) at (8.0,-2.0) {\(\div M\)};
+  \draw[->] (vco.south) -- (m.north);
+  \draw[->] (m.west) -| (pfd.south) node[pos=0.3, below, lbl] {CLKFBOUT \(\to\) CLKFBIN};
+  % lock
+  \draw[->] (pfd.north) -- ++(0,0.75) node[above, lbl] {LOCKED (via a lock detector)};
+  % HPro's numbers
+  \node[lbl, align=left, anchor=north west, draw=black!30, fill=white, inner sep=3pt] at (-0.9,-2.6)
+    {HPro: \(D = 1\), \(M = 4\),\\VCO \(= 300 \times 4 = 1200\) MHz,\\\(O_0 = 8\): 150 MHz};
+\end{tikzpicture}
+\caption{A clock manager's phase-locked loop. The loop adjusts the VCO until \(f_{\text{in}}/D =
+f_{\text{VCO}}/M\); each output divides the VCO by its own \(O_k\). The UltraScale+ MMCM has seven outputs,
+CLKOUT0 to CLKOUT6. HPro's settings are in the box (\signal{rtl/bringup/quake\_top.sv}).}
+\label{fig:mmcm}
+\end{figure}
+
+\subsection{MMCM and PLL}
+
+UltraScale+ has two kinds of clock manager, grouped in a \term{clock management tile} (CMT) per clock region
+along an I/O column. The \term{MMCM} (mixed-mode clock manager) is the general one: seven outputs, an input
+divider \(D\) from 1 to 106, a feedback multiplier \(M\) and the first output's divider \(O_0\) that can be
+fractional, in steps of \(1/8\), the other dividers integers up to 128, a VCO of 800 to
+\SI{1600}{\mega\hertz}, output phases that can be shifted in fine steps (even while running), and the option
+of spreading the clock's spectrum to reduce electromagnetic emissions. The \term{PLL} is a smaller loop
+with fewer outputs, mainly to clock the I/O. The ZU7EV has 8 MMCMs and 16 PLLs
+(\signal{build/vivado/quake\_board\_guarded/quake\_top.util}).
+
+Choosing the settings is a small search: \(f_{\text{VCO}} = f_{\text{in}} M / D\) must lie in the VCO's
+range, the divided input \(f_{\text{in}}/D\) in the phase detector's, and \(f_{\text{VCO}}/O_k\) as close as
+possible to each wanted output.
+
+\begin{inhpro}[breakable]
+HPro's board top (\signal{rtl/bringup/quake\_top.sv}) instantiates one MMCM directly (trimmed):
+\begin{lstlisting}[language=SystemVerilog, numbers=none, basicstyle=\ttfamily\scriptsize]
+MMCME4_BASE #(.CLKIN1_PERIOD(3.333), .CLKFBOUT_MULT_F(4.0),
+              .DIVCLK_DIVIDE(1), .CLKOUT0_DIVIDE_F(CLOCK_DIVIDE))
+  u_mmcm (.CLKIN1(clk_300), .CLKFBIN(clk_feedback),
+          .CLKFBOUT(clk_feedback), .CLKOUT0(clk_mmcm), .LOCKED(locked),
+          ...);                          // the unused outputs left open
+BUFG u_clock (.I(clk_mmcm), .O(clk));
+logic [1:0] locked_sync;
+always_ff @(posedge clk) locked_sync <= {locked_sync[0], locked};
+\end{lstlisting}
+The board's \SI{300}{\mega\hertz} clock, \(D = 1\) and \(M = 4\) put the VCO at \SI{1200}{\mega\hertz},
+in the middle of its range, and \texttt{CLOCK\_DIVIDE} is \(O_0\), set by \texttt{QUAKE\_BOARD\_DIVIDE} in
+\signal{tools/quake\_board.sh}. The feedback is wired directly from \texttt{CLKFBOUT} to \texttt{CLKFBIN}.
+\(O_0\) chooses HPro's clock among the values of \cref{tab:divides}; the output goes through a \texttt{BUFG}
+to the whole design. The timing report adds one detail: the board's input is declared with a period of
+\SI{3.333}{\nano\second}, which is \SI{300.030}{\mega\hertz}, so Vivado's derived clock is
+\SI{150.015}{\mega\hertz} with a period of \SI{6.666}{\nano\second}. Its pulse-width checks also give the
+MMCM input's limits: a period of at least \SI{1.071}{\nano\second} and at most \SI{100}{\nano\second}.
+\end{inhpro}
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}cccl@{}}
+\toprule
+\(O_0\) & clock & period & in HPro \\
+\midrule
+6 & \SI{200.0}{\mega\hertz} & \SI{5.000}{\nano\second} & the target; built twice, not yet met (\cref{ch:timing}) \\
+7 & \SI{171.4}{\mega\hertz} & \SI{5.833}{\nano\second} & the next step, decided after the \SI{200}{\mega\hertz} builds \\
+8 & \SI{150.0}{\mega\hertz} & \SI{6.667}{\nano\second} & the default; Quake at 45.3 frames a second \\
+9 & \SI{133.3}{\mega\hertz} & \SI{7.500}{\nano\second} & M8d, while its long paths were fixed \\
+\bottomrule
+\end{tabular}
+\caption{HPro's clocks: the MMCM's \SI{1200}{\mega\hertz} VCO divided by \(O_0\)
+(\signal{tools/quake\_board.sh}, \signal{docs/notes/step4\_plan.md}).}
+\label{tab:divides}
+\end{table}
+
+\begin{example}
+Could HPro run at \SI{160}{\mega\hertz}? With the VCO at \SI{1200}{\mega\hertz}, \(O_0 = 1200/160 = 7.5\),
+a multiple of \(1/8\), so yes: \texttt{CLKOUT0\_DIVIDE\_F} can be 7.5. At \SI{165}{\mega\hertz},
+\(1200/165 = 7.27\), not a multiple of \(1/8\); the nearest settings are 7.25 (\SI{165.5}{\mega\hertz}) and
+7.375 (\SI{162.7}{\mega\hertz}). Or the VCO can move: \(M = 5.5\) gives \SI{1650}{\mega\hertz}, outside the
+range; \(M = 4.4\) is not a multiple of \(1/8\); \(M = 4.125\) gives \SI{1237.5}{\mega\hertz}, and
+\(O_0 = 7.5\) then gives exactly \SI{165}{\mega\hertz}. Such searches are what the clocking wizard of the
+tools automates.
+\end{example}
+
+The loop also defines the clock's quality. Its jitter, the MMCM's \emph{discrete jitter}, enters every path's
+clock uncertainty (\cref{ch:delay,ch:timing}): on HPro's \SI{150}{\mega\hertz} clock, Vivado combines a
+discrete jitter of \SI{0.093}{\nano\second} with the system's \SI{0.071}{\nano\second} into an uncertainty of
+\SI{0.059}{\nano\second} per path. And a design must not use the clock before the loop has locked: HPro holds
+its core in reset until \texttt{LOCKED}, synchronized by two flip-flops, is high, and lights an LED when it is
+(\signal{rtl/bringup/quake\_top.sv}).
+
+\section*{Summary}
+\begin{itemize}
+\item An FPGA is logic, memory and wires configured by bits in SRAM. Its logic is the LUT6, a 64-bit truth
+table read by a six-level multiplexer tree: any function of six inputs in one LUT and one delay. It can
+split into two five-input functions (O5 and O6), and \texttt{MUXF7}, \texttt{MUXF8} and \texttt{MUXF9}
+join LUTs into wider ones.
+\item A CLB holds eight LUTs, a \texttt{CARRY8} and sixteen flip-flops. The carry chain makes addition one
+LUT and one fast stage a bit, about \SI{5}{\pico\second} a bit up the chain, and also builds wide ANDs, ORs
+and comparators.
+\item Flip-flops are twice as many as LUTs and cheap; they share clocks, enables and resets in control sets.
+Synchronous resets suit the fabric.
+\item SLICEM LUTs are also distributed RAM, written on a clock and read without one, with one write address
+shared by the slice, and shift registers. Block RAMs are 36 Kb, two-ported, read synchronously, with
+optional output registers that remove their long clock-to-output delay.
+\item The DSP48E2 is a pre-adder, a \(27 \times 18\) multiplier and a 48-bit ALU with pipeline registers and
+cascades; wider products are tiled from it.
+\item Routing is tracks and programmable switches; it dominates area and delay, and congestion makes delays
+depend on how full the device is. Clocks travel on a dedicated network from global buffers, and are made by
+MMCMs and PLLs: \(f = f_{\text{in}} M / (D\, O)\), with the VCO in its range.
+\end{itemize}
