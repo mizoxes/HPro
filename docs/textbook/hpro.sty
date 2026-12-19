@@ -1,0 +1,93 @@
+% hpro.sty: the HPro books' one style (both volumes): page, fonts, colours, code, diagrams, notes.
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesPackage{hpro}[2026/12/19 HPro books]
+
+% ---- the page: a technical book's, wide enough for a listing of 100 columns ----
+\RequirePackage[paperwidth=7.5in, paperheight=9.25in, inner=0.9in, outer=0.8in, top=0.85in, bottom=0.9in,
+                headsep=0.3in, footskip=0.4in]{geometry}
+\RequirePackage[T1]{fontenc}
+\RequirePackage{lmodern}
+\RequirePackage[scaled=0.86]{beramono}           % code: a monospace that tells 0 from O, 1 from l
+\RequirePackage{microtype}
+\RequirePackage{xcolor}
+\RequirePackage{graphicx}
+\RequirePackage{booktabs, longtable, multirow, array}
+\RequirePackage{enumitem}
+\RequirePackage{amsmath, amssymb, amsthm, mathtools}
+\RequirePackage{siunitx}                         % units: \SI{5}{\nano\second}, \SI{200}{\mega\hertz}
+\sisetup{detect-all}
+\RequirePackage{bytefield}                        % registers and encodings, bit by bit
+
+% ---- colours: few, and legible in print ----
+\definecolor{hpro}{RGB}{31, 78, 121}              % headings, links
+\definecolor{hprolight}{RGB}{226, 236, 245}       % boxes' backgrounds
+\definecolor{codebg}{RGB}{247, 247, 244}
+\definecolor{codecomment}{RGB}{100, 110, 100}
+\definecolor{codekeyword}{RGB}{31, 78, 121}
+\definecolor{warn}{RGB}{160, 60, 30}
+
+% ---- diagrams: TikZ for blocks, pipelines and waveforms; circuitikz for transistors and gates ----
+\RequirePackage{tikz}
+\usetikzlibrary{arrows.meta, positioning, calc, fit, backgrounds, shapes.geometric, shapes.gates.logic.US,
+                circuits.logic.US, decorations.pathreplacing, matrix, chains}
+\RequirePackage[siunitx, americanvoltages]{circuitikz}
+\RequirePackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\tikzset{
+  block/.style={draw, rounded corners=2pt, fill=hprolight, minimum height=8mm, minimum width=18mm, align=center},
+  wire/.style={-{Stealth[length=2mm]}, thick},
+  bus/.style={-{Stealth[length=2mm]}, line width=1.6pt},
+  reg/.style={draw, fill=white, minimum width=4mm, minimum height=9mm},
+}
+
+% ---- code: SystemVerilog, C, x86 assembly, Tcl, shell, Python ----
+\RequirePackage{listings}
+\lstdefinelanguage{SystemVerilog}{
+  morekeywords={module, endmodule, input, output, inout, logic, wire, reg, bit, int, integer, parameter,
+    localparam, typedef, struct, packed, enum, union, function, endfunction, automatic, task, endtask,
+    always_ff, always_comb, always_latch, always, assign, begin, end, if, else, case, endcase, default,
+    for, generate, endgenerate, genvar, posedge, negedge, import, package, endpackage, signed, unsigned,
+    initial, return, unique, priority, interface, endinterface, modport},
+  sensitive=true, morecomment=[l]{//}, morecomment=[s]{/*}{*/}, morestring=[b]",
+}
+\lstset{
+  basicstyle=\ttfamily\small, keywordstyle=\color{codekeyword}\bfseries, commentstyle=\color{codecomment}\itshape,
+  backgroundcolor=\color{codebg}, frame=single, rulecolor=\color{black!15}, framesep=4pt, xleftmargin=6pt,
+  xrightmargin=6pt, numbers=left, numberstyle=\tiny\color{black!45}, columns=fullflexible, keepspaces=true,
+  breaklines=true, showstringspaces=false, tabsize=2, captionpos=b,
+}
+
+% ---- the book's own boxes: a key idea, a worked example, a trap to avoid, "on the bench" (the ZCU104) ----
+\RequirePackage[most]{tcolorbox}
+\newtcolorbox{keyidea}[1][]{colback=hprolight, colframe=hpro, fonttitle=\bfseries, title={Key idea}, #1}
+\newtcolorbox{example}[1][]{colback=white, colframe=hpro!60, fonttitle=\bfseries, title={Worked example}, #1}
+\newtcolorbox{pitfall}[1][]{colback=warn!5, colframe=warn, fonttitle=\bfseries, title={Pitfall}, #1}
+\newtcolorbox{onthebench}[1][]{colback=black!3, colframe=black!60, fonttitle=\bfseries, title={On the bench}, #1}
+\newtcolorbox{inhpro}[1][]{colback=hprolight!50, colframe=hpro!80, fonttitle=\bfseries, title={In HPro}, #1}
+
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}[chapter]
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}[chapter]
+
+% ---- headings, links, references ----
+\RequirePackage[explicit]{titlesec}
+\titleformat{\chapter}[display]{\normalfont\huge\bfseries\color{hpro}}{\large\scshape Chapter \thechapter}{8pt}{#1}
+\titleformat{\section}{\normalfont\Large\bfseries\color{hpro}}{\thesection}{0.8em}{#1}
+\titleformat{\subsection}{\normalfont\large\bfseries}{\thesubsection}{0.8em}{#1}
+\RequirePackage{fancyhdr}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[LE]{\small\thepage\quad\leftmark}
+\fancyhead[RO]{\small\rightmark\quad\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+\RequirePackage[hidelinks, bookmarksnumbered]{hyperref}
+\RequirePackage[nameinlink]{cleveref}
+\RequirePackage{imakeidx}
+\makeindex[intoc]
+
+% ---- names used everywhere ----
+\newcommand{\hpro}{HPro}
+\newcommand{\signal}[1]{\texttt{#1}}           % a signal, a register, a file
+\newcommand{\insn}[1]{\textsc{#1}}            % an x86 instruction
+\newcommand{\term}[1]{\emph{#1}\index{#1}}    % a term defined here, indexed
