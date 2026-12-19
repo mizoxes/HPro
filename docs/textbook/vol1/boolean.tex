@@ -2,11 +2,650 @@
 \chapter{Boolean algebra}
 \label{ch:boolean}
 
+% Karnaugh maps for this chapter, one unit per cell, top-left corner at (0,0), rows and columns in Gray-code
+% order. \boolKmapFrame{row vars}{column vars}{row labels}{column labels} draws the grid and its labels;
+% \boolKmapFour{row vars}{column vars}{16 entries in minterm order} draws a whole four-variable map.
+\newcommand{\boolKmapFrame}[4]{%
+  \foreach \g [count=\i from 0] in {#4} \node[font=\footnotesize] at (\i+0.5,0.28) {\g};
+  \foreach \g [count=\i from 0] in {#3} {
+    \node[font=\footnotesize, anchor=east] at (-0.08,-\i-0.5) {\g};
+    \draw (0,-\i) rectangle ++(4,-1);
+    \foreach \c in {1,2,3} \draw (\c,-\i) -- ++(0,-1);
+  }
+  \draw (0,0) -- (-0.6,0.6);
+  \node[font=\footnotesize, anchor=north east] at (-0.12,0.06) {#1};
+  \node[font=\footnotesize, anchor=south west] at (-0.3,0.42) {#2};
+}
+\newcommand{\boolKmapFour}[3]{%
+  \boolKmapFrame{#1}{#2}{00,01,11,10}{00,01,11,10}
+  \foreach \v [count=\m from 0] in {#3} {
+    \pgfmathtruncatemacro{\boolR}{{0,1,3,2}[int(\m/4)]}
+    \pgfmathtruncatemacro{\boolC}{{0,1,3,2}[mod(\m,4)]}
+    \node at (\boolC+0.5,-\boolR-0.5) {\v};
+  }%
+}
+\newcommand{\boolZ}{\textcolor{black!35}{0}}     % a 0 in a map, in grey so the 1s stand out
+\newcommand{\boolD}{\(\times\)}                   % a don't-care in a map
+
+\Cref{ch:cmos} built gates from transistors; this chapter is about what the gates compute. In 1854 George
+Boole described the laws of thought as an algebra of two values, true and false. Eighty years later Claude
+Shannon noticed that relay circuits obey the same algebra, and since then it has been the mathematics of
+digital design. It lets us state exactly what a circuit must do, prove that two circuits do the same thing,
+and find a smaller circuit that does it. Every synthesis tool, including the ones that build HPro, is at
+bottom a machine for applying the laws of this chapter.
+
 \section{Truth tables and expressions}
+
+\subsection{Values and operations}
+
+A \term{Boolean variable} takes one of two values, 0 and 1. Three operations on them are basic:
+\begin{itemize}
+\item \term{AND}, written \(x \cdot y\) or simply \(xy\), is 1 when both \(x\) and \(y\) are 1;
+\item \term{OR}, written \(x + y\), is 1 when at least one of them is 1;
+\item \term{NOT}, the \term{complement}, written \(\overline{x}\) (or \(x'\)), is 1 when \(x\) is 0.
+\end{itemize}
+NOT binds tightest, then AND, then OR, as with minus, times and plus in ordinary algebra: \(a + \overline{b}c\)
+means \(a + ((\overline{b})\,c)\). Logicians write \(\wedge, \vee, \neg\); SystemVerilog and C write
+\texttt{\&}, \texttt{|} and \texttt{\~} (bitwise) or \texttt{\&\&}, \texttt{||} and \texttt{!}
+(logical). In this chapter a \emph{literal} is a variable or its complement: \(a\) and \(\overline{a}\) are
+two literals of one variable.
+
+\subsection{Truth tables}
+
+A \term{Boolean function} of \(n\) variables gives an output of 0 or 1 for each combination of its inputs.
+Since there are only \(2^n\) combinations, a function can be written out completely as a \term{truth
+table}: one row per combination, in counting order. The truth table is the function's definition; anything
+else is a way of writing it. Each row is numbered by reading its inputs as a binary number
+(\cref{ch:numbers}), so the row \(a\,b\,c = 1\,0\,1\) is row 5.
+
+Each of the \(2^n\) rows can independently hold 0 or 1, so there are \(2^{2^n}\) different functions of
+\(n\) variables: 4 of one variable, 16 of two, 256 of three, and \(2^{64}\) of six, every one of which an
+FPGA's six-input lookup table can compute (\cref{ch:cmos,ch:fpga}). The sixteen functions of two variables
+are worth seeing once, because several of them have names (\cref{tab:sixteen}).
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{cccc@{\hspace{1.5em}}ll}
+\toprule
+\multicolumn{4}{c}{output for \(ab =\)} & & \\
+00 & 01 & 10 & 11 & expression & name \\
+\midrule
+0 & 0 & 0 & 0 & \(0\) & constant 0 \\
+0 & 0 & 0 & 1 & \(ab\) & AND \\
+0 & 0 & 1 & 0 & \(a\overline{b}\) & \(a\) and not \(b\) \\
+0 & 0 & 1 & 1 & \(a\) & \(a\) \\
+0 & 1 & 0 & 0 & \(\overline{a}b\) & \(b\) and not \(a\) \\
+0 & 1 & 0 & 1 & \(b\) & \(b\) \\
+0 & 1 & 1 & 0 & \(a \oplus b = \overline{a}b + a\overline{b}\) & XOR (exclusive or) \\
+0 & 1 & 1 & 1 & \(a + b\) & OR \\
+1 & 0 & 0 & 0 & \(\overline{a + b}\) & NOR \\
+1 & 0 & 0 & 1 & \(\overline{a \oplus b} = \overline{a}\,\overline{b} + ab\) & XNOR (equality) \\
+1 & 0 & 1 & 0 & \(\overline{b}\) & not \(b\) \\
+1 & 0 & 1 & 1 & \(a + \overline{b}\) & \(b\) implies \(a\) \\
+1 & 1 & 0 & 0 & \(\overline{a}\) & not \(a\) \\
+1 & 1 & 0 & 1 & \(\overline{a} + b\) & \(a\) implies \(b\) \\
+1 & 1 & 1 & 0 & \(\overline{ab}\) & NAND \\
+1 & 1 & 1 & 1 & \(1\) & constant 1 \\
+\bottomrule
+\end{tabular}
+\caption{All sixteen Boolean functions of two variables. Each row of this table is a whole truth table,
+written sideways.}
+\label{tab:sixteen}
+\end{table}
+
+\subsection{From a truth table to an expression}
+
+A truth table can always be turned into an expression, mechanically. A \term{minterm} is a product (an
+AND) that contains every variable exactly once, either true or complemented. It is 1 in exactly one row of
+the truth table: \(a\,\overline{b}\,c\) is 1 only when \(a = 1\), \(b = 0\), \(c = 1\), row 5, and we call it
+\(m_5\). A function is 1 exactly in the rows where it is 1, so it is the OR of those rows' minterms. That is
+its \term{canonical sum of products}, written compactly with the rows' numbers:
+\[
+f = \sum m(\ldots) .
+\]
+Dually, a \term{maxterm} is a sum (an OR) containing every variable once, which is 0 in exactly one row:
+\(\overline{a} + b + \overline{c}\) is 0 only in row 5, and is called \(M_5\). A function is the AND of the
+maxterms of the rows where it is 0, its \term{canonical product of sums}, \(f = \prod M(\ldots)\).
+
+\begin{example}[breakable]
+The carry out of a full adder (\cref{ch:arithmetic}) is 1 when at least two of its three inputs \(a\),
+\(b\), \(c\) are 1: the \term{majority} function. Its truth table:
+\begin{center}
+\begin{tabular}{c@{\hspace{1.2em}}ccc@{\hspace{1.2em}}c@{\hspace{2em}}l}
+\toprule
+row & \(a\) & \(b\) & \(c\) & carry & minterm \\
+\midrule
+0 & 0 & 0 & 0 & 0 & \\
+1 & 0 & 0 & 1 & 0 & \\
+2 & 0 & 1 & 0 & 0 & \\
+3 & 0 & 1 & 1 & 1 & \(\overline{a}bc\) \\
+4 & 1 & 0 & 0 & 0 & \\
+5 & 1 & 0 & 1 & 1 & \(a\overline{b}c\) \\
+6 & 1 & 1 & 0 & 1 & \(ab\overline{c}\) \\
+7 & 1 & 1 & 1 & 1 & \(abc\) \\
+\bottomrule
+\end{tabular}
+\end{center}
+So the carry is \(\sum m(3,5,6,7) = \overline{a}bc + a\overline{b}c + ab\overline{c} + abc\), four products
+of three literals each. \Cref{eq:carry} in \cref{ch:arithmetic} wrote it as \(ab + ac + bc\), three products
+of two. Both are right; the next section shows how to get from one to the other. The sum bit,
+\(\sum m(1,2,4,7)\), is 1 when an odd number of inputs are 1: it is \(a \oplus b \oplus c\).
+\end{example}
+
+\subsection{Expressions are circuits}
+
+An expression is also a circuit: each operator is a gate, and each variable a wire. A sum of products is a
+row of AND gates feeding one OR gate, a \term{two-level} circuit. Since every function has a canonical
+sum of products, AND, OR and NOT together can build any function: the set is \term{functionally
+complete}.
+
+So is NAND by itself. Tie a NAND's inputs together and it is an inverter, \(\overline{xx} = \overline{x}\);
+put an inverter after a NAND and it is an AND; and, as the next section shows, a NAND whose inputs are
+inverted is an OR (\cref{fig:nand}). The same is true of NOR. This matters because in CMOS, NAND and NOR are
+the cheap gates and AND and OR the expensive ones (\cref{ch:cmos}). A two-level AND-OR circuit becomes a
+NAND-NAND circuit by the laws below, with no change in function and fewer transistors.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[circuit logic US, large circuit symbols, every circuit symbol/.style={thick, fill=hprolight},
+                    dot/.style={circle, fill, inner sep=1.1pt}, lab/.style={font=\small}]
+  % NOT
+  \node[nand gate, inputs=nn] (n1) at (1.5,0) {};
+  \draw (0,0) node[left, lab] {\(x\)} -- (0.5,0) node[dot] {} |- (n1.input 1);
+  \draw (0.5,0) |- (n1.input 2);
+  \draw (n1.output) -- ++(0.4,0) node[right, lab] {\(\overline{x}\)};
+  \node[font=\footnotesize\bfseries] at (1.3,-1.3) {NOT};
+  % AND
+  \begin{scope}[xshift=4.0cm]
+    \node[nand gate, inputs=nn] (a1) at (1.0,0) {};
+    \node[nand gate, inputs=nn] (a2) at (2.9,0) {};
+    \draw (0,0.4) node[left, lab] {\(x\)} -- (0.25,0.4) |- (a1.input 1);
+    \draw (0,-0.4) node[left, lab] {\(y\)} -- (0.25,-0.4) |- (a1.input 2);
+    \draw (a1.output) -- ++(0.3,0) node[dot] (j) {} |- (a2.input 1);
+    \draw (j) |- (a2.input 2);
+    \draw (a2.output) -- ++(0.4,0) node[right, lab] {\(xy\)};
+    \node[font=\footnotesize\bfseries] at (1.6,-1.3) {AND};
+  \end{scope}
+  % OR
+  \begin{scope}[xshift=9.2cm]
+    \node[nand gate, inputs=nn] (o1) at (1.0,0.65) {};
+    \node[nand gate, inputs=nn] (o2) at (1.0,-0.65) {};
+    \node[nand gate, inputs=nn] (o3) at (2.6,0) {};
+    \draw (0,0.65) node[left, lab] {\(x\)} -- (0.25,0.65) node[dot] {} |- (o1.input 1);
+    \draw (0.25,0.65) |- (o1.input 2);
+    \draw (0,-0.65) node[left, lab] {\(y\)} -- (0.25,-0.65) node[dot] {} |- (o2.input 1);
+    \draw (0.25,-0.65) |- (o2.input 2);
+    \draw (o1.output) -- ++(0.25,0) |- (o3.input 1);
+    \draw (o2.output) -- ++(0.25,0) |- (o3.input 2);
+    \draw (o3.output) -- ++(0.4,0) node[right, lab] {\(x + y\)};
+    \node[font=\footnotesize\bfseries] at (1.6,-1.3) {OR};
+  \end{scope}
+\end{tikzpicture}
+\caption{NAND is functionally complete. With its inputs tied it is an inverter; followed by an inverter it is
+an AND; fed with inverted inputs it is an OR, by De Morgan's law \(\overline{\overline{x}\,\overline{y}} =
+x + y\).}
+\label{fig:nand}
+\end{figure}
 
 \section{The laws}
 
+\subsection{The laws, in pairs}
+
+Boolean algebra has laws much like those of ordinary algebra, and some that ordinary algebra lacks.
+\Cref{tab:laws} lists them. Each comes in a pair: the second of each pair is the first with AND and OR
+exchanged, and 0 and 1 exchanged. That is no accident. The \term{principle of duality} says that the dual
+of any true identity, made by those two exchanges, is also true, because the axioms themselves come in dual
+pairs.
+
+\begin{table}[ht]
+\centering
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{lll}
+\toprule
+law & OR form & AND form \\
+\midrule
+identity & \(x + 0 = x\) & \(x \cdot 1 = x\) \\
+null element & \(x + 1 = 1\) & \(x \cdot 0 = 0\) \\
+idempotence & \(x + x = x\) & \(x \cdot x = x\) \\
+complement & \(x + \overline{x} = 1\) & \(x \cdot \overline{x} = 0\) \\
+involution & \multicolumn{2}{c}{\(\overline{\overline{x}} = x\)} \\
+commutativity & \(x + y = y + x\) & \(xy = yx\) \\
+associativity & \((x + y) + z = x + (y + z)\) & \((xy)z = x(yz)\) \\
+distributivity & \(x + yz = (x + y)(x + z)\) & \(x(y + z) = xy + xz\) \\
+absorption & \(x + xy = x\) & \(x(x + y) = x\) \\
+combining & \(xy + x\overline{y} = x\) & \((x + y)(x + \overline{y}) = x\) \\
+De Morgan & \(\overline{x + y} = \overline{x}\,\overline{y}\) & \(\overline{xy} = \overline{x} + \overline{y}\) \\
+consensus & \(xy + \overline{x}z + yz = xy + \overline{x}z\) & \((x+y)(\overline{x}+z)(y+z) = (x+y)(\overline{x}+z)\) \\
+\bottomrule
+\end{tabular}
+\caption{The laws of Boolean algebra. Each line's two forms are duals of each other.}
+\label{tab:laws}
+\end{table}
+
+Some of these look strange to anyone used to numbers. \(x + x = x\) and \(x + 1 = 1\) are false for
+integers; so is the first distributive law, \(x + yz = (x + y)(x + z)\), which says that OR distributes
+over AND as well as AND over OR.
+
+\subsection{Two ways to prove a law}
+
+Because each variable has only two values, any identity can be proved by \term{perfect induction}: check
+every row of the truth table. For the first distributive law:
+\begin{center}
+\begin{tabular}{ccc@{\hspace{1.5em}}cc@{\hspace{1.5em}}ccc}
+\toprule
+\(x\) & \(y\) & \(z\) & \(yz\) & \(x + yz\) & \(x + y\) & \(x + z\) & \((x+y)(x+z)\) \\
+\midrule
+0 & 0 & 0 & 0 & 0 & 0 & 0 & 0 \\
+0 & 0 & 1 & 0 & 0 & 0 & 1 & 0 \\
+0 & 1 & 0 & 0 & 0 & 1 & 0 & 0 \\
+0 & 1 & 1 & 1 & 1 & 1 & 1 & 1 \\
+1 & \(\cdot\) & \(\cdot\) & & 1 & 1 & 1 & 1 \\
+\bottomrule
+\end{tabular}
+\end{center}
+When \(x = 1\) both sides are 1 whatever \(y\) and \(z\) are (the last row stands for four), and when
+\(x = 0\) both sides reduce to \(yz\). The columns agree, so the law holds.
+
+The other way is algebra, using laws already proved. Absorption, for instance:
+\[
+x + xy = x \cdot 1 + x y = x\,(1 + y) = x \cdot 1 = x ,
+\]
+by identity, distributivity, the null element and identity again. And the consensus law, which says that
+the term \(yz\) adds nothing to \(xy + \overline{x}z\): multiply it by \(1 = x + \overline{x}\),
+\[
+yz = yz\,(x + \overline{x}) = xyz + \overline{x}yz ,
+\]
+and the first piece is absorbed by \(xy\) and the second by \(\overline{x}z\). The term \(yz\) is the
+\emph{consensus} of the other two: whenever it is 1, one of them is already 1.
+
+\begin{example}[breakable]
+Simplify the carry, \(\overline{a}bc + a\overline{b}c + ab\overline{c} + abc\). The trick is idempotence:
+\(abc = abc + abc + abc\), so the last minterm may be used three times, once with each of the others:
+\[
+(\overline{a}bc + abc) + (a\overline{b}c + abc) + (ab\overline{c} + abc) = bc + ac + ab ,
+\]
+each bracket simplifying by the combining law \(xy + x\overline{y} = x\). This is \cref{eq:carry}. The
+algebra is easy once you see which terms to pair; the maps of the next section are a way of seeing it.
+\end{example}
+
+\subsection{De Morgan's laws and the dual network}
+
+De Morgan's laws turn ANDs into ORs through a complement:
+\[
+\overline{x + y} = \overline{x}\,\overline{y}, \qquad \overline{xy} = \overline{x} + \overline{y} ,
+\]
+and by induction they extend to any number of variables and to whole expressions: \emph{the complement of an
+expression is its dual, with every literal complemented}. A NOR is an AND of complemented inputs; a NAND is
+an OR of complemented inputs, which is the OR of \cref{fig:nand}. Designers draw it as a gate with small
+circles, ``bubbles'', on its inputs, and simplify circuits by \emph{pushing bubbles}: moving inversions
+through gates, changing ANDs to ORs as they go, until pairs of bubbles meet and cancel.
+
+The same law explains the CMOS gate of \cref{ch:cmos}. Its pull-down network conducts when some expression
+\(F\) of the inputs is 1, with series for AND and parallel for OR, and pulls the output to
+\(\overline{F}\). Its pull-up network must conduct when \(\overline{F}\) is 1. By De Morgan,
+\(\overline{F}\) is the dual of \(F\) with every input complemented; and a pMOS transistor conducts on a
+complemented input. So the pull-up network is \(F\)'s dual, parallel where the pull-down was series: the rule
+\cref{ch:cmos} stated without proof.
+
+\subsection{Shannon's expansion}
+
+One more identity connects the algebra to the multiplexer. For any function \(f\) and any one of its
+variables \(x\),
+\begin{equation}
+\label{eq:boolshannon}
+f(x, y, \ldots) = \overline{x}\; f(0, y, \ldots) + x\; f(1, y, \ldots) .
+\end{equation}
+Check it by perfect induction on \(x\): when \(x = 0\) the right side is \(f(0, y, \ldots)\), and when
+\(x = 1\) it is \(f(1, y, \ldots)\). The two functions \(f(0,\ldots)\) and \(f(1,\ldots)\), each of one
+variable fewer, are the \term{cofactors} of \(f\) with respect to \(x\). \Cref{eq:boolshannon} is exactly a
+two-input multiplexer with \(x\) as its select (\cref{ch:cmos}). Expand the cofactors in turn by the next
+variable, and the next, and after \(n\) steps the cofactors are constants, the rows of the truth table: a
+tree of multiplexers selecting among them. That tree is the FPGA's lookup table.
+
 \section{Minimization: Karnaugh maps, Quine-McCluskey}
+
+\subsection{What to minimize}
+
+Many expressions compute the same function, and they are not equally good circuits. For a two-level sum of
+products, the natural cost is the number of product terms (AND gates) and the number of literals (gate
+inputs). Some vocabulary:
+\begin{itemize}
+\item An \term{implicant} of \(f\) is a product term that is 1 only where \(f\) is 1. Every minterm of \(f\)
+is one; so is \(ab\) for the carry.
+\item A \term{prime implicant} is an implicant from which no literal can be removed without it ceasing to be
+an implicant. \(ab\) is a prime implicant of the carry: \(a\) alone is 1 in row 4, where the carry is 0.
+\item An \term{essential prime implicant} is a prime implicant that covers some minterm no other prime
+implicant covers. It must appear in every minimal sum.
+\end{itemize}
+A minimal sum of products is always a sum of prime implicants: if it used an implicant that was not prime,
+removing a literal would give a cheaper implicant covering at least as much. So minimization has two steps:
+find all the prime implicants, then choose the cheapest set of them that covers every 1 of the function.
+
+\subsection{Karnaugh maps}
+
+The engine of simplification is the combining law, \(xy + x\overline{y} = x\): two products that differ in
+just one variable merge into one product without it. In a truth table such pairs are scattered; minterm 3,
+\(011\), pairs with 1, 2 and 7. A \term{Karnaugh map} rearranges the truth table into a grid in which every
+such pair is \emph{adjacent}.
+
+The trick is the order of rows and columns. Instead of counting \(00, 01, 10, 11\), a map counts in
+\term{Gray code}, \(00, 01, 11, 10\), in which each step changes exactly one bit. Two cells side by side then
+differ in one variable, and so do the two ends of each row and column: the map wraps around, left edge to
+right edge and top to bottom, like the surface of a doughnut. A group of \(2^k\) cells forming a rectangle
+(wrapping allowed) in which every cell is 1 is an implicant with \(k\) fewer literals than a minterm: the
+variables that change within the rectangle drop out, and those that stay fixed remain.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=10mm, y=10mm]
+  \boolKmapFrame{\(a\)}{\(bc\)}{0,1}{00,01,11,10}
+  \foreach \m in {0,...,7} {
+    \pgfmathtruncatemacro{\boolR}{int(\m/4)}
+    \pgfmathtruncatemacro{\boolC}{{0,1,3,2}[mod(\m,4)]}
+    \node[text=hpro] at (\boolC+0.5,-\boolR-0.5) {\m};
+  }
+  \begin{scope}[xshift=6.6cm]
+    \boolKmapFrame{\(AB\)}{\(CD\)}{00,01,11,10}{00,01,11,10}
+    \foreach \m in {0,...,15} {
+      \pgfmathtruncatemacro{\boolR}{{0,1,3,2}[int(\m/4)]}
+      \pgfmathtruncatemacro{\boolC}{{0,1,3,2}[mod(\m,4)]}
+      \node[text=hpro] at (\boolC+0.5,-\boolR-0.5) {\m};
+    }
+  \end{scope}
+\end{tikzpicture}
+\caption{Where each minterm sits in a three-variable map (left) and a four-variable map (right). Rows and
+columns count in Gray code, so the numbers are not in order: cells 3 and 2, 7 and 6, swap places. Each cell
+differs in one variable from each of its neighbours, including the neighbour across the edge.}
+\label{fig:kmaplayout}
+\end{figure}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=10mm, y=10mm, grp/.style={rounded corners=3.2mm, line width=1.1pt}]
+  \boolKmapFrame{\(a\)}{\(bc\)}{0,1}{00,01,11,10}
+  \foreach \v [count=\m from 0] in {\boolZ,\boolZ,\boolZ,1,\boolZ,1,1,1} {
+    \pgfmathtruncatemacro{\boolR}{int(\m/4)}
+    \pgfmathtruncatemacro{\boolC}{{0,1,3,2}[mod(\m,4)]}
+    \node at (\boolC+0.5,-\boolR-0.5) {\v};
+  }
+  \draw[grp, hpro] (2.1,-0.1) rectangle (2.9,-1.9);
+  \draw[grp, warn] (1.06,-1.12) rectangle (2.82,-1.88);
+  \draw[grp, teal!70!black] (2.18,-1.06) rectangle (3.94,-1.94);
+  \node[font=\footnotesize, text=hpro, anchor=west] at (4.3,-0.35) {\(bc\)};
+  \node[font=\footnotesize, text=warn, anchor=west] at (4.3,-1.05) {\(ac\)};
+  \node[font=\footnotesize, text=teal!70!black, anchor=west] at (4.3,-1.75) {\(ab\)};
+\end{tikzpicture}
+\caption{The Karnaugh map of the carry, \(\sum m(3,5,6,7)\), laid out as in \cref{fig:kmaplayout}. The three
+loops are its prime implicants, each a pair of adjacent cells, and together they give
+\(ab + ac + bc\).}
+\label{fig:kmap3}
+\end{figure}
+
+The procedure, then, is: draw the map; find the largest rectangles of 1s whose sizes are powers of two (these
+are the prime implicants); take the essential ones, those that are the only loop over some cell; and cover
+whatever 1s remain with as few, and as large, further loops as possible. For the carry (\cref{fig:kmap3})
+each of the three pairs is the only loop over one of the cells 3, 5 and 6, so all three are essential and
+the answer is \(ab + ac + bc\).
+
+\begin{example}[breakable]
+Minimize the four-variable function
+\[
+f(A,B,C,D) = \sum m(0, 1, 2, 5, 6, 7, 8, 9, 10, 14) .
+\]
+Its map is \cref{fig:kmap4}, rows \(AB\) and columns \(CD\), each in Gray order. Look for the largest
+groups first.
+\begin{itemize}
+\item Cells 0, 1, 8 and 9 form a square, the top and bottom rows wrapping round, in the columns \(CD = 00\)
+and \(01\). Within it \(A\) and \(D\) change and \(B = 0\), \(C = 0\) stay: the group is
+\(\overline{B}\,\overline{C}\). It is the only group of four over cell 9, so it is essential.
+\item The whole column \(CD = 10\), cells 2, 6, 14 and 10, is \(C\overline{D}\). It is the only loop over
+cell 14: essential.
+\item The four corners, cells 0, 2, 8 and 10, are adjacent too (the map wraps both ways): they form
+\(\overline{B}\,\overline{D}\), a prime implicant, but all its cells are already covered.
+\item Cells 5 and 7 remain. The pair of them is \(\overline{A}BD\), which covers both at once. (Each could
+also be covered separately, 5 by \(\overline{A}\,\overline{C}D\) and 7 by \(\overline{A}BC\), at greater
+cost.)
+\end{itemize}
+The minimal sum is
+\[
+f = \overline{B}\,\overline{C} + C\overline{D} + \overline{A}BD ,
+\]
+three products and seven literals, against ten products and forty literals in the canonical sum.
+\end{example}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=10mm, y=10mm, grp/.style={rounded corners=3.2mm, line width=1.1pt}]
+  \boolKmapFour{\(AB\)}{\(CD\)}{1,1,1,\boolZ,\boolZ,1,1,1,1,1,1,\boolZ,\boolZ,\boolZ,1,\boolZ}
+  % B'C': rows 00 and 10 (top and bottom, wrapping), columns 00 and 01
+  \begin{scope}
+    \clip (-0.02,0.02) rectangle (4.02,-4.02);
+    \draw[grp, hpro] (0.1,0.5) rectangle (1.9,-0.9);
+    \draw[grp, hpro] (0.1,-3.1) rectangle (1.9,-4.5);
+  \end{scope}
+  % CD': the column CD = 10
+  \draw[grp, warn] (3.1,-0.1) rectangle (3.9,-3.9);
+  % A'BD: row 01, columns 01 and 11
+  \draw[grp, teal!70!black] (1.12,-1.12) rectangle (2.88,-1.88);
+  \node[font=\footnotesize, text=hpro, anchor=west] at (4.4,-0.5) {\(\overline{B}\,\overline{C}\)};
+  \node[font=\footnotesize, text=warn, anchor=west] at (4.4,-2.0) {\(C\overline{D}\)};
+  \node[font=\footnotesize, text=teal!70!black, anchor=west] at (4.4,-1.25) {\(\overline{A}BD\)};
+\end{tikzpicture}
+\caption{The map of \(\sum m(0,1,2,5,6,7,8,9,10,14)\) with its minimal cover. The blue group wraps from the
+bottom row to the top; the red group is a whole column; the green pair covers the last two 1s.}
+\label{fig:kmap4}
+\end{figure}
+
+A map works as well on the 0s. Grouping the 0s gives a minimal sum of products for \(\overline{f}\), and
+De Morgan's law turns that into a minimal product of sums for \(f\), which is sometimes cheaper.
+
+\paragraph{Where maps fail.} Not every function simplifies. Parity, the XOR of all the inputs, is 1 in every
+row with an odd number of ones; on a map those cells form a checkerboard, and no two 1s are adjacent. Every
+minterm is a prime implicant of its own, so the minimal sum of products is the canonical one. The x86's
+parity flag (\cref{sec:flags}) is the parity of 8 bits: 128 products of 8 literals each as a sum of
+products, or a tree of seven two-input XOR gates in three levels. Two-level minimization is the right tool
+for many functions and the wrong one for this: real synthesis also works with \emph{multi-level} logic,
+factoring expressions and sharing subexpressions, as in \(ab + ac = a(b + c)\).
+
+Maps are also limited by size. Five and six variables can be drawn as two or four four-variable maps side by
+side, with adjacency between corresponding cells, but beyond that the eye cannot find the groups. The next
+method is the same idea, carried out by rule instead of by eye.
+
+\subsection{The Quine-McCluskey method}
+
+The \term{Quine-McCluskey method} finds all the prime implicants by repeatedly applying the combining law
+to lists of terms written in binary, with a dash for a variable that has dropped out.
+\begin{enumerate}
+\item List the minterms in binary, grouped by the number of 1s they contain. Two minterms that differ in
+one bit can only be in neighbouring groups.
+\item Compare every term in each group with every term in the next. When two differ in exactly one bit,
+write their combination, with a dash in that bit, in a new list, and tick both.
+\item Repeat on the new list: terms combine only if their dashes are in the same places and they differ in
+one other bit. Continue until nothing combines.
+\item Every term never ticked is a prime implicant.
+\end{enumerate}
+\Cref{tab:qm} carries out the steps for the function of \cref{fig:kmap4}.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}l@{\hspace{0.6em}}l@{\hspace{2em}}l@{\hspace{0.6em}}l@{\hspace{2em}}l@{\hspace{0.6em}}l@{}}
+\toprule
+\multicolumn{2}{c}{minterms} & \multicolumn{2}{c}{pairs} & \multicolumn{2}{c}{quads} \\
+\midrule
+0 & \texttt{0000} \checkmark & 0,1 & \texttt{000-} \checkmark & 0,1,8,9 & \texttt{-00-} \(\;\overline{B}\,\overline{C}\) \\
+\cmidrule(r{1.5em}){1-2}
+1 & \texttt{0001} \checkmark & 0,2 & \texttt{00-0} \checkmark & 0,2,8,10 & \texttt{-0-0} \(\;\overline{B}\,\overline{D}\) \\
+2 & \texttt{0010} \checkmark & 0,8 & \texttt{-000} \checkmark & & \\
+\cmidrule(r{1.5em}){3-4}\cmidrule{5-6}
+8 & \texttt{1000} \checkmark & 1,5 & \texttt{0-01} \(\;\overline{A}\,\overline{C}D\) & 2,6,10,14 & \texttt{--10} \(\;C\overline{D}\) \\
+\cmidrule(r{1.5em}){1-2}
+5 & \texttt{0101} \checkmark & 1,9 & \texttt{-001} \checkmark & & \\
+6 & \texttt{0110} \checkmark & 2,6 & \texttt{0-10} \checkmark & & \\
+9 & \texttt{1001} \checkmark & 2,10 & \texttt{-010} \checkmark & & \\
+10 & \texttt{1010} \checkmark & 8,9 & \texttt{100-} \checkmark & & \\
+\cmidrule(r{1.5em}){1-2}
+7 & \texttt{0111} \checkmark & 8,10 & \texttt{10-0} \checkmark & & \\
+\cmidrule(r{1.5em}){3-4}
+14 & \texttt{1110} \checkmark & 5,7 & \texttt{01-1} \(\;\overline{A}BD\) & & \\
+ & & 6,7 & \texttt{011-} \(\;\overline{A}BC\) & & \\
+ & & 6,14 & \texttt{-110} \checkmark & & \\
+ & & 10,14 & \texttt{1-10} \checkmark & & \\
+\bottomrule
+\end{tabular}
+\caption{Quine-McCluskey on \(\sum m(0,1,2,5,6,7,8,9,10,14)\). Rules separate the groups by number of 1s.
+Each column is built from the one before; ticked terms were combined into a larger one. The terms left
+unticked, named on the right, are the six prime implicants.}
+\label{tab:qm}
+\end{table}
+
+For example, \texttt{0000} (0) and \texttt{0001} (1) differ only in the last bit and give \texttt{000-};
+later \texttt{000-} and \texttt{100-} (8, 9), whose dashes match and which differ only in the first bit, give
+\texttt{-00-}, the quad \(\overline{B}\,\overline{C}\). A quad is usually found twice, from two different
+pairs of pairs (\texttt{-000} with \texttt{-001} also gives \texttt{-00-}); it is listed once.
+
+\paragraph{The prime implicant chart.} The second step chooses among the primes. Draw a chart with a row
+per prime implicant and a column per minterm, and mark the minterms each prime covers:
+\begin{center}
+\begin{tabular}{l|cccccccccc}
+\toprule
+prime & 0 & 1 & 2 & 5 & 6 & 7 & 8 & 9 & 10 & 14 \\
+\midrule
+\(\overline{B}\,\overline{C}\) & \(\times\) & \(\times\) & & & & & \(\times\) & \(\boxed{\times}\) & & \\
+\(\overline{B}\,\overline{D}\) & \(\times\) & & \(\times\) & & & & \(\times\) & & \(\times\) & \\
+\(C\overline{D}\) & & & \(\times\) & & \(\times\) & & & & \(\times\) & \(\boxed{\times}\) \\
+\(\overline{A}\,\overline{C}D\) & & \(\times\) & & \(\times\) & & & & & & \\
+\(\overline{A}BD\) & & & & \(\times\) & & \(\times\) & & & & \\
+\(\overline{A}BC\) & & & & & \(\times\) & \(\times\) & & & & \\
+\bottomrule
+\end{tabular}
+\end{center}
+A column with a single mark makes its row essential: columns 9 and 14 (boxed) make
+\(\overline{B}\,\overline{C}\) and \(C\overline{D}\) essential. Take them, and strike out every column they
+cover: 0, 1, 2, 6, 8, 9, 10 and 14. Only columns 5 and 7 remain, and one row, \(\overline{A}BD\), covers both.
+The result is the same as the map's, as it must be.
+
+When no column has a single mark, the chart is \emph{cyclic} and a choice must be made. Small charts can be
+solved by trying the possibilities; Petrick's method turns the chart into a Boolean expression, ``(a prime
+covering column 1) and (a prime covering column 2) and \ldots'', multiplies it out and picks the cheapest
+product. The choice is an instance of the set-cover problem, which is NP-hard: no known method is fast for
+every function.
+
+\begin{keyidea}[breakable]
+Minimizing a function means finding its prime implicants, the largest groups of 1s that differ in only some
+variables, and then covering the 1s with as few of them as possible. Karnaugh maps do this by eye for up to
+four variables, Quine-McCluskey by rule for any number. Both are exact and both are exponential; real tools
+use heuristics.
+\end{keyidea}
+
+\subsection{Minimization in practice}
+
+The number of prime implicants of an \(n\)-variable function can grow exponentially with \(n\), so exact
+two-level minimization is practical only for small functions. Logic synthesis tools use heuristic
+minimizers, the best known being Espresso, which finds near-minimal covers quickly without listing every
+prime; and they go beyond two levels, restructuring the logic as a network of small gates, factoring and
+sharing, and judging the result by its delay as well as its size (\cref{ch:delay}). For an FPGA the measure
+changes again. Any function of up to six inputs costs one lookup table, whatever its expression, so what
+matters is how the logic is cut into six-input pieces, the \emph{technology mapping} that \cref{ch:flow}
+describes.
+
+\begin{inhpro}[breakable]
+HPro's FO4 flow synthesizes the whole core with Yosys and ABC, a logic synthesis and verification system
+that restructures, minimizes and maps logic of this kind (docs/book/02-measuring.md). Run on the whole core
+with ABC's choices, it needed more than the machine's 15 GB of memory, so \texttt{tools/timing.sh} now
+caps its memory, and a run past the cap fails instead of freezing the machine
+(docs/book/20-area-timing.md). Minimization is cheap for one function and expensive for a processor.
+\end{inhpro}
 
 \section{Don't-cares}
 
+\subsection{Inputs that never happen}
+
+Often a function's output does not matter for some inputs. The combination may be impossible: a decimal
+digit stored in four bits, in the binary-coded decimal of \cref{ch:arithmetic}, never takes the values
+10 to 15. Or the output may be ignored: a result computed when its valid bit is off,
+a multiplexer's data when no one reads it. For such inputs we may choose the output freely, and we choose
+whatever makes the circuit smallest. These entries are \term{don't-cares}, written \(\times\) (or \(d\) or
+\(-\)) in a truth table, and listed separately in the sum:
+\[
+f = \sum m(\ldots) + \sum d(\ldots) .
+\]
+
+On a map, a don't-care may be included in a loop when that makes the loop larger, and left out otherwise. It
+need never be covered. In Quine-McCluskey, don't-cares join the first list and combine like minterms, so
+that they can enlarge the prime implicants, but they get no column in the chart, since nothing needs to
+cover them.
+
+\begin{example}[breakable]
+A circuit receives one decimal digit in binary, \(ABCD\) with \(A\) the most significant bit, and must
+output 1 when the digit is 5 or more (for rounding, say). The digits 5 to 9 give
+\(\sum m(5,6,7,8,9)\), and the codes 10 to 15 never occur: \(\sum d(10,11,12,13,14,15)\). Without the
+don't-cares the best cover is three separate groups,
+\[
+f = \overline{A}BD + \overline{A}BC + A\overline{B}\,\overline{C} ,
+\]
+nine literals. With them, the bottom two rows of the map, cells 8 to 15, become an eight-cell group, and the
+pairs 5, 7 and 6, 7 grow into quads by borrowing 13, 15 and 14, 15 (\cref{fig:kmapdc}):
+\[
+f = A + BD + BC ,
+\]
+five literals, and one of the products is a bare wire. The circuit gives some output for the impossible codes
+too (it says 1 for all of them), but by assumption no one will ever see it.
+\end{example}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=10mm, y=10mm, grp/.style={rounded corners=3.2mm, line width=1.1pt}]
+  \boolKmapFour{\(AB\)}{\(CD\)}{\boolZ,\boolZ,\boolZ,\boolZ,\boolZ,1,1,1,1,1,\boolD,\boolD,\boolD,\boolD,\boolD,\boolD}
+  % A: rows 11 and 10
+  \draw[grp, hpro] (0.06,-2.06) rectangle (3.94,-3.94);
+  % BD: rows 01 and 11, columns 01 and 11
+  \draw[grp, warn] (1.12,-1.12) rectangle (2.88,-2.88);
+  % BC: rows 01 and 11, columns 11 and 10
+  \draw[grp, teal!70!black] (2.2,-1.2) rectangle (3.8,-2.8);
+  \node[font=\footnotesize, text=hpro, anchor=west] at (4.4,-3.0) {\(A\)};
+  \node[font=\footnotesize, text=warn, anchor=west] at (4.4,-1.6) {\(BD\)};
+  \node[font=\footnotesize, text=teal!70!black, anchor=west] at (4.4,-2.2) {\(BC\)};
+\end{tikzpicture}
+\caption{``The digit is 5 or more'', with the six impossible codes as don't-cares (\(\times\)). Taking all
+the don't-cares as 1s here lets every group double or quadruple in size: \(f = A + BD + BC\).}
+\label{fig:kmapdc}
+\end{figure}
+
+\subsection{Don't-cares in a design}
+
+Don't-cares are among the most useful facts a designer can give a synthesis tool, because a processor is
+full of them. A one-hot select signal, in which exactly one bit is ever 1, lets a multiplexer be a simple
+AND-OR, with no priority among inputs that cannot be active together. A field of an instruction that the
+decoder ignores in some formats, the upper bits of a result whose consumer reads only the low byte, the
+contents of a pipeline register whose valid bit is clear: each lets the logic that produces it be simpler.
+
+In SystemVerilog a designer expresses them by assigning the value \texttt{x}, for example in the
+\texttt{default} branch of a \texttt{case} statement, or by marking a \texttt{case} as \texttt{unique},
+which promises that exactly one branch matches. The synthesis tool then treats the unlisted inputs as
+don't-cares (\cref{ch:hdl}).
+
+\begin{pitfall}[breakable]
+A don't-care is a promise, and the hardware holds you to it. When the ``impossible'' input happens after
+all, after a reset, through a bug elsewhere, or because a speculative path computed something nobody
+expected, the circuit outputs whatever the minimizer chose, which may differ from one synthesis run to the
+next. Worse, the simulator does not show it: it propagates the value \texttt{x}, or treats it optimistically
+as one value, while the real gates produce a definite 0 or 1. Use don't-cares only for inputs that truly
+cannot occur or outputs that truly cannot be observed, and check the promise with an assertion.
+\end{pitfall}
+
+\section*{Summary}
+\begin{itemize}
+\item A Boolean function of \(n\) variables is fully defined by its truth table of \(2^n\) rows; there are
+\(2^{2^n}\) such functions. Every function is the OR of its minterms (canonical sum of products) and the AND
+of its maxterms (canonical product of sums).
+\item AND, OR and NOT are functionally complete, and so is NAND alone, or NOR alone.
+\item The laws come in dual pairs. Beyond the familiar ones: idempotence, absorption, the combining law
+\(xy + x\overline{y} = x\), De Morgan's laws and consensus. De Morgan explains the dual pull-up network of a
+CMOS gate; Shannon's expansion \(f = \overline{x} f_0 + x f_1\) is the multiplexer and the LUT.
+\item A minimal sum of products is a cover of the 1s by prime implicants. Karnaugh maps find them by
+adjacency in Gray-code order; Quine-McCluskey by combining terms that differ in one bit, then a prime
+implicant chart to choose the cover. Parity is the worst case: nothing combines.
+\item Don't-cares, inputs that never occur or outputs never observed, may be set either way to make groups
+larger; they are a promise that the design must keep.
+\end{itemize}

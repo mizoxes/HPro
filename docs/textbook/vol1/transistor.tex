@@ -2,11 +2,730 @@
 \chapter{The MOSFET}
 \label{ch:transistor}
 
+A digital circuit needs a switch that one signal can open and close for another, that consumes nothing
+while it holds its state, and that can be made by the billion. The \term{MOSFET}, the
+metal-oxide-semiconductor field-effect transistor, is that switch. The idea of controlling a
+semiconductor's conduction with an electric field through an insulator was patented by Julius Lilienfeld in
+1925, decades before anyone could make one; Mohamed Atalla and Dawon Kahng built the first working MOSFET at
+Bell Labs in 1959, once a clean layer of silicon dioxide could be grown on silicon. Every logic gate in the
+ZU7EV, every bit of its memories, and every transistor of the 486 that HPro reimplements is one.
+
+This chapter builds the MOSFET from the p-n junction and the band picture of \cref{ch:semiconductors},
+derives its current, reduces it to the switch model that digital design uses, and follows it as it shrank
+from microns to nanometres. \Cref{ch:cmos} then builds gates from it.
+
 \section{Structure and the field effect}
+
+\subsection{The MOS capacitor}
+
+Start with the simplest structure: a slab of p-type silicon, the \term{body}, covered with a thin layer of
+silicon dioxide, the \term{gate oxide}, and a conductor on top, the \term{gate}. Historically the gate was
+aluminium, hence ``metal''; for thirty years after that it was heavily doped polysilicon, and today it is
+metal again. Between gate and body there is only insulator, so this is a capacitor, with a capacitance per
+unit area of
+\begin{equation}
+\label{eq:cox}
+C_{ox} = \frac{\varepsilon_{ox}}{t_{ox}}, \qquad \varepsilon_{ox} = 3.9\,\varepsilon_0 = 3.45 \times
+10^{-13}\ \mathrm{F/cm} ,
+\end{equation}
+where \(t_{ox}\) is the oxide's thickness.
+
+\begin{example}[breakable]
+An oxide 20 nm thick, typical of a 1 \(\mu\)m process of the 486's generation, gives
+\(C_{ox} = 3.45 \times 10^{-13} / 2 \times 10^{-6} = 1.7 \times 10^{-7}\ \mathrm{F/cm^2}\), or
+\(1.7\ \mathrm{fF/\mu m^2}\). An oxide of 2 nm, ten times thinner, gives \(17\ \mathrm{fF/\mu m^2}\). The
+oxide is the thinnest layer in the chip: 2 nm is about seven layers of atoms.
+\end{example}
+
+What makes this capacitor interesting is that one of its plates is a semiconductor, whose charge can be of
+either sign and made of either carrier. Ground the body and vary the gate voltage \(V_G\)
+(\cref{fig:moscap}).
+
+\begin{description}
+\item[Accumulation, \(V_G < 0\).] The negative gate attracts the body's majority carriers, holes, which
+crowd against the oxide. The body's surface is simply more p-type than before.
+\item[Depletion, \(0 < V_G < V_t\).] A positive gate pushes the holes away from the surface, uncovering the
+fixed negative acceptor ions beneath, exactly as at the edge of a p-n junction. The surface is depleted of
+carriers; the gate's positive charge is balanced by the ions' negative charge.
+\item[Inversion, \(V_G > V_t\).] Push harder and the surface attracts the body's \emph{minority} carriers,
+electrons. Above a \term{threshold voltage} \(V_t\) they gather in a thin layer, a few nanometres deep,
+against the oxide: an \term{inversion layer}, in which the surface of the p-type body behaves as n-type.
+Any further charge on the gate is balanced almost entirely by more electrons in this layer, because the
+depletion region below has stopped growing.
+\end{description}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1cm, y=1cm]
+  \foreach \ox/\name/\vg in {0/accumulation/{V_G < 0}, 3.9/depletion/{0 < V_G < V_t},
+                            7.8/inversion/{V_G > V_t}} {
+    \begin{scope}[xshift=\ox cm]
+      \fill[hpro!12] (0,0) rectangle (3.2,2.2);
+      \fill[black!25] (0,2.2) rectangle (3.2,2.35);
+      \fill[hpro!55] (0,2.35) rectangle (3.2,2.85);
+      \draw (0,0) rectangle (3.2,2.85);
+      \draw (0,2.2) -- (3.2,2.2);
+      \draw (0,2.35) -- (3.2,2.35);
+      \node[font=\footnotesize] at (1.6,-0.35) {\name};
+      \node[font=\footnotesize] at (1.6,3.2) {\(\vg\)};
+    \end{scope}
+  }
+  % accumulation: holes at the surface
+  \foreach \x in {0.3, 0.7, 1.1, 1.5, 1.9, 2.3, 2.7} \draw[fill=white] (\x,2.05) circle (1.8pt);
+  \foreach \x/\y in {0.6/1.1, 1.4/0.5, 2.2/1.4, 2.7/0.6, 1.0/1.6} \draw[fill=white] (\x,\y) circle (1.8pt);
+  \foreach \x in {0.3, 0.75, 1.2, 1.65, 2.1, 2.55, 3.0} \node[font=\tiny] at (\x,2.48) {\(-\)};
+  % depletion: ions near the surface, holes pushed down
+  \begin{scope}[xshift=3.9cm]
+    \draw[densely dashed] (0,1.25) -- (3.2,1.25);
+    \foreach \x in {0.35, 0.95, 1.55, 2.15, 2.75} \foreach \y in {1.5, 1.95}
+      \node[draw, circle, inner sep=0pt, minimum size=2.6mm, font=\tiny] at (\x,\y) {\(-\)};
+    \foreach \x/\y in {0.6/0.8, 1.4/0.4, 2.2/0.9, 2.8/0.35} \draw[fill=white] (\x,\y) circle (1.8pt);
+    \foreach \x in {0.3, 0.75, 1.2, 1.65, 2.1, 2.55, 3.0} \node[font=\tiny, white] at (\x,2.48) {\(+\)};
+  \end{scope}
+  % inversion: the same, and an electron layer at the surface
+  \begin{scope}[xshift=7.8cm]
+    \draw[densely dashed] (0,1.15) -- (3.2,1.15);
+    \foreach \x in {0.35, 0.95, 1.55, 2.15, 2.75} \foreach \y in {1.4, 1.8}
+      \node[draw, circle, inner sep=0pt, minimum size=2.6mm, font=\tiny] at (\x,\y) {\(-\)};
+    \foreach \x in {0.2, 0.45, ..., 3.05} \fill (\x,2.1) circle (1.5pt);
+    \foreach \x/\y in {0.6/0.7, 1.4/0.35, 2.2/0.8, 2.8/0.3} \draw[fill=white] (\x,\y) circle (1.8pt);
+    \foreach \x in {0.3, 0.75, 1.2, 1.65, 2.1, 2.55, 3.0} \node[font=\tiny, white] at (\x,2.48) {\(+\)};
+  \end{scope}
+  \node[font=\scriptsize, anchor=east] at (-0.1,2.6) {gate};
+  \node[font=\scriptsize, anchor=east] at (-0.1,2.22) {oxide};
+  \node[font=\scriptsize, anchor=east] at (-0.1,1.0) {p body};
+\end{tikzpicture}
+\caption{The MOS capacitor on a p-type body. In accumulation, holes (circles) crowd at the surface; in
+depletion, they are pushed away, leaving fixed acceptor ions; in inversion, a thin layer of electrons
+(dots) forms at the surface above the depletion region.}
+\label{fig:moscap}
+\end{figure}
+
+\subsection{The transistor}
+
+Now add, on either side of the gate, two heavily doped n-type regions, marked \(\mathrm{n}^+\): the
+\term{source} and the \term{drain} (\cref{fig:mosfet}). The device has four terminals: gate (G), source
+(S), drain (D) and body (B).
+
+With the gate below threshold, the path from source to drain runs n, p, n: two p-n junctions back to
+back, one of which is reverse-biased whatever the polarity of the drain. No current flows. With the gate
+above threshold, the inversion layer is an n-type strip joining the two n-type regions: a
+\term{channel}, and electrons flow from source to drain. The gate controls a current it never touches,
+through an electric field across an insulator: the \emph{field effect}.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1cm, y=1cm]
+  % body
+  \fill[hpro!12] (0,0) rectangle (10,3);
+  % source and drain
+  \fill[warn!22] (0.8,3) -- (0.8,2.4) arc[start angle=180, end angle=270, radius=0.5] -- (3.0,1.9)
+    arc[start angle=270, end angle=360, radius=0.5] -- (3.5,3) -- cycle;
+  \draw (0.8,3) -- (0.8,2.4) arc[start angle=180, end angle=270, radius=0.5] -- (3.0,1.9)
+    arc[start angle=270, end angle=360, radius=0.5] -- (3.5,3);
+  \fill[warn!22] (6.5,3) -- (6.5,2.4) arc[start angle=180, end angle=270, radius=0.5] -- (8.7,1.9)
+    arc[start angle=270, end angle=360, radius=0.5] -- (9.2,3) -- cycle;
+  \draw (6.5,3) -- (6.5,2.4) arc[start angle=180, end angle=270, radius=0.5] -- (8.7,1.9)
+    arc[start angle=270, end angle=360, radius=0.5] -- (9.2,3);
+  \node[font=\footnotesize] at (2.15,2.45) {\(\mathrm{n}^+\) source};
+  \node[font=\footnotesize] at (7.85,2.45) {\(\mathrm{n}^+\) drain};
+  % depletion region under the channel
+  \draw[densely dashed, black!60] (3.5,2.45) -- (6.5,2.45);
+  % the channel
+  \fill[hpro] (3.5,2.9) rectangle (6.5,3.0);
+  \foreach \x in {3.65, 3.95, ..., 6.4} \fill[white] (\x,2.95) circle (0.9pt);
+  % oxide and gate
+  \fill[black!25] (3.3,3.0) rectangle (6.7,3.18);
+  \draw (3.3,3.0) rectangle (6.7,3.18);
+  \fill[hpro!55] (3.3,3.18) rectangle (6.7,3.9);
+  \draw (3.3,3.18) rectangle (6.7,3.9);
+  \node[font=\footnotesize, white] at (5,3.55) {gate};
+  \draw (0,0) rectangle (10,3);
+  \node[font=\footnotesize] at (5,0.6) {p-type body};
+  % terminals
+  \draw[thick] (1.5,3) -- (1.5,4.5) node[above, font=\footnotesize] {S};
+  \draw[thick] (5,3.9) -- (5,4.5) node[above, font=\footnotesize] {G};
+  \draw[thick] (8.5,3) -- (8.5,4.5) node[above, font=\footnotesize] {D};
+  \draw[thick] (5,0) -- (5,-0.5) node[below, font=\footnotesize] {B};
+  \foreach \x in {1.5, 8.5} \fill (\x,3) circle (1.5pt);
+  % labels
+  \draw[{Stealth[length=1.6mm]}-{Stealth[length=1.6mm]}] (3.5,1.55) -- (6.5,1.55)
+    node[midway, below, font=\footnotesize] {\(L\)};
+  \draw[thin] (6.6,3.09) -- (7.0,3.5) node[right, font=\footnotesize] {oxide, \(t_{ox}\)};
+  \draw[thin] (4.1,2.9) -- (4.1,2.1) node[below, font=\footnotesize] {channel};
+  \node[font=\scriptsize, black!70] at (5.6,2.68) {depletion};
+\end{tikzpicture}
+\caption{An n-channel MOSFET in cross-section. Above threshold, an inversion layer of electrons, the
+channel, joins the \(\mathrm{n}^+\) source and drain under the gate. The channel's length \(L\) runs from
+source to drain; its width \(W\) runs into the page.}
+\label{fig:mosfet}
+\end{figure}
+
+The two dimensions that matter are the channel's \term{length} \(L\), from source to drain, and its
+\term{width} \(W\), across. A wider channel carries proportionally more current; a longer one, less. When
+a process is called ``1 \(\mu\)m'' or ``0.35 \(\mu\)m'', the number was originally its smallest \(L\).
+
+\subsection{The charge in the channel}
+
+Above threshold, every extra volt on the gate puts more electrons in the channel. Since the oxide is a
+capacitor, the channel's charge per unit area is
+\begin{equation}
+\label{eq:qch}
+Q_{ch} = -C_{ox}\,(V_{GS} - V_t) ,
+\end{equation}
+where \(V_{GS}\) is the gate's voltage measured from the source and \(V_{GS} - V_t\), the
+\term{overdrive}, is how far above threshold the gate is.
+
+\begin{example}[breakable]
+With a 2 nm oxide and an overdrive of \(0.5\ \mathrm{V}\), \(|Q_{ch}| = 17.3\ \mathrm{fF/\mu m^2} \times
+0.5\ \mathrm{V} = 8.6\ \mathrm{fC/\mu m^2}\): about 54\,000 electrons in every square micrometre of
+channel. A transistor whose channel is \(0.1\ \mu\mathrm{m}\) by \(0.1\ \mu\mathrm{m}\) holds only about 540.
+\end{example}
 
 \section{Threshold, saturation, and the switch model}
 
+\subsection{The threshold voltage}
+
+Where exactly does inversion begin? The conventional answer is when the surface has become as strongly
+n-type as the body is p-type: when the electrons at the surface are as many as the holes deep in the body.
+By \cref{eq:fermilevel}, the body's Fermi level lies \(\phi_F = V_T \ln(N_A/n_i)\) below the middle of the
+gap, so the surface's bands must bend down by \(2\phi_F\). The gate voltage that does this has three parts:
+\begin{equation}
+\label{eq:vt}
+V_t = V_{FB} + 2\phi_F + \frac{\sqrt{2 \varepsilon_s q N_A \cdot 2\phi_F}}{C_{ox}} .
+\end{equation}
+The last term is the voltage across the oxide needed to hold the depletion region's charge, by the same
+reasoning as the depletion width of \cref{eq:depletion}. The first, the \term{flat-band voltage}
+\(V_{FB}\), accounts for the difference between the gate material's and the body's Fermi levels, and for
+any charge trapped in the oxide.
+
+\begin{example}[breakable]
+For a body doped \(N_A = 10^{17}\ \mathrm{cm^{-3}}\), \(\phi_F = 0.025\,85 \times \ln 10^{7} =
+0.42\ \mathrm{V}\), so \(2\phi_F = 0.83\ \mathrm{V}\). The depletion charge is
+\[
+\sqrt{2 \times 1.04 \times 10^{-12} \times 1.602 \times 10^{-19} \times 10^{17} \times 0.83}
+= 1.7 \times 10^{-7}\ \mathrm{C/cm^2} ,
+\]
+and over a 2 nm oxide, \(C_{ox} = 1.7 \times 10^{-6}\ \mathrm{F/cm^2}\), it takes \(0.10\ \mathrm{V}\).
+\end{example}
+
+In practice the designer of a process does not take \(V_t\) as it comes. The gate's material and a shallow
+implant of dopant under the channel set \(V_t\) where it is wanted, and a modern process offers several
+thresholds side by side: low-\(V_t\) transistors for speed, high-\(V_t\) ones for low leakage.
+
+\paragraph{The body effect.} \Cref{eq:vt} assumes the source is at the body's voltage. If the source rises
+above the body, the depletion region under the channel deepens, more charge must be held, and \(V_t\) rises.
+This \term{body effect} matters whenever transistors are stacked in series, as in a NAND gate's pull-down
+(\cref{ch:cmos}).
+
+\subsection{The linear region}
+
+Apply a small voltage \(V_{DS}\) between drain and source. The channel is then a resistor, its electrons
+drifting in the field along it. Let \(V(x)\) be the channel's voltage at a distance \(x\) from the source,
+rising from 0 at the source to \(V_{DS}\) at the drain. The overdrive at \(x\) is reduced by \(V(x)\), so
+the charge per unit area there is \(C_{ox}(V_{GS} - V_t - V(x))\), and the current, the same at every \(x\),
+is that charge times the width times the drift velocity \(\mu_n\, dV/dx\) of \cref{eq:drift}:
+\[
+I_D = W C_{ox} \bigl(V_{GS} - V_t - V(x)\bigr)\, \mu_n \frac{dV}{dx} .
+\]
+Separate the variables and integrate from the source (\(x = 0\), \(V = 0\)) to the drain (\(x = L\),
+\(V = V_{DS}\)):
+\[
+I_D \int_0^L dx = \mu_n C_{ox} W \int_0^{V_{DS}} \bigl(V_{GS} - V_t - V\bigr)\, dV ,
+\]
+\begin{equation}
+\label{eq:linear}
+I_D = \mu_n C_{ox} \frac{W}{L} \Bigl[(V_{GS} - V_t)\, V_{DS} - \frac{V_{DS}^2}{2}\Bigr] .
+\end{equation}
+The product \(k' = \mu_n C_{ox}\) is the process's \term{transconductance parameter}; the designer's only
+choice is the ratio \(W/L\). For small \(V_{DS}\) the square term is negligible and the transistor is a
+resistor whose conductance the gate sets:
+\begin{equation}
+\label{eq:ron}
+R_{on} = \frac{1}{k' \frac{W}{L} (V_{GS} - V_t)} .
+\end{equation}
+
+\subsection{Saturation}
+
+As \(V_{DS}\) grows, the overdrive at the drain end, \(V_{GS} - V_t - V_{DS}\), shrinks, and at
+\(V_{DS} = V_{GS} - V_t\) it reaches zero: the channel is \term{pinched off} at the drain. \Cref{eq:linear}
+reaches its maximum there. Raising \(V_{DS}\) further does not raise the current: the extra voltage falls
+across the short pinched-off region near the drain, whose strong field sweeps arriving electrons into the
+drain, and the channel before it sees the same voltages as before. The transistor is in
+\term{saturation}, and its current is the value of \cref{eq:linear} at \(V_{DS} = V_{GS} - V_t\):
+\begin{equation}
+\label{eq:sat}
+I_{D,\mathrm{sat}} = \frac12\, \mu_n C_{ox} \frac{W}{L} (V_{GS} - V_t)^2 .
+\end{equation}
+This is the \term{square law}. Together, \cref{eq:linear,eq:sat} are the \emph{long-channel model} of the
+MOSFET (\cref{fig:ids}). In reality the current in saturation still rises slowly with \(V_{DS}\), because the
+pinch-off point moves towards the source and the effective channel shortens (\emph{channel-length
+modulation}); a factor \((1 + \lambda V_{DS})\) models it.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.82\textwidth, height=6.2cm, xmin=0, xmax=5, ymin=0, ymax=4.7,
+             xlabel={\(V_{DS}\) (V)}, ylabel={\(I_D\) (mA)}, tick label style={font=\footnotesize},
+             label style={font=\small}, xtick={0,1,...,5}, ytick={0,1,...,4}, clip=false]
+  \pgfplotsinvokeforeach{2,3,4,5}{
+    \addplot[thick, hpro, domain=0:5, samples=120]
+      {x < (#1 - 0.7) ? 0.4*((#1 - 0.7)*x - x^2/2) : 0.2*(#1 - 0.7)^2};
+    \node[font=\footnotesize, anchor=west] at (axis cs:5.05,{0.2*(#1 - 0.7)^2}) {\(V_{GS} = #1\ \mathrm{V}\)};
+  }
+  \addplot[densely dashed, warn, thick, domain=0:4.4, samples=60] {0.2*x^2};
+  \node[font=\footnotesize, warn, anchor=south east] at (axis cs:4.45,3.86) {\(V_{DS} = V_{GS} - V_t\)};
+  \node[font=\footnotesize, anchor=west] at (axis cs:0.15,3.9) {linear};
+  \node[font=\footnotesize, anchor=west] at (axis cs:3.4,0.62) {saturation};
+\end{axis}
+\end{tikzpicture}
+\caption{The drain current of a long-channel nMOS, \(k' W/L = 0.4\ \mathrm{mA/V^2}\) and
+\(V_t = 0.7\ \mathrm{V}\), for four gate voltages. Left of the dashed parabola the channel reaches the drain
+and the transistor behaves as a gate-controlled resistor; right of it the channel is pinched off and the
+current stops growing.}
+\label{fig:ids}
+\end{figure}
+
+\begin{example}[breakable]
+Take \(k' = 100\ \mu\mathrm{A/V^2}\), \(W/L = 4\), \(V_t = 0.7\ \mathrm{V}\) and a 5 V supply, the curves of
+\cref{fig:ids}. With the gate at 5 V the overdrive is 4.3 V, and
+\begin{align*}
+I_{D,\mathrm{sat}} &= \tfrac12 \times 100\ \mu\mathrm{A/V^2} \times 4 \times 4.3^2 = 3.7\ \mathrm{mA}, \\
+R_{on} &= \frac{1}{100\ \mu\mathrm{A/V^2} \times 4 \times 4.3} = 580\ \Omega .
+\end{align*}
+With the gate at 0 V, the channel is gone and, in this model, no current flows at all.
+\end{example}
+
+\subsection{Short channels: velocity saturation}
+
+The square law assumes the drift velocity keeps growing with the field. It does not. Above about
+\(10^{4}\)--\(10^5\ \mathrm{V/cm}\), carriers lose energy to the lattice as fast as the field supplies it, and
+their velocity levels off at the \term{saturation velocity}, about \(10^7\ \mathrm{cm/s}\) for electrons in
+silicon. In a channel 100 nm long, one volt makes a field of \(10^5\ \mathrm{V/cm}\), so in every modern
+transistor the carriers move at nearly that speed along much of the channel. The current is then about
+charge times speed,
+\[
+I_{D,\mathrm{sat}} \approx W\, C_{ox}\, (V_{GS} - V_t)\, v_{sat} ,
+\]
+linear in the overdrive rather than square, and no longer improved by a shorter \(L\). Real transistors lie
+between the two limits; the \emph{alpha-power law} of Sakurai and Newton, \(I_D \propto (V_{GS} - V_t)^{\alpha}\)
+with \(\alpha\) between 1 and 2, describes them well enough for estimates of delay.
+
+\subsection{Below threshold}
+
+The model so far says a transistor below threshold carries nothing. That is not true, and the difference
+is the most important limit in modern chip design. Below threshold the surface is depleted, not inverted,
+and between source and channel region stands a barrier, like a p-n junction's. A few electrons from the
+source always have the energy to cross it, a Boltzmann factor's worth, and the gate lowers the barrier.
+The result is the \term{subthreshold current}, exponential in the gate voltage like a diode's
+(\cref{eq:diode}):
+\begin{equation}
+\label{eq:subthreshold}
+I_D \propto e^{(V_{GS} - V_t)/n V_T} ,
+\end{equation}
+where \(n = 1 + C_{dep}/C_{ox} \ge 1\) says how well the gate controls the barrier: the gate's voltage is
+shared between the oxide and the depletion region beneath, and only part of it moves the barrier. The
+gate voltage needed for a tenfold change of current is the \term{subthreshold swing}
+\begin{equation}
+\label{eq:swing}
+S = n\, V_T \ln 10 \;\ge\; 60\ \mathrm{mV\ per\ decade} \quad\text{at 300 K} .
+\end{equation}
+No transistor that works by carriers crossing a barrier can do better than \(V_T \ln 10\), because the
+Boltzmann factor fixes how the carriers' numbers fall with the barrier's height (\cref{fig:subthreshold}).
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.8\textwidth, height=6.2cm, xmin=0, xmax=1.2, ymin=1e-12, ymax=1e-3, ymode=log,
+             xlabel={\(V_{GS}\) (V)}, ylabel={\(I_D\) (A)}, tick label style={font=\footnotesize},
+             label style={font=\small}, grid=major, grid style={black!10}, log basis y=10,
+             ytick={1e-12,1e-10,1e-8,1e-6,1e-4}]
+  \addplot[very thick, hpro, domain=0:1.2, samples=150]
+    {2e-4*(0.07238)^2*(ln(1 + exp((x - 0.4)/0.07238)))^2};
+  \draw[densely dashed, warn] (axis cs:0.4,1e-12) -- (axis cs:0.4,1e-3);
+  \node[font=\footnotesize, warn, anchor=north west] at (axis cs:0.41,3e-4) {\(V_t\)};
+  % the slope: one decade per 83 mV
+  \draw[thin] (axis cs:0.10,1.65e-10) -- (axis cs:0.1833,1.65e-10) -- (axis cs:0.1833,1.65e-9);
+  \node[font=\footnotesize, anchor=north] at (axis cs:0.14,1.6e-10) {\(S\)};
+  \node[font=\footnotesize, anchor=west] at (axis cs:0.19,6e-10) {\(\times 10\)};
+  \node[font=\footnotesize, anchor=west, align=left] at (axis cs:0.02,2e-5)
+    {subthreshold:\\exponential};
+  \node[font=\footnotesize, anchor=west, align=left] at (axis cs:0.75,3e-8)
+    {above threshold:\\square law};
+  \draw[{Stealth[length=1.6mm]}-] (axis cs:0.01,1.7e-11) -- (axis cs:0.12,1.7e-12)
+    node[right, font=\footnotesize] {\(I_{\mathrm{off}}\)};
+\end{axis}
+\end{tikzpicture}
+\caption{Drain current against gate voltage on a logarithmic scale, for \(V_t = 0.4\ \mathrm{V}\) and a
+swing of 83 mV per decade (\(n = 1.4\)). Below threshold the current falls by ten for every 83 mV, but it
+never reaches zero: at \(V_{GS} = 0\) the transistor still leaks \(I_{\mathrm{off}}\).}
+\label{fig:subthreshold}
+\end{figure}
+
+\begin{example}[breakable]
+A transistor with \(V_t = 0.35\ \mathrm{V}\) and \(S = 80\ \mathrm{mV}\) per decade. At \(V_{GS} = 0\) it is
+\(0.35/0.080 = 4.4\) decades below its current at threshold: a factor of \(10^{-4.4} \approx 4 \times
+10^{-5}\). One such leak is nothing; a billion of them, in a chip that is mostly idle, are a large part of
+its power, and the fraction grows tenfold for every 80 mV that \(V_t\) is lowered.
+\end{example}
+
+\subsection{The switch model}
+
+Digital design does not want any of these curves. It drives every gate either to 0 V or to the supply,
+\(V_{DD}\), and asks only two questions of a transistor: is it on, and how fast can it charge what it
+drives? That leaves the \term{switch model}:
+
+\begin{itemize}
+\item gate at 0: the switch is \emph{open} (an nMOS; a leakage \(I_{\mathrm{off}}\) flows, which
+logic ignores and power budgets do not);
+\item gate at \(V_{DD}\): the switch is \emph{closed}, with an on-resistance \(R_{on}\) of the order of
+\cref{eq:ron};
+\item every node has a capacitance: the gate's own, \(C_{ox} W L\), plus the source and drain junctions'
+and the wires'.
+\end{itemize}
+
+\begin{keyidea}
+A MOSFET is a switch whose control terminal is a capacitor. Its gate draws no current except to charge that
+capacitor, so a held state costs nothing but leakage, and every switching event costs the energy to charge
+a capacitance through a resistance. A gate's delay is about \(R_{on} C\) (\cref{ch:delay}), and its
+dynamic energy is about \(C V_{DD}^2\) per cycle of charge and discharge (\cref{ch:cmos}).
+\end{keyidea}
+
 \section{nMOS and pMOS}
+
+\subsection{The p-channel transistor}
+
+Everything above works with the types exchanged. Build the transistor in an n-type body, with
+\(\mathrm{p}^+\) source and drain, and a gate driven \emph{below} the source by more than a threshold
+attracts holes into a p-type inversion layer. This is the \term{pMOS} transistor; the one we have studied
+is the \term{nMOS}. Its threshold is negative, say \(V_{tp} = -0.7\ \mathrm{V}\), and its equations are the
+nMOS's with every voltage and current reversed in sign. In a circuit the pMOS's source is normally at
+\(V_{DD}\), so it is on when its gate is \emph{low} and off when its gate is high: exactly the opposite of
+the nMOS.
+
+On a p-type wafer the pMOS needs an n-type region to live in, an \term{n-well}, made by doping a region of
+the surface with donors (\cref{fig:cmoscross}). The p-type substrate is tied to ground and the n-well to
+\(V_{DD}\), which keeps every source and drain junction of both kinds reverse-biased, as
+\cref{ch:semiconductors} required.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1cm, y=1cm]
+  % substrate and well
+  \fill[hpro!12] (0,0) rectangle (11,2.6);
+  \fill[warn!10] (5.6,2.6) -- (5.6,0.9) arc[start angle=180, end angle=270, radius=0.4] -- (10.2,0.5)
+    arc[start angle=270, end angle=360, radius=0.4] -- (10.6,2.6) -- cycle;
+  \draw (5.6,2.6) -- (5.6,0.9) arc[start angle=180, end angle=270, radius=0.4] -- (10.2,0.5)
+    arc[start angle=270, end angle=360, radius=0.4] -- (10.6,2.6);
+  \draw (0,0) rectangle (11,2.6);
+  \node[font=\footnotesize] at (2.6,0.4) {p-type substrate};
+  \node[font=\footnotesize] at (8.1,0.85) {n-well};
+  % the diffusions: x, type, fill
+  \foreach \x/\t/\c in {0.4/p/hpro!40, 1.6/n/warn!40, 3.7/n/warn!40, 6.0/p/hpro!40, 8.1/p/hpro!40,
+                        9.6/n/warn!40} {
+    \fill[\c] (\x,2.6) rectangle (\x+0.9,2.15);
+    \draw (\x,2.6) -- (\x,2.15) -- (\x+0.9,2.15) -- (\x+0.9,2.6);
+    \node[font=\scriptsize] at (\x+0.45,2.37) {\(\mathrm{\t}^+\)};
+  }
+  % gates
+  \foreach \x in {2.5, 6.9} {
+    \fill[black!25] (\x,2.6) rectangle (\x+1.2,2.7);
+    \fill[hpro!55] (\x,2.7) rectangle (\x+1.2,3.15);
+    \draw (\x,2.6) rectangle (\x+1.2,3.15);
+  }
+  % wires
+  \draw[thick] (0.85,2.6) -- (0.85,3.7) node[above, font=\footnotesize] {GND};
+  \draw[thick] (2.05,2.6) -- (2.05,3.7) node[above, font=\footnotesize] {GND};
+  \draw[thick] (3.1,3.15) -- (3.1,3.7) node[above, font=\footnotesize] {in};
+  \draw[thick] (7.5,3.15) -- (7.5,3.7) node[above, font=\footnotesize] {in};
+  \draw[thick] (4.15,2.6) -- (4.15,3.7) node[above, font=\footnotesize] {out};
+  \draw[thick] (6.45,2.6) -- (6.45,3.7) node[above, font=\footnotesize] {out};
+  \draw[thick] (8.55,2.6) -- (8.55,3.7) node[above, font=\footnotesize] {\(V_{DD}\)};
+  \draw[thick] (10.05,2.6) -- (10.05,3.7) node[above, font=\footnotesize] {\(V_{DD}\)};
+  \draw[decorate, decoration={brace, mirror, amplitude=4pt}] (1.6,-0.15) -- (4.6,-0.15)
+    node[midway, below=4pt, font=\footnotesize] {nMOS};
+  \draw[decorate, decoration={brace, mirror, amplitude=4pt}] (6.0,-0.15) -- (9.0,-0.15)
+    node[midway, below=4pt, font=\footnotesize] {pMOS};
+  \node[font=\scriptsize, align=center] at (0.85,1.75) {body\\tap};
+  \node[font=\scriptsize, align=center] at (10.05,1.75) {well\\tap};
+\end{tikzpicture}
+\caption{An nMOS and a pMOS side by side on a p-type wafer, wired as an inverter (\cref{ch:cmos}). The pMOS
+sits in an n-well. Taps tie the substrate to ground and the well to \(V_{DD}\), so that every junction stays
+reverse-biased.}
+\label{fig:cmoscross}
+\end{figure}
+
+\subsection{Holes are slower}
+
+The pMOS carries its current in holes, and holes have about a third of the electrons' mobility in bulk
+silicon (\cref{ch:semiconductors}), and typically a half to a third in a channel. For the same \(W/L\), a pMOS
+therefore conducts two to three times less current than an nMOS. To make the two equally strong, as a
+gate's rising and falling edges should be, the pMOS is made two to three times wider, and costs that much
+more area and capacitance. Mechanical strain built into the silicon, which raises the holes' mobility, has
+narrowed the gap in recent processes, but the rule of thumb remains.
+
+\subsection{Symbols}
+
+\Cref{fig:symbols} shows the symbols. The pMOS's gate carries a bubble, the sign of inversion: it conducts
+when its gate is low. The body terminal is usually left off, since all nMOS bodies go to ground and all
+pMOS wells to \(V_{DD}\). The symbol is symmetric in reality as well: source and drain are the same
+structure, and are named only by which is at the lower voltage (for an nMOS, the source).
+
+\begin{figure}[ht]
+\centering
+\begin{circuitikz}[x=1cm, y=1cm]
+  \draw (0,0) node[nmos] (n) {};
+  \node[anchor=east, font=\footnotesize] at (n.G) {G};
+  \node[anchor=south, font=\footnotesize] at (n.D) {D};
+  \node[anchor=north, font=\footnotesize] at (n.S) {S};
+  \node[font=\footnotesize] at (-0.3,-1.5) {nMOS};
+  % its switch model
+  \draw (2.0,0.77) to[short, o-] (2.0,0.45);
+  \draw (2.0,0.45) to[R, l_=\(R_{on}\)] (2.0,-0.45) to[short, -o] (2.0,-0.77);
+  \node[font=\footnotesize, align=center] at (2.0,-1.5) {G high};
+  \draw (3.5,0.77) to[short, o-] (3.5,0.3);
+  \draw (3.5,-0.3) to[short, -o] (3.5,-0.77);
+  \draw (3.5,0.3) -- (3.75,-0.2);
+  \fill (3.5,-0.3) circle (1pt);
+  \node[font=\footnotesize, align=center] at (3.5,-1.5) {G low};
+  % pMOS
+  \draw (6.4,0) node[pmos] (p) {};
+  \node[anchor=east, font=\footnotesize] at (p.G) {G};
+  \node[anchor=south, font=\footnotesize] at (p.S) {S};
+  \node[anchor=north, font=\footnotesize] at (p.D) {D};
+  \node[font=\footnotesize] at (6.1,-1.5) {pMOS};
+  \draw (8.4,0.77) to[short, o-] (8.4,0.45);
+  \draw (8.4,0.45) to[R, l_=\(R_{on}\)] (8.4,-0.45) to[short, -o] (8.4,-0.77);
+  \node[font=\footnotesize, align=center] at (8.4,-1.5) {G low};
+  \draw (9.9,0.77) to[short, o-] (9.9,0.3);
+  \draw (9.9,-0.3) to[short, -o] (9.9,-0.77);
+  \draw (9.9,0.3) -- (10.15,-0.2);
+  \fill (9.9,-0.3) circle (1pt);
+  \node[font=\footnotesize, align=center] at (9.9,-1.5) {G high};
+\end{circuitikz}
+\caption{The nMOS and pMOS symbols and their switch models. An nMOS closes, with resistance \(R_{on}\), when
+its gate is high; a pMOS, marked by the bubble on its gate, closes when its gate is low.}
+\label{fig:symbols}
+\end{figure}
+
+\subsection{Strong and weak levels}
+
+The switch model hides one asymmetry that decides how gates are built. Use an nMOS to pass a signal: gate
+at \(V_{DD}\), the input on one side, the output on the other, a capacitance to charge. Passing a 0 works
+perfectly: the output falls towards 0, the transistor's \(V_{GS}\) stays at \(V_{DD}\), and it stays on until
+the output reaches 0. Passing a 1 does not: as the output rises, it becomes the transistor's source, so
+\(V_{GS} = V_{DD} - V_{out}\), and when the output reaches \(V_{DD} - V_t\) the transistor turns off. The
+output stops a threshold short of the supply. An nMOS passes a \term{strong 0} and a \term{weak 1}; by the
+same reasoning, a pMOS passes a strong 1 and a weak 0.
+
+\begin{keyidea}
+Use each transistor for what it does well: nMOS transistors to pull an output down to 0, pMOS transistors
+to pull it up to \(V_{DD}\). A gate built that way, with a pull-down network of nMOS and a complementary
+pull-up network of pMOS, gives full-swing outputs and, once it has switched, draws no current at all. That
+is \term{CMOS}, complementary MOS, the subject of \cref{ch:cmos}.
+\end{keyidea}
 
 \section{Scaling: from microns to nanometres}
 
+\subsection{Moore's law}
+
+In 1965 Gordon Moore observed that the number of components on the most economical chip was doubling every
+year, and in 1975 revised the rate to every two years. The observation held, roughly, for half a century,
+and became the industry's plan. Intel's 4004 of 1971 had 2300 transistors drawn at \(10\ \mu\mathrm{m}\);
+the 486 of 1989 had about 1.2 million at \(1\ \mu\mathrm{m}\); a modern processor has tens of billions.
+Each new process generation, a \term{node}, scaled the linear dimensions by about 0.7, which halves the
+area of a circuit.
+
+\subsection{Dennard scaling}
+
+Why was shrinking so profitable? In 1974 Robert Dennard and his colleagues at IBM worked out what happens if
+every dimension of a MOSFET, \(L\), \(W\) and \(t_{ox}\), and every voltage are divided by the same factor
+\(\kappa\), and the doping is multiplied by \(\kappa\) so that the depletion regions shrink too. The fields
+in the device stay the same, and so does its physics, at a smaller size:
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+quantity & scales as & why \\
+\midrule
+dimensions \(L, W, t_{ox}\) & \(1/\kappa\) & by choice \\
+voltages \(V_{DD}, V_t\) & \(1/\kappa\) & by choice \\
+\(C_{ox} = \varepsilon_{ox}/t_{ox}\) & \(\kappa\) & thinner oxide \\
+gate capacitance \(C_{ox} W L\) & \(1/\kappa\) & \(\kappa / \kappa^2\) \\
+current \(k' \frac{W}{L} (V_{GS} - V_t)^2\) & \(1/\kappa\) & \(\kappa \cdot 1 \cdot 1/\kappa^2\) \\
+delay \(C V / I\) & \(1/\kappa\) & faster \\
+power per transistor \(V I\) & \(1/\kappa^2\) & \\
+transistors per area & \(\kappa^2\) & \\
+power per area & \(1\) & unchanged \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+That last line is the miracle: each generation gave twice the transistors, each 40\% faster, at the same
+power per square millimetre. For thirty years, from the 1970s to the early 2000s, chips got denser, faster
+and no hotter at once.
+
+\begin{example}[breakable]
+From the 486's \(1\ \mu\mathrm{m}\) to a 16 nm node is a factor of 62 in length, and \(62^2 \approx 3900\)
+in area: the 486's 1.2 million transistors would fit, by this rule, in a 3900th of the area. They ran from
+a 5 V supply; a 16 nm chip runs from under 1 V, a factor of only about six.
+\end{example}
+
+\subsection{The end of Dennard scaling}
+
+The example's last line shows what went wrong. Voltages stopped scaling around 2005, at about 1 V, and the
+reason is \cref{eq:swing}. Lowering \(V_{DD}\) while keeping speed requires lowering \(V_t\) with it, and
+every 60 to 80 mV off \(V_t\) multiplies each transistor's leakage by ten. With billions of transistors,
+\(V_t\) cannot go much below 0.3 V, so \(V_{DD}\) cannot go much below 0.7 to 1 V. With the voltage fixed,
+power per area grows as \(\kappa^2\) with every generation, and chips hit the limit of the heat they could
+shed. Clock frequencies, which had risen more than a thousandfold, stopped near 3 to 4 GHz around 2005, and the extra
+transistors went into more cores, larger caches, and specialized units instead.
+
+\subsection{Short channels, and the gate's grip}
+
+Shrinking \(L\) caused a second problem. In a short channel the drain's depletion region reaches close to
+the source, and the drain's field helps the gate lower the source's barrier. The threshold then falls as
+\(L\) shrinks, and falls further as \(V_{DS}\) rises: \term{drain-induced barrier lowering} (DIBL). The gate
+is losing control of the channel to the drain, and the subthreshold swing worsens with it. Every remedy has
+aimed at the same thing, a tighter grip of the gate on the channel:
+
+\begin{itemize}
+\item \emph{Thinner oxide.} Raising \(C_{ox}\) strengthens the gate. By the 90 nm node silicon dioxide was
+about 1.2 nm thick, a handful of atoms, and electrons tunnelled straight through it: a gate leakage of its
+own.
+\item \emph{High-\(k\) dielectrics and metal gates.} An insulator with a higher permittivity, hafnium
+oxide with \(k \approx 20\) instead of 3.9, gives the same \(C_{ox}\) from a layer several times thicker,
+too thick to tunnel through. Introduced by Intel at 45 nm in 2007, with metal gates in place of polysilicon.
+\item \emph{Strain.} Stretching or compressing the channel's lattice raises the carriers' mobility, more
+current for the same gate.
+\item \emph{Wrapping the gate around the channel.} Raise the channel into a thin vertical \term{fin} and
+drape the gate over it, on three sides (\cref{fig:finfet}). No part of the channel is far from the gate, so
+the drain's field has little room to act. This is the \term{FinFET}, proposed by Chenming Hu's group at
+Berkeley around 1999 and in production from Intel's 22 nm node, announced in 2011. Gate-all-around transistors, whose
+gate surrounds stacked horizontal sheets of channel entirely, followed at 3 and 2 nm.
+\end{itemize}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1cm, y=1cm]
+  % planar, cut across the width
+  \fill[hpro!12] (0,0) rectangle (3.4,1.6);
+  \draw (0,0) rectangle (3.4,1.6);
+  \fill[hpro] (0.4,1.5) rectangle (3.0,1.6);
+  \fill[black!25] (0.3,1.6) rectangle (3.1,1.72);
+  \fill[hpro!55] (0.3,1.72) rectangle (3.1,2.3);
+  \draw (0.3,1.6) rectangle (3.1,2.3);
+  \node[font=\scriptsize, white] at (1.7,2.01) {gate};
+  \node[font=\scriptsize] at (1.7,0.7) {body};
+  \node[font=\footnotesize, align=center] at (1.7,-0.45) {planar: gate on one side};
+  % FinFET, cut across the fin
+  \begin{scope}[xshift=4.4cm]
+    \fill[hpro!12] (0,0) rectangle (3.4,0.7);
+    \draw (0,0) rectangle (3.4,0.7);
+    \fill[black!12] (0,0.7) rectangle (3.4,0.95);
+    \fill[hpro!12] (1.45,0.7) rectangle (1.95,2.0);
+    \fill[hpro] (1.45,0.95) rectangle (1.52,2.0);
+    \fill[hpro] (1.88,0.95) rectangle (1.95,2.0);
+    \fill[hpro] (1.45,1.93) rectangle (1.95,2.0);
+    \draw (1.45,0.7) -- (1.45,2.0) -- (1.95,2.0) -- (1.95,0.7);
+    \fill[black!25] (1.33,0.95) -- (1.33,2.12) -- (2.07,2.12) -- (2.07,0.95) -- (1.95,0.95) -- (1.95,2.0)
+      -- (1.45,2.0) -- (1.45,0.95) -- cycle;
+    \fill[hpro!55] (0.5,0.95) -- (0.5,2.55) -- (2.9,2.55) -- (2.9,0.95) -- (2.07,0.95) -- (2.07,2.12)
+      -- (1.33,2.12) -- (1.33,0.95) -- cycle;
+    \draw (0.5,0.95) -- (0.5,2.55) -- (2.9,2.55) -- (2.9,0.95) -- cycle;
+    \node[font=\scriptsize, white] at (0.9,1.75) {gate};
+    \node[font=\scriptsize] at (1.7,0.35) {body};
+    \draw[thin] (1.7,0.82) -- (3.6,0.82) node[right, font=\scriptsize] {fin};
+    \node[font=\footnotesize, align=center] at (1.7,-0.45) {FinFET: gate on three sides};
+  \end{scope}
+  % FinFET in perspective
+  \begin{scope}[xshift=9.0cm, yshift=0.1cm]
+    \def\dx{0.5} \def\dy{0.35}
+    % substrate slab
+    \fill[hpro!12] (0,0) rectangle (3.2,0.4);
+    \fill[hpro!20] (0,0.4) -- (3.2,0.4) -- (3.2+2*\dx,0.4+2*\dy) -- (2*\dx,0.4+2*\dy) -- cycle;
+    \draw (0,0) rectangle (3.2,0.4);
+    \draw (0,0.4) -- (2*\dx,0.4+2*\dy) -- (3.2+2*\dx,0.4+2*\dy) -- (3.2,0.4);
+    \draw (3.2,0) -- (3.2+2*\dx,2*\dy) -- (3.2+2*\dx,0.4+2*\dy);
+    \fill[hpro!8] (3.2,0) -- (3.2+2*\dx,2*\dy) -- (3.2+2*\dx,0.4+2*\dy) -- (3.2,0.4) -- cycle;
+    \draw (3.2,0) -- (3.2+2*\dx,2*\dy) -- (3.2+2*\dx,0.4+2*\dy) -- (3.2,0.4) -- cycle;
+    % the fin, running left to right, centred in depth
+    \begin{scope}[shift={(0.8*\dx,0.8*\dy)}]
+      \fill[hpro!25] (0,0.4) rectangle (3.2,1.4);
+      \fill[hpro!35] (0,1.4) -- (3.2,1.4) -- (3.2+0.4*\dx,1.4+0.4*\dy) -- (0.4*\dx,1.4+0.4*\dy) -- cycle;
+      \fill[hpro!15] (3.2,0.4) -- (3.2+0.4*\dx,0.4+0.4*\dy) -- (3.2+0.4*\dx,1.4+0.4*\dy) -- (3.2,1.4)
+        -- cycle;
+      \draw (0,0.4) rectangle (3.2,1.4);
+      \draw (0,1.4) -- (0.4*\dx,1.4+0.4*\dy) -- (3.2+0.4*\dx,1.4+0.4*\dy) -- (3.2,1.4);
+      \draw (3.2+0.4*\dx,1.4+0.4*\dy) -- (3.2+0.4*\dx,0.4+0.4*\dy) -- (3.2,0.4);
+    \end{scope}
+    % the gate, crossing the fin
+    \fill[hpro!55] (1.25,0.4) rectangle (1.95,1.75);
+    \fill[hpro!70] (1.25,1.75) -- (1.95,1.75) -- (1.95+2*\dx,1.75+2*\dy) -- (1.25+2*\dx,1.75+2*\dy)
+      -- cycle;
+    \fill[hpro!40] (1.95,0.4) -- (1.95+2*\dx,0.4+2*\dy) -- (1.95+2*\dx,1.75+2*\dy) -- (1.95,1.75)
+      -- cycle;
+    \draw (1.25,0.4) rectangle (1.95,1.75);
+    \draw (1.25,1.75) -- (1.25+2*\dx,1.75+2*\dy) -- (1.95+2*\dx,1.75+2*\dy) -- (1.95,1.75);
+    \draw (1.95+2*\dx,1.75+2*\dy) -- (1.95+2*\dx,0.4+2*\dy);
+    \draw (1.95,0.4) -- (1.95+0.8*\dx,0.4+0.8*\dy);
+    % the fin's right part, in front of the gate's right face
+    \begin{scope}[shift={(0.8*\dx,0.8*\dy)}]
+      \fill[hpro!25] (1.95,0.4) rectangle (3.2,1.4);
+      \fill[hpro!35] (1.95,1.4) -- (3.2,1.4) -- (3.2+0.4*\dx,1.4+0.4*\dy) -- (1.95+0.4*\dx,1.4+0.4*\dy)
+        -- cycle;
+      \draw (1.95,0.4) -- (3.2,0.4) -- (3.2,1.4) -- (1.95,1.4);
+      \draw (1.95+0.4*\dx,1.4+0.4*\dy) -- (3.2+0.4*\dx,1.4+0.4*\dy) -- (3.2,1.4);
+    \end{scope}
+    \node[font=\scriptsize, white] at (1.6,1.0) {gate};
+    \draw[thin] (0.75,1.4) -- (0.3,2.15) node[above, font=\scriptsize] {source};
+    \node[font=\scriptsize] at (3.0,1.13) {drain};
+    \node[font=\footnotesize, align=center] at (2.0,-0.55) {a FinFET};
+  \end{scope}
+\end{tikzpicture}
+\caption{Left and centre: a planar transistor and a FinFET, each cut across the channel's width (the
+channel, dark, carries current into the page). The planar gate touches the channel from above only; the
+FinFET's gate wraps the fin on three sides. Right: a FinFET in perspective, the gate crossing the fin
+between source and drain.}
+\label{fig:finfet}
+\end{figure}
+
+\paragraph{What a node's name means.} Until the late 1990s a node's name was its smallest gate length. Since
+then it has been a label continuing the sequence, each about 0.7 times the last, and no feature of a
+``16 nm'' process measures 16 nm. TSMC's 16 nm FinFET process, for instance, kept the wiring layers of its
+20 nm planar process and replaced the transistors with FinFETs: the density of the one, the transistors
+of the other.
+
+\begin{inhpro}
+The ZU7EV, like every Zynq UltraScale+ device, is made in TSMC's 16 nm FinFET process, 16FF+. HPro's part
+is the ZCU104's \texttt{xczu7ev-ffvc1156-2-e}, whose programmable logic runs from a core supply of
+\(0.85\ \mathrm{V}\) (\signal{docs/notes/step4\_plan.md}); the 486 it reimplements ran from 5 V. Its
+lookup tables, flip-flops and routing switches (\cref{ch:fpga}) are all built from the FinFETs of this
+chapter, joined into the CMOS gates of the next.
+\end{inhpro}
+
+\begin{onthebench}
+The ZU7EV's power has the two parts this chapter predicts. The dynamic part, \(C V^2 f\), follows the
+design's clock and activity. The static part is leakage: subthreshold current through billions of
+transistors that are ``off'', which, like \(n_i\) in \cref{ch:semiconductors}, rises steeply with the die's
+temperature. Vivado's power report asks for the ambient temperature, the airflow and the heat sink for that reason, and a hot device draws
+noticeably more current before it has done any work.
+\end{onthebench}
+
+\section*{Summary}
+\begin{itemize}
+\item A MOSFET is a MOS capacitor with a source and a drain beside it. A gate voltage above the threshold
+inverts the body's surface into a channel of minority carriers that joins source and drain.
+\item The channel's charge is \(C_{ox}(V_{GS} - V_t)\); integrating its drift along the channel gives the
+linear region, \(k' \frac{W}{L}[(V_{GS} - V_t)V_{DS} - V_{DS}^2/2]\), and pinch-off gives saturation,
+\(\frac12 k' \frac{W}{L}(V_{GS} - V_t)^2\).
+\item Short channels saturate the carriers' velocity, making the current nearly linear in the overdrive.
+\item Below threshold the current falls exponentially, at best ten times per 60 mV at room temperature; a
+transistor that is off still leaks.
+\item For logic a MOSFET is a switch with an on-resistance and a capacitive gate; delay is about \(RC\).
+\item pMOS is the mirror image: on when its gate is low, built in an n-well, two to three times weaker for
+its size. nMOS passes a strong 0, pMOS a strong 1; CMOS uses each for what it passes well.
+\item Dennard scaling made each generation denser, faster and no hotter, until the 60 mV per decade limit
+stopped voltages near 1 V. Thinner and high-\(k\) gate insulators, strain, and FinFETs kept the gate in
+control of ever shorter channels.
+\end{itemize}

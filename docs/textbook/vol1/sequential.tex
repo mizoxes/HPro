@@ -2,15 +2,792 @@
 \chapter{Sequential circuits}
 \label{ch:sequential}
 
+% a D flip-flop: D in on the left, Q out on the right, the clock's triangle below D
+\tikzset{seqff/.pic={
+  \draw[thick, fill=white] (-0.45,-0.65) rectangle (0.45,0.65);
+  \draw (-0.45,-0.22) -- (-0.27,-0.35) -- (-0.45,-0.48);
+  \node[font=\scriptsize, anchor=west, inner sep=2pt] at (-0.45,0.3) {D};
+  \node[font=\scriptsize, anchor=east, inner sep=2pt] at (0.45,0.3) {Q};
+  \coordinate (-d) at (-0.45,0.3);
+  \coordinate (-q) at (0.45,0.3);
+  \coordinate (-clk) at (-0.45,-0.35);
+}}
+
+The circuits of \cref{ch:combinational} forget. Their outputs follow their inputs, and when the inputs go
+away, so does the answer. A processor cannot work that way. It must hold its registers from one
+instruction to the next, remember where it is in the program, and keep the state of every operation in
+flight. A circuit whose outputs depend on what happened before, as well as on its inputs now, is a
+\term{sequential circuit}, and the thing it remembers is its \term{state}.
+
+Memory comes from \emph{feedback}: an output wired back to an input, so that the circuit holds itself in
+place. This chapter builds the elements that hold one bit, the latch and the flip-flop; states the timing
+rules that make them reliable; builds registers, counters and state machines from them; and then faces
+the two hard problems of the subject, what happens when the rules are broken by a signal that does not
+keep time with the clock, and how to pass data safely between parts of a chip that run on different
+clocks.
+
 \section{Latches and flip-flops}
+\label{sec:seq-latches}
+
+\paragraph{Two inverters in a ring.} Connect the output of an inverter to the input of a second, and the
+second's output back to the first's input. If the first outputs 1, the second outputs 0, which keeps the
+first at 1: the ring is stable. By the same argument it is stable with the values the other way round.
+It has two stable states, it is \term{bistable}, and it holds one bit for as long as it has power. Every
+static memory element in this book, from the flip-flop to the SRAM cell of \cref{ch:memories}, is this
+ring with some way of setting it.
+
+There is also a third state, and it matters later. Halfway between 0 and 1, with both inverters at their
+switching voltage, the ring balances, like a pencil on its point. Any disturbance tips it one way or the
+other, and the gain of the inverters makes it fall faster and faster, but in principle it can stay
+balanced for a while. \Cref{sec:seq-meta} is about that while.
+
+\paragraph{The SR latch.} Replace the inverters by NOR gates, and use each gate's second input to push the
+ring. This is the \term{SR latch} (set--reset). A NOR's output is 0 whenever any input is 1, so raising
+\(S\) forces \(\overline{Q}\) to 0, and with it \(Q\) to 1: the latch is \emph{set}. Raising \(R\) forces
+\(Q\) to 0: it is \emph{reset}. With both at 0, each NOR acts as an inverter of the other's output, and the
+ring holds whatever it last held. Raising both is forbidden: it forces both outputs to 0, which is not a
+bit, and if both then fall together the ring is left balanced, its next state decided by whichever gate is
+faster.
+
+\begin{center}
+\begin{tabular}{ccl}
+\toprule
+\(S\) & \(R\) & \(Q\) next \\
+\midrule
+0 & 0 & \(Q\) (hold) \\
+1 & 0 & 1 (set) \\
+0 & 1 & 0 (reset) \\
+1 & 1 & forbidden \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{The D latch.} Most of the time we do not want to set and reset; we want to \emph{copy} a data
+bit \(D\) into the latch at the right moment. Gate \(D\) with an \emph{enable} \(E\): \(S = D\,E\) and
+\(R = \overline{D}\,E\) (\cref{fig:dlatch}). While \(E = 1\), \(S\) and \(R\) are \(D\) and its inverse, so
+\(Q\) follows \(D\): the latch is \term{transparent}. While \(E = 0\), both are 0, and the latch holds the
+value \(D\) had when \(E\) fell. The forbidden input can no longer occur. This is the \term{D latch}, and it
+is \term{level-sensitive}: what matters is the level of \(E\), and for the whole time \(E\) is high, changes
+of \(D\) pass straight through to \(Q\).
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[circuit logic US, every circuit symbol/.style={thick, fill=hprolight},
+                    dot/.style={circle, fill, inner sep=1.1pt}]
+  \node[left] at (0,1.25) {\(D\)};
+  \node[left] at (0,-0.15) {\(E\)};
+  \node[not gate] (inv) at (1.3,1.25) {};
+  \node[and gate, inputs=nn] (r) at (3.0,1.1) {};
+  \node[and gate, inputs=nn] (s) at (3.0,-1.1) {};
+  \node[nor gate, inputs=nn] (top) at (5.6,0.95) {};
+  \node[nor gate, inputs=nn] (bot) at (5.6,-0.95) {};
+  % D: inverted into the R gate, straight into the S gate
+  \draw (0,1.25) -- (inv.input);
+  \draw (0.55,1.25) node[dot] {} -- (0.55,-0.95) -- (s.input 1 |- 0,-0.95) -- (s.input 1);
+  \draw (inv.output) -- (inv.output -| r.input 1) -- (r.input 1);
+  % E into both
+  \draw (0,-0.15) -- (1.9,-0.15) coordinate (ej) |- (r.input 2);
+  \draw (ej) node[dot] {} |- (s.input 2);
+  % R and S into the NOR pair
+  \draw (r.output) -- node[above, font=\scriptsize] {\(R\)} (top.input 1 -| 4.2,0) |- (top.input 1);
+  \draw (s.output) -- node[below, font=\scriptsize] {\(S\)} (bot.input 2 -| 4.2,0) |- (bot.input 2);
+  % the cross-coupling
+  \draw (top.output) -- (7.6,0 |- top.output) node[right] {\(Q\)};
+  \draw (bot.output) -- (7.6,0 |- bot.output) node[right] {\(\overline{Q}\)};
+  \draw (6.55,0 |- top.output) node[dot] {} -- (6.55,0.35) -- (4.75,-0.35) |- (bot.input 1);
+  \draw (6.85,0 |- bot.output) node[dot] {} -- (6.85,-0.35) -- (4.55,0.35) |- (top.input 2);
+\end{tikzpicture}
+\caption{A D latch built from gates. The two NOR gates, each feeding the other, are an SR latch that holds
+one bit. While the enable \(E\) is 1, the AND gates set it if \(D = 1\) and reset it if \(D = 0\), so \(Q\)
+follows \(D\); while \(E\) is 0, both AND outputs are 0 and the pair holds.}
+\label{fig:dlatch}
+\end{figure}
+
+In CMOS a D latch is usually built more cheaply than \cref{fig:dlatch}: a transmission gate lets \(D\) into
+an inverter pair while the enable is high, and a second transmission gate closes the feedback loop while it
+is low (\cref{ch:cmos}). It is, in effect, a multiplexer whose output feeds back to one of its inputs:
+\(Q \leftarrow E \mathbin{?} D : Q\).
+
+\paragraph{Why transparency is a problem.} Put latches between the stages of a circuit, all enabled by the
+same clock. While the clock is high, every latch is transparent at once, and a value leaving one latch
+runs through the next stage's logic, through the next latch, and on into the stage after, as far as it can
+get before the clock falls. How far that is depends on the delays of the logic: the circuit's behaviour
+depends on its speed. What we want is a storage element that samples its input at one instant and is
+closed at every other.
+
+\paragraph{The flip-flop.} Put two D latches in a row, enabled by opposite phases of the clock
+(\cref{fig:msff}). While the clock is low, the first, the \emph{master}, is transparent and follows \(D\);
+the second, the \emph{slave}, is closed and holds the output steady. When the clock rises, the master
+closes, holding the value \(D\) had at that instant, and the slave opens and passes it to \(Q\). While the
+clock is high, \(D\) can do what it likes: the master is closed. When the clock falls again, the slave
+closes, still holding the same value, and the master opens to follow \(D\) once more. At no time are both
+latches open, so nothing passes straight through. The output changes only just after a rising edge of the
+clock, to the value \(D\) had at that edge.
+
+This is the \term{edge-triggered D flip-flop}, built here as a \term{master-slave flip-flop}, and it is the
+memory element of almost all synchronous logic, including every FPGA (\cref{ch:fpga}). In schematics it is
+a box with a small triangle at its clock input, the triangle meaning ``edge-triggered''.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[circuit logic US, every circuit symbol/.style={thick, fill=hprolight},
+                    dot/.style={circle, fill, inner sep=1.1pt}, lbl/.style={font=\scriptsize}]
+  \node[block, minimum width=22mm, minimum height=16mm] (m) at (2.6,0) {};
+  \node[block, minimum width=22mm, minimum height=16mm] (s) at (6.4,0) {};
+  \node[font=\small, anchor=north] at (m.north) {master};
+  \node[font=\small, anchor=north] at (s.north) {slave};
+  \foreach \b in {m, s} {
+    \node[lbl, anchor=west] at ($(\b.west) + (0,0.15)$) {D};
+    \node[lbl, anchor=west] at ($(\b.west) + (0,-0.45)$) {E};
+    \node[lbl, anchor=east] at ($(\b.east) + (0,0.15)$) {Q};
+  }
+  \draw[wire] (0,0.15) node[left] {\(D\)} -- ($(m.west) + (0,0.15)$);
+  \draw[wire] ($(m.east) + (0,0.15)$) -- node[above, lbl] {\(Q_m\)} ($(s.west) + (0,0.15)$);
+  \draw[wire] ($(s.east) + (0,0.15)$) -- ++(1.0,0) node[right] {\(Q\)};
+  % the clock: inverted into the master, straight into the slave
+  \node[not gate] (n) at (0.9,-1.6) {};
+  \draw (0,-1.6) node[left] {clk} -- (n.input);
+  \draw (0.35,-1.6) node[dot] {} -- (0.35,-2.2) -- (4.75,-2.2) |- ($(s.west) + (0,-0.45)$);
+  \draw (n.output) -- (1.15,-1.6) |- ($(m.west) + (0,-0.45)$);
+  \node[lbl, right] at (1.15,-1.1) {\(\overline{\text{clk}}\)};
+\end{tikzpicture}
+\caption{A master-slave D flip-flop: two D latches open on opposite phases of the clock. The master follows
+\(D\) while the clock is low and closes as it rises; the slave then passes the captured value to \(Q\) and
+holds it while the master is open again.}
+\label{fig:msff}
+\end{figure}
+
+\paragraph{Variants.} A real flip-flop usually has more than \(D\) and a clock.
+\begin{itemize}
+\item An \term{enable} (or \emph{clock enable}): when it is 0 the flip-flop keeps its value at the edge
+instead of taking \(D\). Logically it is a multiplexer in front of \(D\) choosing between \(D\) and \(Q\).
+\item A \term{synchronous reset}: at the edge, if reset is 1, the flip-flop takes 0 instead of \(D\). It is
+one more gate in front of \(D\), and it obeys the clock like any data.
+\item An \term{asynchronous reset} (or set): forces the stored value at once, clock or no clock, by acting
+directly on the latches inside. Useful at power-up, but dangerous when it is \emph{released}, as
+\cref{sec:seq-meta} explains.
+\end{itemize}
+Older textbooks also describe the JK and T flip-flops. A \emph{T} (toggle) flip-flop inverts its state at
+each edge where \(T = 1\); it is a D flip-flop with \(D = Q \oplus T\), and we meet it in counters.
+
+\begin{pitfall}
+In a hardware description language, a combinational block that does not assign its output on every path,
+say an \texttt{if} without an \texttt{else}, describes a circuit that must keep the old value when no
+assignment happens. That is a latch, and the synthesis tool builds one (\cref{ch:hdl}). Such
+\term{inferred latches} are almost always mistakes: they are transparent while their condition holds, and
+static timing analysis (\cref{ch:timing}) handles them poorly. SystemVerilog's \texttt{always\_comb} makes
+tools warn about them; treat the warning as an error.
+\end{pitfall}
 
 \section{Setup, hold and clock-to-output}
+\label{sec:seq-timing}
+
+The flip-flop's promise, ``\(Q\) becomes what \(D\) was at the edge'', needs a precise definition of
+``at the edge''. Inside, the master latch must close cleanly on a settled value. Three numbers describe how
+cleanly, and every timing calculation in this book is built from them (\cref{fig:setuphold}).
+
+\begin{definition}
+The \term{setup time} \(t_\text{su}\) is how long before the clock edge \(D\) must be stable. The
+\term{hold time} \(t_\text{h}\) is how long after the edge it must stay stable. The
+\term{clock-to-output} delay \(t_\text{cq}\) (\emph{clock-to-Q}) is how long after the edge \(Q\) shows the
+new value.
+\end{definition}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1.05cm, y=1cm, lbl/.style={font=\scriptsize}, sig/.style={thick},
+                    dim/.style={{Stealth[length=1.3mm]}-{Stealth[length=1.3mm]}, thin}]
+  % the stable window around the edge
+  \fill[hprolight] (4.0,1.3) rectangle (5.6,2.3);
+  \draw[dashed, black!50] (5,-0.2) -- (5,3.9);
+  % clk
+  \node[left] at (0,3.3) {clk};
+  \draw[sig] (0,3.6) -- (2.5,3.6) -- (2.5,3.0) -- (5,3.0) -- (5,3.6) -- (7.5,3.6) -- (7.5,3.0) -- (10,3.0);
+  % D: a bus that changes at 2.0 and 6.6
+  \node[left] at (0,1.8) {\(D\)};
+  \draw[sig] (0,2.1) -- (1.9,2.1) -- (2.1,1.5) -- (6.5,1.5) -- (6.7,2.1) -- (10,2.1);
+  \draw[sig] (0,1.5) -- (1.9,1.5) -- (2.1,2.1) -- (6.5,2.1) -- (6.7,1.5) -- (10,1.5);
+  \node[lbl] at (1.0,1.8) {old};
+  \node[lbl] at (3.0,1.8) {\(d\)};
+  \node[lbl] at (8.3,1.8) {next};
+  % Q: changes at 6.0
+  \node[left] at (0,0.4) {\(Q\)};
+  \draw[sig] (0,0.7) -- (5.9,0.7) -- (6.1,0.1) -- (10,0.1);
+  \draw[sig] (0,0.1) -- (5.9,0.1) -- (6.1,0.7) -- (10,0.7);
+  \node[lbl] at (3.0,0.4) {previous};
+  \node[lbl] at (8.0,0.4) {\(d\)};
+  % dimensions
+  \draw[dim] (4.0,2.6) -- node[above, lbl] {\(t_\text{su}\)} (5.0,2.6);
+  \draw[dim] (5.0,2.6) -- node[above, lbl] {\(t_\text{h}\)} (5.6,2.6);
+  \draw[dim] (5.0,-0.25) -- node[below, lbl] {\(t_\text{cq}\)} (6.0,-0.25);
+\end{tikzpicture}
+\caption{The flip-flop's timing. \(D\) must hold its value \(d\) from \(t_\text{su}\) before the rising edge
+until \(t_\text{h}\) after it (the shaded window); \(Q\) shows \(d\) at \(t_\text{cq}\) after the edge.
+Outside the window \(D\) may change freely.}
+\label{fig:setuphold}
+\end{figure}
+
+The setup time exists because the master latch's loop needs time to settle on the new value before the
+clock closes it; the hold time because the clock does not close the latch's input gate instantly, and a
+change that sneaks in just after the edge can still get through. Either violation can leave the master
+neither 0 nor 1, which is the subject of \cref{sec:seq-meta}. Depending on the internal design, one of the
+two can be zero or even negative, but their sum, the width of the window in which \(D\) must not move, is
+always positive.
+
+\paragraph{The register-to-register path.} Consider the basic unit of every synchronous design: a flip-flop
+launching a value, some combinational logic, and a flip-flop capturing the result at the next edge
+(\cref{fig:regpath}). After the launching edge, the value appears at the first flip-flop's output after
+\(t_\text{cq}\), travels through the logic in \(t_\text{logic}\), and must arrive \(t_\text{su}\) before the
+next edge, one clock period \(T\) later:
+\begin{equation}
+\label{eq:setup}
+t_\text{cq} + t_\text{logic} + t_\text{su} \le T .
+\end{equation}
+This is the \term{setup constraint}, and it sets the fastest clock a design can run at: the longest such
+path decides. Its slowest logic is the \term{critical path}.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[lbl/.style={font=\scriptsize}]
+  \pic (a) at (0,0) {seqff};
+  \pic (b) at (6.0,0) {seqff};
+  \node[block, minimum width=30mm, minimum height=12mm, font=\small] (logic) at (3.0,0.3)
+    {combinational\\logic};
+  \draw[wire] (-1.2,0.3) -- (a-d);
+  \draw[wire] (a-q) -- (logic.west);
+  \draw[wire] (logic.east) -- (b-d);
+  \draw[wire] (b-q) -- ++(0.8,0);
+  \draw (-1.2,-1.5) node[left] {clk} -- (5.2,-1.5);
+  \draw[wire] (-0.85,-1.5) |- (a-clk);
+  \draw[wire] (5.2,-1.5) |- (b-clk);
+  \fill (-0.85,-1.5) circle (1.1pt);
+  \node[lbl, below] at (0,-0.65) {\(t_\text{cq}\)};
+  \node[lbl, below] at (3.0,-0.35) {\(t_\text{logic}\)};
+  \node[lbl, below] at (6.0,-0.65) {\(t_\text{su}\), \(t_\text{h}\)};
+\end{tikzpicture}
+\caption{A register-to-register path. The value launched by the left flip-flop at one clock edge must pass
+through the logic and reach the right flip-flop at least \(t_\text{su}\) before the next edge, and must not
+reach it sooner than \(t_\text{h}\) after the same edge.}
+\label{fig:regpath}
+\end{figure}
+
+\paragraph{The hold constraint.} The second flip-flop captures at the same edge that launches the first
+one's new value. If the new value raced through a very short path and arrived before the capturing
+flip-flop's hold time was over, it would corrupt the value being captured. So the \emph{shortest} path must
+satisfy
+\begin{equation}
+\label{eq:hold}
+t_\text{cq} + t_\text{logic,min} \ge t_\text{h} .
+\end{equation}
+Notice what is missing: the period \(T\). A hold violation does not depend on the clock frequency, and
+cannot be fixed by slowing the clock down. It must be fixed by adding delay to the short path, which is
+what place-and-route tools do automatically when they find one.
+
+\paragraph{Skew.} So far both flip-flops saw the clock edge at the same instant. In reality the clock
+arrives at different flip-flops at slightly different times, its \term{skew} (\cref{ch:delay}). If the
+capturing flip-flop's clock arrives \(t_\text{skew}\) later than the launching one's, the setup constraint
+gains that much time and the hold constraint loses it:
+\[
+t_\text{cq} + t_\text{logic} + t_\text{su} \le T + t_\text{skew}, \qquad
+t_\text{cq} + t_\text{logic,min} \ge t_\text{h} + t_\text{skew} .
+\]
+Skew can help one constraint only by hurting the other. \Cref{ch:timing} turns these inequalities into the
+arrival times, required times and slacks that the tools report.
+
+\begin{example}
+HPro's target clock is \SI{200}{\mega\hertz} (\signal{docs/book/20-area-timing.md}), a period of
+\SI{5}{\nano\second}. Suppose, for illustration, a flip-flop with \(t_\text{cq} = \SI{0.3}{\nano\second}\)
+and \(t_\text{su} = \SI{0.1}{\nano\second}\), and a clock skew that costs \SI{0.1}{\nano\second}. Then the
+logic between two flip-flops may take at most
+\[
+t_\text{logic} \le \SI{5}{\nano\second} - 0.3 - 0.1 - 0.1 = \SI{4.5}{\nano\second} .
+\]
+Every path of the processor, from every flip-flop to every flip-flop, must fit in that budget. At
+\SI{150}{\mega\hertz} the budget would be \SI{6.2}{\nano\second}. \Cref{ch:timing} shows how a design is
+cut into pieces that fit.
+\end{example}
 
 \section{Registers, counters and shift registers}
+\label{sec:seq-registers}
+
+\paragraph{Registers.} A \term{register} is \(n\) flip-flops sharing a clock, holding an \(n\)-bit word. A
+register with an enable loads a new word only when told, and otherwise holds: each flip-flop has the
+multiplexer \(Q \leftarrow \textit{load} \mathbin{?} D : Q\) in front of it. This is how a processor's
+architectural registers hold their values between the instructions that write them.
+
+\begin{pitfall}
+To hold a register, change the data, not the clock. It is tempting to save the enable's multiplexer by
+ANDing the clock with the enable, so that the register sees no edge when it should hold. But a gated clock
+is a new clock, delayed by the gate, skewed against every other flip-flop, and glitching if the enable
+changes while the clock is high. ASICs do gate clocks, with special cells and careful analysis, to save
+power. In an FPGA, use the flip-flops' own clock enables (\cref{ch:fpga}) and keep the clock out of the
+logic.
+\end{pitfall}
+
+\paragraph{Counters.} A register that adds one to itself each clock is a \term{counter}: the register, an
+incrementer, and the incrementer's output wired back to the register's input. The incrementer is an adder
+with one operand fixed, and its carries have a simple form: bit \(i\) of the count toggles when all bits
+below it are 1. So bit \(i\) is a T flip-flop with \(T_i = q_{i-1} q_{i-2} \cdots q_0\), an AND prefix
+of the lower bits (\cref{ch:combinational}). A counter that wraps early, at some \(N\) rather than at
+\(2^n\), compares its value with \(N - 1\) and loads zero instead of incrementing: a \emph{modulo-\(N\)}
+counter. Counters with a load, an up/down control, or a terminal-count output are all small variations.
+
+\begin{inhpro}
+The FPGA top of HPro's Quake board, \signal{rtl/bringup/quake\_top.sv}, needs a \SI{1}{\mega\hertz}
+reference for its interval timer. It makes one from the core clock with a modulo-\(N\) counter: the counter
+counts core clocks to \(600 / \mathtt{CLOCK\_DIVIDE}\) and then wraps to zero and inverts a flip-flop,
+which is the reference. At the board's \SI{150}{\mega\hertz} (\texttt{CLOCK\_DIVIDE} = 8) that is 75
+clocks for each half period, so the reference's period is 150 core clocks, one microsecond.
+\end{inhpro}
+
+A \emph{ripple counter} is the cheap alternative: a chain of T flip-flops each clocked by the previous one's
+output, needing no incrementer at all. But its bits change one after another, each a \(t_\text{cq}\) after
+the one below, so for a moment the count is wrong, and every bit is a different clock. Synchronous designs
+avoid it.
+
+Two other counters are worth knowing. A \term{ring counter} is a shift register with its output fed back
+to its input and a single 1 circulating: \(n\) flip-flops, \(n\) states, and the state already one-hot, so
+no decoder is needed. A \emph{Johnson counter} feeds back the inverted output instead, giving \(2n\)
+states, each differing from the next in one bit. Codes in which consecutive values differ in one bit,
+\emph{Gray codes}, return in \cref{sec:seq-cdc}.
+
+\paragraph{Shift registers.} Connect flip-flops in a chain, each \(D\) from the previous \(Q\), and at each
+clock every bit moves one place along: a \term{shift register}. It converts between serial and parallel
+forms. A \emph{serial-in, parallel-out} shift register receives a bit a clock from a single wire and
+presents the whole word when the last bit is in; a \emph{parallel-in, serial-out} one loads a word and
+sends it a bit a clock. Serial links, from a PS/2 keyboard to Ethernet's transceivers, are built around
+them. A shift register is also a delay line: \(k\) flip-flops delay a signal by exactly \(k\) clocks. FPGAs
+can turn a LUT into a shift register of up to 32 bits (\cref{ch:fpga}), which makes long delay lines cheap.
+
+\begin{inhpro}
+HPro's PS/2 keyboard and mouse controller, \signal{rtl/chipset/kbc.sv}, receives 11-bit frames from the
+keyboard (a start bit, eight data bits from the least significant, an odd parity bit and a stop bit), one
+bit at each falling edge of the keyboard's clock line, into an 11-bit shift register. When the frame is
+complete it checks the start, parity and stop bits and puts the byte into an 8-entry FIFO.
+\end{inhpro}
+
+\paragraph{The linear-feedback shift register.} Feed a shift register's input with the XOR of some of its
+own bits, and it steps through a long, scrambled-looking sequence of states: a \term{linear-feedback shift
+register} (LFSR, \cref{fig:lfsr}). With the right choice of bits (the \emph{taps}, given by a primitive
+polynomial), an \(n\)-bit LFSR visits all \(2^n - 1\) non-zero states before repeating. It costs \(n\)
+flip-flops and a few XORs, and it is used for pseudo-random test patterns, for scrambling serial data, and,
+in a closely related form, for computing the cyclic redundancy checks (CRCs) that protect every Ethernet
+frame.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[circuit logic US, every circuit symbol/.style={thick, fill=hprolight},
+                    dot/.style={circle, fill, inner sep=1.1pt}, lbl/.style={font=\scriptsize}]
+  \foreach \k/\x in {0/0, 1/2.0, 2/4.0, 3/6.0} {
+    \pic (f\k) at (\x,0) {seqff};
+    \node[lbl, above] at (\x,0.65) {\(b_\k\)};
+  }
+  \foreach \k/\n in {0/1, 1/2, 2/3} \draw[wire] (f\k-q) -- (f\n-d);
+  \node[xor gate, inputs=nn, circuit symbol unit=9pt] (x) at (-1.5,0.3) {};
+  \draw[wire] (x.output) -- (f0-d);
+  \draw (f2-q) ++(0.4,0) node[dot] {} -- ++(0,1.3) -| ($(x.input 1) + (-0.5,0)$) -- (x.input 1);
+  \draw (f3-q) -- ++(0.5,0) -- ++(0,1.7) -| ($(x.input 2) + (-0.8,0)$) -- (x.input 2);
+  \draw (-2.6,-1.15) node[left] {clk} -- (6.0,-1.15);
+  \foreach \k/\x in {0/0, 1/2.0, 2/4.0, 3/6.0} \draw[wire] (\x-0.75,-1.15) |- (f\k-clk);
+\end{tikzpicture}
+\caption{A 4-bit linear-feedback shift register. Each clock the bits shift one place to the right, and
+\(b_0\) takes \(b_3 \oplus b_2\). From any non-zero state it steps through all fifteen non-zero states
+before repeating.}
+\label{fig:lfsr}
+\end{figure}
+
+\begin{example}
+Run the LFSR of \cref{fig:lfsr}, writing the state as \(b_3 b_2 b_1 b_0\) and starting from \(0001\). Each
+clock the bits move up one place and \(b_0\) takes \(b_3 \oplus b_2\):
+\begin{gather*}
+0001 \to 0010 \to 0100 \to 1001 \to 0011 \to 0110 \to 1101 \to 1010 \\
+\to 0101 \to 1011 \to 0111 \to 1111 \to 1110 \to 1100 \to 1000 \to 0001 .
+\end{gather*}
+Fifteen states, every non-zero one, then the start again. The all-zero state is the one it never reaches,
+and must never be started in: from \(0000\) it stays at \(0000\) forever.
+\end{example}
 
 \section{Finite-state machines}
+\label{sec:seq-fsm}
+
+Registers and counters remember numbers. Control remembers \emph{situations}: waiting for a request,
+sending the third byte, halfway through a handshake. A circuit with a finite number of such situations,
+moving between them as its inputs dictate, is a \term{finite-state machine} (FSM).
+
+\begin{definition}
+A synchronous finite-state machine has a set of \emph{states}, a register holding the current one, a
+\emph{next-state function} that computes the next state from the current state and the inputs, and an
+\emph{output function}. In a \term{Moore machine} the outputs depend on the current state alone; in a
+\term{Mealy machine} they depend on the state and the inputs.
+\end{definition}
+
+\Cref{fig:fsmblock} shows the structure. Both functions are combinational circuits; the only memory is the
+state register, and the machine moves to its next state at each clock edge. A machine is designed by
+drawing its \term{state diagram}, circles for states and arrows for transitions, each arrow labelled with
+the input that takes it; then choosing a binary code for each state; then deriving the next-state and
+output logic as truth tables (\cref{ch:boolean}).
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[lbl/.style={font=\scriptsize}]
+  \node[block, minimum width=26mm, minimum height=14mm] (ns) at (0,0) {next-state\\logic};
+  \node[draw, thick, fill=white, minimum width=16mm, minimum height=14mm] (st) at (3.6,0) {state};
+  \draw ($(st.south) + (-0.15,0)$) -- ($(st.south) + (0,0.18)$) -- ($(st.south) + (0.15,0)$);
+  \node[block, minimum width=26mm, minimum height=14mm] (out) at (7.2,0) {output\\logic};
+  \draw[wire] (-2.6,0.3) node[left] {inputs} -- ($(ns.west) + (0,0.3)$);
+  \draw[wire] (ns.east) -- (st.west);
+  \draw[wire] (st.east) -- (out.west);
+  \draw[wire] (out.east) -- ++(0.6,0) node[right] {outputs};
+  \draw[wire] (5.0,0) node[circle, fill, inner sep=1.1pt] {} -- (5.0,-1.3) -- (-1.9,-1.3) |- ($(ns.west) + (0,-0.3)$);
+  \draw[wire, dashed, hpro] (-2.2,0.3) node[circle, fill, inner sep=1.1pt] {} -- (-2.2,1.2) -- (6.6,1.2)
+    -- ($(out.north) + (-0.6,0)$);
+  \node[lbl, hpro, above] at (2.2,1.2) {Mealy only};
+  \draw[wire] (3.6,-1.9) node[below, lbl] {clk} -- (st.south);
+\end{tikzpicture}
+\caption{A finite-state machine. The state register holds the current state; the next-state logic computes
+the next one from it and the inputs, taken at each clock edge. A Moore machine's outputs depend on the
+state alone; a Mealy machine's also on the inputs (dashed).}
+\label{fig:fsmblock}
+\end{figure}
+
+\paragraph{An example: detecting a rising edge.} A signal \(x\) is sampled once a clock. We want an output
+\(y\) that is 1 for one clock each time \(x\) goes from 0 to 1. As a Moore machine
+(\cref{fig:fsm}(a)) it needs three states: \textsf{ZERO} (\(x\) was 0), \textsf{EDGE} (\(x\) has just
+become 1; the output is 1 here and only here) and \textsf{ONE} (\(x\) has been 1 for more than a clock).
+As a Mealy machine (\cref{fig:fsm}(b)) two states suffice, \textsf{ZERO} and \textsf{ONE}, because the
+output can be attached to the transition itself: the arrow from \textsf{ZERO} to \textsf{ONE}, taken when
+\(x = 1\), outputs 1. Its arrows are labelled \emph{input/output}.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[>={Stealth[length=1.8mm]}, st/.style={draw, thick, circle, fill=hprolight,
+                    minimum size=15mm, align=center, font=\footnotesize, inner sep=0pt},
+                    lbl/.style={font=\scriptsize, inner sep=1.5pt}, every loop/.style={looseness=6}]
+  % (a) Moore
+  \node[st] (z) at (0,0) {\textsf{ZERO}\\\(y = 0\)};
+  \node[st] (e) at (2.9,0) {\textsf{EDGE}\\\(y = 1\)};
+  \node[st] (o) at (1.45,-2.5) {\textsf{ONE}\\\(y = 0\)};
+  \draw[->] (-1.4,0.9) node[above, lbl] {reset} -- (z);
+  \draw[->] (z) edge[loop left] node[lbl, left] {\(x = 0\)} (z);
+  \draw[->] (z) edge[bend left=25] node[lbl, above] {\(x = 1\)} (e);
+  \draw[->] (e) edge[bend left=25] node[lbl, below] {\(x = 0\)} (z);
+  \draw[->] (e) edge[bend left=20] node[lbl, right] {\(x = 1\)} (o);
+  \draw[->] (o) edge[bend left=20] node[lbl, left] {\(x = 0\)} (z);
+  \draw[->] (o) edge[loop below] node[lbl, below] {\(x = 1\)} (o);
+  \node at (1.45,-4.6) {(a) Moore};
+  % (b) Mealy
+  \begin{scope}[xshift=7.6cm]
+    \node[st] (z2) at (0,-1.0) {\textsf{ZERO}};
+    \node[st] (o2) at (3.2,-1.0) {\textsf{ONE}};
+    \draw[->] (-1.4,-0.1) node[above, lbl] {reset} -- (z2);
+    \draw[->] (z2) edge[loop below] node[lbl, below] {\(0/0\)} (z2);
+    \draw[->] (z2) edge[bend left=25] node[lbl, above] {\(1/1\)} (o2);
+    \draw[->] (o2) edge[bend left=25] node[lbl, below] {\(0/0\)} (z2);
+    \draw[->] (o2) edge[loop below] node[lbl, below] {\(1/0\)} (o2);
+    \node at (1.6,-3.4) {(b) Mealy};
+  \end{scope}
+\end{tikzpicture}
+\caption{Two machines that detect a rising edge of \(x\). (a) The Moore machine names the clock after the
+edge with a state of its own, \textsf{EDGE}, whose output is 1. (b) The Mealy machine puts the output on
+the transition from \textsf{ZERO} to \textsf{ONE}; its arrows are labelled \(x / y\).}
+\label{fig:fsm}
+\end{figure}
+
+The two differ in timing as well as in size. The Moore machine's output comes from the state register, so
+it is 1 during the clock \emph{after} the one in which \(x\) was first seen high, and it is clean: it
+changes only just after a clock edge. The Mealy machine's output is \(y = x \cdot \textsf{ZERO}\), an AND of
+the input and the state, so it is 1 in the \emph{same} clock as the input and one clock earlier, but it
+follows any glitch on \(x\), and it adds a combinational path from the machine's input to its output.
+
+\paragraph{State encoding.} The Moore machine's three states need a code. In \emph{binary}, two flip-flops
+\(s_1 s_0\) suffice: say \(\textsf{ZERO} = 00\), \(\textsf{EDGE} = 01\), \(\textsf{ONE} = 10\). Reading the
+next-state table off the diagram,
+\[
+s_0' = x\, \overline{s_1}\, \overline{s_0}, \qquad s_1' = x\, (s_1 + s_0), \qquad y = s_0 .
+\]
+The fourth code, \(11\), is never used, and was treated as a don't-care. In \term{one-hot encoding} each
+state has its own flip-flop, and exactly one is 1. The next-state logic is then read straight off the
+arrows, each flip-flop being the OR of the arrows that enter its state:
+\[
+\textsf{ZERO}' = \overline{x}, \qquad \textsf{EDGE}' = x \cdot \textsf{ZERO}, \qquad
+\textsf{ONE}' = x \cdot (\textsf{EDGE} + \textsf{ONE}), \qquad y = \textsf{EDGE} .
+\]
+One-hot spends flip-flops to save logic. On an FPGA, where every LUT comes with flip-flops, that is usually
+the better trade, and synthesis tools often re-encode state machines that way by themselves
+(\cref{ch:fpga}).
+
+\begin{example}
+In SystemVerilog (\cref{ch:hdl}) the Moore machine is written as a state register and a combinational
+next-state function, exactly the structure of \cref{fig:fsmblock}:
+\begin{lstlisting}[language=SystemVerilog]
+typedef enum logic [1:0] {ZERO, EDGE, ONE} state_t;
+state_t state, next;
+always_ff @(posedge clk)
+  state <= reset ? ZERO : next;
+always_comb
+  case (state)
+    ZERO:    next = x ? EDGE : ZERO;
+    EDGE:    next = x ? ONE  : ZERO;
+    default: next = x ? ONE  : ZERO;
+  endcase
+assign y = state == EDGE;
+\end{lstlisting}
+The Mealy version needs only one flip-flop, the previous value of \(x\):
+\texttt{y = x \&\& !previous}.
+\end{example}
+
+\begin{pitfall}
+A state register of \(n\) flip-flops has \(2^n\) codes, and the unused ones are real states the hardware
+can be in after a fault or a bad reset. Decide what the machine does from each (the \texttt{default} arm
+above sends code \(11\) on like \textsf{ONE}), and reset every state machine to a known state.
+\end{pitfall}
 
 \section{Metastability and synchronizers}
+\label{sec:seq-meta}
+
+Everything so far assumed that every flip-flop's input obeys its setup and hold times. Within one clock
+domain, static timing analysis (\cref{ch:timing}) makes sure of it. But some inputs have no relation to the
+clock at all: a key pressed on a keyboard, a signal from a chip with its own oscillator, a pulse from
+another part of the FPGA running on another clock. Such an \term{asynchronous} input will, sooner or later,
+change inside a flip-flop's setup--hold window. What happens then?
+
+\paragraph{The balanced flip-flop.} The master latch closes while its input is in the middle of a change,
+and its loop is left holding a voltage near the middle of the range, the balance point of
+\cref{sec:seq-latches}. The loop has gain, so any difference \(v\) from the balance point grows: to a good
+approximation \(dv/dt = v / \tau\), so
+\begin{equation}
+\label{eq:resolve}
+v(t) = v_0 \, e^{t/\tau} ,
+\end{equation}
+where \(v_0\) is where the latch was left and \(\tau\), the \term{resolution time constant}, is set by the
+transistors' gain and the loop's capacitance, a few tens of picoseconds in a modern process. The latch
+always falls to 0 or 1 in the end, but the closer \(v_0\) was to the balance point, the longer it takes,
+and there is no upper bound: \(v_0\) can be arbitrarily close to zero. While it hangs there the flip-flop
+is \term{metastable}, and its output is neither a clean 0 nor a clean 1 (\cref{fig:metastable}). Logic
+reading it may see a 0 in one gate and a 1 in another, which no design can survive.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1.05cm, y=1cm, lbl/.style={font=\scriptsize}, sig/.style={thick},
+                    dim/.style={{Stealth[length=1.3mm]}-{Stealth[length=1.3mm]}, thin}]
+  \fill[hprolight] (2.6,1.3) rectangle (3.4,2.1);
+  \draw[dashed, black!50] (3,-0.4) -- (3,3.7);
+  \node[left] at (0,3.1) {clk};
+  \draw[sig] (0,3.4) -- (1.5,3.4) -- (1.5,2.8) -- (3,2.8) -- (3,3.4) -- (6,3.4) -- (6,2.8) -- (9,2.8);
+  \node[left] at (0,1.7) {\(D\)};
+  \draw[sig] (0,1.4) -- (2.92,1.4) -- (3.02,2.0) -- (9,2.0);
+  \node[left] at (0,0.3) {\(Q\)};
+  \draw[black!40] (0,0.3) -- (9,0.3);
+  \node[lbl, black!60, right] at (9,0.3) {middle};
+  \draw[sig] (0,0.0) -- (3.3,0.0) .. controls (3.6,0.25) and (3.8,0.29) .. (4.1,0.3) -- (5.4,0.3)
+    .. controls (5.8,0.31) and (6.0,0.45) .. (6.3,0.6) -- (9,0.6);
+  \draw[sig, dashed] (5.4,0.3) .. controls (5.8,0.29) and (6.0,0.15) .. (6.3,0.0) -- (9,0.0);
+  \draw[dim] (3,-0.35) -- node[below, lbl] {metastable for an unbounded time \(t_\text{r}\)} (6.3,-0.35);
+  \node[lbl, right] at (6.4,0.85) {resolves to 1 \dots};
+  \node[lbl, right] at (6.4,-0.2) {\dots\ or to 0};
+\end{tikzpicture}
+\caption{Metastability. \(D\) changes inside the setup--hold window (shaded), and the flip-flop is left
+near the balance point. Its output hangs near the middle of the range until the loop's gain resolves it,
+to 1 or to 0, after a time that has no upper bound.}
+\label{fig:metastable}
+\end{figure}
+
+\paragraph{How often it fails.} Metastability cannot be prevented, only made rare. Suppose the circuit can
+wait a time \(t_\text{r}\) for the flip-flop to resolve before using its output. It fails if the flip-flop
+was left so close to the balance point that \cref{eq:resolve} has not reached a full logic level by then,
+that is if \(|v_0| < V e^{-t_\text{r}/\tau}\). The starting point \(v_0\) is roughly proportional to how far
+from the critical instant the input changed, so the input must have changed within a window of width
+\(T_0\, e^{-t_\text{r}/\tau}\) around that instant, where \(T_0\) is a constant of the flip-flop. An input
+that changes \(f_\text{d}\) times a second, sampled by a clock of frequency \(f_\text{c}\), falls in that
+window \(f_\text{d}\, f_\text{c}\, T_0\, e^{-t_\text{r}/\tau}\) times a second. The \term{mean time between
+failures} is the inverse:
+\begin{equation}
+\label{eq:mtbf}
+\text{MTBF} = \frac{e^{t_\text{r}/\tau}}{T_0\, f_\text{c}\, f_\text{d}} .
+\end{equation}
+The exponential is everything. Each additional \(\tau\) of waiting multiplies the MTBF by \(e\), and a
+whole clock period is many \(\tau\).
+
+\paragraph{The synchronizer.} So wait a clock. Sample the asynchronous signal with one flip-flop, and sample
+that flip-flop's output with a second one a clock later, with nothing between them
+(\cref{fig:sync}). The first flip-flop may go metastable, but it has almost a whole clock period to
+resolve before the second one samples it. Only the second flip-flop's output is used by the rest of the
+design. This \term{two-flop synchronizer} is the standard way to bring a single asynchronous bit into a
+clock domain.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[lbl/.style={font=\scriptsize}]
+  \fill[hprolight!60] (-2.4,-1.7) rectangle (0.9,1.3);
+  \node[lbl, anchor=north west] at (-2.4,1.3) {domain A (clk\(_A\))};
+  \node[lbl, anchor=north west] at (1.1,1.3) {domain B (clk\(_B\))};
+  \draw[dashed, thick, warn] (1.0,-1.9) -- (1.0,1.4);
+  \pic (s) at (-1.2,0) {seqff};
+  \pic (f1) at (2.6,0) {seqff};
+  \pic (f2) at (5.6,0) {seqff};
+  \draw[wire] (-2.4,0.3) -- (s-d);
+  \draw[wire] (s-q) -- (f1-d);
+  \draw[wire] (f1-q) -- node[above, lbl, align=center] {may be\\metastable} (f2-d);
+  \draw[wire] (f2-q) -- ++(0.8,0) node[right, align=left, font=\footnotesize] {synchronized,\\safe to use};
+  \draw (-2.4,-1.3) node[left] {clk\(_A\)} -- (-1.95,-1.3) |- (s-clk);
+  \draw (7.2,-1.3) node[right] {clk\(_B\)} -- (1.85,-1.3) |- (f1-clk);
+  \draw (4.85,-1.3) node[circle, fill, inner sep=1.1pt] {} |- (f2-clk);
+\end{tikzpicture}
+\caption{A two-flop synchronizer. A signal from domain A is sampled by the first flip-flop of domain B,
+which may go metastable; the second samples it a whole clock period later, by which time it has almost
+certainly resolved. Only the second flip-flop's output is used in domain B.}
+\label{fig:sync}
+\end{figure}
+
+\begin{example}
+Take, for illustration, \(\tau = T_0 = \SI{50}{\pico\second}\), a clock of \SI{200}{\mega\hertz} and an
+asynchronous input changing a million times a second. If the flip-flop sampling the input fed logic that
+left it only \SI{0.2}{\nano\second} to resolve,
+\[
+\text{MTBF} = \frac{e^{0.2/0.05}}{\SI{50e-12}{\second} \times \SI{2e8}{\per\second} \times
+\SI{e6}{\per\second}} = \frac{e^{4}}{\SI{e4}{\per\second}} \approx \SI{5.5}{\milli\second} ,
+\]
+a failure two hundred times a second. With a second flip-flop right behind it, the first has nearly a
+whole period to resolve, say \SI{4.8}{\nano\second}, and the numerator becomes \(e^{96} \approx 5 \times
+10^{41}\): an MTBF of about \(5 \times 10^{37}\) seconds, some \(10^{20}\) times the age of the universe.
+One flip-flop of delay turned a broken design into a sound one. (Real values of \(\tau\) and \(T_0\) depend
+on the device; vendors characterize them, and their tools compute the MTBF of each synchronizer.)
+\end{example}
+
+\paragraph{Rules for synchronizers.}
+\begin{itemize}
+\item Put no logic between the two flip-flops: every picosecond of logic is taken from \(t_\text{r}\). In
+an FPGA, mark them so the tools keep them close together (Vivado's \texttt{ASYNC\_REG} property).
+\item Synchronize a signal in exactly one place. Two synchronizers on the same input can resolve
+differently, and the design then sees the input both changed and not.
+\item The source should come straight from a flip-flop. Combinational logic can glitch, and the
+synchronizer may catch the glitch.
+\item A synchronizer passes \emph{levels}. A pulse shorter than the receiving clock's period may fall
+between two edges and never be seen; slow signals are safe, short pulses are not (\cref{sec:seq-cdc}).
+\item Synchronize each bit and you get each bit, not the word: see \cref{sec:seq-cdc}.
+\end{itemize}
+
+\paragraph{Reset.} The release of an asynchronous reset is an asynchronous event too: if it comes close to a
+clock edge, some flip-flops may leave reset at this edge and some at the next, and a state machine may wake
+up in a state that does not exist. The cure is the same synchronizer: assert the reset to the logic at
+once, but release it only through two flip-flops clocked by the domain it resets.
+
+\begin{inhpro}
+HPro's chipset treats several of its inputs as asynchronous and passes each through two flip-flops. The
+PS/2 controller reads the keyboard's and the mouse's clock and data lines ``through two synchronizer flops
+each'' (\signal{rtl/chipset/kbc.sv}), then finds the falling edges of the PS/2 clock by comparing the synchronized
+line with its value a clock before, the Mealy edge detector of \cref{fig:fsm}. The interval timer's
+reference clock ``passes two synchronizer flops and an edge detector'' (\signal{rtl/chipset/hit.sv}). And in
+\signal{rtl/bringup/quake\_top.sv} the clock generator's \emph{locked} signal passes two flip-flops before
+it releases the core from reset, so that ``the reset leaves synchronously''. (On the ZCU104 the PS/2
+devices and the timer's reference are in fact made in the fabric from the core's own clock,
+\signal{rtl/bringup/quake\_board.sv}; the controllers do not rely on it.)
+\end{inhpro}
 
 \section{Clock domain crossing}
+\label{sec:seq-cdc}
 
+A \term{clock domain} is the set of flip-flops driven by one clock. Large designs have several: a
+processor core, a memory interface at the memory's own rate, a video output at the pixel rate, serial
+links at theirs. Within a domain, static timing analysis guarantees every setup and hold time. Between
+domains whose clocks have no fixed relation, it cannot, and every signal that goes from one to the other, a
+\term{clock domain crossing}, must be designed so that it does not matter when it arrives.
+
+Clocks made from the same source by the same clock generator, one at twice the frequency of the other,
+say, are \emph{synchronous} to each other: their edges keep a fixed relation, and the tools can time paths
+between them like any other path (\cref{ch:timing}). Clocks from different oscillators are
+\emph{asynchronous}, and must be crossed with the techniques of this section. The tools must also be told
+that a crossing is deliberate, or they will report impossible timing on it: in Vivado, by declaring the
+clocks asynchronous (\texttt{set\_clock\_groups -asynchronous}) or bounding the crossing's delay
+(\texttt{set\_max\_delay -datapath\_only}), as \cref{ch:vivado} shows.
+
+\paragraph{One bit, a level.} A two-flop synchronizer (\cref{sec:seq-meta}). The level must stay put long
+enough for the receiving domain to see it, at least a couple of its clock periods.
+
+\paragraph{One bit, an event.} A pulse of one clock in a fast domain can vanish between the edges of a
+slow one. Turn the event into a level change instead: the source inverts a flip-flop, a \emph{toggle},
+at each event; the toggle crosses through a synchronizer; and the receiving domain detects each change of
+the synchronized toggle, by comparing it with its value a clock earlier, and makes its own one-clock pulse.
+This \term{toggle synchronizer} loses no events as long as they are not closer together than the crossing
+takes.
+
+\paragraph{Many bits: why not one synchronizer each.} Suppose a 4-bit counter in domain A changes from
+\(0111\) to \(1000\), and domain B synchronizes each bit separately. All four bits change at once, but the
+wires and flip-flops differ slightly, so B's edge may catch some bits before the change and some after,
+and B may see \(1111\), or \(0000\), or any mixture: a value the counter never held. A synchronizer
+guarantees each bit is a clean 0 or 1, not that the bits agree with each other in time. Three techniques
+solve this.
+
+\paragraph{Gray code.} If only one bit changes at a time, sampling at any moment yields either the old
+value or the new, both correct. A \term{Gray code} orders the binary numbers so that consecutive values
+differ in exactly one bit:
+\begin{center}
+\begin{tabular}{l*{8}{c}}
+\toprule
+binary & 000 & 001 & 010 & 011 & 100 & 101 & 110 & 111 \\
+Gray & 000 & 001 & 011 & 010 & 110 & 111 & 101 & 100 \\
+\bottomrule
+\end{tabular}
+\end{center}
+The conversion is \(g = b \oplus (b \gg 1)\): each Gray bit is the XOR of a binary bit and the one above
+it. Going back, each binary bit is the XOR of all the Gray bits from the top down to it, a prefix XOR
+(\cref{ch:combinational}). A counter kept in Gray code, registered in its own domain and crossed bit by
+bit through synchronizers, arrives as a value it really held, perhaps a clock or two old. This is how the
+pointers of an asynchronous FIFO cross (below).
+
+\paragraph{A handshake.} For an arbitrary word, hold it still and send a single control bit to say it is
+ready. The source places the word in a register and toggles a \emph{request} flip-flop; the request crosses
+through a synchronizer; the destination, seeing it change, reads the word, which has been stable all along
+and so needs no synchronizer, and toggles an \emph{acknowledge} that crosses back. Only when the
+acknowledge arrives may the source change the word again. This is slow, several clocks of each domain per
+word, but it moves any width safely.
+
+\paragraph{The asynchronous FIFO.} For a stream of words, the answer is a FIFO (\cref{ch:memories}) whose
+two ends are in different domains. The writer writes words into a dual-port memory at its write pointer, in
+its own domain; the reader reads at its read pointer, in its. Each pointer is kept in Gray code and crosses
+to the other side through a synchronizer, where it is compared with the local pointer to decide
+\emph{full} (for the writer) and \emph{empty} (for the reader). The crossed pointer may be a couple of clocks
+old, but that only makes the decisions cautious: the writer may think the FIFO full a little longer than it
+is, and the reader empty, never the reverse. The words themselves cross through the memory, written well
+before the pointer that announces them arrives. The asynchronous FIFO is the general-purpose crossing, and
+FPGA vendors supply tested ones (Xilinx's \texttt{xpm\_fifo\_async}, beside its \texttt{xpm\_cdc} library
+of synchronizers).
+
+\begin{keyidea}
+Every safe crossing has the same shape: data that is \emph{stable} while it crosses, and one signal, or a
+Gray-coded word in which one bit changes at a time, that passes a synchronizer to say so. Synchronizers make
+single bits safe; the design must make the words safe.
+\end{keyidea}
+
+\begin{inhpro}
+HPro's display controller, \signal{rtl/chipset/dc.sv}, has two clock domains, the bus clock of its
+registers and the pixel clock of its scan-out, and uses three of the crossings of this section. Its enable
+bit passes two flip-flops into the pixel domain; the vertical blanking signal passes two flip-flops and an
+edge detector into the bus domain, where it raises an interrupt; and a new frame start address
+(\signal{START}) crosses by a toggle handshake, taken at the next frame boundary. Its other settings are
+read directly by the pixel domain, and the rule is in its header: change them only while the controller is
+disabled. On the ZCU104 today the controller's pixel clock is the core clock itself
+(\signal{rtl/bringup/quake\_board.sv}), its scan-out not yet connected to a monitor. The core clock is
+made from the board's \SI{300}{\mega\hertz} clock by a clock generator (an MMCM) whose VCO runs at
+\SI{1200}{\mega\hertz}, divided by 8 for \SI{150}{\mega\hertz} (\signal{docs/board\_guide.md}), and the
+processing system's memory and host ports used by the core are clocked by that same clock.
+\end{inhpro}
+
+\section*{Summary}
+\begin{itemize}
+\item Feedback makes memory: two inverters in a ring hold a bit, and have an unstable balance point
+between their two stable states.
+\item A D latch is transparent while enabled; two latches on opposite clock phases make an edge-triggered
+flip-flop, which samples \(D\) at the clock edge.
+\item Setup and hold times define a window around the edge in which \(D\) must not change;
+\(t_\text{cq} + t_\text{logic} + t_\text{su} \le T\) bounds the clock, and the hold constraint, which does
+not depend on \(T\), bounds the shortest paths.
+\item Registers hold words; counters add one each clock; shift registers convert between serial and
+parallel; an LFSR steps through \(2^n - 1\) states.
+\item A finite-state machine is a state register and next-state logic; Moore outputs depend on the state,
+Mealy outputs on the state and inputs. One-hot encoding suits FPGAs.
+\item An asynchronous input will eventually make a flip-flop metastable; the MTBF grows exponentially with
+the time allowed to resolve, so a two-flop synchronizer makes failure practically impossible.
+\item Crossing clock domains: synchronize single levels, toggle events, Gray-code counters, handshake
+words, and stream data through an asynchronous FIFO.
+\end{itemize}

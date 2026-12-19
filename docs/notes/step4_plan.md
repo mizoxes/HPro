@@ -2672,3 +2672,10 @@ programs in core_random, D21's rows, mutants.
   levels, 4,209 failing. What is left of the chain: the interrupts' hold from the head's state (about 8 levels)
   before slot 0's retirement, the three slots (about 10), then the delivery or the ROB's read of next clock's
   head entries (its address from this clock's retire count).
+  *Measured (2026-12-19): the three cuts routed at 200 MHz* (build/vivado/quake_board_200b): worst -1.999 ns,
+  55,541 endpoints failing (from -1.507 and 41,157), and the failure is even over every block again, paths of
+  9 to 12 levels among the worst (the code cache into fetch, commit_action into the architectural registers):
+  wires, not logic. A design routed at a target it cannot reach spreads and replicates until every route is
+  long, so its slack measures congestion, not the cuts (which gained 1 ns synthesized). *Decided:* route at a
+  reachable target, 1200/7 = 171.4 MHz, for a real step (45.3 fps would be about 51.8) and an honest worst
+  path; the synthesized netlist's ranking stays the guide to depth.

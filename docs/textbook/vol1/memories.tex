@@ -2,11 +2,520 @@
 \chapter{Memories}
 \label{ch:memories}
 
+A register of flip-flops (\cref{ch:sequential}) is the most flexible storage there is: every bit can be
+read and written in every clock, all at once. It is also the most expensive. A static CMOS flip-flop with
+its clocking takes some twenty transistors, and a register file built of them needs a multiplexer per bit
+per read port on top. When a processor needs thousands or millions of bits, for its caches, its queues,
+its tables of predictions, it stores them in a \term{memory array}: a grid of small cells, each holding one
+bit, that share their wires and their read and write circuits, and are reached a word at a time through an
+\term{address}.
+
+This chapter builds the static memory cell and the array around it; then the small, many-ported arrays
+that hold a processor's registers and its in-flight results; then the memory that is searched by content
+instead of by address; and finally the queues that every pipeline is full of. Each has an FPGA form, and
+\hpro{} uses each.
+
 \section{SRAM cells}
+\label{sec:mem-sram}
+
+\paragraph{The 6T cell.} The bistable ring of \cref{ch:sequential}, two inverters each driving the other,
+holds a bit with four transistors. Add two more, \term{access transistors}, which connect the ring's two
+nodes to a pair of wires, the \term{bit lines} \(\mathit{BL}\) and \(\overline{\mathit{BL}}\), when a third
+wire, the \term{word line} \(\mathit{WL}\), is high (\cref{fig:sram6t}). That is the six-transistor
+\term{SRAM cell}, the unit of static random-access memory and of nearly every cache ever built. It is
+\emph{static} because the ring holds its bit as long as power is applied, with no refreshing, and
+\emph{random-access} because any word can be reached in the same time as any other.
+
+\begin{figure}[ht]
+\centering
+\begin{circuitikz}[american, lbl/.style={font=\footnotesize}, dot/.style={circle, fill, inner sep=1.1pt}]
+  % the two inverters, their gates facing inwards
+  \node[pmos, xscale=-1] (p1) at (3.0,2.1) {};
+  \node[nmos, xscale=-1] (n1) at (3.0,-0.1) {};
+  \node[pmos] (p2) at (6.0,2.1) {};
+  \node[nmos] (n2) at (6.0,-0.1) {};
+  \draw (p1.D) -- (n1.D);
+  \draw (p2.D) -- (n2.D);
+  \draw (p1.G) -- (n1.G);
+  \draw (p2.G) -- (n2.G);
+  \draw (p1.S) -- (p1.S |- 0,3.0) -- (p2.S |- 0,3.0) node[midway, above, lbl] {\(V_{DD}\)} -- (p2.S);
+  \draw (n1.S) -- (n1.S |- 0,-1.2) -- (n2.S |- 0,-1.2) -- (n2.S);
+  \draw (4.5,-1.2) node[ground] {};
+  % the cross-coupling: Q drives the right inverter's gates, Q-bar the left's
+  \coordinate (q) at (p1.D |- 0,1.15);
+  \coordinate (qb) at (p2.D |- 0,0.85);
+  \draw (q) -- (p2.G |- q) node[dot] {};
+  \draw (qb) -- (p1.G |- qb) node[dot] {};
+  % the access transistors, the bit lines and the word line
+  \node[nmos, rotate=-90] (a1) at (1.5,1.15) {};
+  \node[nmos, rotate=-90] (a2) at (7.5,0.85) {};
+  \draw (a1.D) -- (q) node[dot] {};
+  \draw (a2.S) -- (qb) node[dot] {};
+  \node[lbl, above left] at (q) {\(Q\)};
+  \node[lbl, below right] at (qb) {\(\overline{Q}\)};
+  \draw (0,-2.0) node[below, lbl] {\(\mathit{BL}\)} -- (0,3.9);
+  \draw (9,-2.0) node[below, lbl] {\(\overline{\mathit{BL}}\)} -- (9,3.9);
+  \draw (a1.S) -- (0,0 |- a1.S) node[dot] {};
+  \draw (a2.D) -- (9,0 |- a2.D) node[dot] {};
+  \draw (-0.6,3.6) node[left, lbl] {\(\mathit{WL}\)} -- (9.6,3.6);
+  \draw (a1.G) -- (a1.G |- 0,3.6) node[dot] {};
+  \draw (a2.G) -- (a2.G |- 0,3.6) node[dot] {};
+\end{circuitikz}
+\caption{The six-transistor SRAM cell. Two cross-coupled inverters hold the bit at \(Q\) and its inverse at
+\(\overline{Q}\); two access transistors connect them to the bit lines while the word line is high.}
+\label{fig:sram6t}
+\end{figure}
+
+\paragraph{Reading.} Before a read, both bit lines are \emph{precharged} high and left floating. Then the
+word line rises. On the side of the cell that holds a 0, current flows from the bit line through the access
+transistor and the inverter's pull-down to ground, and that bit line's voltage starts to fall; the other
+side, holding a 1, has nothing to discharge. The bit lines are long and connect to hundreds of cells, so
+they are heavily loaded and fall slowly. Instead of waiting for a full swing, a \term{sense amplifier} at the
+bottom of each pair, itself a small latch held at its balance point, detects a difference of a hundred
+millivolts or so and amplifies it to a full logic level.
+
+\paragraph{Reading must not write.} During the read, the node holding 0 is pulled up a little through the
+access transistor from the precharged bit line. If it rose past the other inverter's switching voltage, the
+cell would flip, and the read would destroy what it read. So the pull-down transistors are made stronger
+than the access transistors. That is the cell's first sizing rule, \emph{read stability}.
+
+\paragraph{Writing.} To write, the write driver pulls one bit line hard to ground, the one on the side that
+must become 0, and holds the other high; then the word line rises. The grounded bit line drags its node
+down through the access transistor, fighting the pull-up transistor that holds it high, until the ring
+flips. So the access transistor must be stronger than the pull-up. That is the second rule,
+\emph{writability}. Between the two, the sizes are fixed: pull-down strongest, access in the middle,
+pull-up weakest.
+
+\paragraph{The array.} Cells are laid out in a grid (\cref{fig:sramarray}). Each row shares a word line,
+each column a bit-line pair. A \emph{row decoder} (\cref{ch:combinational}) turns the high bits of the
+address into one word line; the selected row's cells all drive their bit lines at once; and a
+\emph{column multiplexer} uses the low bits of the address to pick the bits of the wanted word from among
+the several words a row holds, before (or after) the sense amplifiers. Around the grid sit the precharge
+circuits, the write drivers and the timing logic that sequences them.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[>={Stealth[length=1.6mm]}, lbl/.style={font=\scriptsize}]
+  % the bit lines (a pair per column), then the cell grid
+  \foreach \c in {0,...,11} {
+    \draw[black!45] (2.24+0.42*\c, -0.35) -- (2.24+0.42*\c, 2.65);
+    \draw[black!45] (2.50+0.42*\c, -0.35) -- (2.50+0.42*\c, 2.65);
+  }
+  \foreach \r in {0,...,5} \foreach \c in {0,...,11}
+    \draw[fill=hprolight, draw=hpro!60] (2.2+0.42*\c, 0.42*\r) rectangle ++(0.34,0.34);
+  \foreach \r in {0,...,5} \draw[hpro] (1.75, 0.42*\r+0.17) -- (7.2, 0.42*\r+0.17);
+  \node[block, minimum width=13mm, minimum height=25mm, font=\footnotesize] (dec) at (1.1,1.22) {row\\decoder};
+  \node[block, minimum width=52mm, minimum height=6mm, font=\footnotesize] (pre) at (4.66,2.95) {precharge};
+  \node[block, minimum width=52mm, minimum height=6mm, font=\footnotesize] (sa) at (4.66,-0.65)
+    {column multiplexer, sense amplifiers};
+  \node[lbl, right] at (7.2,1.8) {word lines};
+  \draw[->] (sa.south) -- ++(0,-0.5) node[below, lbl] {data};
+  \draw[->] (-0.6,1.22) node[left, lbl, align=right] {row\\address} -- (dec.west);
+  \draw[->] (1.0,-0.65) node[left, lbl, align=right] {column\\address} -- (sa.west);
+  \draw[<-, black!60] (7.06,-0.2) -- (7.6,-0.2) node[right, lbl, black] {bit lines};
+\end{tikzpicture}
+\caption{An SRAM array. The row decoder raises one word line; every cell of that row drives its bit-line
+pair; the column multiplexer picks the wanted word's columns, and the sense amplifiers turn their small
+voltage differences into logic levels. The precharge circuits raise the bit lines before each access.}
+\label{fig:sramarray}
+\end{figure}
+
+\begin{example}
+Organize a memory of 4096 words of 32 bits, \(2^{17}\) bits in all. One word per row would make a grid
+4096 rows tall and 32 columns wide: bit lines connected to 4096 cells each, very heavily loaded and slow.
+A squarer shape is better. With 256 rows of 512 columns, each row holds 16 words. The 12-bit address then
+splits into 8 bits for the row decoder and 4 for a 16-to-1 column multiplexer per output bit. Bit lines now
+carry 256 cells, word lines 512. Larger memories are cut into several such arrays, \emph{banks}, of which
+only the addressed one is activated.
+\end{example}
+
+\paragraph{Synchronous memories.} The arrays of processors and FPGAs are \emph{synchronous}: the address
+(and, for a write, the data) is captured in a register at a clock edge, and the word read appears after
+it, by the next edge. A read therefore has a clock of latency built in. This matters to every design that
+uses one: the address must be known a clock before the data is needed. When the same word is written and
+read in the same clock, the memory must decide which value the read returns, the old one
+(\emph{read-first}) or the new (\emph{write-first}); FPGA block RAMs let the designer choose
+(\cref{ch:fpga}).
+
+\begin{inhpro}
+HPro's reorder buffer keeps the results of its micro-ops, the fields given at allocation and the targets of
+branches in RAMs (on the ZU7EV, Vivado builds these 32-word memories of distributed RAM), and so reads them ``a clock ahead'' (\signal{docs/book/10-rename-rob.md}): an
+operand with the tag given the clock before, retirement with the entries the next head names. A word written
+at the very edge of the read is taken from the writes, kept a clock, instead of from the RAM. Only the few
+bits that retirement's choice needs in the same clock (valid, done, redirect) are kept in flip-flops.
+\end{inhpro}
+
+\paragraph{Dynamic memory.} For contrast, the main memory of a computer is DRAM: one transistor and one
+capacitor per bit, the bit being the capacitor's charge. It is several times denser than SRAM, but the
+charge leaks away and must be refreshed every few tens of milliseconds, and reading it is destructive, since
+the tiny charge is shared with the bit line and must be written back. DRAM is built on its own processes,
+in separate chips such as the ZCU104's DDR4 (\cref{ch:board}), reached through a controller that hides
+all of this.
 
 \section{Register files and their ports}
+\label{sec:mem-regfile}
+
+A \term{register file} is a small memory, a few to a few hundred words, with many \term{ports}. A
+\term{read port} takes an address and returns a word; a \term{write port} takes an address, a word and an
+enable. Each port works independently in every clock, so a file with two read ports and one write port
+reads two registers and writes a third at once, which is what an instruction such as \insn{add} \texttt{eax,
+ebx} needs: read both operands, write the result. A processor that issues several instructions a clock
+needs several times as many ports.
+
+\paragraph{From flip-flops.} The simplest register file is a set of registers (\cref{fig:regfile}). A write
+port is a decoder (\cref{ch:combinational}): it turns the write address into one enable per register, ANDed
+with the port's write enable, and every register's data input is the port's data. A read port is a
+multiplexer: it chooses one register's output by the read address. Each additional read port is one more
+multiplexer, the full width of the word, and each additional write port one more decoder and a multiplexer
+in front of every register to choose which port's data it takes.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[>={Stealth[length=1.6mm]}, lbl/.style={font=\scriptsize},
+                    dot/.style={circle, fill, inner sep=1.1pt}]
+  % a multiplexer pointing down: \memmux{centre x}{top y}
+  \newcommand{\memmux}[2]{\draw[thick, fill=hprolight] (#1-0.8,#2) -- (#1+0.8,#2) -- (#1+0.45,#2-0.6)
+    -- (#1-0.45,#2-0.6) -- cycle;}
+  \node[block, minimum width=9mm, minimum height=36mm, font=\footnotesize] (dec) at (0,0) {de-\\code};
+  \foreach \k in {0,...,3} {
+    \node[draw, thick, fill=white, minimum width=22mm, minimum height=6.5mm, font=\footnotesize]
+      (r\k) at (3.2, 1.35-0.9*\k) {register \k};
+    \draw[->] (dec.east |- 0,1.25-0.9*\k) -- node[pos=0.25, above, lbl, inner sep=1pt] {\(\mathit{en}_\k\)}
+      (r\k.west |- 0,1.25-0.9*\k);
+    \draw[->] (1.6,1.47-0.9*\k) node[dot] {} -- (r\k.west |- 0,1.47-0.9*\k);
+    \draw (r\k.east) -- (9.6, 1.35-0.9*\k);
+  }
+  \draw (1.6,2.4) node[above, lbl] {write data} -- (1.6,-1.23);
+  \draw[->] (-1.3,0.4) node[left, lbl, align=right] {write\\address} -- (dec.west |- 0,0.4);
+  \draw[->] (-1.3,-0.4) node[left, lbl, align=right] {write\\enable} -- (dec.west |- 0,-0.4);
+  % two read multiplexers below the register outputs
+  \memmux{6.0}{-2.2}
+  \memmux{8.6}{-2.2}
+  \foreach \k in {0,...,3} {
+    \draw[->] (5.4+0.4*\k, 1.35-0.9*\k) node[dot] {} -- (5.4+0.4*\k, -2.2);
+    \draw[->] (8.0+0.4*\k, 1.35-0.9*\k) node[dot] {} -- (8.0+0.4*\k, -2.2);
+  }
+  \draw[->] (6.0,-2.8) -- ++(0,-0.5) node[below, lbl] {read data A};
+  \draw[->] (8.6,-2.8) -- ++(0,-0.5) node[below, lbl] {read data B};
+  \draw[->] (4.5,-2.5) node[left, lbl, align=right] {read\\address A} -- (5.38,-2.5);
+  \draw[->] (9.9,-2.5) node[right, lbl, align=left] {read\\address B} -- (9.22,-2.5);
+\end{tikzpicture}
+\caption{A register file of four registers with one write port and two read ports, built from flip-flops.
+The write port's decoder enables the addressed register to load the write data (which goes to all of
+them); each read port is a multiplexer of all four registers' outputs.}
+\label{fig:regfile}
+\end{figure}
+
+\paragraph{In silicon.} A custom register file is an SRAM array whose cells have more than one pair of
+access transistors. Each port needs its own word line through every row and its own bit line (or pair)
+through every column, so each port makes the cell wider and taller, and the cell's area grows roughly with
+the \emph{square} of the number of ports. A common refinement gives read ports their own small transistor
+stack that senses the stored node without disturbing it: the 8T cell, a 6T cell plus a two-transistor read
+port, which cannot be flipped by a read. Register files for wide processors, with eight, twelve or more
+ports, are among the largest and hottest structures on a chip, and designers fight to reduce their ports.
+
+\paragraph{In an FPGA.} An FPGA offers two kinds of RAM (\cref{ch:fpga}). Its \emph{block RAMs} are large
+synchronous SRAMs with two ports, each able to read or write. Its \emph{distributed RAM} turns LUTs into
+small memories, with one write port and one or several read ports, read without a clock. Neither has more
+than two write ports, and nothing offers a dozen ports. So a many-ported memory in an FPGA is built from
+several simple ones.
+
+\begin{itemize}
+\item \emph{Replication} gives every read port its own copy of the memory. All copies are written together,
+by the one write port, so they always agree, and each read port reads its own copy. One write port and
+\(R\) read ports cost \(R\) memories.
+\item \emph{Banking} splits the words among several memories, each with its own ports, and lets each access
+use only its bank. It is cheap, but two accesses to the same bank in the same clock conflict, and one must
+wait.
+\item A \term{live value table} handles several write ports (\cref{fig:lvt}). Each write port writes its own
+set of copies, one per read port, so with \(W\) write ports and \(R\) read ports there are \(W \times R\)
+copies, and for any word only one copy, the one last written, is right. A small table records, for each
+word, which write port wrote it last; each read looks up the table and takes the word from that port's
+copy. The table holds only \(\log_2 W\) bits a word, so it can be built from flip-flops even though it too
+has \(W\) writes and \(R\) reads. The technique was published for FPGAs by LaForest and Steffan in 2010.
+\end{itemize}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[>={Stealth[length=1.6mm]}, lbl/.style={font=\scriptsize},
+                    dot/.style={circle, fill, inner sep=1.1pt},
+                    cp/.style={draw, thick, fill=white, minimum width=19mm, minimum height=8mm,
+                               font=\footnotesize, align=center}]
+  \newcommand{\memmux}[2]{\draw[thick, fill=hprolight] (#1-0.8,#2) -- (#1+0.8,#2) -- (#1+0.45,#2-0.6)
+    -- (#1-0.45,#2-0.6) -- cycle;}
+  % copies, grouped by read port: W0R0, W1R0 | W0R1, W1R1
+  \node[cp] (c00) at (0,0) {copy\\\(W_0 R_0\)};
+  \node[cp] (c10) at (2.3,0) {copy\\\(W_1 R_0\)};
+  \node[cp] (c01) at (5.4,0) {copy\\\(W_0 R_1\)};
+  \node[cp] (c11) at (7.7,0) {copy\\\(W_1 R_1\)};
+  % the write ports, from the left, each to its two copies
+  \draw (-1.6,1.3) node[left, lbl] {write \(W_0\)} -- (5.4,1.3);
+  \draw (-1.6,0.85) node[left, lbl] {write \(W_1\)} -- (7.7,0.85);
+  \draw[->] (0,1.3) node[dot] {} -- (c00.north);
+  \draw[->] (5.4,1.3) -- (c01.north);
+  \draw[->] (2.3,0.85) node[dot] {} -- (c10.north);
+  \draw[->] (7.7,0.85) -- (c11.north);
+  % the read multiplexers
+  \memmux{1.15}{-1.0}
+  \memmux{6.55}{-1.0}
+  \draw[->] (c00.south) -- ++(0,-0.2) -| (0.65,-1.0);
+  \draw[->] (c10.south) -- ++(0,-0.2) -| (1.65,-1.0);
+  \draw[->] (c01.south) -- ++(0,-0.2) -| (6.05,-1.0);
+  \draw[->] (c11.south) -- ++(0,-0.2) -| (7.05,-1.0);
+  \draw[->] (1.15,-1.6) -- ++(0,-0.5) node[below, lbl] {read \(R_0\)};
+  \draw[->] (6.55,-1.6) -- ++(0,-0.5) node[below, lbl] {read \(R_1\)};
+  % the live value table between them
+  \node[draw, thick, fill=hprolight!40, minimum width=22mm, minimum height=9mm, font=\footnotesize,
+        align=center] (lvt) at (3.85,-2.3) {live value\\table};
+  \draw[->, hpro] (lvt.north) ++(-0.4,0) |- (1.68,-1.3);
+  \draw[->, hpro] (lvt.north) ++(0.4,0) |- (6.02,-1.3);
+  \draw[->] (lvt.south) -- ++(0,0) ++(0,-0.6) node[below, lbl] {write and read addresses} -- (lvt.south);
+\end{tikzpicture}
+\caption{A memory with two write ports and two read ports built from simple ones with a live value table.
+Write port \(W_w\) writes copies \(W_w R_0\) and \(W_w R_1\); read port \(R_r\) reads copies \(W_0 R_r\)
+and \(W_1 R_r\), and the live value table, which records each word's last writer, says which of the two
+holds the word's latest value.}
+\label{fig:lvt}
+\end{figure}
+
+\begin{inhpro}
+HPro's \signal{rtl/lib/multiport\_ram.sv} is exactly this: ``a copy of the words for each write port and
+read port (written by that write port, read by that read port), and a live value table in flops naming each
+word's last writer''. Its design notes (\signal{docs/book/20-area-timing.md}) record why it exists. When HPro still
+targeted an Intel Cyclone V, a \(32 \times 38\) file with 3 writes and 15 reads took 5,559 ALMs built from
+flip-flops, and 1,816 at about the same speed built as block RAM copies with a live value table, and so the ROB's arrays
+and the queues moved to block RAM. On the UltraScale+ fabric of the Kria XCK26, the part targeted before the
+ZU7EV, the balance is different: LUTs are scarce and flip-flops plentiful, and a 32-deep LUT RAM holds 14
+bits of a word in 8 LUTs. A copy per port pair still pays where there are few ports, but the micro-op queue needed 24 copies (4 writes, 6 reads), so
+it went back to flip-flops, banked so that each entry has only one writer.
+\end{inhpro}
+
+\begin{example}
+A processor that renames three instructions a clock, each with up to two register sources and one result,
+must read six registers and write three in every clock: a file of six read ports and three write ports.
+Built with a live value table from memories of one write and one read port, it takes \(3 \times 6 = 18\)
+copies of the data, and a table of 2 bits a word (enough to name three writers) with three writes and six
+reads. Built from flip-flops, it takes one multiplexer of all the registers per read port and bit, six in
+all, and in front of every flip-flop a three-way choice of write data. Which is cheaper depends on the
+number of words, their width and what the device offers; \hpro{}'s answer changed with its FPGA, as the box
+above tells.
+\end{example}
+
+\paragraph{Reading what is being written.} When a read port asks for the register a write port is writing
+in the same clock, which value does it get? A file built from flip-flops returns the old one, and the new
+one a clock later; pipelines that need the new value at once \emph{bypass} it, comparing the read address
+with the write addresses and taking the write data directly when they match. The same comparison, of a
+read's address against the writes in flight, appears in every out-of-order machine on a larger scale
+(\cref{ch:outoforder}).
 
 \section{CAMs}
+\label{sec:mem-cam}
+
+An ordinary memory answers the question ``what is stored at this address?''. A \term{content-addressable
+memory} (CAM) answers the reverse: ``where is this value stored?''. It is given a \emph{key}, compares the
+key with every stored word at once, and returns a \term{match line} for each word: 1 where the word equals
+the key. A priority encoder (\cref{ch:combinational}) turns the match lines into the index of the first
+match, if there is one, and the index can then address an ordinary RAM holding data associated with each
+key.
+
+Processors are full of this kind of search. A fully associative cache or a TLB (\cref{ch:caches}) looks up
+an address among all its tags; a load searches the older stores for one to the same address
+(\cref{ch:outoforder}); an instruction waiting for its operands watches the tags of the results being
+broadcast. Each is a CAM, or something close to one.
+
+\paragraph{The cell.} A CAM cell is an SRAM cell that can also compare. In the common NOR form, four more
+transistors compare the stored bit with the key bit on a pair of \emph{search lines}, and, on a mismatch,
+connect the row's match line to ground. Before a search, every match line is precharged high; during it,
+any mismatching cell in a row pulls that row's match line low. A row whose match line stays high matched in
+every bit (\cref{fig:camrow}): its match line computes the NOR of the bitwise XORs, which is the equality
+comparator of \cref{ch:combinational}, built as one wired gate across the whole row.
+
+\begin{figure}[ht]
+\centering
+\begin{circuitikz}[american, lbl/.style={font=\scriptsize}, dot/.style={circle, fill, inner sep=1.1pt}]
+  % the match line, precharged high before each search
+  \node[pmos] (pc) at (0.4,3.5) {};
+  \draw (pc.S) node[vcc] {\(V_{DD}\)};
+  \draw (pc.G) -- ++(-0.3,0) node[left, lbl] {\(\overline{\mathit{precharge}}\)};
+  \draw (pc.D) |- (9.6,2.6);
+  \foreach \i/\b/\k in {0/1/1, 1/0/0, 2/1/1, 3/1/0} {
+    \pgfmathsetmacro{\x}{1.4+2.2*\i}
+    \node[xor port, rotate=90, scale=0.8] (x\i) at (\x,1.0) {};
+    \node[draw, thick, fill=hprolight, minimum width=11mm, minimum height=6mm, font=\footnotesize]
+      (cell\i) at ($(x\i.in 2) + (0.25,-1.0)$) {\(d_\i = \b\)};
+    \draw (cell\i.north -| x\i.in 2) -- (x\i.in 2);
+    \draw (x\i.in 1) -- ++(0,-0.25) -- ++(-0.45,0) -- ++(0,-1.75) node[below, lbl] {\(k_\i = \k\)};
+    \node[nmos] (t\i) at (\x+1.0,2.0) {};
+    \draw (x\i.out) |- (t\i.G);
+    \draw (t\i.D) -- (t\i.D |- 0,2.6) node[dot] {};
+    \draw (t\i.S) node[ground] {};
+  }
+  \draw[-{Stealth[length=1.8mm]}, thick] (9.6,2.6) -- (10.1,2.6) node[right, lbl, align=left]
+    {\(\mathit{match}\),\\to the priority\\encoder};
+\end{circuitikz}
+\caption{One row of a CAM, drawn with logic gates for the comparison. Each cell holds a bit \(d_i\) and
+compares it with the key bit \(k_i\); a mismatch turns on a transistor that pulls the precharged match line
+low. Here bit 3 differs (\(d_3 = 1\), \(k_3 = 0\)), so this row does not match.}
+\label{fig:camrow}
+\end{figure}
+
+\begin{example}
+A 4-entry CAM of 4-bit keys holds \(1010\), \(0111\), \(1010\) and \(0001\) in entries 0 to 3. A search for
+\(1010\) raises match lines 0 and 2, the vector \(0101\) (entry 3 on the left). A priority encoder taking
+the lowest entry first returns 0, with \emph{valid} set. A search for \(1100\) matches nothing, and the
+priority encoder's valid bit is 0: a \emph{miss}. Whether two matching entries are a normal event, as here,
+or a sign of a bug depends on the use: a TLB must never hold two translations for the same page, and is
+built so that it cannot.
+\end{example}
+
+\paragraph{Variations.} A \term{ternary CAM} stores a third value per bit, ``don't care'', which matches
+either key bit; network routers use them to match address prefixes of any length. A search can also be
+masked, comparing only some of the key's bits. And the comparison need not be equality: a store queue
+compares addresses for \emph{overlap}, since a 4-byte store and a 1-byte load overlap whenever the byte
+lies within the store, and it compares ages too, to consider only the stores older than the load.
+
+\paragraph{The cost.} Every search compares every bit of every entry, so a CAM burns power on every
+access, and each entry carries its comparator, so it is several times the size of an SRAM of the same
+capacity. CAMs are therefore kept small: tens of entries, rarely more than a few hundred.
+
+\paragraph{In an FPGA.} FPGAs have no CAM cells. A small CAM is built from flip-flops holding the entries
+and LUTs comparing them, a six-input LUT comparing three bits of an entry with three bits of the key, and
+an AND tree per entry. Another construction stores the CAM transposed in a RAM: for keys of \(k\) bits and
+\(N\) entries, a RAM of \(2^k\) words of \(N\) bits, addressed by the key, whose word is the match vector
+itself. A search is then one read; writing an entry means clearing its bit in the old key's word and setting
+it in the new one's. It suits short keys.
+
+\begin{inhpro}
+HPro's store queue is searched in this way by every load (\signal{docs/book/12-loads-stores.md}): the load
+looks among the stores older than it for the youngest that overlaps it. If that store covers the load and
+has its data, the load takes its bytes, which is \emph{forwarding}; otherwise the load waits. ``For speed,
+the entries' ages are compared ahead from flops, the youngest is picked one-hot, and the bytes are read a
+clock later.''
+\end{inhpro}
 
 \section{FIFOs and queues}
+\label{sec:mem-fifo}
 
+A \term{FIFO} (first in, first out) is a memory with no addresses visible from outside: words are
+\emph{pushed} at one end and \emph{popped} at the other, in the order they arrived. Its interface is a push
+port (data, a push signal, and a \emph{full} flag that forbids pushing) and a pop port (data, a pop signal,
+and an \emph{empty} flag that forbids popping). FIFOs decouple a producer from a consumer: they absorb
+bursts, let two units work at different rates for a while, and, with two clocks, carry data between clock
+domains (\cref{sec:seq-cdc}).
+
+\paragraph{The shift-register FIFO.} The obvious design moves the data: entries in a row, each new word
+entering at the back, every word stepping forward when the front one leaves. Moving every word on every pop
+costs a multiplexer per bit and power on every clock, and it is used only for very short queues.
+
+\paragraph{The circular buffer.} The better design leaves the data where it is written and moves two
+pointers instead. Take a memory of \(N\) words and two counters: the \term{head}, the address of the oldest
+word, from which pops read; and the \term{tail}, the address of the next free entry, to which pushes write.
+A push writes at the tail and advances it; a pop reads at the head and advances it. Both count modulo
+\(N\), wrapping from the last entry back to the first, so the entries form a ring
+(\cref{fig:fifo}): this is a \term{circular buffer}, or \emph{ring buffer}. Each word is written once and
+read once; the memory can be an SRAM or a block RAM with one write port and one read port.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[>={Stealth[length=2mm]}, lbl/.style={font=\footnotesize}]
+  \foreach \i in {0,...,7} {
+    \pgfmathsetmacro{\a}{90 - 45*\i}
+    \pgfmathsetmacro{\b}{\a - 45}
+    \pgfmathtruncatemacro{\used}{(\i >= 2 && \i <= 5) ? 1 : 0}
+    \ifnum\used=1
+      \fill[hprolight] (\a:1.2) arc (\a:\b:1.2) -- (\b:2.3) arc (\b:\a:2.3) -- cycle;
+      \node[font=\small] at (\a-22.5:1.9) {\(w_{\the\numexpr\i-2\relax}\)};
+    \fi
+    \draw[thick] (\a:1.2) -- (\a:2.3);
+    \node[font=\scriptsize, black!55] at (\a-22.5:1.42) {\i};
+  }
+  \draw[thick] (0,0) circle (1.2);
+  \draw[thick] (0,0) circle (2.3);
+  \draw[->, thick, hpro] (-22.5:3.6) node[right, lbl, text=black] {head (pop)} -- (-22.5:2.4);
+  \draw[->, thick, warn] (157.5:3.6) node[left, lbl, text=black] {tail (push)} -- (157.5:2.4);
+  \draw[->, black!50] (110:2.65) arc (110:70:2.65);
+  \node[font=\scriptsize, black!60] at (90:2.95) {order of entries};
+\end{tikzpicture}
+\caption{A FIFO of eight entries as a circular buffer. Four words, \(w_0\) (the oldest) to \(w_3\), are in
+entries 2 to 5. A pop reads entry 2, at the head; a push writes entry 6, at the tail. Both pointers advance
+clockwise, and wrap from entry 7 to entry 0.}
+\label{fig:fifo}
+\end{figure}
+
+\paragraph{Full or empty?} The FIFO is empty when the head has caught up with the tail, and full when the
+tail has gone all the way round and caught up with the head. In both cases the two pointers are equal.
+Three remedies are common.
+\begin{itemize}
+\item Keep a \emph{count} of the words held as well, incremented on push and decremented on pop. Empty is
+count zero, full is count \(N\).
+\item Leave one entry always unused, so that full is ``the tail is one behind the head''. Simple, but it
+wastes an entry.
+\item Give each pointer one more bit than the address needs, a \term{wrap bit}, that flips each time the
+pointer wraps around. Then the pointers are equal in every bit when the FIFO is empty, and equal in their
+address bits but different in their wrap bits when it is full: the tail is exactly one lap ahead. The
+number of words held is simply \(\textit{tail} - \textit{head}\), computed on the pointers with their wrap
+bits, modulo \(2N\).
+\end{itemize}
+
+\begin{example}
+A FIFO of \(N = 8\) entries has 4-bit pointers: three address bits and a wrap bit on top. Both start at
+\(0000\): equal, so empty. Eight pushes advance the tail to \(1000\): its address bits, \(000\), equal the
+head's, but the wrap bits differ, so the FIFO is full, and indeed \(1000 - 0000 = 8\). Three pops take the
+head to \(0011\); the FIFO now holds \(1000 - 0011 = 0101\), five words, and one more push takes the tail to
+\(1001\), with six. The subtraction is modulo 16, so it gives the right answer even after the tail's wrap
+bit has flipped back to 0.
+\end{example}
+
+\begin{pitfall}
+Test the corner cases of a FIFO's control together, not one at a time. A push and a pop in the same clock
+leave the count unchanged, and must be allowed when the FIFO is full (if the pop frees the entry the push
+needs) or empty (if the design passes the pushed word straight through), or else refused, consistently.
+A pop when empty or a push when full that is not refused corrupts the pointers silently, and the FIFO then
+reports the wrong count forever after. Most FIFO bugs live in these few clocks.
+\end{pitfall}
+
+\paragraph{Several per clock.} A processor's queues accept and release several entries a clock. The \(k\)-th
+of the words pushed in one clock goes to entry \(\textit{tail} + k\), and the tail advances by the number
+pushed; likewise for pops at the head. The memory then needs as many write ports as pushes per clock, and
+as many read ports as pops, which is where the multi-ported memories of \cref{sec:mem-regfile} come in. The
+full test becomes ``at least \(k\) entries free'', and because that test sits on the path that decides
+whether the front of the pipeline may advance, it is often computed a clock ahead.
+
+\paragraph{The output register.} A FIFO built on a synchronous RAM delivers its head word a clock after it
+is asked for. A \emph{first-word fall-through} FIFO hides that by reading the next word ahead into a
+register, so that the head word is always waiting at the output, valid whenever the FIFO is not empty.
+
+\paragraph{Queues in a processor.} Many of a processor's structures are FIFOs with extras. A reorder buffer
+(\cref{ch:outoforder}) is a circular buffer: instructions enter at the tail in program order, are
+completed in any order while inside, and leave from the head in program order. Load and store queues are
+the same. The extras are that entries in the middle are read and written while they wait (a result
+arrives, an address is computed), and that a mispredicted branch empties the queue behind it at once, by
+moving the tail back. Structures whose entries leave in any order, such as the reservation stations from
+which instructions are issued, are not FIFOs: they keep a list of free entries instead, or \emph{collapse},
+moving entries forward to fill the holes.
+
+\begin{inhpro}
+HPro's reorder buffer, \signal{rtl/core/rob.sv}, is a circular buffer of 32 entries, three allocated and
+three retired a clock (\signal{docs/book/10-rename-rob.md}). Its head and tail carry a wrap bit, and that
+bit is part of every \emph{tag}, the name by which an instruction's result is known while in flight: ``its
+ROB entry's number and the ROB's wrap bit when the entry was allocated''. A tag therefore names its entry
+only while the entry is valid with that wrap bit, so a tag whose instruction has retired, and whose entry
+has been reused, is recognisably stale. The load queue, \signal{rtl/core/load\_queue.sv}, is a ring of 16
+entries whose head and tail advance by the numbers committed and allocated each clock. Its \signal{room}
+signal, ``WIDTH entries are free'', is a flip-flop, computed the clock before it is needed.
+\end{inhpro}
+
+\section*{Summary}
+\begin{itemize}
+\item Memories store bits in arrays of small cells sharing word lines, bit lines, decoders and sense
+amplifiers, reached by address.
+\item The 6T SRAM cell is a bistable pair with two access transistors; its sizes make reads harmless and
+writes possible. Arrays are made squarish and split into banks; synchronous memories deliver a word the
+clock after its address.
+\item A register file is a small memory with many ports. Its area grows with the square of the ports in
+silicon; in an FPGA, ports are made by replication, banking, or copies and a live value table.
+\item A CAM compares a key with every entry at once and returns match lines; it is fast, power-hungry and
+kept small. FPGAs build CAMs from comparators or transposed RAMs.
+\item A FIFO is a circular buffer with a head and a tail; a wrap bit tells full from empty and makes the
+count a subtraction. Reorder buffers and load and store queues are circular buffers with extras.
+\end{itemize}

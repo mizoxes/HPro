@@ -2,15 +2,787 @@
 \chapter{Combinational circuits}
 \label{ch:combinational}
 
+% a two-input multiplexer as a trapezoid, its data entering on the left, its select from below
+\tikzset{combmux/.pic={
+  \draw[thick, fill=hprolight] (-0.28,0.55) -- (0.28,0.32) -- (0.28,-0.32) -- (-0.28,-0.55) -- cycle;
+  \node[font=\tiny] at (-0.15,0.3) {0};
+  \node[font=\tiny] at (-0.15,-0.3) {1};
+  \coordinate (-i0) at (-0.28,0.3);
+  \coordinate (-i1) at (-0.28,-0.3);
+  \coordinate (-o) at (0.28,0);
+  \coordinate (-s) at (0,-0.43);
+}}
+% the same, pointing down: data entering at the top (1 on the left, 0 on the right), the select from the side
+\tikzset{combmuxd/.pic={
+  \draw[thick, fill=hprolight] (-0.55,0.28) -- (0.55,0.28) -- (0.33,-0.28) -- (-0.33,-0.28) -- cycle;
+  \node[font=\tiny] at (-0.3,0.12) {1};
+  \node[font=\tiny] at (0.3,0.12) {0};
+  \coordinate (-i1) at (-0.3,0.28);
+  \coordinate (-i0) at (0.3,0.28);
+  \coordinate (-o) at (0,-0.28);
+}}
+
+A \term{combinational circuit} is one whose outputs depend only on its inputs at this moment. It has no
+memory: give it the same inputs and, once its gates have settled, it gives the same outputs, whatever it
+was doing before. A gate is the smallest combinational circuit; \cref{ch:boolean} showed how any truth
+table becomes a network of gates, and \cref{ch:cmos} how each gate becomes transistors. This chapter is
+about the larger blocks that every processor is built from: circuits that choose, that decode and encode,
+that compare, add and shift. Each is a truth table too, but one with so many inputs that nobody would
+write it out. What matters is its structure, and in particular its \term{depth}: the number of gates a
+signal passes through on the longest path from an input to an output. Depth is delay (\cref{ch:delay}),
+and delay sets the clock (\cref{ch:timing}).
+
+Two numbers describe the cost of every block in this chapter: how many gates it takes (its \emph{area})
+and how many it puts in a row (its \emph{depth}). They pull against each other, and much of digital design
+is choosing where to sit between them. The adders of \cref{sec:comb-adders} are the classic case: the same
+sum can be computed with \(n\) cells in a row or with about \(n \log_2 n\) cells in \(\log_2 n\) rows.
+
 \section{Multiplexers and decoders}
+\label{sec:comb-mux}
+
+\paragraph{The multiplexer.} A \term{multiplexer} (\emph{mux}) chooses one of several inputs and passes
+it to its output. The smallest has two data inputs, \(a\) and \(b\), and a select input \(s\):
+\begin{equation}
+\label{eq:mux2}
+y = \overline{s}\,a + s\,b .
+\end{equation}
+When \(s = 0\) the first term is \(a\) and the second is zero, so \(y = a\); when \(s = 1\), \(y = b\).
+\Cref{fig:mux}(a) draws the equation as gates: an inverter, two AND gates and an OR. In CMOS it is cheaper
+still, two transmission gates (\cref{ch:cmos}), and in schematics it is drawn as the trapezoid of
+\cref{fig:mux}(b), the inputs on the wide side, each marked with the value of the select that picks it.
+
+A wider multiplexer chooses among \(2^k\) inputs with a \(k\)-bit select. It can be built as a tree of
+two-input ones: the first level uses the lowest select bit to choose within each pair, the next level uses
+the next bit to choose between pairs, and so on. \Cref{fig:mux}(b) is the four-input tree: three
+multiplexers, two levels. In general a \(2^k\)-input tree has \(2^k - 1\) two-input multiplexers in \(k\)
+levels.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[circuit logic US, every circuit symbol/.style={thick, fill=hprolight},
+                    dot/.style={circle, fill, inner sep=1.2pt}]
+  % (a) the two-input multiplexer as gates
+  \coordinate (A) at (0,2.0); \coordinate (B) at (0,0.6); \coordinate (S) at (0,-0.6);
+  \node[left] at (A) {\(a\)}; \node[left] at (B) {\(b\)}; \node[left] at (S) {\(s\)};
+  \node[not gate] (n) at (1.4,1.2) {};
+  \node[and gate, inputs=nn] (u) at (3.0,1.85) {};
+  \node[and gate, inputs=nn] (v) at (3.0,0.45) {};
+  \node[or gate, inputs=nn] (o) at (4.6,1.15) {};
+  \draw (A) -- (A -| u.input 1) -- (u.input 1);
+  \draw (n.output) -- ++(0.35,0) |- (u.input 2);
+  \draw (B) -- (B -| v.input 1);
+  \draw (S) -- ++(0.6,0) coordinate (sj) -- (S -| 2.2,0) |- (v.input 2);
+  \draw (sj) node[dot] {} |- (n.input);
+  \draw (u.output) -- ++(0.3,0) |- (o.input 1);
+  \draw (v.output) -- ++(0.3,0) |- (o.input 2);
+  \draw (o.output) -- ++(0.5,0) node[right] {\(y\)};
+  \node at (2.4,-1.4) {(a)};
+  % (b) a four-input multiplexer as a tree of two-input ones
+  \begin{scope}[xshift=8.0cm, yshift=0.6cm]
+    \pic (m0) at (0,1.2) {combmux};
+    \pic (m1) at (0,-0.8) {combmux};
+    \pic (m2) at (1.6,0.2) {combmux};
+    \foreach \k/\m/\p in {0/m0/i0, 1/m0/i1, 2/m1/i0, 3/m1/i1}
+      \draw (\m-\p) -- ++(-0.6,0) node[left] {\(x_\k\)};
+    \draw (m0-o) -- ++(0.3,0) |- (m2-i0);
+    \draw (m1-o) -- ++(0.3,0) |- (m2-i1);
+    \draw (m2-o) -- ++(0.5,0) node[right] {\(y\)};
+    \foreach \m/\s in {m0/0, m1/0, m2/1}
+      \draw (\m-s) -- ++(0,-0.25) node[below, font=\scriptsize, inner sep=1pt] {\(s_\s\)};
+    \node at (0.8,-2.0) {(b)};
+  \end{scope}
+\end{tikzpicture}
+\caption{(a) A two-input multiplexer, \(y = \overline{s}a + sb\), as gates. (b) A four-input multiplexer
+as a tree of two-input ones: the first level chooses within each pair by \(s_0\), the second between the
+pairs by \(s_1\).}
+\label{fig:mux}
+\end{figure}
+
+\paragraph{Every function is a multiplexer.} Put constants on a multiplexer's data inputs and drive its
+selects with variables, and it computes any function of those variables you like: a \(2^k\)-input
+multiplexer with the truth table of \(f(x_{k-1}, \dots, x_0)\) on its data inputs outputs \(f\), because the
+select picks exactly the row of the table that the variables name. The identity behind this is
+\term{Shannon's expansion},
+\begin{equation}
+\label{eq:shannon}
+f(x, \dots) = \overline{x}\, f(0, \dots) + x\, f(1, \dots) ,
+\end{equation}
+which is \cref{eq:mux2} with \(f(0,\dots)\) and \(f(1,\dots)\) as the data. This is not a curiosity: an
+FPGA's \term{look-up table} is exactly this, a small memory holding a truth table and a multiplexer tree
+reading it (\cref{ch:fpga}). A six-input LUT is a 64-input multiplexer whose data inputs are
+configuration bits.
+
+\paragraph{Wide words.} A processor chooses between words, not bits. A multiplexer of 32-bit words is 32
+bit multiplexers side by side, all driven by the same select. The select then has a fan-out of 32 or more,
+and a heavily loaded wire is a slow one (\cref{ch:delay}); in a real design the select is buffered, or
+copied into several flip-flops, each driving a share of the bits.
+
+\paragraph{The one-hot multiplexer.} Often the choice arrives already decoded: one wire per input, exactly
+one of them 1. This is a \term{one-hot} select. The multiplexer then needs no tree at all, only an AND gate
+per input and one wide OR:
+\begin{equation}
+\label{eq:aomux}
+y = h_0 x_0 + h_1 x_1 + \dots + h_{n-1} x_{n-1} .
+\end{equation}
+This \term{AND-OR multiplexer} is the shape a multiplexer takes when the select comes from comparisons:
+each comparison says ``this one'', and the AND-OR collects the winner. Its depth is one AND and an OR tree,
+\(1 + \lceil \log_2 n \rceil\) two-input gate levels, and no decoding of the select is needed in front.
+
+\begin{pitfall}
+An AND-OR multiplexer is only correct if its select really is one-hot. If two select bits are 1 it returns
+the OR of two inputs, a value that was never stored anywhere; if none is, it returns zero. Hardware that
+picks one-hot must guarantee it, typically with a priority encoder (\cref{sec:comb-encoders}) in front.
+\end{pitfall}
+
+\paragraph{The decoder.} A \term{decoder} turns a \(k\)-bit binary number into \(2^k\) wires, exactly one of
+which is 1: the one the number names. It is the binary-to-one-hot converter. Output \(j\) is the
+\term{minterm} for \(j\) (\cref{ch:boolean}), the AND of every input bit, true or inverted as \(j\)'s bits
+say. For two inputs,
+\[
+y_0 = \overline{a_1}\,\overline{a_0}, \quad y_1 = \overline{a_1}\,a_0, \quad
+y_2 = a_1\,\overline{a_0}, \quad y_3 = a_1\,a_0 .
+\]
+\Cref{fig:decoder} draws it: the inputs and their inverses run down as four rails, and each AND gate taps
+the two it needs. A decoder often has an \emph{enable} input as well, ANDed into every output, so that no
+output is 1 unless the enable is. A decoder with an enable is also a \term{demultiplexer}: treat the enable
+as data, and the address steers it to one of \(2^k\) outputs.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[circuit logic US, every circuit symbol/.style={thick, fill=hprolight},
+                    dot/.style={circle, fill, inner sep=1.1pt}]
+  % the inputs and their inverses as four vertical rails
+  \node[left] at (0,0.4) {\(a_1\)};
+  \node[left] at (0,-0.6) {\(a_0\)};
+  \node[not gate] (n1) at (1.4,-1.6) {};
+  \node[not gate] (n0) at (1.4,-2.6) {};
+  \foreach \x/\what in {2.4/a1t, 2.9/a1n, 3.4/a0t, 3.9/a0n} \coordinate (\what) at (\x,0);
+  \draw (0,0.4) -- (a1t |- 0,0.4);
+  \draw (0.4,0.4) node[dot] {} |- (n1.input);
+  \draw (n1.output) -- (a1n |- n1.output);
+  \draw (0,-0.6) -- (a0t |- 0,-0.6);
+  \draw (0.7,-0.6) node[dot] {} |- (n0.input);
+  \draw (n0.output) -- (a0n |- n0.output);
+  \foreach \what/\top/\name in {a1t/0.4/{a_1}, a1n/-1.6/{\overline{a_1}}, a0t/-0.6/{a_0},
+                                a0n/-2.6/{\overline{a_0}}}
+    \draw (\what |- 0,\top) -- (\what |- 0,-7.5) node[below, font=\scriptsize] {\(\name\)};
+  % the four AND gates, one per minterm
+  \foreach \j/\y/\first/\second in {3/-3.4/a1t/a0t, 2/-4.6/a1t/a0n, 1/-5.8/a1n/a0t, 0/-7.0/a1n/a0n} {
+    \node[and gate, inputs=nn] (g\j) at (5.4,\y) {};
+    \draw (\first |- g\j.input 1) node[dot] {} -- (g\j.input 1);
+    \draw (\second |- g\j.input 2) node[dot] {} -- (g\j.input 2);
+    \draw (g\j.output) -- ++(0.6,0) node[right] {\(y_\j\)};
+  }
+\end{tikzpicture}
+\caption{A two-to-four decoder. The inputs and their inverses run down as rails; each AND gate takes one
+from each pair, so each output is one minterm, and exactly one output is 1.}
+\label{fig:decoder}
+\end{figure}
+
+A decoder of \(k\) inputs needs \(2^k\) AND gates of \(k\) inputs each, and a gate of many inputs is slow
+(\cref{ch:cmos}). Large decoders are therefore built in two steps. \term{Predecoding} splits the address into
+groups of two or three bits, decodes each group into four or eight wires, and then lets each final output
+AND one wire from each group. A 6-to-64 decoder, for instance, becomes three 2-to-4 predecoders (twelve
+wires) and 64 three-input AND gates. The row decoder of every memory array in \cref{ch:memories} is built
+this way.
+
+\begin{example}
+Since every output of a decoder is a minterm, a decoder and an OR gate compute any function: OR together
+the minterms where the function is 1. Take the carry of a full adder, \(c_{\text{out}} = ab + ac + bc\),
+the majority of three bits. Its truth table is 1 in rows 3, 5, 6 and 7 (reading \(abc\) as a binary
+number), so with a 3-to-8 decoder on \(a, b, c\),
+\[
+c_{\text{out}} = y_3 + y_5 + y_6 + y_7 .
+\]
+This is wasteful for one function, but if the same three inputs feed several functions, one decoder serves
+them all, each function costing only its OR gate. A read-only memory is built exactly this way: a decoder,
+and one wide OR per output bit.
+\end{example}
 
 \section{Encoders and priority encoders}
+\label{sec:comb-encoders}
+
+\paragraph{The encoder.} An \term{encoder} is a decoder backwards: it turns \(2^k\) one-hot wires into the
+\(k\)-bit number of the wire that is 1. Bit \(j\) of the number is 1 when the active wire's index has bit
+\(j\) set, so each output bit is simply the OR of the inputs whose indices have that bit. For eight inputs,
+\[
+e_0 = x_1 + x_3 + x_5 + x_7, \qquad e_1 = x_2 + x_3 + x_6 + x_7, \qquad e_2 = x_4 + x_5 + x_6 + x_7 .
+\]
+Three OR gates of four inputs, nothing else. But the encoder trusts its input. If \(x_3\) and \(x_4\) are
+both 1 it outputs \(011_2\) ORed with \(100_2\), that is \(111_2\), the number of a wire that is 0; if no
+input is 1 it outputs zero, which looks exactly like ``input 0 is active''. A useful encoder must say what
+it does in both cases.
+
+\paragraph{The priority encoder.} A \term{priority encoder} accepts any input pattern. It outputs the
+index of the \emph{first} 1, by a fixed order of priority (the highest index, say), and a separate
+\term{valid} bit that says whether any input was 1 at all. With four inputs and \(x_3\) first:
+
+\begin{center}
+\begin{tabular}{cccc@{\hspace{2em}}ccc}
+\toprule
+\(x_3\) & \(x_2\) & \(x_1\) & \(x_0\) & \(e_1\) & \(e_0\) & valid \\
+\midrule
+1 & \(-\) & \(-\) & \(-\) & 1 & 1 & 1 \\
+0 & 1 & \(-\) & \(-\) & 1 & 0 & 1 \\
+0 & 0 & 1 & \(-\) & 0 & 1 & 1 \\
+0 & 0 & 0 & 1 & 0 & 0 & 1 \\
+0 & 0 & 0 & 0 & \(-\) & \(-\) & 0 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The dashes are don't-cares (\cref{ch:boolean}): once a higher input is 1, the lower ones do not matter.
+Reading the equations off the table,
+\[
+e_1 = x_3 + x_2, \qquad e_0 = x_3 + \overline{x_2}\, x_1, \qquad \text{valid} = x_3 + x_2 + x_1 + x_0 .
+\]
+
+For many inputs the cleanest way to think of a priority encoder is in two steps. First, turn the input into
+a one-hot word that keeps only its first 1: input \(i\) survives if it is 1 and no input of higher
+priority is,
+\[
+h_i = x_i \cdot \overline{(x_{n-1} + x_{n-2} + \dots + x_{i+1})} .
+\]
+Second, encode \(h\) with a plain encoder, which is now safe. The first step needs, for every \(i\), the OR
+of all the inputs above it. Those ORs are the \emph{prefixes} of the input under the operation OR, and
+computing all the prefixes of a word quickly is the same problem as computing all the carries of an
+addition. \Cref{sec:comb-adders} solves it once for both: \(\log_2 n\) levels suffice.
+
+Often the one-hot word is itself the answer. A circuit that must pick one of several requesters, an
+\term{arbiter}, wants exactly \(h\): a grant wire for each requester, at most one of them 1, ready to drive
+an AND-OR multiplexer that fetches the winner's data. A priority encoder is a \emph{fixed-priority
+arbiter}; one that rotates its priority after each grant, so that no requester waits forever, is a
+\term{round-robin arbiter}.
+
+\begin{keyidea}
+Two's complement arithmetic isolates the lowest 1 of a word in one step: \(x \mathbin{\&} (-x)\). Negating
+inverts every bit and adds one, and the added one ripples up through the inverted low zeros (now ones)
+until it meets the inverted lowest 1 (now a zero), which it sets; every bit above is inverted, so the AND
+with \(x\) clears it. For \(x = 0110\,1000_2\), \(-x = 1001\,1000_2\) and \(x \mathbin{\&} (-x) =
+0000\,1000_2\). On an FPGA the negation runs on the fast carry chain (\cref{ch:fpga}), so this is a good way
+to build a wide lowest-first pick.
+\end{keyidea}
+
+\begin{inhpro}
+When several of the loads waiting in HPro's load queue are ready to try again, the queue retries one a
+clock. Its choice, in \signal{rtl/core/load\_queue.sv}, is a priority encoder in two levels: a ready load
+that must be the oldest (a \emph{head access}) first, and otherwise the lowest-numbered ready entry. The
+store queue, searched by a load for the youngest older store that overlaps it, picks that store one-hot,
+its entries' ages compared a clock ahead from flip-flops (\signal{docs/book/12-loads-stores.md}).
+\end{inhpro}
 
 \section{Comparators}
+\label{sec:comb-compare}
+
+\paragraph{Equality.} Two bits are equal when their XOR is 0, so two \(n\)-bit words are equal when every
+bitwise XOR is 0:
+\begin{equation}
+\label{eq:equal}
+(A = B) \;=\; \overline{(a_{n-1} \oplus b_{n-1}) + \dots + (a_1 \oplus b_1) + (a_0 \oplus b_0)} .
+\end{equation}
+That is a row of XOR gates and a NOR tree, or equally a row of XNOR gates and an AND tree
+(\cref{fig:equal}). Its depth is one XOR and \(\lceil\log_2 n\rceil\) levels of two-input gates. Equality
+comparators are everywhere in a processor: cache tags against an address (\cref{ch:caches}), a register
+number against the destinations of the instructions in flight (\cref{ch:outoforder}), and every entry of a
+content-addressable memory against a key (\cref{ch:memories}). Comparing with a \emph{constant} is cheaper
+still: no XOR is needed, only an AND of the bits, each taken true or inverted as the constant says. That is
+one decoder output.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[circuit logic US, every circuit symbol/.style={thick, fill=hprolight},
+                    circuit symbol unit=10pt, lbl/.style={font=\footnotesize, inner sep=1pt}]
+  \foreach \i/\y in {3/3.3, 2/1.9, 1/0.5, 0/-0.9} {
+    \node[xnor gate, inputs=nn] (x\i) at (1.6,\y) {};
+    \draw (x\i.input 1) -- ++(-0.8,0) node[left, lbl] {\(a_\i\)};
+    \draw (x\i.input 2) -- ++(-0.8,0) node[left, lbl] {\(b_\i\)};
+  }
+  \node[and gate, inputs=nnnn] (all) at (4.4,1.2) {};
+  \foreach \i/\k/\d in {3/1/0.9, 2/2/0.5, 1/3/0.5, 0/4/0.9}
+    \draw (x\i.output) -- ++(\d,0) |- (all.input \k);
+  \draw (all.output) -- ++(0.6,0) node[right] {\(A = B\)};
+\end{tikzpicture}
+\caption{A four-bit equality comparator: an XNOR per bit (1 when the bits agree) and an AND of them all.
+A wide comparator replaces the AND by a tree.}
+\label{fig:equal}
+\end{figure}
+
+\paragraph{Magnitude.} Is \(A < B\)? For unsigned numbers, subtract: \(A - B = A + \overline{B} + 1\)
+produces a carry out of 1 exactly when no borrow was needed, that is when \(A \ge B\)
+(\cref{ch:arithmetic}). So the carry out of an adder, inverted, is \(A < B\), and a comparator costs one
+adder whose sum is thrown away. This is what \insn{cmp} does.
+
+There is also a direct construction, and it is worth seeing because of its shape. Compare from the top:
+\(A > B\) if, at the most significant place where the two words differ, \(A\) has the 1. Split each word into
+a high half \(H\) and a low half \(L\), and let \(\mathit{gt}\) and \(\mathit{eq}\) be the two halves'
+answers. Then
+\begin{equation}
+\label{eq:compare}
+\mathit{gt}_{HL} = \mathit{gt}_H + \mathit{eq}_H \, \mathit{gt}_L ,
+\qquad
+\mathit{eq}_{HL} = \mathit{eq}_H \, \mathit{eq}_L .
+\end{equation}
+The whole word is greater if its high half is, or if the high halves tie and the low half is greater. For
+single bits \(\mathit{gt}_i = a_i \overline{b_i}\) and \(\mathit{eq}_i = \overline{a_i \oplus b_i}\), and
+applying \cref{eq:compare} as a tree gives the answer in \(\log_2 n\) levels. Look at the form:
+\(\mathit{gt}\) plays the part of a carry's \emph{generate} and \(\mathit{eq}\) of its \emph{propagate}.
+A comparison is an addition in disguise, and \cref{sec:comb-adders} makes it fast in the same way.
+
+\paragraph{Signed comparison.} Two's complement (\cref{ch:numbers}) orders negative numbers above positive
+ones when their bits are read as unsigned: \(-3\) on eight bits is \texttt{FDh}, larger than \texttt{05h}.
+Inverting both sign bits fixes the order. It adds \(2^{n-1}\) to both numbers modulo \(2^n\), which maps
+\(-2^{n-1} \dots 2^{n-1}-1\) onto \(0 \dots 2^n - 1\) in order, and then an unsigned comparator gives the
+signed answer: \texttt{FDh} becomes \texttt{7Dh} and \texttt{05h} becomes \texttt{85h}, and indeed
+\(\texttt{7Dh} < \texttt{85h}\). A processor that compares by subtracting gets the same answer from the
+flags: after \insn{cmp}, \(A < B\) signed exactly when the sign flag differs from the overflow flag
+(\cref{sec:flags}), which is the condition \insn{jl} tests.
 
 \section{Adders: ripple, carry-lookahead, prefix}
+\label{sec:comb-adders}
+
+\Cref{ch:arithmetic} reduced addition to one recurrence. Each column \(i\) has a \term{generate}
+\(g_i = a_i b_i\) and a \term{propagate} \(p_i = a_i \oplus b_i\), and
+\begin{equation}
+\label{eq:comb-carry}
+c_{i+1} = g_i + p_i \, c_i , \qquad s_i = p_i \oplus c_i .
+\end{equation}
+Everything about a fast adder is in how it evaluates the carries. The sums then cost one XOR each.
+
+\paragraph{Ripple carry.} Evaluate \cref{eq:comb-carry} column by column, as written: each carry is an AND
+and an OR after the one below it. This is the \term{ripple-carry adder} of \cref{ch:arithmetic}, with
+\(n\) full adders and a worst-case path through all of them, about \(2n\) gate levels. Its area is the
+smallest possible, and its delay grows linearly with the width: a 32-bit ripple adder is roughly 64 gates
+deep.
+
+\subsection{Carry-lookahead}
+
+Instead of waiting for \(c_i\), substitute it. Unrolling \cref{eq:comb-carry} for four columns, with
+\(c_0\) the carry in,
+\begin{align*}
+c_1 &= g_0 + p_0 c_0 \\
+c_2 &= g_1 + p_1 g_0 + p_1 p_0 c_0 \\
+c_3 &= g_2 + p_2 g_1 + p_2 p_1 g_0 + p_2 p_1 p_0 c_0 \\
+c_4 &= g_3 + p_3 g_2 + p_3 p_2 g_1 + p_3 p_2 p_1 g_0 + p_3 p_2 p_1 p_0 c_0 .
+\end{align*}
+Each carry is now a sum of products of the \(g\)'s, \(p\)'s and \(c_0\): two gate levels, an AND and an OR,
+whatever the column. Read each term as a sentence: \(c_3\) is 1 if column 2 generates, or column 1
+generates and column 2 propagates it, or column 0 generates and columns 1 and 2 propagate it, or the carry
+in arrives and columns 0 to 2 all propagate it. This is a \term{carry-lookahead} unit. The price is in the
+gates: the products grow with the width, and \(c_4\) already needs an AND of five inputs and an OR of five.
+CMOS gates of more than four or so inputs are slow (\cref{ch:cmos}), so lookahead is done in blocks of
+four.
+
+The last line also says something about the block as a whole. Write it as
+\begin{equation}
+\label{eq:blockgp}
+c_4 = G_{3:0} + P_{3:0}\, c_0, \qquad
+G_{3:0} = g_3 + p_3 g_2 + p_3 p_2 g_1 + p_3 p_2 p_1 g_0, \qquad
+P_{3:0} = p_3 p_2 p_1 p_0 .
+\end{equation}
+\(G_{3:0}\) is the block's own generate, 1 when the four columns produce a carry out by themselves, and
+\(P_{3:0}\) its propagate, 1 when a carry into the block would pass all the way through. A block of four
+columns behaves, to the carry, exactly like a single column. \Cref{fig:cla} shows the 4-bit
+\term{carry-lookahead block}: four bit cells make \(g_i\) and \(p_i\), the lookahead logic returns
+\(c_1, c_2, c_3\) to them for their sums, and hands \(G_{3:0}\) and \(P_{3:0}\) on.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[>={Stealth[length=1.6mm]}, lbl/.style={font=\scriptsize}]
+  \foreach \i/\x in {3/0, 2/3.0, 1/6.0, 0/9.0} {
+    \node[block, minimum width=22mm] (cell\i) at (\x,0) {bit \i};
+    \draw[->] ([xshift=-6mm]cell\i.north) ++(0,0.7) node[above, lbl] {\(a_\i\)} -- ++(0,-0.7);
+    \draw[->] ([xshift=-1mm]cell\i.north) ++(0,0.7) node[above, lbl] {\(b_\i\)} -- ++(0,-0.7);
+    \draw[->] ([xshift=5mm]cell\i.north) -- ++(0,0.7) node[above, lbl] {\(s_\i\)};
+    \draw[->] ([xshift=-6mm]cell\i.south) -- ++(0,-1.1) node[pos=0.45, left, lbl, inner sep=1pt] {\(g_\i\)};
+    \draw[->] ([xshift=-1mm]cell\i.south) -- ++(0,-1.1) node[pos=0.45, right, lbl, inner sep=1pt] {\(p_\i\)};
+  }
+  \node[block, minimum width=118mm, minimum height=10mm, anchor=north] (cla) at (4.5,-1.5)
+    {carry-lookahead logic: \(c_1, c_2, c_3\) and the block's \(G_{3:0}, P_{3:0}\)};
+  \foreach \i in {3, 2, 1}
+    \draw[->, hpro, thick] ([xshift=6mm]cell\i.south |- cla.north) -- ([xshift=6mm]cell\i.south)
+      node[pos=0.55, right, lbl, inner sep=1pt] {\(c_\i\)};
+  % the carry in: to the lookahead logic and up to bit 0
+  \draw[->] (11.4,-1.3) node[right, lbl] {\(c_0\)} -- ([xshift=6mm]cell0.south |- 0,-1.3)
+    -- ([xshift=6mm]cell0.south);
+  \draw[->] (10.9,-1.3) node[circle, fill, inner sep=1.1pt] {} -- (10.9,0 |- cla.north);
+  \draw[->] ([xshift=-10mm]cla.south) -- ++(0,-0.7) node[below, lbl] {\(G_{3:0}\)};
+  \draw[->] ([xshift=10mm]cla.south) -- ++(0,-0.7) node[below, lbl] {\(P_{3:0}\)};
+\end{tikzpicture}
+\caption{A 4-bit carry-lookahead block. Each bit cell computes its column's generate and propagate, and
+later its sum \(s_i = p_i \oplus c_i\). The lookahead logic computes the three inner carries in two gate
+levels, and the block's own generate and propagate, with which a second level of lookahead treats the
+whole block as one column.}
+\label{fig:cla}
+\end{figure}
+
+Blocks of blocks follow. Sixteen columns are four 4-bit blocks, and a second lookahead unit, identical to
+the first, takes the four blocks' \(G\) and \(P\) and computes the carries into blocks 1, 2 and 3:
+\(c_4\), \(c_8\) and \(c_{12}\). Each block then computes its inner carries from its own carry in. Counting
+gate levels on the slowest path: one for the \(g_i\) and \(p_i\), two for each block's \(G\) and \(P\), two
+for the second level's \(c_4\), \(c_8\), \(c_{12}\), two for the inner carries, and one for the sum's XOR,
+about eight in all, against more than 30 for a 16-bit ripple. A third level makes 64 columns, and each
+further factor of four in width costs about four more levels: the delay grows as \(\log_4 n\).
+
+\begin{example}
+Add \(A = 0110\,1011_2\) (107) and \(B = 0011\,0110_2\) (54) with two 4-bit lookahead blocks and no carry
+in. Column by column, from bit 7 down to bit 0,
+\[
+g = a \mathbin{\&} b = 0010\,0010_2, \qquad p = a \oplus b = 0101\,1101_2 .
+\]
+The low block has \(g_{3:0} = 0010\) and \(p_{3:0} = 1101\). Its \(G_{3:0} = g_3 + p_3 g_2 + p_3 p_2 g_1 +
+p_3 p_2 p_1 g_0 = 0 + 0 + 1\cdot1\cdot1 + 0 = 1\): column 1 generates, and columns 2 and 3 propagate, so the
+low block sends a carry out, \(c_4 = 1\), whatever comes in. The high block has \(g_{7:4} = 0010\) and
+\(p_{7:4} = 0101\); since \(p_7 = 0\), \(G_{7:4} = g_7 = 0\) and \(P_{7:4} = 0\), so \(c_8 = 0\): no carry
+out. Inside the blocks the carries are \(c_1 = 0\) and \(c_2 = c_3 = \dots = c_7 = 1\), and the sums
+\(s_i = p_i \oplus c_i\) give \(1010\,0001_2 = 161\). The carry made in column 1 travelled up to column 7,
+yet no gate waited for it column by column.
+\end{example}
+
+\subsection{The carry as a prefix}
+
+Look again at \cref{eq:blockgp}. A block's \((G, P)\) is computed from its columns' \((g, p)\) by the same
+rule that makes a carry from a column's \(g\), \(p\) and the carry below. Define, for a high group \(h\) and
+the low group \(l\) just below it, the operator
+\begin{equation}
+\label{eq:dot}
+(G_h, P_h) \circ (G_l, P_l) = (G_h + P_h G_l,\; P_h P_l) .
+\end{equation}
+The pair on the right is the \((G, P)\) of the two groups joined. Why this works is seen best by asking what
+a group does to a carry: it turns a carry in \(c\) into a carry out \(G + P c\). Passing \(c\) through the
+low group and then the high one gives
+\[
+G_h + P_h (G_l + P_l c) = (G_h + P_h G_l) + (P_h P_l)\, c ,
+\]
+a function of the same form, with the \((G, P)\) of \cref{eq:dot}. So \(\circ\) is the composition of the
+groups' functions, and composition of functions is \emph{associative}: \((x \circ y) \circ z = x \circ (y
+\circ z)\). It is not commutative, since the order of the columns matters.
+
+\begin{keyidea}
+Associativity is the whole trick. Every carry is a \term{prefix} of the columns under \(\circ\):
+\[
+c_{i+1} = G \text{ of } (g_i, p_i) \circ (g_{i-1}, p_{i-1}) \circ \dots \circ (g_0, p_0) \circ (c_0, 0)
+\]
+(the carry in behaves as a column below column 0 that generates \(c_0\)). Because \(\circ\) is associative,
+the terms can be combined in any grouping, in particular as a balanced tree, so each carry takes
+\(\log_2 n\) levels of \(\circ\) cells. A network that computes all \(n\) prefixes at once, sharing the
+partial results, is a \term{parallel prefix} network, and an adder built on one is a \term{prefix adder}.
+The same networks compute the prefixes of any associative operator: the ORs a priority encoder needs, the
+comparisons of \cref{eq:compare}, the XORs of a Gray-code converter (\cref{ch:sequential}).
+\end{keyidea}
+
+A \(\circ\) cell is an AND-OR and an AND, two gate levels. Each network below is drawn the same way
+(\cref{fig:prefix}): one column per bit, the most significant on the left, the \((g_i, p_i)\) entering at
+the top and the prefixes \((G_{i:0}, P_{i:0})\) leaving at the bottom. A dot is a \(\circ\) cell that
+combines the value coming down its own column with the value arriving on the diagonal line from a column to
+its right; a column with no dot at a level passes its value down unchanged. The networks differ in three
+numbers: the levels (the delay), the cells (the area), and the fan-out of the busiest cell and the length of
+the longest wire (which turn into delay too, \cref{ch:delay}).
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=4.4mm, y=7.5mm, cell/.style={circle, fill=hpro, inner sep=1.6pt},
+                    lbl/.style={font=\scriptsize}]
+  % one network: \combnet{xoffset}{levels}{list of level/column/source}{name}{levels and cells}
+  \newcommand{\combnet}[5]{
+    \begin{scope}[xshift=#1]
+      \foreach \i in {0,...,7} {
+        \node[lbl] at (-\i, 0.7) {\i};
+        \draw[black!55] (-\i, 0.35) -- (-\i, -#2-0.4);
+        \draw[-{Stealth[length=1.2mm]}, black!55] (-\i, -#2-0.4) -- (-\i, -#2-0.8);
+      }
+      \foreach \lv/\i/\s in {#3} {
+        \draw[thick, hpro] (-\s, -\lv+1) -- (-\i, -\lv);
+        \node[cell] at (-\i, -\lv) {};
+      }
+      \node[lbl, anchor=north, align=center] at (-3.5, -6.0) {#4\\#5};
+    \end{scope}
+  }
+  \combnet{0mm}{3}{1/1/0, 1/2/1, 1/3/2, 1/4/3, 1/5/4, 1/6/5, 1/7/6,
+              2/2/0, 2/3/1, 2/4/2, 2/5/3, 2/6/4, 2/7/5,
+              3/4/0, 3/5/1, 3/6/2, 3/7/3}{(a) Kogge--Stone}{3 levels, 17 cells}
+  \combnet{47mm}{3}{1/1/0, 1/3/2, 1/5/4, 1/7/6,
+               2/2/1, 2/3/1, 2/6/5, 2/7/5,
+               3/4/3, 3/5/3, 3/6/3, 3/7/3}{(b) Sklansky}{3 levels, 12 cells}
+  \combnet{94mm}{5}{1/1/0, 1/3/2, 1/5/4, 1/7/6,
+               2/3/1, 2/7/5,
+               3/7/3,
+               4/5/3,
+               5/2/1, 5/4/3, 5/6/5}{(c) Brent--Kung}{5 levels, 11 cells}
+\end{tikzpicture}
+\caption{Three parallel prefix networks for 8 bits, bit 7 on the left. Each dot is a \(\circ\) cell
+combining the value in its column with the one arriving on its diagonal; at the bottom, column \(i\) holds
+\((G_{i:0}, P_{i:0})\). Kogge--Stone doubles the span of every column at every level; Sklansky doubles the
+size of solved blocks, at the cost of fan-out; Brent--Kung builds a tree up and then fills in the gaps
+going down.}
+\label{fig:prefix}
+\end{figure}
+
+\paragraph{Kogge--Stone.} At level \(k\) (counting from 0), every column \(i \ge 2^k\) combines its value
+with that of column \(i - 2^k\). After level 0 each column holds the prefix of 2 columns, after level 1 of 4,
+after level \(k\) of \(2^{k+1}\), so \(\log_2 n\) levels finish the job. Every cell drives at most two
+others, the fan-out is minimal and the levels the fewest possible. The cost is area and wire: \(n \log_2 n
+- n + 1\) cells (129 for 32 bits), and at the last level wires that span half the adder, \(n/2\) of them
+side by side. The \term{Kogge--Stone adder} (Kogge and Stone, 1973) is the classic fast adder of
+high-performance processors.
+
+\paragraph{Sklansky.} Divide and conquer: solve the low half and the high half separately, then combine
+the low half's final prefix into every column of the high half. Applied recursively, level \(k\) has
+\(n/2\) cells, each combining a column with the top of the solved block of \(2^k\) columns just below its
+own block. It too takes \(\log_2 n\) levels, with fewer cells, \((n/2)\log_2 n\) (80 for 32 bits), and
+short, regular wiring. But the top of the low half must drive \(n/2\) cells at the last level, and a
+heavily loaded output is slow; the \term{Sklansky adder} (1960) needs buffering to keep that fan-out from
+costing what the levels saved.
+
+\paragraph{Brent--Kung.} First a tree going up: combine pairs, then pairs of pairs, as a reduction; that
+gives the prefixes of columns \(1, 3, 7, 15, \dots\) in \(\log_2 n\) levels with \(n - 1\) cells. Then a tree
+going down fills in the columns between, in \(\log_2 n - 1\) more levels. The \term{Brent--Kung adder}
+(Brent and Kung, 1982) has the fewest cells, \(2n - 2 - \log_2 n\) (57 for 32 bits), small fan-out and
+short wires, at the price of nearly twice the levels, \(2\log_2 n - 1\).
+
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+network & levels & cells & fan-out, wiring \\
+\midrule
+ripple (serial) & \(n - 1\) & \(n - 1\) & 2, local \\
+Kogge--Stone & \(\log_2 n\) & \(n\log_2 n - n + 1\) & 2, many long wires \\
+Sklansky & \(\log_2 n\) & \((n/2)\log_2 n\) & up to \(n/2\), few wires \\
+Brent--Kung & \(2\log_2 n - 1\) & \(2n - 2 - \log_2 n\) & small, few wires \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+These three are the corners of a space. Real adders mix them: the \emph{Han--Carlson} adder does
+Kogge--Stone on the odd columns only and fills in the even ones with one extra level, halving the wires;
+others use Sklansky's structure with limited fan-out, or Kogge--Stone in the middle of a Brent--Kung. All of
+them end the same way: the carries \(c_{i+1} = G_{i:0}\) (with the carry in folded in as above), and one
+XOR per sum bit.
+
+\paragraph{Carry-select.} One more idea, older than prefix networks and useful far beyond adders. The high
+half of a sum depends on the low half only through one bit, the carry between them. So compute the high
+half twice, once assuming a carry in of 0 and once of 1, while the low half works out the real carry, and
+then choose with a multiplexer. This \term{carry-select adder} spends area (a second high half) to take
+the high half's carry chain off the critical path. Its general form, computing every outcome of a late
+decision in advance and choosing at the end, is one of the most used tools of timing work
+(\cref{ch:timing}).
+
+\begin{inhpro}
+HPro's timing work on the ZU7EV used exactly this pattern again and again. Its design notes
+(\signal{docs/book/20-area-timing.md}) sum up the fixes that took the core from 53.8 to 120.5~MHz with the
+same clocks for every instruction: ``steps that ran in a row are made side by side, and one is chosen at
+the end''. Among the examples are \insn{fst}'s rounding (each way rounded, the increment made beside the
+round-up) and \insn{fild}'s leading zeros, counted beside the negation instead of after it.
+\end{inhpro}
+
+\paragraph{Adders in an FPGA.} An FPGA changes the arithmetic of this section. Its carry chain
+(\cref{ch:fpga}) is a ripple adder, but one whose carry multiplexers are hard-wired side by side in
+dedicated, very short wiring, much faster per column than a LUT and a trip through general routing. Each
+level of a prefix network built from LUTs costs a LUT and a route, so for the widths of a processor the
+carry chain usually wins, and synthesis tools map \texttt{a + b} onto it. The prefix ideas still matter in
+an FPGA, but for the other prefix problems: priority picks, comparisons of many words, and anything that
+cannot be phrased as an addition.
 
 \section{Barrel shifters}
+\label{sec:comb-shift}
+
+\Cref{ch:arithmetic} introduced the \term{barrel shifter}, which shifts a word by any amount in one step:
+\(\log_2 n\) layers of two-input multiplexers, layer \(k\) shifting by \(2^k\) places or not as bit \(k\) of
+the count says. Since the count's bits are its binary digits, the layers together shift by any amount from
+0 to \(n - 1\). A 32-bit shifter has five layers of 32 multiplexers, 160 in all, and a depth of five
+multiplexers. This is the \term{logarithmic shifter}; \cref{fig:shifter} draws one for four bits at the
+level of its multiplexers.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[dot/.style={circle, fill, inner sep=1.1pt}, lbl/.style={font=\scriptsize}]
+  % bit i in the column at x = 1.8 (3 - i), bit 3 on the left; layer 1 at y = 2, layer 2 at y = 0.3
+  \foreach \i in {0,...,3} \coordinate (c\i) at ({1.8*(3-\i)}, 0);
+  \coordinate (c4) at (-1.8, 0);
+  % the select lines, drawn first: each passes behind its layer's multiplexers
+  \draw[hpro] (-2.6, 2.0) node[left, black, lbl, align=right] {\(k_0\)\\(by 1)} -- (5.3, 2.0);
+  \draw[hpro] (-2.6, 0.3) node[left, black, lbl, align=right] {\(k_1\)\\(by 2)} -- (5.3, 0.3);
+  \foreach \i in {0,...,3} {
+    \pic (a\i) at ($(c\i) + (0, 2.0)$) {combmuxd};
+    \pic (b\i) at ($(c\i) + (0, 0.3)$) {combmuxd};
+    % straight down: bit i into the 0 inputs
+    \draw ($(c\i) + (0.3, 3.2)$) node[above] {\(x_\i\)} -- (a\i-i0);
+    \draw (a\i-o) -- ++(0, -0.35) -| (b\i-i0);
+    \draw[-{Stealth[length=1.4mm]}] (b\i-o) -- ++(0, -0.5) node[below] {\(y_\i\)};
+  }
+  % the fill bit, a column to the left of bit 3
+  \draw ($(c4) + (0.3, 3.2)$) node[above] {fill} -- ($(c4) + (0.3, 1.0)$);
+  % layer 1: bit i's 1 input from bit i+1 (or the fill)
+  \foreach \i in {0,...,3} {
+    \pgfmathtruncatemacro{\j}{\i+1}
+    \draw ($(c\j) + (0.3, 2.75)$) node[dot] {} -- (a\i-i1);
+  }
+  % layer 2: bit i's 1 input from the first layer's bit i+2 (or the fill)
+  \foreach \i in {0,1} {
+    \pgfmathtruncatemacro{\j}{\i+2}
+    \draw ($(c\j) + (0.3, 1.0)$) node[dot] {} -- (b\i-i1);
+  }
+  \draw ($(c4) + (0.3, 1.0)$) node[dot] {} -- (b3-i1);
+  \draw ($(c4) + (0.3, 1.0)$) -- (b2-i1);
+\end{tikzpicture}
+\caption{A 4-bit logarithmic shifter, shifting right by \(k = 2k_1 + k_0\). Each layer's multiplexers share
+one select line. The first layer takes each bit from straight above (input 0) or from one column to the
+left (input 1); the second from straight above or from two columns to the left. Where there is no column
+to the left, the \emph{fill} bit enters: 0 for a logical shift, the sign \(x_3\) for an arithmetic one.}
+\label{fig:shifter}
+\end{figure}
+
+\paragraph{What enters at the end.} A right shift needs bits to shift in at the top, and the three kinds of
+shift differ only there. A logical shift (\insn{shr}) fills with zeros, an arithmetic shift (\insn{sar})
+with copies of the sign bit, and a rotation (\insn{ror}) with the bits that fell off the bottom, so that
+the multiplexer of bit \(i\) at layer \(k\) takes bit \((i + 2^k) \bmod n\). A left shift is a right shift
+of the bit-reversed word, reversed back; reversing is only wiring, so one shifter with multiplexers on its
+input and output serves both directions.
+
+A neat way to get every kind of shift from a single \term{rotator} is to rotate and then mask. Shifting
+right by \(k\) is rotating right by \(k\) and then clearing the top \(k\) bits, the ones that wrapped
+around. The mask, \(k\) zeros above \(n-k\) ones, is a \term{thermometer code}: a decoder of \(k\) followed
+by a prefix OR (\cref{sec:comb-encoders}), computed beside the rotator, not after it. An arithmetic shift
+then ORs in the sign under the inverted mask.
+
+\paragraph{The funnel.} The most general form is the \term{funnel shifter}: place two words side by side
+as one of \(2n\) bits and take a window of \(n\) bits starting at any position. With the same word twice it
+rotates; with zeros or sign copies in the upper word it shifts right; with two different words it performs
+the x86's double shifts, \insn{shrd} and \insn{shld}, which shift one register while filling from another.
+\insn{rcr} and \insn{rcl} rotate through the carry flag, a rotation of \(n + 1\) bits.
+
+\paragraph{Area against depth again.} The logarithmic shifter is not the only shape. A \term{crossbar
+shifter} gives each output bit its own \(n\)-input multiplexer, selected by the decoded count: one level of
+(wide) multiplexing, but \(n^2\) switches. In CMOS with transmission gates the crossbar can be fast, and
+for small \(n\) compact; for 32 or 64 bits the logarithmic shifter's \(n\log_2 n\) wins. On an FPGA, a
+six-input LUT is a four-input multiplexer (two selects, four data), so a shifter can do two layers per LUT
+level, and a 32-bit shifter needs three LUT levels instead of five.
+
+\begin{example}
+Shift \(1011\,0100_2\) arithmetically right by \(3 = 011_2\) on eight bits. The number is \texttt{B4h},
+\(-76\) in two's complement. Bit 0 of the count is 1, so the first layer shifts by one, filling with the
+sign: \(1101\,1010_2\) (\(-38\)). Bit 1 is 1, so the second layer shifts by two: \(1111\,0110_2\)
+(\(-10\)). Bit 2 is 0, so the third layer passes it on. The result, \(-10\), is \(-76/8 = -9.5\) rounded
+towards minus infinity, as \insn{sar} promises.
+\end{example}
+
+\begin{pitfall}
+The x86 uses only the low five bits of a shift or rotate count for 8-, 16- and 32-bit operands (since the
+80286; the 8086 used the whole of \signal{CL}). Shifting a 32-bit register by 33 shifts it by 1, not to
+zero. Hardware gets this for free, since the shifter has only five count inputs; a model written in C must
+mask the count itself, because shifting a 32-bit integer by 32 or more is undefined in C.
+\end{pitfall}
 
 \section{Leading-zero counters and normalizers}
+\label{sec:comb-lzc}
 
+A floating-point result must be \emph{normalized} (\cref{ch:floating}): its significand shifted left until
+its leading 1 is at the top, and its exponent reduced by the same amount. The amount is the number of
+zeros above the leading 1, its \term{leading-zero count}. The x86's \insn{bsr} (bit scan reverse, from the
+80386) returns the position of the highest 1, which on \(n\) bits is \(n - 1\) minus the leading-zero count;
+\insn{bsf} the position of the lowest.
+
+\paragraph{A priority encoder by another name.} The position of the highest 1 is what a priority encoder
+with the top bit first computes (\cref{sec:comb-encoders}), so a leading-zero counter is a priority encoder
+whose output is subtracted from \(n - 1\), or, more simply, one whose inputs are numbered from the top.
+But there is a neater recursive construction that needs no adder at all.
+
+\paragraph{The tree.} Split an \(n\)-bit word into a high half and a low half, and suppose each half has
+reported two things: \(a\), whether it is all zeros, and \(z\), its leading-zero count on \(\log_2 (n/2)\)
+bits. Then for the whole word:
+\begin{itemize}
+\item if the high half is not all zeros, the leading zeros are all in it: the count is \(z_H\);
+\item if it is all zeros, the count is \(n/2 + z_L\).
+\end{itemize}
+Since \(n/2\) is a power of two and \(z_L < n/2\), adding \(n/2\) is just writing a 1 in front of \(z_L\).
+The count is therefore
+\begin{equation}
+\label{eq:lzc}
+z = a_H \,\Vert\, (a_H \mathbin{?} z_L : z_H), \qquad a = a_H\, a_L ,
+\end{equation}
+where \(\Vert\) joins bits and the second part is a multiplexer selected by \(a_H\). At the leaves, a pair
+of bits \(x_1 x_0\) has \(a = \overline{x_1 + x_0}\) and \(z = \overline{x_1}\). Each level of the tree
+(\cref{fig:lzc}) costs one multiplexer level and one AND, so an \(n\)-bit count takes \(\log_2 n\) levels.
+When the whole word is zero, \(a = 1\) at the root and the count is meaningless; \insn{bsr} then sets ZF and
+leaves its destination undefined.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[>={Stealth[length=1.6mm]},
+                    n/.style={block, minimum width=19mm, minimum height=7mm, font=\footnotesize},
+                    lbl/.style={font=\scriptsize}]
+  \foreach \k/\b in {3/{x_7 x_6}, 2/{x_5 x_4}, 1/{x_3 x_2}, 0/{x_1 x_0}} {
+    \node[n] (l\k) at (9.6 - 3.2*\k, 0) {2 bits};
+    \draw[->] (l\k.north) ++(0,0.6) node[above, lbl] {\(\b\)} -- (l\k.north);
+  }
+  \node[n] (m1) at (1.6, -1.7) {4 bits};
+  \node[n] (m0) at (8.0, -1.7) {4 bits};
+  \node[n] (r) at (4.8, -3.4) {8 bits};
+  \foreach \f/\t in {l3/m1, l2/m1, l1/m0, l0/m0, m1/r, m0/r} \draw[->] (\f.south) -- (\t.north);
+  \draw[->] (r.south) -- ++(0,-0.6) node[below, lbl] {all zero \(a\), count \(z\) on 3 bits};
+\end{tikzpicture}
+\caption{A leading-zero counter for 8 bits as a tree. Each node gets from its two halves whether each is all
+zeros and its count, and by \cref{eq:lzc} makes its own with one multiplexer: the count of the high half,
+or a 1 written in front of the count of the low half.}
+\label{fig:lzc}
+\end{figure}
+
+\begin{example}
+Count the leading zeros of \(0001\,0110_2\). The leaves (pairs from the top) are \(00\), \(01\), \(01\),
+\(10\), with \((a, z) = (1, -)\), \((0, 1)\), \((0, 1)\), \((0, 0)\). The high 4-bit node sees its high pair
+all zeros, so its count is \(1 \Vert z_L = 1\Vert1 = 11_2 = 3\). The low 4-bit node sees its high pair not
+all zeros, so its count is \(0 \Vert z_H = 0\Vert1 = 01_2\). At the root the high half (\(0001\)) is not all
+zeros, so the count is \(0 \Vert 11_2 = 011_2 = 3\). Indeed \(0001\,0110_2\) has three leading zeros.
+\end{example}
+
+\paragraph{The normalizer.} A \term{normalizer} shifts the word left by its leading-zero count, and
+subtracts the count from the exponent. Done naively that is a count and then a shift, two
+\(\log_2 n\)-level circuits in a row. There are two classic ways to overlap them.
+
+The first interleaves the two. Test whether the top \(n/2\) bits are all zero; if they are, shift left by
+\(n/2\). Then test the top \(n/4\) bits of the result, and shift by \(n/4\) if they are zero; and so on down
+to one. Each layer's test is one bit of the count, most significant first, and the shift that follows uses
+it at once. A 64-bit normalizer is six such layers, each a wide NOR and a layer of multiplexers.
+
+The second, used beside floating-point adders, is \term{leading-zero anticipation}: predict the count from
+the adder's \emph{inputs}, in parallel with the addition, instead of waiting for the sum. The prediction can
+be one place short, so a last one-bit shift corrects it. The subtraction of two nearly equal numbers, which
+is where a sum loses many leading bits, then costs little more than an addition.
+
+\paragraph{Limited normalization.} A floating-point exponent has a floor. When the leading-zero count would
+take the exponent below its minimum, the number becomes \emph{denormal} (\cref{ch:floating}): it is shifted
+only as far as the minimum exponent allows, and keeps some leading zeros. A normalizer must then shift by
+the smaller of the count and the distance to the floor, a comparison after a count, and both before the
+shift.
+
+\begin{inhpro}
+HPro's x87 normalizer, \signal{rtl/core/x87\_normalize.sv}, normalizes the 128-bit significands of the
+multiplier's products and of the divider's quotients and roots. When underflow is masked, the exponent
+must not go below 1, and the normalizer avoids that comparison with a trick: it plants a 1 in the value at
+the bit where the exponent would reach 1, its floor, and counts the leading zeros of the result. If the
+value's own leading 1 is higher, the count is the ordinary one; if not, the count stops at the planted 1,
+which is exactly the shift the floor allows. In the words of its header, ``the shift as far as exponent 1
+allows is counted, not compared''. A value whose exponent is already below 1 is shifted right instead, and
+the bits shifted out are ORed into the lowest bit, the sticky bit of \cref{ch:floating}. HPro's transcendental
+unit, before microcode replaced it, had at first its own leading-zero counters and shifters for each of its
+four methods, though only one ran at a time; two shared normalizers and one shifter came to serve all four
+(\signal{docs/book/20-area-timing.md}).
+\end{inhpro}
+
+\section*{Summary}
+\begin{itemize}
+\item A combinational circuit has no memory; its cost is its gates, its delay the depth of its longest
+path.
+\item A multiplexer chooses by a binary select (a tree) or a one-hot select (AND-OR). Every function is a
+multiplexer of constants, which is what an FPGA's LUT is.
+\item A decoder turns a number into one-hot wires, an encoder the reverse; a priority encoder picks the
+first 1 of any pattern and is a fixed-priority arbiter.
+\item Equality is XORs and a NOR tree; magnitude is a subtraction's carry, or a tree with the shape of
+generate and propagate. Inverting the sign bits makes an unsigned comparator signed.
+\item Carries are prefixes under an associative operator, so they take \(\log_2 n\) levels: Kogge--Stone,
+Sklansky and Brent--Kung trade levels, cells, fan-out and wires. Carry-lookahead is the same idea in
+blocks of four; carry-select computes both outcomes and chooses.
+\item A barrel shifter is \(\log_2 n\) layers of multiplexers; fill bits make it logical, arithmetic or
+rotating, and a funnel does all three and the double shifts.
+\item A leading-zero counter is a tree of multiplexers needing no adder; a normalizer shifts by the count,
+interleaved with it or anticipated from the adder's inputs, and stops at the exponent's floor.
+\end{itemize}

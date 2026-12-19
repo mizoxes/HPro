@@ -60,8 +60,9 @@ ahead from compares of the free count, never by an adder after the grants.
   load or store or its instruction's last, and its code lines tail (chapter 16).
 - **The targets** of the integer ports' branches.
 
-All three are block RAMs (`multiport_ram`: a copy for each write and read
-port, with a live value table recording which port wrote each word last).
+All three are RAMs (`multiport_ram`: a copy for each write and read port,
+with a live value table recording which port wrote each word last; Quartus
+builds them of block RAM, Vivado of distributed RAM at 32 words).
 They are read a clock ahead:
 - an operand's read with the tag its grant gives the clock before;
 - retirement's with the entries the next head names.

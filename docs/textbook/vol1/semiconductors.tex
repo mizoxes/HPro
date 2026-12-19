@@ -2,11 +2,639 @@
 \chapter{Electrons, silicon and the semiconductor}
 \label{ch:semiconductors}
 
+Part I treated a bit as an abstraction: something that is 0 or 1. This part builds the bit out of matter.
+Every gate in the ZU7EV, and so every flip-flop of HPro, is made of transistors, and a transistor is a
+piece of silicon in which a voltage decides whether current can flow. To see how that is possible we need
+to know what current is, why some solids carry it and others do not, and how a few foreign atoms in a
+billion change silicon's behaviour completely. This chapter answers those questions, and ends with the p-n
+junction, the structure from which \cref{ch:transistor} builds the MOSFET.
+
+We use only a little quantum mechanics, and state it rather than derive it. The aim is a physical picture
+precise enough to predict numbers: how many carriers a piece of silicon holds, how well it conducts, and
+what voltage appears where two kinds of silicon meet.
+
 \section{Atoms, electrons and energy bands}
+
+\subsection{Charge, current and the electron-volt}
+
+Electric current is moving charge. In a solid the charges that move are \term{electrons}, each with the
+charge \(-q\), where
+\[
+q = 1.602 \times 10^{-19}\ \mathrm{C}
+\]
+is the \term{elementary charge}. A current of one ampere is one coulomb a second, about \(6.24 \times
+10^{18}\) electrons a second passing a point. A transistor in a modern chip switches a few microamperes,
+still some \(10^{13}\) electrons a second.
+
+The energies of single electrons are tiny in joules, so physicists measure them in \term{electron-volts}:
+one \(\mathrm{eV}\) is the energy an electron gains falling through one volt, \(1.602 \times
+10^{-19}\ \mathrm{J}\). It is the natural unit here, because voltages in a chip are of the order of a volt,
+and the energies that decide whether silicon conducts turn out to be of the order of an electron-volt too.
+
+The other energy that matters is heat. At absolute temperature \(T\), the atoms of a solid jiggle with a
+typical energy \(kT\), where \(k = 8.617 \times 10^{-5}\ \mathrm{eV/K}\) is \term{Boltzmann's constant}. At
+room temperature, 300 K,
+\begin{equation}
+\label{eq:kT}
+kT = 0.025\,85\ \mathrm{eV} \approx \tfrac{1}{40}\ \mathrm{eV} .
+\end{equation}
+Much of this chapter comes down to comparing an energy with \(kT\). The chance that thermal agitation
+supplies an energy \(E\) to a given electron falls off as \(e^{-E/kT}\), the \term{Boltzmann factor}, and
+because \(kT\) is so small, that factor is ruthless: an energy of \(1\ \mathrm{eV}\) is \(39\,kT\), and
+\(e^{-39} \approx 10^{-17}\).
+
+\subsection{Electrons in an atom}
+
+An atom is a nucleus of \(Z\) protons with \(Z\) electrons bound to it. Classical physics cannot explain why
+the electrons do not spiral into the nucleus; quantum mechanics can, and its central result for us is
+that a bound electron can have only certain \emph{discrete} energies. In hydrogen the allowed energies are
+\[
+E_n = -\frac{13.6\ \mathrm{eV}}{n^2}, \qquad n = 1, 2, 3, \dots
+\]
+negative because the electron is bound: \(13.6\ \mathrm{eV}\) must be supplied to free it from the lowest
+level. An electron moves between levels only by absorbing or emitting exactly the difference in energy.
+
+The second result is the \term{Pauli exclusion principle}: no two electrons can occupy the same quantum
+state. Each energy level offers a fixed number of states (counting the electron's two spin directions), so
+the electrons of a heavier atom fill the levels from the bottom up, in \term{shells}. The innermost shell
+holds 2 electrons, the next 8, the third 8 in its \(s\) and \(p\) levels.
+
+\term{Silicon} has \(Z = 14\): two electrons in the first shell, eight in the second, and four in the
+third. The inner ten are bound tightly and take no part in chemistry or conduction. The outer four, the
+\term{valence electrons}, are the ones that matter. Silicon sits in column IV of the periodic table, with
+carbon above it and germanium below; all three have four valence electrons.
+
+\subsection{The crystal}
+
+Four valence electrons let each silicon atom form four \term{covalent bonds}, each a pair of electrons
+shared with a neighbour. In solid silicon every atom bonds to four neighbours at the corners of a
+tetrahedron, and the atoms form the \term{diamond lattice}, the same arrangement as carbon in diamond.
+The repeat distance of the lattice, its \term{lattice constant}, is \(0.543\ \mathrm{nm}\), and a cubic
+centimetre of silicon holds
+\[
+N_{\mathrm{Si}} = 5.0 \times 10^{22}\ \text{atoms}.
+\]
+In a perfect crystal at absolute zero, every valence electron is locked in a bond. None is free to move,
+and the crystal does not conduct.
+
+\subsection{From levels to bands}
+
+What happens to the discrete levels of \cref{fig:bands} when atoms come together? Bring two atoms close
+enough that their outer electrons feel both nuclei, and each level of the single atom splits into two, one a
+little lower and one a little higher: the electrons' wave functions combine in two ways. With three atoms,
+each level splits into three. In a crystal of \(N\) atoms each level splits into \(N\) levels, and since
+\(N\) is around \(10^{22}\) and the spread is a few electron-volts, the levels are far too close to tell
+apart. They form a continuous \term{energy band}.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[lvl/.style={thick}, x=1cm, y=1cm]
+  % one atom
+  \draw[lvl] (0,3.2) -- (1.2,3.2);
+  \draw[lvl] (0,1.0) -- (1.2,1.0);
+  \node[font=\footnotesize, align=center] at (0.6,-0.4) {one atom};
+  % two atoms
+  \draw[lvl] (2.4,3.45) -- (3.6,3.45); \draw[lvl] (2.4,2.95) -- (3.6,2.95);
+  \draw[lvl] (2.4,1.2) -- (3.6,1.2);   \draw[lvl] (2.4,0.8) -- (3.6,0.8);
+  \node[font=\footnotesize, align=center] at (3.0,-0.4) {two atoms};
+  % four atoms
+  \foreach \y in {3.6, 3.35, 3.05, 2.8} \draw[lvl] (4.8,\y) -- (6.0,\y);
+  \foreach \y in {1.3, 1.1, 0.9, 0.7} \draw[lvl] (4.8,\y) -- (6.0,\y);
+  \node[font=\footnotesize, align=center] at (5.4,-0.4) {four atoms};
+  % a crystal
+  \fill[black!10] (7.2,2.6) rectangle (8.6,3.8);
+  \fill[hpro!45] (7.2,0.4) rectangle (8.6,1.6);
+  \foreach \y in {2.6,2.65,...,3.8} \draw[black!45, very thin] (7.2,\y) -- (8.6,\y);
+  \foreach \y in {0.4,0.45,...,1.6} \draw[hpro, very thin] (7.2,\y) -- (8.6,\y);
+  \draw (7.2,2.6) rectangle (8.6,3.8);
+  \draw (7.2,0.4) rectangle (8.6,1.6);
+  \node[font=\footnotesize, align=center] at (7.9,-0.4) {\(N \approx 10^{22}\) atoms};
+  \node[font=\footnotesize, right, align=left] at (8.7,3.2) {conduction band\\(empty)};
+  \node[font=\footnotesize, right, align=left] at (8.7,1.0) {valence band\\(full)};
+  \draw[{Stealth[length=1.6mm]}-{Stealth[length=1.6mm]}] (8.3,1.6) -- (8.3,2.6)
+    node[midway, left, font=\footnotesize] {\(E_g\)};
+  % the energy axis
+  \draw[-{Stealth[length=2mm]}] (-0.6,0) -- (-0.6,4.2) node[above, font=\footnotesize] {energy};
+\end{tikzpicture}
+\caption{Each energy level of an isolated atom splits into as many levels as there are atoms, and in a
+crystal the levels merge into bands. In silicon the band holding the valence electrons is full, the next
+is empty, and between them lies a gap \(E_g\) with no allowed states.}
+\label{fig:bands}
+\end{figure}
+
+Between the bands lie energies that no electron in the crystal can have: \term{band gaps}. In silicon,
+the band formed from the valence electrons' levels, the \term{valence band}, holds exactly as many states
+as there are valence electrons, and at absolute zero it is completely full. The next band up, the
+\term{conduction band}, is completely empty. The gap between the top of the one and the bottom of the
+other is
+\[
+E_g = 1.12\ \mathrm{eV} \quad\text{for silicon at 300 K}.
+\]
+That number, the \term{band gap}, decides almost everything that follows.
 
 \section{Conductors, insulators and semiconductors}
 
+\subsection{Why a full band carries no current}
+
+To carry a current, electrons must gain a little momentum from the applied field: a little energy, moving
+them to states just above the ones they occupy. In a band that is full there are no empty states to move
+into, and Pauli forbids sharing. However strong the field (short of tearing the crystal apart), the
+electrons of a full band can only swap places, and swapping carries no net charge. A full band conducts
+nothing; an empty band conducts nothing, having no electrons. Only a \emph{partly} filled band conducts.
+
+That one observation sorts every solid into three classes (\cref{fig:bandclasses}).
+
+\begin{description}
+\item[Metals] have a partly filled band, or two bands that overlap. There are empty states immediately
+above the filled ones, so every one of a huge number of electrons, about one an atom, can respond to a
+field. Copper's resistivity is \(1.7 \times 10^{-6}\ \Omega\,\mathrm{cm}\).
+\item[Insulators] have a full band and an empty one separated by a wide gap: \(9\ \mathrm{eV}\) for silicon
+dioxide, the glass that insulates a transistor's gate. Heat cannot lift electrons across such a gap; the
+Boltzmann factor \(e^{-9/0.026}\) is about \(10^{-150}\).
+\item[Semiconductors] have the same structure with a gap of about an electron-volt: silicon \(1.12\),
+germanium \(0.66\), gallium arsenide \(1.42\ \mathrm{eV}\). At room temperature heat lifts a small but
+useful number of electrons across.
+\end{description}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[band/.style={draw, minimum width=20mm}, x=1cm, y=1cm]
+  % metal: one band half filled
+  \fill[hpro!45] (0,0) rectangle (2,1.6);
+  \draw (0,0) rectangle (2,3.0);
+  \draw[densely dashed] (0,1.6) -- (2,1.6);
+  \node[font=\footnotesize, align=center] at (1,2.3) {empty states};
+  \node[font=\footnotesize, align=center] at (1,0.8) {filled states};
+  \node[font=\footnotesize] at (1,-0.45) {metal};
+  % semiconductor
+  \fill[hpro!45] (3.2,0) rectangle (5.2,1.3);
+  \draw (3.2,0) rectangle (5.2,1.3);
+  \draw (3.2,2.0) rectangle (5.2,3.3);
+  \foreach \x in {3.6, 4.3, 4.9} \fill (\x,2.15) circle (1.6pt);
+  \foreach \x in {3.7, 4.4, 4.85} \draw[fill=white] (\x,1.15) circle (1.6pt);
+  \draw[{Stealth[length=1.4mm]}-{Stealth[length=1.4mm]}] (5.4,1.3) -- (5.4,2.0)
+    node[midway, right, font=\footnotesize] {\(1.1\ \mathrm{eV}\)};
+  \node[font=\footnotesize] at (4.2,-0.45) {semiconductor};
+  % insulator
+  \fill[hpro!45] (6.9,0) rectangle (8.9,0.9);
+  \draw (6.9,0) rectangle (8.9,0.9);
+  \draw (6.9,3.0) rectangle (8.9,3.6);
+  \draw[{Stealth[length=1.4mm]}-{Stealth[length=1.4mm]}] (9.1,0.9) -- (9.1,3.0)
+    node[midway, right, font=\footnotesize] {\(9\ \mathrm{eV}\)};
+  \node[font=\footnotesize] at (7.9,-0.45) {insulator};
+  \draw[-{Stealth[length=2mm]}] (-0.6,0) -- (-0.6,3.8) node[above, font=\footnotesize] {energy};
+\end{tikzpicture}
+\caption{Bands in the three kinds of solid (shaded: filled states). A metal's band is partly filled. A
+semiconductor's gap is narrow enough that heat lifts a few electrons (dots) into the conduction band,
+leaving holes (circles) in the valence band. An insulator's gap is too wide for that.}
+\label{fig:bandclasses}
+\end{figure}
+
+\subsection{Electrons and holes}
+
+When heat breaks a bond in silicon and lifts its electron into the conduction band, two carriers of current
+appear, not one. The electron, now among empty states, is free to drift through the crystal. And the bond
+it left has a vacancy: a neighbouring bond's electron can hop into it, leaving a vacancy one place over,
+and so on. The vacancy moves through the valence band like a particle of positive charge. It is called a
+\term{hole}, and it is as real a carrier as the electron: the Hall effect measures its positive charge
+directly.
+
+Holes let us forget the \(10^{22}\) electrons of the nearly full valence band and track only the few
+vacancies. We write \(n\) for the number of conduction electrons per cubic centimetre and \(p\) for the
+number of holes.
+
+\subsection{How many carriers: the Fermi-Dirac distribution}
+
+The probability that a state of energy \(E\) is occupied by an electron at temperature \(T\) is the
+\term{Fermi-Dirac distribution}
+\begin{equation}
+\label{eq:fermi}
+f(E) = \frac{1}{1 + e^{(E - E_F)/kT}} ,
+\end{equation}
+where \(E_F\), the \term{Fermi level}, is the energy at which the probability is one half. Well above
+\(E_F\), by several \(kT\), \(f(E) \approx e^{-(E - E_F)/kT}\): the Boltzmann factor again. In pure
+silicon the Fermi level lies near the middle of the gap, so the bottom of the conduction band is
+\(E_g/2 = 0.56\ \mathrm{eV}\) above it, and the chance that a state there is occupied is
+\(e^{-0.56/0.02585} \approx 4 \times 10^{-10}\). Multiplied by the number of states near the band edge, it
+gives the \term{intrinsic carrier concentration} of pure silicon at 300 K:
+\[
+n_i \approx 1.0 \times 10^{10}\ \mathrm{cm^{-3}} .
+\]
+In pure silicon \(n = p = n_i\), since each electron in the conduction band left one hole. That is one
+free electron for every \(5 \times 10^{12}\) atoms.
+
+The concentration depends steeply on temperature, approximately as
+\begin{equation}
+\label{eq:ni}
+n_i \propto T^{3/2}\, e^{-E_g/2kT} .
+\end{equation}
+
+\begin{example}[breakable]
+How much does \(n_i\) grow from 300 K to 350 K (\(27\,^{\circ}\mathrm{C}\) to \(77\,^{\circ}\mathrm{C}\))? At
+350 K, \(kT = 0.030\,16\ \mathrm{eV}\). By \cref{eq:ni},
+\[
+\frac{n_i(350)}{n_i(300)} = \Bigl(\frac{350}{300}\Bigr)^{3/2}
+\exp\Bigl(\frac{1.12}{2 \times 0.025\,85} - \frac{1.12}{2 \times 0.030\,16}\Bigr)
+= 1.26 \times e^{3.09} \approx 28 .
+\]
+A rise of 50 degrees multiplies the intrinsic carriers nearly thirtyfold. This is why a chip's leakage
+currents, which come from such thermally generated carriers, rise so steeply when it gets hot.
+\end{example}
+
+\subsection{Drift, mobility and conductivity}
+
+An electric field \(\mathcal{E}\) pushes the carriers, but they do not accelerate freely: they collide
+with the vibrating lattice and with impurities every fraction of a picosecond, and settle at an average
+\term{drift velocity} proportional to the field,
+\begin{equation}
+\label{eq:drift}
+v = \mu\, \mathcal{E} ,
+\end{equation}
+where the \term{mobility} \(\mu\) measures how easily the carrier moves. In lightly doped silicon at room
+temperature,
+\[
+\mu_n \approx 1400\ \mathrm{cm^2/V\,s} \ \text{(electrons)}, \qquad
+\mu_p \approx 450\ \mathrm{cm^2/V\,s} \ \text{(holes)} .
+\]
+Holes are about three times slower than electrons: a hole's motion is a relay of bond-to-bond hops, and the
+valence band's shape makes it heavier. This one fact will make every p-type transistor wider than its
+n-type partner (\cref{ch:transistor}).
+
+The current density, the charge crossing a unit area per second, is charge times concentration times
+velocity, summed over both carriers:
+\[
+J = q\,(n \mu_n + p \mu_p)\, \mathcal{E} = \sigma \mathcal{E}, \qquad
+\sigma = q\,(n \mu_n + p \mu_p) ,
+\]
+which is Ohm's law, with \term{conductivity} \(\sigma\) and \term{resistivity} \(\rho = 1/\sigma\).
+
+\begin{example}[breakable]
+The resistivity of pure silicon at 300 K:
+\[
+\sigma = 1.602 \times 10^{-19} \times 10^{10} \times (1400 + 450) = 2.96 \times 10^{-6}\
+\mathrm{S/cm}, \qquad \rho = 3.4 \times 10^{5}\ \Omega\,\mathrm{cm} .
+\]
+That is \(2 \times 10^{11}\) times copper's resistivity. Pure silicon is a poor insulator and a useless
+conductor. Its value lies in how easily the carrier concentration can be changed.
+\end{example}
+
 \section{Doping: n-type and p-type}
+
+\subsection{Donors and acceptors}
+
+Replace one silicon atom in the lattice by an atom from column V of the periodic table: phosphorus or
+arsenic, with five valence electrons. Four of them form the four bonds; the fifth has no bond to join
+(\cref{fig:doping}, left). It is held to its atom only by the atom's extra positive charge, and that hold is
+weak, about \(0.045\ \mathrm{eV}\) for phosphorus, less than \(2kT\). At room temperature essentially every
+such electron is shaken loose into the conduction band, leaving behind a fixed positive ion. The impurity
+\emph{donates} an electron, and is called a \term{donor}. Silicon with donors has more electrons than
+holes and is \term{n-type}.
+
+Replace a silicon atom instead by one from column III, boron, with three valence electrons, and one bond is
+missing an electron (\cref{fig:doping}, right). A neighbouring electron easily fills it, for about
+\(0.045\ \mathrm{eV}\), and the vacancy moves off as a hole, leaving a fixed negative ion. Boron
+\emph{accepts} an electron and is an \term{acceptor}; silicon with acceptors is \term{p-type}.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[atom/.style={circle, draw, fill=hprolight, minimum size=7.5mm, inner sep=0pt,
+                    font=\scriptsize}, x=1.25cm, y=1.25cm]
+  \foreach \ox/\dop/\lab in {0/P/{n-type: the donor's fifth electron (dot)},
+                             4.6/B/{p-type: the acceptor's hole (circle)}} {
+    \begin{scope}[xshift=\ox*1.25cm]
+      % bonds: two lines between neighbours
+      \foreach \i in {0,...,3} \foreach \j in {0,...,2} {
+        \ifnum\i<3 \draw[black!55] (\i+0.2,\j+0.05) -- (\i+0.8,\j+0.05);
+                   \draw[black!55] (\i+0.2,\j-0.05) -- (\i+0.8,\j-0.05); \fi
+        \ifnum\j<2 \draw[black!55] (\i+0.05,\j+0.2) -- (\i+0.05,\j+0.8);
+                   \draw[black!55] (\i-0.05,\j+0.2) -- (\i-0.05,\j+0.8); \fi
+      }
+      \foreach \i in {0,...,3} \foreach \j in {0,...,2} {
+        \ifnum\i=1 \ifnum\j=1 \else \node[atom] at (\i,\j) {Si}; \fi \else \node[atom] at (\i,\j) {Si}; \fi
+      }
+      \node[atom, fill=hpro!45] at (1,1) {\dop};
+      \node[font=\footnotesize] at (1.5,-0.65) {\lab};
+    \end{scope}
+  }
+  % the donor's fifth electron, loosely bound
+  \draw[densely dashed, hpro] (1,1) circle (0.62);
+  \fill[hpro] (1.45,1.43) circle (2.4pt);
+  % the acceptor's missing electron: one bond to the right has one line
+  \begin{scope}[xshift=4.6*1.25cm]
+    \fill[white] (1.31,0.9) rectangle (1.69,1.12);
+    \draw[black!55] (1.3,0.95) -- (1.7,0.95);
+    \draw[warn, thick, fill=white] (1.5,1.07) circle (2.4pt);
+  \end{scope}
+\end{tikzpicture}
+\caption{Doping, drawn flat (the real lattice is three-dimensional; each double line is a bond of two
+electrons). Left: a phosphorus atom brings a fifth electron that no bond needs, and heat frees it. Right: a
+boron atom brings only three, and one bond lacks an electron: a hole.}
+\label{fig:doping}
+\end{figure}
+
+How much impurity? Remarkably little. A typical transistor body has \(10^{16}\) to \(10^{18}\) dopant atoms
+per cubic centimetre: one in a few million silicon atoms, down to one in fifty thousand. Silicon must be
+refined to a purity of better than one part in a billion before such deliberate doping means anything,
+which is why semiconductor-grade silicon is among the purest materials made.
+
+\subsection{The law of mass action}
+
+Doping adds carriers of one kind; what happens to the other? Electrons and holes are generated in pairs by
+heat, at a rate that depends only on temperature, and they \emph{recombine}, an electron falling into a
+hole, at a rate proportional to how often they meet, that is, to \(n p\). In equilibrium the two rates
+balance, so \(np\) is fixed by temperature alone, and since in pure silicon \(n = p = n_i\),
+\begin{equation}
+\label{eq:massaction}
+n\, p = n_i^2 .
+\end{equation}
+This is the \term{law of mass action}. Adding electrons makes holes rarer, because each extra electron
+raises the rate at which holes are destroyed.
+
+With \(N_D\) donors per cubic centimetre, all ionized, and \(N_D \gg n_i\):
+\[
+n \approx N_D, \qquad p = \frac{n_i^2}{N_D} .
+\]
+The electrons are the \term{majority carriers}, the holes the \term{minority carriers}. Likewise in
+p-type silicon \(p \approx N_A\) and \(n = n_i^2/N_A\).
+
+\begin{example}[breakable]
+Dope silicon with \(N_D = 10^{16}\) phosphorus atoms per cubic centimetre. Then \(n = 10^{16}\) and
+\(p = 10^{20}/10^{16} = 10^4\ \mathrm{cm^{-3}}\): a million times more electrons than pure silicon has,
+and a million times fewer holes. With the electron mobility at this doping, about
+\(1200\ \mathrm{cm^2/V\,s}\),
+\[
+\rho = \frac{1}{q\, n\, \mu_n} = \frac{1}{1.602 \times 10^{-19} \times 10^{16} \times 1200}
+= 0.52\ \Omega\,\mathrm{cm} ,
+\]
+six hundred thousand times lower than pure silicon's. A part in five million of phosphorus did that.
+\end{example}
+
+\subsection{The Fermi level moves}
+
+Doping moves the Fermi level. Since \(n\) is proportional to the Boltzmann factor of the distance from
+\(E_F\) to the conduction band, and is \(n_i\) when \(E_F\) sits at the middle of the gap \(E_i\),
+\begin{equation}
+\label{eq:fermilevel}
+n = n_i\, e^{(E_F - E_i)/kT}, \qquad p = n_i\, e^{(E_i - E_F)/kT} .
+\end{equation}
+(Multiply them and \cref{eq:massaction} appears.) For \(N_D = 10^{16}\), \(E_F - E_i = kT \ln(10^{16}/10^{10})
+= 0.025\,85 \times 13.8 = 0.36\ \mathrm{eV}\): the Fermi level has risen most of the way towards the
+conduction band. In p-type silicon it falls towards the valence band. The Fermi level is the
+electrons' ``water level'', and the next section shows what happens when two regions with different levels
+meet.
+
+\subsection{Diffusion}
+
+Carriers move for a second reason besides a field: they spread from where they are many to where they
+are few, as ink spreads in water, by their random thermal motion alone. The current this
+\term{diffusion} carries is proportional to the slope of the concentration:
+\[
+J_{n,\mathrm{diff}} = q D_n \frac{dn}{dx}, \qquad J_{p,\mathrm{diff}} = -q D_p \frac{dp}{dx} ,
+\]
+with the \term{diffusion coefficients} \(D_n\) and \(D_p\). Diffusion and drift come from the same random
+motion, and Einstein showed that their coefficients are tied together:
+\begin{equation}
+\label{eq:einstein}
+D = \mu\, \frac{kT}{q} .
+\end{equation}
+The quantity \(kT/q = 25.85\ \mathrm{mV}\) at 300 K is the \term{thermal voltage} \(V_T\). It is the
+voltage scale of every semiconductor device: wherever an exponential appears, its argument is a voltage
+divided by \(V_T\).
 
 \section{The p-n junction}
 
+\subsection{Forming the junction}
+
+Make one piece of silicon p-type on the left and n-type on the right, with a sharp boundary: a \term{p-n
+junction}. (In practice one dopes a p-type wafer heavily with donors in a chosen region.) Before anything
+settles, the left has many holes and few electrons, the right many electrons and few holes.
+
+Diffusion acts at once. Electrons diffuse from the n side into the p side, and holes from the p side into
+the n side, and near the boundary they meet and recombine. But the dopant ions cannot move. Once the
+electrons have left the n side near the boundary, its donor ions are uncovered: a layer of fixed positive
+charge. On the p side, the departed holes uncover a layer of negative acceptor ions. Between those two
+layers of charge an electric field appears, pointing from the n side to the p side, and it pushes
+electrons back to the n side and holes back to the p side: it opposes the diffusion that created it.
+
+Equilibrium comes when the field's drift exactly balances the diffusion, for each carrier separately. The
+region around the boundary is then almost empty of mobile carriers: it is the \term{depletion region},
+also called the \term{space-charge region} (\cref{fig:junction}). Outside it, both sides are neutral and
+ordinary.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1cm, y=1cm]
+  \def\xp{1.3}
+  % the device
+  \fill[hpro!12] (-4,0) rectangle (0,1.6);
+  \fill[warn!8] (0,0) rectangle (4,1.6);
+  \fill[white, opacity=0.75] (-\xp,0) rectangle (\xp,1.6);
+  \draw (-4,0) rectangle (4,1.6);
+  \draw[densely dashed] (-\xp,0) -- (-\xp,1.6);
+  \draw[densely dashed] (\xp,0) -- (\xp,1.6);
+  \draw (0,0) -- (0,1.6);
+  \node[font=\small\bfseries] at (-3.5,1.3) {p};
+  \node[font=\small\bfseries] at (3.5,1.3) {n};
+  % holes on the p side, electrons on the n side
+  \foreach \x/\y in {-3.6/0.4, -3.0/0.9, -2.5/0.35, -2.1/1.2, -1.8/0.7, -3.3/1.35, -2.7/0.75}
+    \draw[fill=white] (\x,\y) circle (2pt);
+  \foreach \x/\y in {3.6/0.4, 3.0/0.9, 2.5/0.35, 2.1/1.2, 1.8/0.7, 3.3/1.35, 2.7/0.75}
+    \fill (\x,\y) circle (2pt);
+  % ionized acceptors and donors in the depletion region
+  \foreach \x in {-1.05, -0.45} \foreach \y in {0.35, 0.8, 1.25}
+    \node[draw, circle, inner sep=0pt, minimum size=3.2mm, font=\scriptsize] at (\x,\y) {\(-\)};
+  \foreach \x in {0.45, 1.05} \foreach \y in {0.35, 0.8, 1.25}
+    \node[draw, circle, inner sep=0pt, minimum size=3.2mm, font=\scriptsize] at (\x,\y) {\(+\)};
+  \draw[decorate, decoration={brace, amplitude=4pt}] (-\xp,1.7) -- (\xp,1.7)
+    node[midway, above=4pt, font=\footnotesize] {depletion region, width \(W\)};
+  \draw[-{Stealth[length=2mm]}, thick, hpro] (0.9,-0.25) -- (-0.9,-0.25)
+    node[midway, below, font=\footnotesize] {field \(\mathcal{E}\)};
+  % charge density
+  \begin{scope}[yshift=-2.1cm]
+    \draw[-{Stealth[length=1.6mm]}] (-4,0) -- (4.2,0) node[right, font=\footnotesize] {\(x\)};
+    \fill[hpro!30] (-\xp,0) rectangle (0,-0.6);
+    \fill[warn!30] (0,0) rectangle (\xp,0.6);
+    \draw (-\xp,0) -- (-\xp,-0.6) -- (0,-0.6) -- (0,0.6) -- (\xp,0.6) -- (\xp,0);
+    \node[font=\footnotesize, anchor=east] at (-4.1,0) {charge \(\rho\)};
+    \node[font=\scriptsize, left] at (-\xp,-0.45) {\(-qN_A\)};
+    \node[font=\scriptsize, right] at (\xp,0.45) {\(+qN_D\)};
+  \end{scope}
+  % field
+  \begin{scope}[yshift=-3.6cm]
+    \draw[-{Stealth[length=1.6mm]}] (-4,0) -- (4.2,0) node[right, font=\footnotesize] {\(x\)};
+    \draw[thick, hpro] (-4,0) -- (-\xp,0) -- (0,-0.8) -- (\xp,0) -- (4,0);
+    \node[font=\footnotesize, anchor=east] at (-4.1,0) {field \(\mathcal{E}\)};
+    \node[font=\scriptsize, right] at (0.1,-0.8) {\(-\mathcal{E}_{\max}\)};
+  \end{scope}
+  % potential
+  \begin{scope}[yshift=-5.6cm]
+    \draw[-{Stealth[length=1.6mm]}] (-4,0) -- (4.2,0) node[right, font=\footnotesize] {\(x\)};
+    \draw[thick, warn] (-4,0) -- (-\xp,0)
+      -- plot[domain=-\xp:0, samples=20] (\x, {0.5*((\x+\xp)/\xp)^2})
+      -- plot[domain=0:\xp, samples=20] (\x, {1 - 0.5*((\xp-\x)/\xp)^2}) -- (4,1);
+    \node[font=\footnotesize, anchor=east] at (-4.1,0) {potential \(\phi\)};
+    \draw[{Stealth[length=1.4mm]}-{Stealth[length=1.4mm]}] (3.6,0) -- (3.6,1)
+      node[midway, left, font=\footnotesize] {\(V_{bi}\)};
+  \end{scope}
+  \draw[densely dotted, black!50] (-\xp,-0.1) -- (-\xp,-5.7);
+  \draw[densely dotted, black!50] (\xp,-0.1) -- (\xp,-5.7);
+  \node[font=\scriptsize, below] at (-\xp,-5.7) {\(-x_p\)};
+  \node[font=\scriptsize, below] at (\xp,-5.7) {\(x_n\)};
+\end{tikzpicture}
+\caption{A p-n junction in equilibrium. Top: holes (circles) and electrons (dots) have left the depletion
+region, uncovering fixed acceptor (\(-\)) and donor (\(+\)) ions. Below, from top to bottom: the charge
+density, the electric field it makes (pointing from n to p, so negative), and the electrostatic potential,
+which rises by the built-in voltage \(V_{bi}\) from the p side to the n side.}
+\label{fig:junction}
+\end{figure}
+
+\subsection{The built-in voltage}
+
+The field across the depletion region means a step in electrostatic potential between the two neutral
+sides, the \term{built-in voltage} \(V_{bi}\). We can find it without solving for the field, by the balance
+of drift and diffusion. In equilibrium the Fermi level is flat across the whole junction: if it were
+not, electrons would flow from where it is higher to where it is lower, and that is a current, which
+equilibrium forbids. Far on the n side, \(E_F - E_i = kT \ln(N_D/n_i)\) by \cref{eq:fermilevel}; far on the
+p side, \(E_i - E_F = kT \ln(N_A/n_i)\). The bands must therefore bend by the sum, and
+\begin{equation}
+\label{eq:vbi}
+V_{bi} = \frac{kT}{q} \ln\frac{N_A N_D}{n_i^2} .
+\end{equation}
+
+For example, with \(N_A = N_D = 10^{16}\ \mathrm{cm^{-3}}\),
+\[
+V_{bi} = 0.025\,85 \times \ln\frac{10^{32}}{10^{20}} = 0.025\,85 \times 27.6 = 0.71\ \mathrm{V} .
+\]
+Heavier doping raises it only logarithmically: with \(10^{18}\) on both sides it is \(0.95\ \mathrm{V}\).
+
+You cannot measure \(V_{bi}\) with a voltmeter across a diode: the metal contacts at both ends form junctions
+of their own whose steps cancel it exactly. It is an internal barrier, and it is what the applied voltage
+works against.
+
+\subsection{The depletion width}
+
+How wide is the depletion region? Gauss's law, in one dimension, says the field changes at a rate set by
+the charge: \(d\mathcal{E}/dx = \rho/\varepsilon_s\), with \(\varepsilon_s = 11.7\,\varepsilon_0 = 1.04
+\times 10^{-12}\ \mathrm{F/cm}\) the permittivity of silicon. Across the p side of the depletion region, of
+width \(x_p\), the charge is \(-qN_A\) and the field falls linearly to \(-\mathcal{E}_{\max} = -qN_A x_p/
+\varepsilon_s\); across the n side it climbs back to zero (\cref{fig:junction}). Two facts follow. The field
+must return to zero, so the two layers' charges are equal: \(N_A x_p = N_D x_n\), and the depletion region
+reaches further into the more lightly doped side. And the potential step is the area under the field's
+triangle, \(V_{bi} = \tfrac12 \mathcal{E}_{\max} W\) with \(W = x_p + x_n\). Solving,
+\begin{equation}
+\label{eq:depletion}
+W = \sqrt{\frac{2 \varepsilon_s (V_{bi} - V)}{q}\Bigl(\frac{1}{N_A} + \frac{1}{N_D}\Bigr)} ,
+\end{equation}
+where we have included an applied voltage \(V\) (positive on the p side), which adds to or subtracts from the
+barrier.
+
+\begin{example}[breakable]
+For the junction above, with no applied voltage:
+\[
+W = \sqrt{\frac{2 \times 1.04 \times 10^{-12} \times 0.714}{1.602 \times 10^{-19}} \times 2 \times
+10^{-16}} = 4.3 \times 10^{-5}\ \mathrm{cm} = 0.43\ \mu\mathrm{m},
+\]
+and the peak field is \(\mathcal{E}_{\max} = 2 V_{bi}/W = 3.3 \times 10^{4}\ \mathrm{V/cm}\). A reverse
+voltage of 1 V widens it to \(0.67\ \mu\mathrm{m}\).
+\end{example}
+
+\subsection{Bias: the diode}
+
+Apply a voltage \(V\) across the junction, positive on the p side. In \term{forward bias}, \(V > 0\), the
+barrier falls to \(V_{bi} - V\). The number of carriers energetic enough to cross a barrier is a Boltzmann
+factor, so lowering it by \(V\) multiplies the carriers that diffuse across, holes into the n side and
+electrons into the p side, by \(e^{V/V_T}\). In \term{reverse bias}, \(V < 0\), the barrier rises, diffusion
+stops, and only a tiny current remains: the few minority carriers that wander into the field and are swept
+across. The result is the \term{diode equation} of William Shockley:
+\begin{equation}
+\label{eq:diode}
+I = I_S \bigl(e^{V/V_T} - 1\bigr) ,
+\end{equation}
+where the \term{saturation current} \(I_S\), proportional to \(n_i^2\) and to the junction's area, is the
+reverse current's limit. The device conducts one way and not the other: a \term{diode}
+(\cref{fig:diode}).
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.8\textwidth, height=5.8cm, xmin=-0.5, xmax=0.78, ymin=-0.6, ymax=6.2,
+             xlabel={\(V\) (volts)}, ylabel={\(I\) (mA)}, axis x line=middle, axis y line=middle,
+             axis line style={-{Stealth[length=2mm]}}, xlabel style={anchor=north east, at={(1,0)}},
+             ylabel style={anchor=south, at={(0.39,1)}}, xtick={-0.4, -0.2, 0.2, 0.4, 0.6},
+             ytick={2, 4, 6}, tick label style={font=\footnotesize}, label style={font=\small}]
+  \addplot[very thick, hpro, domain=-0.5:0.705, samples=200] {1e-11*(exp(x/0.02585) - 1)};
+  \node[font=\footnotesize, align=left, anchor=west] at (axis cs:-0.47,2.0)
+    {reverse bias:\\only \(-I_S\) flows};
+  \node[font=\footnotesize, align=left, anchor=east] at (axis cs:0.62,4.6)
+    {forward bias: \(\times 10\)\\for every \(60\ \mathrm{mV}\)};
+\end{axis}
+\end{tikzpicture}
+\caption{A silicon diode's current, \(I = I_S(e^{V/V_T} - 1)\) with \(I_S = 10^{-14}\ \mathrm{A}\). Almost
+nothing flows until about \(0.5\ \mathrm{V}\); then each \(60\ \mathrm{mV}\) multiplies the current by ten.
+In reverse the current is \(-I_S\), far too small to see on this scale.}
+\label{fig:diode}
+\end{figure}
+
+\begin{example}[breakable]
+A diode with \(I_S = 10^{-14}\ \mathrm{A}\) at 300 K. At \(0.5\ \mathrm{V}\) it carries
+\(10^{-14} e^{0.5/0.025\,85} = 2.5\ \mu\mathrm{A}\); at \(0.6\ \mathrm{V}\), \(0.12\ \mathrm{mA}\); at
+\(0.7\ \mathrm{V}\), \(5.8\ \mathrm{mA}\). Each tenfold step in current costs \(V_T \ln 10 =
+59.5\ \mathrm{mV}\). This is why a silicon diode seems to ``turn on'' near \(0.6\)--\(0.7\ \mathrm{V}\): the
+exponential is so steep that on a linear scale the current appears from nowhere.
+\end{example}
+
+The number \(V_T \ln 10 \approx 60\ \mathrm{mV}\) per decade will return in \cref{ch:transistor} as a limit
+that no transistor built on a barrier and the Boltzmann factor can beat, and that, more than any other,
+has stopped supply voltages falling.
+
+\subsection{The junction as a capacitor}
+
+A reverse-biased junction carries no current, but it stores charge: the two layers of ions, \(\pm\) on either
+side of a gap of width \(W\). It is a capacitor, with capacitance per unit area
+\[
+C_j = \frac{\varepsilon_s}{W} ,
+\]
+which falls as the reverse voltage widens \(W\). For the junction of the examples,
+\(C_j = 1.04 \times 10^{-12}/4.3 \times 10^{-5} = 2.4 \times 10^{-8}\ \mathrm{F/cm^2}\), or
+\(0.24\ \mathrm{fF/\mu m^2}\).
+
+\subsection{Where junctions appear in a chip}
+
+A digital chip is full of p-n junctions it never wants to conduct. Every transistor's source and drain is
+an n-type region in p-type silicon, or a p-type region in an n-type well, and the well itself sits in the
+p-type substrate. All are kept reverse-biased, by tying the p-type substrate to the lowest voltage and the
+n-type wells to the highest. They still matter in three ways:
+\begin{itemize}
+\item their \emph{capacitance} must be charged and discharged at every transition, and adds to every
+gate's delay (\cref{ch:delay});
+\item their reverse current, growing with \(n_i^2\), is a part of the chip's \emph{leakage}, which grows
+steeply with temperature;
+\item if one is ever forward-biased by accident, for instance by an input pin driven above the supply,
+current flows where none was meant to, and in the worst case triggers a parasitic structure that shorts
+the supply (\emph{latch-up}).
+\end{itemize}
+
+\begin{pitfall}
+An input pin driven above its bank's supply voltage forward-biases the protection diodes between the pin and
+that supply. A small current through them is designed for; a larger one, from a 3.3 V signal into a 1.8 V
+bank, say, can damage the FPGA. \Cref{ch:interfacing} returns to this when wiring the ZCU104 to the
+outside world.
+\end{pitfall}
+
+\section*{Summary}
+\begin{itemize}
+\item Electrons in an atom have discrete energies; in a crystal each level spreads into a band, and bands
+are separated by gaps.
+\item A full band and an empty band conduct nothing. Metals have a partly filled band, insulators a wide
+gap, semiconductors a gap of about an electron-volt: silicon's is \(1.12\ \mathrm{eV}\).
+\item Heat lifts a few electrons across silicon's gap, each leaving a hole; \(n_i \approx
+10^{10}\ \mathrm{cm^{-3}}\) at 300 K, rising steeply with temperature.
+\item Carriers drift in a field with velocity \(\mu \mathcal{E}\) and diffuse down a concentration slope;
+\(D = \mu kT/q\). Electrons are about three times more mobile than holes.
+\item Donors (phosphorus, arsenic) make n-type silicon, acceptors (boron) p-type; \(np = n_i^2\), so the
+majority carriers crowd out the minority.
+\item Where p meets n, diffusion uncovers fixed ions; their field stops the diffusion. The depletion region
+holds a built-in voltage \(V_{bi} = V_T \ln(N_A N_D/n_i^2)\), about \(0.7\ \mathrm{V}\).
+\item Forward bias lowers the barrier and the current grows as \(e^{V/V_T}\), ten times per 60 mV; reverse
+bias leaves only a tiny leakage and a capacitance.
+\end{itemize}

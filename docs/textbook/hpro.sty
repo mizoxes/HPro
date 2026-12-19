@@ -59,11 +59,11 @@
 
 % ---- the book's own boxes: a key idea, a worked example, a trap to avoid, "on the bench" (the ZCU104) ----
 \RequirePackage[most]{tcolorbox}
-\newtcolorbox{keyidea}[1][]{colback=hprolight, colframe=hpro, fonttitle=\bfseries, title={Key idea}, #1}
-\newtcolorbox{example}[1][]{colback=white, colframe=hpro!60, fonttitle=\bfseries, title={Worked example}, #1}
-\newtcolorbox{pitfall}[1][]{colback=warn!5, colframe=warn, fonttitle=\bfseries, title={Pitfall}, #1}
-\newtcolorbox{onthebench}[1][]{colback=black!3, colframe=black!60, fonttitle=\bfseries, title={On the bench}, #1}
-\newtcolorbox{inhpro}[1][]{colback=hprolight!50, colframe=hpro!80, fonttitle=\bfseries, title={In HPro}, #1}
+\newtcolorbox{keyidea}[1][]{breakable, colback=hprolight, colframe=hpro, fonttitle=\bfseries, title={Key idea}, #1}
+\newtcolorbox{example}[1][]{breakable, colback=white, colframe=hpro!60, fonttitle=\bfseries, title={Worked example}, #1}
+\newtcolorbox{pitfall}[1][]{breakable, colback=warn!5, colframe=warn, fonttitle=\bfseries, title={Pitfall}, #1}
+\newtcolorbox{onthebench}[1][]{breakable, colback=black!3, colframe=black!60, fonttitle=\bfseries, title={On the bench}, #1}
+\newtcolorbox{inhpro}[1][]{breakable, colback=hprolight!50, colframe=hpro!80, fonttitle=\bfseries, title={In HPro}, #1}
 
 \theoremstyle{definition}
 \newtheorem{definition}{Definition}[chapter]
@@ -87,6 +87,7 @@
 \makeindex[intoc]
 
 % ---- names used everywhere ----
+\raggedbottom                                   % (a page ends where its text does: no stretched gaps)
 \newcommand{\hpro}{HPro}
 \newcommand{\signal}[1]{\texttt{#1}}           % a signal, a register, a file
 \newcommand{\insn}[1]{\textsc{#1}}            % an x86 instruction

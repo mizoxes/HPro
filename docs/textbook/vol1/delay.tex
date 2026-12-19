@@ -2,11 +2,701 @@
 \chapter{Delay, wires and the clock}
 \label{ch:delay}
 
+\Cref{ch:cmos} treated a gate's output as if it changed the instant its input did. It does not. A gate
+changes its output by moving charge onto or off the capacitance of everything it drives, through the
+resistance of its transistors and wires, and that takes time. This chapter builds the model of that time:
+the RC delay of a node, the delay of a gate in terms of the load it drives, which leads to the FO4, the unit
+in which HPro's logic depth is counted, and the delay of wires, which in modern chips matters more than the
+gates. It ends with the one wire that reaches every flip-flop in the chip, the clock, and the two ways it
+fails to be perfect, skew and jitter. \Cref{ch:timing} then puts all of it together into the timing of a
+whole design.
+
 \section{Capacitance, resistance and the RC delay}
+
+\subsection{Capacitance}
+
+Two conductors separated by an insulator form a \term{capacitor}: put a voltage \(V\) between them and they
+hold equal and opposite charges \(\pm Q\), with
+\[
+Q = C V .
+\]
+The constant \(C\) is the \term{capacitance}, measured in farads. For two parallel plates of area \(A\) a
+distance \(d\) apart, filled with an insulator of permittivity \(\varepsilon\),
+\begin{equation}
+\label{eq:plate}
+C = \frac{\varepsilon A}{d} .
+\end{equation}
+Big plates close together hold a lot of charge per volt. The current into a capacitor is the rate at which
+its charge changes, \(i = dQ/dt = C\, dV/dt\): to change a capacitor's voltage quickly you must push a large
+current into it.
+
+On a chip, every node is the top plate of several capacitors at once, whose bottom plates are the rails, the
+substrate and other wires.
+\begin{itemize}
+\item \textbf{Gate capacitance.} The gate of every transistor the node drives is a plate over the channel,
+separated by the thin gate oxide (\cref{ch:transistor}). Its capacitance per unit area is
+\(C_{ox} = \varepsilon_{ox} / t_{ox}\), and a transistor of width \(W\) and length \(L\) presents about
+\(C_{ox} W L\). With silicon dioxide (\(\varepsilon_{ox} = 3.9\,\varepsilon_0\), where
+\(\varepsilon_0 = 8.85 \times 10^{-12}\,\mathrm{F/m}\)) \(1.5\,\mathrm{nm}\) thick,
+\[
+C_{ox} = \frac{3.9 \times 8.85 \times 10^{-12}}{1.5 \times 10^{-9}} \approx 0.023\,\mathrm{F/m^2}
+       = 23\,\mathrm{fF/\mu m^2} .
+\]
+\item \textbf{Diffusion capacitance.} The node's own drains, the n- and p-type regions of the transistors
+that drive it, are p-n junctions with capacitance to the substrate (\cref{ch:semiconductors}). This is the
+gate's \term{parasitic capacitance}: it is there even when the gate drives nothing.
+\item \textbf{Wire capacitance.} The metal wire that carries the node to its destinations has capacitance
+to the layers above and below it and to its neighbours beside it, roughly \(0.2\,\mathrm{fF}\) per micron
+of length in most processes.
+\end{itemize}
+The total, the \term{load capacitance} \(C_L\), is typically a few femtofarads for a local node
+(\(1\,\mathrm{fF} = 10^{-15}\,\mathrm{F}\)). It is what the gate must charge to change its output, and,
+by \cref{ch:cmos}'s \(\alpha C V_{DD}^2 f\), what costs power.
+
+\subsection{Resistance}
+
+A conductor of resistivity \(\rho\), length \(L\) and cross-section \(W \times T\) has resistance
+\[
+R = \frac{\rho L}{W T} .
+\]
+Long thin wires resist the most. A conducting transistor is a resistor too, though not a linear one: its
+current depends on both its gate and its drain voltage (\cref{ch:transistor}). For delay estimates we
+replace it by an \term{effective resistance} \(R\), chosen so that the simple model below gives the same
+delay as the real transistor. The channel's resistance is proportional to its length over its width, so
+\[
+R \propto \frac{L}{W}, \qquad C_{\text{gate}} \propto W L .
+\]
+Doubling a transistor's width halves its resistance and doubles its gate capacitance. That trade-off runs
+through the whole chapter.
+
+\subsection{Charging a capacitor through a resistor}
+
+A gate switching its output is, to first order, a switch connecting a load capacitance to a rail through a
+resistance (\cref{fig:rcmodel}). When the input of an inverter falls, its pMOS connects the output node,
+holding \(C_L\), to \(V_{DD}\) through the pMOS's effective resistance \(R\).
+
+\begin{figure}[ht]
+\centering
+\begin{circuitikz}
+  \ctikzset{nodes width=0.055}
+  \draw (0,2.2) to[V, l_=\(V_{DD}\)] (0,0) node[ground] {};
+  \draw (0,2.2) to[nos, l={\(t = 0\)}] (2,2.2) to[R, l_=\(R\)] (4.4,2.2) coordinate (v);
+  \draw (v) to[C, l=\(C_L\)] (4.4,0) node[ground] {};
+  \draw (v) node[circ] {} -- (5.4,2.2) node[right] {\(v(t)\)};
+  \draw[-{Stealth[length=2mm]}, thick, warn] (2.6,2.6) -- (3.8,2.6) node[midway, above, font=\footnotesize] {\(i(t)\)};
+\end{circuitikz}
+\caption{The RC model of a switching gate. The switch is the transistor turning on, \(R\) its effective
+resistance, and \(C_L\) the load: the gates, wires and diffusion on the output node.}
+\label{fig:rcmodel}
+\end{figure}
+
+Let \(v(t)\) be the voltage on the capacitor, starting at \(v(0) = 0\). The current through the resistor is
+\((V_{DD} - v)/R\), and all of it flows into the capacitor, so
+\[
+C_L \frac{dv}{dt} = \frac{V_{DD} - v}{R} .
+\]
+Write \(\tau = R C_L\), the circuit's \term{time constant}. The equation says the voltage approaches
+\(V_{DD}\) at a rate proportional to how far it still has to go; its solution is the exponential
+\begin{equation}
+\label{eq:rc}
+v(t) = V_{DD}\left(1 - e^{-t/\tau}\right).
+\end{equation}
+(Check: at \(t = 0\) it gives 0, and its derivative, \((V_{DD}/\tau)\,e^{-t/\tau}\), equals
+\((V_{DD} - v)/\tau\).) The curve is \cref{fig:rccurve}. Three of its points are used constantly:
+\begin{itemize}
+\item The \term{propagation delay} is measured from the input's 50\% point to the output's. Setting
+\(v = V_{DD}/2\) gives \(e^{-t/\tau} = 1/2\), so
+\[
+t_{pd} = \tau \ln 2 \approx 0.69\, R C_L .
+\]
+\item After one time constant the node is at \(1 - e^{-1} = 63\%\) of the way.
+\item The \term{rise time}, from 10\% to 90\%, is about \(2.2\, R C_L\). The output reaches 10\% when
+\(e^{-t/\tau} = 0.9\), at \(t = \tau \ln(10/9)\), and 90\% when \(e^{-t/\tau} = 0.1\), at \(t = \tau \ln 10\);
+the difference is \(\tau \ln 9 \approx 2.2\,\tau\).
+\end{itemize}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.75\textwidth, height=0.45\textwidth, xmin=0, xmax=5, ymin=0, ymax=1.08,
+    xlabel={\(t / RC\)}, ylabel={\(v / V_{DD}\)}, xtick={0,1,2,3,4,5}, ytick={0,0.1,0.5,0.63,0.9,1},
+    yticklabels={0,0.1,0.5,0.63,0.9,1},
+    tick label style={font=\footnotesize}, label style={font=\small}, grid=major, grid style={black!8}]
+  \addplot[thick, hpro, domain=0:5, samples=120] {1 - exp(-x)};
+  \draw[densely dotted] (axis cs:0.693,0) -- (axis cs:0.693,0.5) -- (axis cs:0,0.5);
+  \fill[warn] (axis cs:0.693,0.5) circle (1.6pt);
+  \node[font=\scriptsize, anchor=west, fill=white, inner sep=1pt] at (axis cs:0.78,0.46) {\(t_{pd} = 0.69\,RC\)};
+  \fill[black] (axis cs:1,0.632) circle (1.3pt);
+  \node[font=\scriptsize, anchor=west, fill=white, inner sep=1pt] at (axis cs:1.08,0.6) {\(t = RC\): 63\%};
+  \draw[densely dotted] (axis cs:0.105,0) -- (axis cs:0.105,0.1);
+  \draw[densely dotted] (axis cs:2.303,0) -- (axis cs:2.303,0.9);
+  \draw[{Stealth[length=1.6mm]}-{Stealth[length=1.6mm]}] (axis cs:0.105,0.22) -- (axis cs:2.303,0.22)
+     node[midway, above, font=\scriptsize, fill=white, inner sep=1pt] {rise time \(2.2\,RC\)};
+\end{axis}
+\end{tikzpicture}
+\caption{A capacitor charging through a resistor, \cref{eq:rc}. The output crosses 50\% at \(0.69\,RC\),
+reaches 63\% at \(RC\), and takes \(2.2\,RC\) to go from 10\% to 90\%.}
+\label{fig:rccurve}
+\end{figure}
+
+\begin{example}[breakable]
+A small gate with an effective resistance of \(R = 10\,\mathrm{k\Omega}\) drives a load of
+\(C_L = 2\,\mathrm{fF}\). Its time constant is
+\[
+\tau = 10^4\,\Omega \times 2 \times 10^{-15}\,\mathrm{F} = 2 \times 10^{-11}\,\mathrm{s} = 20\,\mathrm{ps},
+\]
+so its propagation delay is \(0.69 \times 20 \approx 14\,\mathrm{ps}\) and its output rise time about
+\(44\,\mathrm{ps}\). Double the load, by adding a wire or two more gates, and both double.
+\end{example}
+
+\subsection{Networks of resistors and capacitors: the Elmore delay}
+
+Real nodes are rarely a single R and a single C. A NAND gate's pull-down path is two transistors in series
+with a small capacitance at the node between them; a wire is resistance and capacitance spread along its
+whole length. Such networks have no single time constant, but a remarkably good estimate of their delay
+exists. For a tree of resistors driven from its root, the \term{Elmore delay} to a node \(k\) is
+\begin{equation}
+\label{eq:elmore}
+t_{k} = \sum_{i} R_{ik}\, C_i ,
+\end{equation}
+summed over every capacitor \(C_i\) in the tree, where \(R_{ik}\) is the resistance of the part of the path
+from the root that the routes to \(i\) and to \(k\) share. Intuitively, every capacitor must be charged
+through whatever resistance lies between it and the source, and that resistance delays node \(k\) only as
+far as the two routes coincide. The Elmore delay is the time constant to use in place of \(RC\); the 50\%
+delay is again about \(0.69\) times it.
+
+\begin{example}[breakable]
+A chain of \(N\) transmission gates (\cref{ch:cmos}), each a resistance \(R\) with a capacitance \(C\) at
+the node after it. Node \(i\) is reached through \(i\) resistors, all of them on the route to the far end
+\(N\) as well, so
+\[
+t_N = \sum_{i=1}^{N} i\, R C = \frac{N(N+1)}{2}\, R C .
+\]
+Four gates in a row give \(10\,RC\); eight give \(36\,RC\). The delay grows with the \emph{square} of the
+length, which is why \cref{ch:cmos} said to put a restoring buffer after every few pass gates: two chains of
+four, with a buffer between them, cost \(2 \times 10\,RC\) plus one buffer delay instead of \(36\,RC\).
+\end{example}
 
 \section{Fan-out and FO4}
 
+\subsection{The delay of an inverter in terms of its load}
+
+An inverter's output node carries two kinds of capacitance: its own parasitic diffusion capacitance
+\(C_{par}\), and the input capacitance of whatever it drives. Suppose it drives \(h\) inverters identical to
+itself, each with input capacitance \(C_{in}\). Its delay is then
+\[
+t = 0.69\, R\, (C_{par} + h\, C_{in}) = 0.69\, R C_{in} \left(\frac{C_{par}}{C_{in}} + h\right).
+\]
+Now notice what scaling the inverter does. Make it \(k\) times wider: its resistance becomes \(R/k\), its
+input and parasitic capacitances \(k\,C_{in}\) and \(k\,C_{par}\). The product \(R C_{in}\) and the ratio
+\(C_{par}/C_{in}\) do not change at all. They are constants of the manufacturing process, not of the gate's
+size. So define
+\[
+\tau = 0.69\, R C_{in}, \qquad p = \frac{C_{par}}{C_{in}} ,
+\]
+and the delay of an inverter driving a load \(h\) times its own input capacitance is
+\begin{equation}
+\label{eq:invdelay}
+t = \tau\, (p + h) .
+\end{equation}
+The ratio \(h = C_{\text{load}}/C_{in}\) is the \term{electrical effort}, or \term{fan-out}: how much bigger
+the load is than the gate's own input. The parasitic delay \(p\) is close to 1 for an inverter in most
+processes, since its drains are about as large as its gates.
+
+\begin{keyidea}[breakable]
+A gate's delay depends on the \emph{ratio} of its load to its size, not on either alone. A big inverter
+driving a big load is as fast as a small one driving a small load. To drive a heavy load quickly, you do not
+need a fast gate; you need a gate big enough for the load, and something to drive \emph{that} gate.
+\end{keyidea}
+
+\subsection{The FO4}
+
+\Cref{eq:invdelay} gives a natural unit of delay. Take an inverter driving four copies of itself
+(\cref{fig:fo4}). Its fan-out is \(h = 4\), and its delay is
+\[
+t_{\text{FO4}} = \tau\, (p + 4) \approx 5\,\tau .
+\]
+This is the \term{FO4} delay, the delay of a fan-out-of-four inverter. It is measured on every new process,
+it scales with the process the way all gate delays do, and so it is the unit in which designers describe the
+\emph{logic depth} of a circuit independently of the technology it is built in. A path ``20 FO4 deep'' is 20
+FO4 deep in a 0.35-micron process from the 1990s and in a modern FinFET process alike, although in absolute
+terms the second is more than ten times faster. As a rough rule, the FO4 delay is proportional to the
+transistor's drawn channel length.
+
+\begin{figure}[ht]
+\centering
+\begin{circuitikz}
+  \ctikzset{nodes width=0.055}
+  \ctikzset{logic ports/scale=0.7}
+  \draw (0,0) node[left] {in} -- (0.3,0) node[not port, anchor=in] (s) {};
+  \draw (s.out) -- (2.2,0) node[not port, anchor=in, fill=hprolight] (d) {};
+  \foreach \y [count=\k] in {2.1,0.7,-0.7,-2.1} {
+    \draw (5.2,\y) node[not port, anchor=in] (l\k) {};
+    \draw (l\k.out) -- ++(0.4,0);
+  }
+  \draw (d.out) -- (4.6,0) node[circ] {};
+  \draw (4.6,2.1) -- (4.6,-2.1);
+  \foreach \k in {1,...,4} \draw (4.6,0 |- l\k.in) -- (l\k.in);
+  \node[below, font=\footnotesize, align=center] at (s.south) {input\\shaping};
+  \node[below, font=\footnotesize, align=center] at ([yshift=-2mm]d.south) {the gate\\measured};
+  \node[right, font=\footnotesize, align=left] at (7.0,0) {four copies\\of itself};
+\end{circuitikz}
+\caption{Measuring an FO4 delay. The shaded inverter drives four identical inverters; its delay from input
+to output is one FO4. The first inverter gives its input a realistic edge, and in a careful measurement each
+load inverter drives four more, so that every node sees the same kind of edge.}
+\label{fig:fo4}
+\end{figure}
+
+Why four? Partly convention, but there is a reason it is the natural choice. Suppose an inverter of input
+capacitance \(C_{in}\) must drive a load \(C_L = F\, C_{in}\) that is very large, the clock of a whole block
+for example. A single inverter would take \(\tau(p + F)\), which is enormous if \(F\) is large. Instead, use
+a chain of \(N\) inverters, each larger than the one before by a factor \(f\), so that \(f^N = F\). Each
+stage drives a load \(f\) times its input and has delay \(\tau(p + f)\), and the total is
+\[
+D = N\,\tau\,(p + f) = \tau\,\frac{\ln F}{\ln f}\,(p + f) .
+\]
+Minimizing over \(f\) (set \(dD/df = 0\)) gives the condition \(f (\ln f - 1) = p\). With \(p = 0\) the best
+stage effort is \(f = e \approx 2.7\); with the realistic \(p = 1\) it is \(f \approx 3.6\). The curve is flat
+near its minimum, and a stage effort of four is within a few per cent of the best. A well-designed circuit
+therefore has gates that each drive about four times their own input: an FO4 is \emph{the delay of a typical
+stage of good logic}.
+
+\begin{example}[breakable]
+An inverter must drive a load 256 times its own input capacitance. Directly, the delay is
+\(\tau(1 + 256) = 257\,\tau\), about 51 FO4. With a chain of four inverters, each four times the size of
+the one before (\(4^4 = 256\)), the delay is \(4 \times \tau(1 + 4) = 20\,\tau\), exactly 4 FO4: almost
+thirteen times faster. The chain costs some area, \(1 + 4 + 16 + 64\) units of inverter, but nothing else.
+\end{example}
+
+\subsection{Other gates: logical effort}
+
+\Cref{ch:cmos} sized a NAND and a NOR gate to drive as strongly as the inverter, and found their inputs
+\(4/3\) and \(5/3\) times as hard to drive. That ratio is the gate's \term{logical effort} \(g\), and the
+delay of any gate generalizes \cref{eq:invdelay} to
+\begin{equation}
+\label{eq:logeffort}
+t = \tau\, (g h + p) ,
+\end{equation}
+where the parasitic delay \(p\) now counts the gate's larger diffusion. Counting the transistor widths
+connected to the output in \cref{ch:cmos}'s figures, the two-input NAND has \(2 + 2 + 2 = 6\) units, twice
+the inverter's 3, so \(p = 2\); the NOR also has \(4 + 1 + 1 = 6\).
+
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+gate & logical effort \(g\) & parasitic \(p\) & delay at \(h = 4\) \\
+\midrule
+inverter & 1 & 1 & \(5\,\tau = 1.0\) FO4 \\
+NAND2 & \(4/3\) & 2 & \(7.3\,\tau = 1.5\) FO4 \\
+NOR2 & \(5/3\) & 2 & \(8.7\,\tau = 1.7\) FO4 \\
+NAND3 & \(5/3\) & 3 & \(9.7\,\tau = 1.9\) FO4 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+A path's delay is the sum of its gates' delays. To count it in FO4, add up each gate's \(g h + p\) and divide
+by five.
+
+\begin{example}[breakable]
+A path goes through a NAND2 that drives two NOR2 inputs, then one of those NOR2s, which drives an inverter
+four times its size, then that inverter, which drives a load of 16 times its own input. Using the NOR's
+input capacitance \(5/3\) of the inverter's (for equal strength), the NAND's electrical effort is
+\(h = 2 \times (5/3)/(4/3) = 2.5\). The stages are:
+\[
+\underbrace{\tfrac43 \times 2.5 + 2}_{\text{NAND2: } 5.3} \;+\;
+\underbrace{\tfrac53 \times \tfrac{4}{5/3} + 2}_{\text{NOR2: } 6.0} \;+\;
+\underbrace{1 \times 16 + 1}_{\text{inverter: } 17} \;=\; 28.3\,\tau \approx 5.7 \text{ FO4} .
+\]
+The last stage, with its fan-out of 16, is three times slower than the others: the path would be faster with
+one more inverter, splitting that fan-out into two stages of 4 (\(2 \times 5\,\tau = 10\,\tau\) instead of
+\(17\,\tau\)). An extra inverter changes the logic's polarity, so in practice the designer would swap a
+NAND for an AND elsewhere, but the lesson stands: unbalanced fan-outs waste time.
+\end{example}
+
+\subsection{A clock cycle in FO4}
+
+A pipeline stage of a processor is a path from one row of flip-flops to the next (\cref{ch:pipelines}). Its
+length in FO4 is the stage's logic depth plus the flip-flops' own overhead, the delay from clock to output
+and the setup time before the next clock, which together cost a few FO4 (\cref{ch:sequential,ch:timing}).
+Fewer FO4 per stage means a faster clock but more stages, and more overhead per useful work. Studies of the
+early 2000s, when processor clocks were pushed hardest, put the best performance at only 6 to 8 FO4 of
+useful logic per stage; most designs since have settled well above that, because deep pipelines cost power
+and make mispredictions expensive (\cref{ch:prediction}).
+
+\begin{inhpro}[breakable]
+HPro counts its logic depth in FO4 (docs/book/02-measuring.md). On every change, a flow built on Yosys and
+ABC synthesizes the whole core into a standard-cell library (osu035) and reports the slowest path in FO4,
+``the delay of an inverter driving four copies of itself'' (\texttt{make core\_fo4},
+\texttt{tools/timing.sh}). That makes the design's speed comparable whatever it is built in; block RAMs and
+DSP multipliers are black boxes timed as flops. The target is 20 to 25 FO4 a stage on the whole core
+(decision D10). The flow is how depth is found and removed: the rare, long SYSTEM and PROTECTION micro-ops
+once made the execute stage's bypass paths 57 FO4, and 41 after they were moved to a multiply's four-clock
+timing (docs/book/11-integer.md).
+\end{inhpro}
+
+\begin{pitfall}[breakable]
+An FPGA's delay does not follow \cref{eq:logeffort}. Its logic is lookup tables, each of which computes any
+function of six inputs in the same time, and its wires are programmable routing whose delay often exceeds
+the logic's (\cref{ch:fpga}). FO4 is therefore a measure of a design's \emph{logic depth}, useful for
+comparing designs and finding long paths, not a prediction of the FPGA's clock. That comes from the FPGA
+tools' own timing analysis (\cref{ch:timing}).
+\end{pitfall}
+
 \section{Interconnect: why wires dominate}
+
+\subsection{A wire is a distributed RC}
+
+A wire has resistance and capacitance spread along its length. Write \(r\) for its resistance per unit
+length and \(c\) for its capacitance per unit length. Cut the wire into many short pieces of length
+\(\Delta x\), each a resistor \(r\,\Delta x\) followed by a capacitor \(c\,\Delta x\) to ground, and it
+becomes the RC ladder of \cref{fig:wire}.
+
+\begin{figure}[ht]
+\centering
+\begin{circuitikz}
+  \ctikzset{nodes width=0.055}
+  \draw (0,0) node[left] {driver} to[R, l=\(r\,\Delta x\)] (2,0) coordinate (a1)
+     to[R, l=\(r\,\Delta x\)] (4,0) coordinate (a2)
+     to[R, l=\(r\,\Delta x\)] (6,0) coordinate (a3)
+     to[R, l=\(r\,\Delta x\)] (8,0) coordinate (a4) -- (8.6,0) node[right] {load};
+  \foreach \k in {1,...,4} {
+    \draw (a\k) node[circ] {} to[C, l_=\(c\,\Delta x\)] ++(0,-1.6) node[ground] {};
+  }
+  \draw[{Stealth[length=2mm]}-{Stealth[length=2mm]}] (0,0.95) -- (8,0.95) node[midway, above, font=\footnotesize] {length \(L\)};
+\end{circuitikz}
+\caption{A wire modelled as a ladder of resistors and capacitors, here in four pieces. Each piece of
+capacitance must be charged through all the resistance between it and the driver.}
+\label{fig:wire}
+\end{figure}
+
+Apply the Elmore delay \eqref{eq:elmore} to the far end. The capacitance at distance \(x\) from the driver,
+\(c\,dx\), is charged through the resistance \(r x\) of the wire before it, all of which is on the route to
+the far end. Summing over the wire,
+\begin{equation}
+\label{eq:wire}
+t_{\text{wire}} = \int_0^L r x \; c\, dx = \frac{r c L^2}{2} .
+\end{equation}
+Both the resistance and the capacitance grow with the length, so the delay grows with its square. (A more
+exact solution of the distributed line puts the 50\% point at \(0.38\, r c L^2\); the Elmore estimate is a
+little pessimistic but has the right form.) A wire twice as long is four times as slow.
+
+\begin{example}[breakable]
+A copper wire \(0.1\,\mu\mathrm{m}\) wide and \(0.2\,\mu\mathrm{m}\) thick, with copper's bulk resistivity of
+\(1.7 \times 10^{-8}\,\Omega\,\mathrm{m}\), has
+\[
+r = \frac{1.7 \times 10^{-8}}{0.1 \times 10^{-6} \times 0.2 \times 10^{-6}}\,\Omega/\mathrm{m}
+  = 0.85\,\Omega/\mu\mathrm{m} ,
+\]
+and say \(c = 0.2\,\mathrm{fF}/\mu\mathrm{m}\). One millimetre of it is \(850\,\Omega\) and
+\(200\,\mathrm{fF}\), and by \cref{eq:wire} its delay is \(850 \times 200 \times 10^{-15} / 2 =
+85\,\mathrm{ps}\): several FO4 in a modern process, for a wire that crosses only a small block. Ten
+millimetres, the width of a large die, is a hundred times worse: \(8.5\,\mathrm{ns}\). (Real wires this thin
+are worse still: copper's resistivity rises when the wire is not much wider than the distance its electrons
+travel between collisions.)
+\end{example}
+
+\subsection{Why scaling makes wires worse}
+
+When a process shrinks every dimension by a factor \(s\) (\cref{ch:transistor}), a transistor gets faster:
+its \(\tau\) falls roughly by \(s\). A wire's cross-section shrinks by \(s^2\), so its resistance per length
+\(r\) \emph{grows} by \(s^2\); its capacitance per length \(c\) stays about the same, since its width, its
+height and its spacing to its neighbours all shrink together and \cref{eq:plate} depends on their ratios.
+\begin{itemize}
+\item A \emph{local} wire, connecting neighbouring gates, gets shorter by \(s\) too. Its delay
+\(r c L^2/2\) is multiplied by \(s^2 \times 1/s^2 = 1\): unchanged, while the gates around it got faster.
+\item A \emph{global} wire, crossing a block or the chip, keeps its length, because the chip does not get
+smaller; designers fill it with more logic instead. Its delay grows by \(s^2\).
+\end{itemize}
+Every generation, then, wires lose ground to gates. In the 1980s a chip's speed was set by its transistors;
+today it is set by its wires, and the art of design is largely the art of keeping signals that must be fast
+on short wires. Processes respond by stacking a dozen or more layers of metal, the upper ones thick and
+widely spaced for long wires, the lower ones thin and dense for local connections.
+
+\subsection{Repeaters}
+
+The quadratic growth of \cref{eq:wire} can be broken. Cut the wire into \(k\) equal segments and put a
+buffer, a \term{repeater}, at the start of each (\cref{fig:repeaters}). Each segment now has delay
+proportional to \((L/k)^2\), and there are \(k\) of them, so the wire's own contribution falls to
+\(r c L^2/(2k)\), at the price of \(k\) buffer delays.
+
+\begin{figure}[ht]
+\centering
+\begin{circuitikz}
+  \ctikzset{nodes width=0.055}
+  \ctikzset{logic ports/scale=0.6}
+  % unrepeated
+  \draw (0,1.5) node[left] {driver} -- (0.1,1.5) node[buffer port, anchor=in] (b0) {};
+  \draw (b0.out) -- (9.9,1.5) node[right] {load};
+  \node[above, font=\footnotesize] at (5.2,1.5) {one driver: delay \(\propto L^2\)};
+  % repeated
+  \draw (0,0) node[left] {driver} -- (0.1,0) node[buffer port, anchor=in] (r0) {};
+  \draw (r0.out) -- (3.0,0) node[buffer port, anchor=in] (r1) {};
+  \draw (r1.out) -- (5.9,0) node[buffer port, anchor=in] (r2) {};
+  \draw (r2.out) -- (8.8,0) node[buffer port, anchor=in] (r3) {};
+  \draw (r3.out) -- (9.9,0) node[right] {load};
+  \node[above, font=\footnotesize] at (5.2,0.3) {repeaters: delay \(\propto L\)};
+  \draw[{Stealth[length=1.6mm]}-{Stealth[length=1.6mm]}] (r1.in |- 0,-0.55) -- (r2.in |- 0,-0.55)
+     node[midway, below, font=\footnotesize] {\(L/k\)};
+\end{circuitikz}
+\caption{A long wire driven from one end (top) and the same wire broken into segments by repeaters
+(bottom). The repeaters add gate delays but turn the wire's delay from quadratic in its length into
+linear.}
+\label{fig:repeaters}
+\end{figure}
+
+How many repeaters, and how big? Let each be an inverter \(m\) times the minimum size, with resistance
+\(R_0/m\) and input capacitance \(m\,C_0\). With the Elmore delay, one segment of length \(L/k\), driven by
+a repeater and ending at the next one's input, takes
+\[
+\frac{R_0}{m}\left(\frac{cL}{k} + m C_0\right) + \frac{rL}{k}\left(\frac{cL}{2k} + m C_0\right),
+\]
+and the whole wire \(k\) times that:
+\[
+T = \frac{R_0\, c\, L}{m} + k\, R_0 C_0 + r L\, m\, C_0 + \frac{r c L^2}{2k} .
+\]
+The number \(k\) appears in the second and fourth terms, one growing and one shrinking; their sum is least
+when they are equal, at \(k = L\sqrt{rc/(2 R_0 C_0)}\). Likewise \(m\) balances the first and third terms at
+\(m = \sqrt{R_0 c / (r C_0)}\). With both chosen,
+\begin{equation}
+\label{eq:repeated}
+T = \left(2 + \sqrt{2}\right)\, L \sqrt{R_0 C_0\, r c} \approx 3.4\, L \sqrt{R_0 C_0\, r c} ,
+\end{equation}
+\emph{linear} in the length.
+
+\begin{example}[breakable]
+Take the wire of the last example (\(r c = 0.85\,\Omega/\mu\mathrm{m} \times 0.2\,\mathrm{fF}/\mu\mathrm{m}
+= 1.7 \times 10^{-16}\,\mathrm{s}/\mu\mathrm{m}^2\)) and a process with \(R_0 C_0 = 5\,\mathrm{ps}\). By
+\cref{eq:repeated}, a repeated wire costs
+\[
+3.4 \times \sqrt{5 \times 10^{-12} \times 1.7 \times 10^{-16}}\ \mathrm{s}/\mu\mathrm{m}
+= 3.4 \times 2.9 \times 10^{-14}\ \mathrm{s}/\mu\mathrm{m} \approx 0.1\,\mathrm{ps}/\mu\mathrm{m},
+\]
+about \(100\,\mathrm{ps}\) per millimetre. Ten millimetres take about \(1\,\mathrm{ns}\) instead of the
+\(8.5\,\mathrm{ns}\) of the bare wire, using \(k = 10^4 \times \sqrt{1.7 \times 10^{-16} / 10^{-11}} \approx
+41\) repeaters, one every quarter of a millimetre or so. Even so, a nanosecond is a large part of a clock
+cycle: crossing a big chip takes a cycle or more, and designs plan for it.
+\end{example}
+
+\subsection{Coupling between neighbours}
+
+Much of a wire's capacitance is to the wires beside it, not to ground. When a neighbour switches the
+opposite way, the voltage across that coupling capacitance changes twice as much, and the driver must move
+twice the charge; when it switches the same way, almost none. The effective capacitance, and with it the
+delay, therefore depends on what the neighbours are doing, by up to a factor of two on the coupling part.
+And when a neighbour switches while a wire is meant to stay still, it injects a glitch of
+\term{crosstalk}. Timing tools account for both; designers keep sensitive wires, the clock above all, away
+from busy neighbours or shield them with grounded wires.
+
+\begin{keyidea}[breakable]
+In a modern chip the wires, not the transistors, set the speed. A gate's delay is mostly the time to charge
+the wire it drives, and a long wire costs as much as many gates. That is why physically close placement of
+logic that talks a lot matters as much as the logic itself, on a custom chip and on an FPGA, where the
+programmable routing between lookup tables is typically a large part of every path's delay
+(\cref{ch:fpga,ch:flow}).
+\end{keyidea}
 
 \section{Clock distribution, skew and jitter}
 
+\subsection{One wire to every flip-flop}
+
+A synchronous design changes state only at the edges of one signal, the \term{clock}: every flip-flop
+captures its input at the clock's rising edge (\cref{ch:sequential}). The logic between flip-flops has a
+whole cycle to settle, and the design is correct if every path settles in time. That simple discipline
+rests on an assumption: that the edge arrives everywhere at once. A chip has many thousands, often millions,
+of flip-flops spread over its whole area, and a single wire cannot reach them all at the same instant.
+Distributing the clock is the problem of making that assumption nearly true.
+
+The clock net is the largest and busiest in the chip. It switches twice every cycle (\(\alpha = 1\) in
+\cref{ch:cmos}'s power formula), so it often burns a large part of the chip's dynamic power, and it drives a
+capacitance far too large for any single gate, so it is a tree of buffers.
+
+\subsection{Skew}
+
+The \term{clock skew} between two flip-flops is the difference between the times the same clock edge
+reaches them. It comes from unequal wire lengths, unequal loads on the branches, and differences between
+the buffers along the way, from manufacturing variation and from local differences of temperature and
+supply voltage.
+
+Consider a path from a \emph{launching} flip-flop A to a \emph{capturing} flip-flop B (\cref{fig:skew}),
+and let the edge reach B a time \(\delta\) later than it reaches A. A's output changes a clock-to-output
+delay \(t_{cq}\) after its edge; the logic takes \(t_{\text{logic}}\); and B needs its input stable a setup
+time \(t_{su}\) before its own edge, which comes at \(T + \delta\) in A's time, where \(T\) is the period.
+So the path works if
+\begin{equation}
+\label{eq:setupskew}
+t_{cq} + t_{\text{logic}} + t_{su} \le T + \delta .
+\end{equation}
+A late capture clock (\(\delta > 0\)) gives the path extra time; an early one takes time away. But skew
+works against another constraint as well. B must also \emph{hold} its input stable for a hold time \(t_h\)
+after its edge, and the \emph{next} value launched by A at the same edge must not arrive before then. If the
+shortest path through the logic takes \(t_{\text{logic,min}}\),
+\begin{equation}
+\label{eq:holdskew}
+t_{cq} + t_{\text{logic,min}} \ge t_h + \delta .
+\end{equation}
+Here a late capture clock hurts: B's edge comes so late that A's new value, launched by the same edge, has
+already raced through a short path and overwritten the old one. A setup failure can be fixed by slowing the
+clock; a hold failure cannot, because \cref{eq:holdskew} does not contain \(T\). A chip with a hold failure
+is broken at every frequency.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1.15cm, y=0.55cm, sig/.style={thick}, lab/.style={font=\footnotesize, anchor=east}]
+  % clock at A
+  \node[lab] at (-0.2,4.5) {clock at A};
+  \draw[sig] (0,4) -- (1,4) -- (1,5) -- (3,5) -- (3,4) -- (5,4) -- (5,5) -- (7,5) -- (7,4) -- (9,4) -- (9,5) -- (10,5);
+  % clock at B, delayed by delta
+  \node[lab] at (-0.2,2.0) {clock at B};
+  \draw[sig, hpro] (0,1.5) -- (1.5,1.5) -- (1.5,2.5) -- (3.5,2.5) -- (3.5,1.5) -- (5.5,1.5) -- (5.5,2.5) -- (7.5,2.5)
+        -- (7.5,1.5) -- (9.5,1.5) -- (9.5,2.5) -- (10,2.5);
+  % jitter on B's edges
+  \foreach \x in {5.5, 9.5} \fill[hpro, opacity=0.15] (\x-0.22,1.5) rectangle (\x+0.22,2.5);
+  % data into B: the old value, then the new one launched by A's first edge
+  \node[lab] at (-0.2,-0.5) {data into B};
+  \draw[sig] (0,0) -- (4.6,0) -- (4.8,-1) -- (10,-1);
+  \draw[sig] (0,-1) -- (4.6,-1) -- (4.8,0) -- (10,0);
+  \node[font=\scriptsize] at (2.6,-0.5) {old value};
+  \node[font=\scriptsize] at (7.4,-0.5) {new value};
+  % annotations
+  \draw[densely dotted] (1,5.6) -- (1,-1.6);
+  \draw[densely dotted] (5,5.6) -- (5,-1.6);
+  \draw[densely dotted] (5.5,3.0) -- (5.5,-1.6);
+  \draw[{Stealth[length=1.6mm]}-{Stealth[length=1.6mm]}] (1,5.9) -- (5,5.9) node[midway, above, font=\footnotesize] {period \(T\)};
+  \draw[{Stealth[length=1.6mm]}-{Stealth[length=1.6mm]}] (5,3.25) -- (5.5,3.25) node[midway, above, font=\footnotesize] {\(\delta\)};
+  \draw[{Stealth[length=1.6mm]}-{Stealth[length=1.6mm]}] (1,-1.9) -- (4.7,-1.9)
+     node[midway, below, font=\footnotesize] {\(t_{cq} + t_{\text{logic}}\)};
+  \draw[{Stealth[length=1.6mm]}-{Stealth[length=1.6mm]}] (4.7,-1.9) -- (5.5,-1.9)
+     node[midway, below, font=\footnotesize, align=center] {setup\\+ slack};
+  \node[font=\scriptsize, text=hpro, anchor=west] at (9.75,1.1) {jitter};
+\end{tikzpicture}
+\caption{Skew and jitter on a path from flip-flop A to flip-flop B. The edge reaches B a time \(\delta\)
+after A. The data launched by A's first edge must arrive a setup time before B's second edge, which comes at
+\(T + \delta\); what is left is the path's slack. The shaded bands are the uncertainty jitter adds to where that edge really falls.}
+\label{fig:skew}
+\end{figure}
+
+\subsection{Jitter}
+
+Skew is a difference in \emph{space}: between two flip-flops at the same edge. \term{Jitter} is a variation
+in \emph{time}: the same flip-flop's edges do not come exactly \(T\) apart. The clock source has some
+(\cref{ch:fpga} describes the oscillators and phase-locked loops that make clocks), and noise on the supply
+of the clock buffers adds more, since a buffer's delay depends on its supply voltage. \term{Period jitter}
+is the deviation of one period from \(T\); \term{cycle-to-cycle jitter} is the change between consecutive
+periods. Because a path launches on one edge and captures on the next, what matters for setup is how much
+shorter a single period can be than \(T\). Writing \(t_{jit}\) for that, \cref{eq:setupskew} becomes
+\begin{equation}
+\label{eq:budget}
+t_{cq} + t_{\text{logic}} + t_{su} \le T + \delta - t_{jit} .
+\end{equation}
+Timing tools fold jitter, and the parts of skew they cannot compute exactly, into a single \term{clock
+uncertainty} that they subtract from every path's budget (\cref{ch:timing}).
+
+\begin{example}[breakable]
+A design runs at \(200\,\mathrm{MHz}\), so \(T = 5\,\mathrm{ns}\). Its flip-flops have
+\(t_{cq} = 0.10\,\mathrm{ns}\) and \(t_{su} = 0.05\,\mathrm{ns}\); the clock has \(0.10\,\mathrm{ns}\) of
+jitter; and on a particular path the capture clock arrives \(0.15\,\mathrm{ns}\) \emph{earlier} than the
+launch clock (\(\delta = -0.15\,\mathrm{ns}\)). By \cref{eq:budget} the logic may take at most
+\[
+t_{\text{logic}} \le 5 - 0.15 - 0.10 - 0.10 - 0.05 = 4.60\,\mathrm{ns} .
+\]
+The clock's imperfections take \(0.25\,\mathrm{ns}\), five per cent of the cycle. For hold, with
+\(t_h = 0.05\,\mathrm{ns}\), \cref{eq:holdskew} asks only \(0.10 + t_{\text{logic,min}} \ge 0.05 - 0.15\),
+which any path meets; on the same pair of flip-flops in the other direction, where the skew is
+\(+0.15\,\mathrm{ns}\), the shortest path must take at least \(0.10\,\mathrm{ns}\) of logic.
+\end{example}
+
+\subsection{Clock trees}
+
+The classic way to make skew small is to make every path from the clock source to a flip-flop \emph{the
+same}: the same length of wire, the same number of buffers, the same loads. The \term{H-tree} does it
+geometrically (\cref{fig:htree}). The clock enters at the centre of the chip and runs along the crossbar of
+an H to its two ends, then along the two uprights to four corners. Each corner is the centre of a smaller H,
+half the size, whose four corners are the centres of smaller ones still. After \(n\) levels the clock has
+reached \(4^n\) points spread evenly over the chip, each by an identical route. Buffers at the branch points
+restore the edges, and the last level drives local groups of flip-flops.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[scale=0.62]
+  \def\hshape#1#2#3{% centre x, centre y, half size
+    \draw[line width=0.35*#3 mm + 0.25mm] (#1-#3,#2) -- (#1+#3,#2);
+    \draw[line width=0.35*#3 mm + 0.25mm] (#1-#3,#2-#3) -- (#1-#3,#2+#3);
+    \draw[line width=0.35*#3 mm + 0.25mm] (#1+#3,#2-#3) -- (#1+#3,#2+#3);
+  }
+  \hshape{0}{0}{2}
+  \foreach \x in {-2,2} \foreach \y in {-2,2} {
+    \hshape{\x}{\y}{1}
+    \fill[hpro] (\x,\y) circle (3.2pt);
+    \foreach \u in {-1,1} \foreach \v in {-1,1} {
+      \hshape{\x+\u}{\y+\v}{0.5}
+      \fill[hpro] (\x+\u,\y+\v) circle (2.4pt);
+      \foreach \s in {-0.5,0.5} \foreach \t in {-0.5,0.5}
+        \fill[warn] (\x+\u+\s-0.09,\y+\v+\t-0.09) rectangle (\x+\u+\s+0.09,\y+\v+\t+0.09);
+    }
+  }
+  \fill[hpro] (0,0) circle (4pt);
+  \draw[thick, -{Stealth[length=2.2mm]}] (0,-4.6) -- (0,-0.15);
+  \node[below, font=\footnotesize] at (0,-4.6) {clock in};
+  \draw[black!40] (-4,-4) rectangle (4,4);
+\end{tikzpicture}
+\caption{A three-level H-tree. The clock enters at the centre; every red endpoint, where a local group of
+flip-flops is driven, is reached through the same length of wire and the same number of buffers (the blue
+dots), so all receive the edge at the same time.}
+\label{fig:htree}
+\end{figure}
+
+Real chips are not perfectly regular, so the ideal H gives way to balanced trees built by tools: the
+flip-flops are clustered, a buffer is placed for each cluster, and the wires are routed and the buffers
+sized until the delays match, a step called \term{clock tree synthesis}. High-performance processors often
+drive the upper levels of a tree into a \term{clock grid}, a mesh of wires that shorts the tree's ends
+together and averages out their differences, at a cost in power.
+
+An FPGA cannot build a tree for each design, so it has one prebuilt. Dedicated global clock buffers drive a
+network of low-skew clock wires, balanced in advance and laid out across the chip's \term{clock regions},
+and a design's clocks are assigned to it by the tools (\cref{ch:fpga,ch:ultrascale}). The skew that remains
+is small, and Vivado computes it exactly for every path and includes it in the timing report.
+
+\begin{onthebench}[breakable]
+On the ZCU104, the programmable logic's clock comes from a \(300\,\mathrm{MHz}\) differential clock
+input, CLK\_300 (rtl/bringup/zcu104.xdc, which declares it with a period of \(3.333\,\mathrm{ns}\)). A
+clock-management tile in the FPGA turns that into the frequency the design wants. Its \term{voltage-controlled
+oscillator} (VCO) runs at the input frequency times a multiplier, and an output divider brings it down:
+\[
+f_{\text{out}} = \frac{f_{\text{in}} \times M}{D \times O} ,
+\]
+with \(M\) the feedback multiplier, \(D\) an input divider and \(O\) the output divider.
+\end{onthebench}
+
+\begin{inhpro}[breakable]
+HPro's core clock comes from such a tile, an MMCM (rtl/bringup/quake\_top.sv): the board's
+\(300\,\mathrm{MHz}\) is multiplied by 4 (input divider 1) to a VCO of \(1200\,\mathrm{MHz}\), and divided by
+\texttt{CLOCK\_DIVIDE}, then put on a global clock buffer (BUFG) that drives the whole core. The divide is
+set by \texttt{QUAKE\_BOARD\_DIVIDE} in tools/quake\_board.sh: 8 gives \(150\,\mathrm{MHz}\), today's
+clock, and 6 would give \(200\,\mathrm{MHz}\) (docs/board\_guide.md), the project's target
+(docs/book/01-the-goal.md). In \cref{eq:budget}, that is a period of \(6.67\,\mathrm{ns}\) today and
+\(5\,\mathrm{ns}\) at the goal. When the board is programmed, LED2 lights when the MMCM has locked and LED1
+blinks as a heartbeat of the core's clock (docs/board\_guide.md).
+\end{inhpro}
+
+\begin{keyidea}[breakable]
+The clock is not free. Skew and jitter come straight out of every path's budget, and hold violations caused
+by skew break a chip at every frequency. A clock network is designed, like any other circuit, for equal
+delays rather than short ones: it is fine for the edge to arrive late everywhere, as long as it arrives late
+everywhere by the same amount.
+\end{keyidea}
+
+\section*{Summary}
+\begin{itemize}
+\item Every node is a capacitance charged through a resistance. A single RC reaches 50\% at
+\(0.69\,RC\); a network's delay is estimated by the Elmore sum of each capacitance times the resistance it
+shares with the path.
+\item A gate's delay depends on the ratio of its load to its own input, \(t = \tau(gh + p)\). The FO4, an
+inverter driving four copies of itself, is about \(5\tau\), the delay of a typical well-sized stage, and the
+technology-independent unit of logic depth. A large load is best driven by a chain of gates each about four
+times the last.
+\item A wire's delay grows with the square of its length, \(rcL^2/2\), and scaling makes wires slower
+relative to gates. Repeaters make it linear. Wires, not transistors, set the speed of modern chips.
+\item Clock skew between launching and capturing flip-flops adds to or takes from the setup budget and works
+the opposite way on hold, which no clock frequency can fix. Jitter shortens the worst-case period. Balanced
+trees, H-trees and grids keep skew small; FPGAs provide prebuilt clock networks, driven from PLLs and MMCMs.
+\end{itemize}

@@ -163,11 +163,11 @@ FLOW_NEGATE (the result's sign: x's, the quadrant's, r's), FLOW_REDUCED (a is \|
 | ADDX(S', X), ADDX(S' u q_c, X u q_s), ADDX(the two) | sin a or cos a; at k = 0 the terms at the lead's scale are the nonzero ones, the others 0 (ADDX: a zero a takes b's scale) |
 | FLOATX(sum, ST(0)), FLOW_INEXACT, FLOW_NOTED_SIGN (negated by FLOW_NEGATE) | the result |
 
-20 micro-ops after TRIG_CLASS; the critical path after the branch about 23 clocks (TRIG_X 1, MULX 3, SHIFTX 1,
-REDUCEX 3, TRIG_T 1, u 3, q_s 3, X u q_s 3, two sums, FLOATX 3); FSIN's bound is 82, its zero's 22. FCOS is
-the same flow, REDUCEX's immediate naming the function; FSINCOS both, sharing the reduction; FPTAN the sine and
+20 micro-ops after TRIG_CLASS; the critical path after the branch about 25 clocks (TRIG_X 3, a long step, MULX 3,
+SHIFTX 1, REDUCEX 3, TRIG_T 1, u 3, q_s 3, X u q_s 3, two sums, FLOATX 3); FSIN's bound is 82, its zero's 22. FCOS
+is the same flow, REDUCEX's immediate naming the function; FSINCOS both, sharing the reduction; FPTAN the sine and
 cosine as N and D, then FPATAN's division. REDUCEX's last clock is deep (the 131-bit difference, the step down,
-the magnitude), as the unit's REDUCED clock: the bitstream measures it.
+the magnitude); the bitstream measures it.
 
 ## FSINCOS, FPTAN (decided 2026-12-18)
 

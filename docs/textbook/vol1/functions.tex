@@ -2,15 +2,790 @@
 \chapter{Computing the elementary functions}
 \label{ch:functions}
 
+A floating-point unit adds, subtracts, multiplies and divides, and \cref{ch:arithmetic,ch:floating} showed
+how each is built from bits. The x87 promises more: \insn{fsin}, \insn{fcos}, \insn{fptan} and
+\insn{fpatan} for trigonometry, \insn{f2xm1} for the exponential and \insn{fyl2x} for the logarithm. No
+circuit computes a sine directly. Every one of these functions is computed from the four operations, by a
+method that has three steps and that this chapter takes apart:
+
+\begin{enumerate}
+\item \emph{reduce} the argument, using an identity of the function, to a small interval;
+\item \emph{approximate} the function on that interval, by a polynomial, a table, or both;
+\item \emph{reconstruct} the answer for the original argument from the approximation.
+\end{enumerate}
+
+We start with the polynomial, the only kind of function that adds and multiplies can evaluate exactly, and
+end with the question every implementer must answer: how wrong can the result be, and how do we know?
+
 \section{Polynomials and Horner's rule}
+\label{sec:horner}
+
+A \term{polynomial} of degree \(n\) is
+\begin{equation}
+\label{eq:poly}
+p(x) = c_0 + c_1 x + c_2 x^2 + \dots + c_n x^n ,
+\end{equation}
+fixed by its \(n+1\) \term{coefficients} \(c_0, \dots, c_n\). It is the natural currency of a machine that
+can only add and multiply, and a theorem says it is enough: by \emph{Weierstrass's approximation theorem},
+any continuous function on a closed interval can be approximated by a polynomial as closely as we like.
+The theorem does not say how high the degree must be; the rest of the chapter is largely about keeping it
+low.
+
+\paragraph{Evaluating it the obvious way.} Read literally, \cref{eq:poly} asks for the powers \(x^2, \dots,
+x^n\) (\(n-1\) multiplications, each power from the last), the products \(c_k x^k\) (\(n\) more), and \(n\)
+additions: \(2n - 1\) multiplications in all.
+
+\paragraph{Horner's rule.} Factor \(x\) out of every term but the first, again and again:
+\begin{equation}
+\label{eq:horner}
+p(x) = c_0 + x\Bigl(c_1 + x\bigl(c_2 + \dots + x\,(c_{n-1} + x\, c_n)\dots\bigr)\Bigr) .
+\end{equation}
+Evaluated from the inside out, this is a loop of one multiplication and one addition:
+\[
+v_n = c_n, \qquad v_k = c_k + x\, v_{k+1} \quad (k = n-1, \dots, 0), \qquad p(x) = v_0 .
+\]
+That is \(n\) multiplications and \(n\) additions, the fewest possible for a general polynomial, and each
+step has the shape \(a \cdot b + c\), a \term{multiply-add}, which many machines provide as one operation.
+This is \term{Horner's rule}, named for William Horner, who published it in 1819; Chinese mathematicians
+used it centuries before.
+
+\begin{example}[breakable]
+Evaluate the cubic \(p(x) = 1 + x + \tfrac12 x^2 + \tfrac16 x^3\) at \(x = 0.1\) by Horner's rule:
+\begin{align*}
+v_3 &= \tfrac16 = 0.166\,667, \\
+v_2 &= \tfrac12 + 0.1 \times 0.166\,667 = 0.516\,667, \\
+v_1 &= 1 + 0.1 \times 0.516\,667 = 1.051\,667, \\
+v_0 &= 1 + 0.1 \times 1.051\,667 = 1.105\,167 .
+\end{align*}
+The polynomial is the start of the series for \(e^x\) (\cref{sec:taylor}), and indeed
+\(e^{0.1} = 1.105\,171\). Three multiply-adds gave five correct digits.
+\end{example}
+
+\paragraph{The chain and its length.} Horner's rule has one weakness for fast hardware: it is a
+\emph{chain}. Each step needs the result of the one before, so on a machine whose multiply-add takes
+\(\ell\) clocks a polynomial of degree \(n\) takes \(n\ell\) clocks, however many multipliers stand idle.
+An out-of-order processor (\cref{ch:outoforder}) can run independent operations side by side, but only if
+the program offers them. \term{Estrin's scheme} offers them by splitting the polynomial in halves:
+\[
+c_0 + c_1 x + c_2 x^2 + c_3 x^3 = (c_0 + c_1 x) + x^2\,(c_2 + c_3 x) .
+\]
+The two brackets and \(x^2\) are three independent operations, done at once; one multiply-add joins them.
+The chain is two steps long instead of three, at the cost of one extra multiplication, and the saving grows
+with the degree: about \(\log_2 n\) steps instead of \(n\).
+
+\paragraph{Odd and even functions.} The sine is \emph{odd}, \(\sin(-x) = -\sin x\), so its polynomial
+needs only odd powers; the cosine is \emph{even} and needs only even ones. Writing \(u = x^2\),
+\[
+\sin x \approx x\,\bigl(1 + u\,(s_1 + u\,(s_2 + \dots))\bigr), \qquad
+\cos x \approx 1 + u\,(k_1 + u\,(k_2 + \dots)) ,
+\]
+which halves the length of the Horner chain. The odd form has a second virtue: its result is \(x\) times
+something close to 1, so for small \(x\) the leading bits of the answer are \(x\)'s own, exactly, and only
+the small correction carries error.
+
+\begin{inhpro}
+HPro's microcoded transcendentals work on scaled fixed-point words (\cref{sec:fixed}), and have a
+micro-operation, \signal{MULX}, that multiplies two of them and can add a constant to the product: one
+micro-op is one Horner step with a constant coefficient. The sine flow, for instance, forms
+\(q_s = u \cdot \tfrac1{120} - \tfrac16\) and \(q_c = u \cdot \tfrac1{24} - \tfrac12\), with \(u = t^2\),
+each in a single \signal{MULX}. The exponential's polynomial is split, Estrin's way, into pieces that
+execute side by side:
+\[
+V = 1 + u\,\bigl(\tfrac12 + \tfrac{u}{6}\bigr) + u^3\bigl(\tfrac1{24} + \tfrac{u}{120} +
+\tfrac{u^2}{720}\bigr) .
+\]
+(\signal{docs/notes/m8\_flows.md} lists every micro-operation of every flow.)
+\end{inhpro}
 
 \section{Taylor and minimax approximation}
+\label{sec:taylor}
+
+Which polynomial? Two answers are classical: the one that is best near a point, and the one that is best
+over a whole interval.
+
+\subsection{Taylor's polynomial}
+
+If \(f\) has \(n+1\) derivatives, the polynomial that agrees with \(f\) and its first \(n\) derivatives at
+\(x = 0\) is its \term{Taylor polynomial}:
+\begin{equation}
+\label{eq:taylor}
+T_n(x) = \sum_{k=0}^{n} \frac{f^{(k)}(0)}{k!}\, x^k .
+\end{equation}
+Its error has an exact form, \term{Lagrange's remainder}: for some \(\xi\) between 0 and \(x\),
+\begin{equation}
+\label{eq:lagrange}
+f(x) - T_n(x) = \frac{f^{(n+1)}(\xi)}{(n+1)!}\, x^{n+1} .
+\end{equation}
+The derivatives of the elementary functions are easy, and so are their series:
+\begin{align*}
+\sin x &= x - \frac{x^3}{3!} + \frac{x^5}{5!} - \frac{x^7}{7!} + \cdots &
+\cos x &= 1 - \frac{x^2}{2!} + \frac{x^4}{4!} - \frac{x^6}{6!} + \cdots \\
+e^x &= 1 + x + \frac{x^2}{2!} + \frac{x^3}{3!} + \cdots &
+\ln(1 + x) &= x - \frac{x^2}{2} + \frac{x^3}{3} - \frac{x^4}{4} + \cdots \\
+\arctan x &= x - \frac{x^3}{3} + \frac{x^5}{5} - \frac{x^7}{7} + \cdots
+\end{align*}
+The sine, cosine and exponential series converge for every \(x\); the last two only for \(|x| \le 1\), and
+slowly near the end.
+
+When the terms alternate in sign and shrink, as the sine's do for \(|x| \le 1\), the error of stopping is
+smaller than the first term left out. That makes \cref{eq:lagrange} easy to use, and it answers the
+question of degree.
+
+\begin{example}[breakable]
+How many terms of the sine series give 64 correct bits for \(|x| \le \pi/4\)? The first omitted term,
+\(x^{2n+1}/(2n+1)!\) at \(x = \pi/4\), is
+\begin{center}
+\begin{tabular}{rcccccc}
+\toprule
+power \(2n+1\) & 3 & 7 & 11 & 15 & 19 & 21 \\
+size & \(2^{-3.6}\) & \(2^{-14.7}\) & \(2^{-29.1}\) & \(2^{-45.5}\) & \(2^{-63.4}\) & \(2^{-72.8}\) \\
+\bottomrule
+\end{tabular}
+\end{center}
+Since \(\sin(\pi/4) \approx 0.7\) has its ulp at \(2^{-64}\), the error must stay below about \(2^{-65}\),
+so we need the terms up to \(x^{19}\): ten terms, a Horner chain of nine steps in \(u = x^2\). If instead
+\(|x| \le 2^{-10}\), the term in \(x^7\) is \(2^{-70}/5040 \approx 2^{-82}\), and three terms suffice.
+\end{example}
+
+The example shows the general rule. The error of a Taylor polynomial grows like \(|x|^{n+1}\), so halving
+the interval gains \(n+1\) bits. A small interval needs few terms; that is why every method here begins by
+shrinking the argument (\cref{sec:reduction}).
+
+\subsection{The minimax polynomial}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.86\textwidth, height=6cm, xmin=-1, xmax=1, ymin=-12, ymax=56,
+             xlabel={\(x\)}, ylabel={error \(\times 10^{3}\)}, grid=major, grid style={black!12},
+             legend style={at={(0.5,0.97)}, anchor=north, font=\footnotesize}, legend cell align=left, tick label style={font=\footnotesize},
+             label style={font=\small}]
+  \addplot[thick, warn, domain=-1:1, samples=161]
+    {1000*(exp(x) - (1 + x + x^2/2 + x^3/6))};
+  \addlegendentry{Taylor cubic, \(1 + x + x^2/2 + x^3/6\)}
+  \addplot[thick, hpro, domain=-1:1, samples=161]
+    {1000*(exp(x) - (0.99457948 + 0.99566771*x + 0.54297279*x^2 + 0.17953348*x^3))};
+  \addlegendentry{minimax cubic}
+  \addplot[densely dashed, hpro!70, domain=-1:1] {5.528};
+  \addplot[densely dashed, hpro!70, domain=-1:1] {-5.528};
+\end{axis}
+\end{tikzpicture}
+\caption{The error of two cubics for \(e^x\) on \([-1, 1]\). The Taylor cubic is exact at 0 and worst at
+the right end, \(0.052\); the minimax cubic's error swings between \(\pm 0.0055\) (dashed) at five
+points, ten times smaller over the whole interval for the same cost.}
+\label{fig:minimax}
+\end{figure}
+
+A Taylor polynomial spends all its accuracy at one point. At \(x = 0\) it is perfect; at the ends of the
+interval its error is largest (\cref{fig:minimax}). A hardware designer cares only about the worst case,
+so this is a poor bargain. The polynomial we want is the one whose \emph{largest} error over the interval
+is smallest:
+
+\begin{definition}
+The \term{minimax polynomial} of degree \(n\) for \(f\) on \([a, b]\) is the \(p\) of degree at most \(n\)
+that minimizes
+\[
+\|f - p\|_\infty = \max_{a \le x \le b} |f(x) - p(x)| .
+\]
+\end{definition}
+
+It exists, it is unique, and it is recognized by a remarkable property.
+
+\begin{theorem}[Chebyshev's equioscillation theorem]
+\(p\) of degree at most \(n\) is the minimax polynomial for a continuous \(f\) on \([a, b]\) if and only if
+there are \(n + 2\) points \(a \le x_0 < x_1 < \dots < x_{n+1} \le b\) at which the error \(f - p\) reaches
+its largest magnitude \(E\) with alternating signs:
+\(f(x_i) - p(x_i) = \pm(-1)^i E\).
+\end{theorem}
+
+The intuition is a balance. If the error's peaks were not all equal, we could shift the polynomial a little
+towards the largest peak and lower it. Only when \(n+2\) peaks of equal height alternate is there no
+better polynomial: a better one would lie on the right side of \(p\) at every peak, so the difference of
+the two, itself a polynomial of degree \(n\), would change sign \(n+1\) times and have \(n+1\) roots, which
+is impossible.
+
+\paragraph{Finding it: the Remez exchange.} The theorem suggests an algorithm. Guess \(n + 2\) points
+(the extremes of a Chebyshev polynomial are a good start). Solve the \(n + 2\) linear equations
+\[
+c_0 + c_1 x_i + \dots + c_n x_i^n + (-1)^i E = f(x_i), \qquad i = 0, \dots, n+1 ,
+\]
+for the \(n+1\) coefficients and the level \(E\). The error of that polynomial alternates at the guessed
+points, but its true peaks lie a little elsewhere; move the points to the peaks and solve again. The
+\term{Remez algorithm} converges quickly, and tools such as Sollya automate it, including the extra step of
+rounding the coefficients to the bits the hardware stores.
+
+\begin{example}[breakable]
+For \(e^x\) on \([-1, 1]\), the Remez algorithm gives the cubic
+\[
+p(x) = 0.994\,579 + 0.995\,668\,x + 0.542\,973\,x^2 + 0.179\,533\,x^3 ,
+\]
+whose error equioscillates at five points with \(E = 0.005\,528\). The Taylor cubic's worst error, at
+\(x = 1\), is \(e - 2.666\,667 = 0.051\,615\). Same degree, same Horner chain, ten times more accurate.
+Notice that the minimax coefficients are close to Taylor's (\(1, 1, \tfrac12, \tfrac16\)) but not equal:
+they trade accuracy at the centre for accuracy at the edges.
+\end{example}
+
+\paragraph{Relative error.} For a floating-point result what matters is the error relative to the
+answer, in ulps (\cref{sec:ulps}). Minimax works for any weight: minimizing
+\(\max |(f - p)/f|\) gives the polynomial with the best \emph{relative} accuracy, and the equioscillation
+theorem holds for the weighted error.
+
+\paragraph{When Taylor is good enough.} The advantage of minimax over Taylor shrinks as the interval does,
+because on a tiny interval the Taylor error is already far below what the result can show. A design that
+reduces its arguments to a few thousandths can use the plain Taylor coefficients \(\tfrac16, \tfrac1{120},
+\dots\), which are easy to check, and lose nothing a 64-bit result can see.
+
+\begin{inhpro}
+HPro's flows use Taylor's coefficients on short intervals: the sine and cosine series end at \(t^5/120\)
+and \(t^4/24\), with \(|t| \le 2^{-10}\) after the reduction and the table (\cref{sec:tables}); the
+arctangent's at \(w^5/5\); the exponential's at the \(u^6/720\) of \(e^u - 1\). For the sine, the first term
+left out, \(t^7/5040\), is at most \(2^{-70}/5040 \approx 2^{-82}\), the size of the fixed-point word's last
+bit; for the cosine, \(t^6/720\) is at most about \(2^{-69.5}\), some five bits below the last place of a
+64-bit result. The coefficients are the constants \signal{ONE\_SIXTH}, \signal{ONE\_120TH} and their
+neighbours, written by \signal{tools/x87\_tables.c} from 113-bit quadruple-precision values.
+\end{inhpro}
 
 \section{Range reduction: sines, logarithms, exponentials}
+\label{sec:reduction}
+
+A polynomial approximates well only on a short interval, but \insn{fsin} accepts any argument below
+\(2^{63}\) in size, and \insn{f2xm1} any in \((-1, 1)\). \term{Range reduction} bridges the gap: an
+identity of the function turns the argument into a small one, and the answer for the small one into the
+answer for the original. Each function has its own identity.
+
+\subsection{Sine and cosine: periodicity}
+
+The sine and cosine repeat every \(2\pi\), and a quarter turn swaps them. Write the argument as
+\begin{equation}
+\label{eq:trigreduce}
+x = q\,\frac{\pi}{2} + r, \qquad q = \operatorname{round}\Bigl(\frac{x}{\pi/2}\Bigr), \qquad |r| \le \frac{\pi}{4} .
+\end{equation}
+Then the last two bits of \(q\), the \term{quadrant}, decide everything:
+\begin{center}
+\begin{tabular}{ccc}
+\toprule
+\(q \bmod 4\) & \(\sin x\) & \(\cos x\) \\
+\midrule
+0 & \(\sin r\) & \(\cos r\) \\
+1 & \(\cos r\) & \(-\sin r\) \\
+2 & \(-\sin r\) & \(-\cos r\) \\
+3 & \(-\cos r\) & \(\sin r\) \\
+\bottomrule
+\end{tabular}
+\end{center}
+So two polynomials, for \(\sin r\) and \(\cos r\) on \([-\pi/4, \pi/4]\), serve every argument
+(\cref{fig:circle}). The tangent is their quotient.
+
+\paragraph{The hard part is \(\pi\).} \Cref{eq:trigreduce} looks innocent, but \(r\) is the difference of
+two nearly equal numbers, \(x\) and \(q\pi/2\), and such a difference keeps only the bits in which they
+differ. Every bit of \(\pi\) that is wrong appears in \(r\) multiplied by \(q\).
+
+\begin{example}[breakable]
+Reduce \(x = 100\). Here \(100/(\pi/2) = 63.66\), so \(q = 64\), \(q \bmod 4 = 0\), and
+\begin{align*}
+r &= 100 - 64 \cdot \tfrac{\pi}{2} = 100 - 32\pi = -0.530\,964\,914\,873\,38\ldots, \\
+\sin 100 &= \sin r = -0.506\,365\,641\,109\,759 .
+\end{align*}
+In double precision, \(\pi\) is stored with an error near \(1.2 \times 10^{-16}\). Multiplied by 32, that
+is an error of \(4 \times 10^{-15}\) in \(r\), and computing \(32\pi\) and subtracting in doubles gives
+\(\sin r = -0.506\,365\,641\,109\,755\): three digits lost, from an argument of only 100. For an
+argument near \(2^{63}\), \(q\) is near \(2^{62}\), and \(\pi\) would be needed to more than \(62 + 64\) bits
+just to get the 64 bits of \(r\) right.
+\end{example}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[scale=1.05]
+  % the four quadrants' sectors, each centred on an axis
+  \fill[hprolight] (0,0) -- (-45:2.6) arc (-45:45:2.6) -- cycle;
+  \fill[hpro!25] (0,0) -- (45:2.6) arc (45:135:2.6) -- cycle;
+  \fill[hprolight] (0,0) -- (135:2.6) arc (135:225:2.6) -- cycle;
+  \fill[hpro!25] (0,0) -- (225:2.6) arc (225:315:2.6) -- cycle;
+  \foreach \a in {45, 135, 225, 315} \draw[black!40] (0,0) -- (\a:2.6);
+  \draw[thick] (0,0) circle (2.6);
+  \draw[-{Stealth[length=2mm]}] (-3.1,0) -- (3.4,0) node[right] {\(\cos\)};
+  \draw[-{Stealth[length=2mm]}] (0,-3.1) -- (0,3.4) node[above] {\(\sin\)};
+  % the quadrant names
+  \node[font=\footnotesize, align=center, fill=hprolight, inner sep=1.5pt] at (0:1.75)
+    {\(q \equiv 0\)\\\(\sin r\)};
+  \node[font=\footnotesize, align=center, fill=hpro!25, inner sep=1.5pt] at (90:1.75)
+    {\(q \equiv 1\)\\\(\cos r\)};
+  \node[font=\footnotesize, align=center, fill=hprolight, inner sep=1.5pt] at (180:1.75)
+    {\(q \equiv 2\)\\\(-\sin r\)};
+  \node[font=\footnotesize, align=center, fill=hpro!25, inner sep=1.5pt] at (270:1.75)
+    {\(q \equiv 3\)\\\(-\cos r\)};
+  % an argument x = 2.4 rad (137.5 degrees): q = 2, r = -0.742
+  \draw[thick, warn, -{Stealth[length=2mm]}] (0:0.55) arc (0:137.5:0.55);
+  \node[warn, font=\footnotesize] at (60:0.82) {\(x\)};
+  \draw[very thick, hpro] (0,0) -- (137.5:2.6);
+  \fill[hpro] (137.5:2.6) circle (2pt);
+  \draw[thick, hpro, -{Stealth[length=2mm]}] (180:3.0) arc (180:137.5:3.0);
+  \node[hpro, font=\footnotesize, left] at (160:3.05) {\(r\)};
+\end{tikzpicture}
+\caption{Range reduction for the sine. The circle is cut into four sectors of a quarter turn, each centred
+on an axis; \(q \bmod 4\) names the sector and \(r\), at most \(\pi/4\) in size, is the angle from its
+axis. The argument \(x = 2.4\) lies in sector 2 with \(r = 2.4 - \pi = -0.742\), so
+\(\sin 2.4 = -\sin(-0.742) = 0.675\). The labels give \(\sin x\) in each sector.}
+\label{fig:circle}
+\end{figure}
+
+Careful libraries keep \(2/\pi\) to over a thousand bits and multiply only by the part of it that matters
+for the given exponent (the \emph{Payne--Hanek} method), so that every argument is reduced exactly. The
+x87 is older and simpler: it reduces with a fixed approximation of \(\pi/2\), 66 bits long, and accepts the
+consequence that for large arguments its sine is the sine of a slightly different number. An argument of
+\(2^{63}\) or more it refuses: it leaves the register unchanged and sets the condition code C2, and the
+program must reduce the argument itself, with \insn{fprem1}.
+
+\paragraph{Finding \(q\) without dividing.} Division is slow, so \(q\) is found by multiplying by a stored
+\(2/\pi\) and rounding. The estimate may be off by one when \(x/(\pi/2)\) lies near a half-integer, so the
+remainder is computed and then corrected once: if \(|r| > \pi/4\), step \(q\) by one and \(r\) by
+\(\mp\pi/2\).
+
+\begin{inhpro}
+HPro reduces as the x87 does, with the x87's \(\pi/2\): \signal{HALF\_PI}, \(\pi/2\) truncated to 66
+bits, and \signal{HALF\_PI\_RECIPROCAL}, its reciprocal to 72 bits (\signal{tools/x87\_tables.c}). The
+quotient \(q\) comes from \(|x|\) times the reciprocal, truncated; one micro-operation, \signal{REDUCEX},
+then computes \(r = |x| - qP\) exactly, in 131 bits (it fits: \(|x| < 2^{63}\) and \(P\) has 66 bits), and
+takes one correction step to \(|r| \le P/2\). The quadrant and the signs travel on in the word's note bits,
+to choose the formula and the final sign.
+\end{inhpro}
+
+\subsection{Exponentials: the integer and the fraction}
+
+The exponential reduces by the law \(2^{a+b} = 2^a\, 2^b\). Split \(x = n + f\), with \(n\) an integer and
+\(0 \le f < 1\). Then
+\[
+2^x = 2^n \cdot 2^f ,
+\]
+and \(2^n\) costs nothing at all in floating point: it is added to the exponent field. Only \(2^f\) on
+\([0, 1)\) needs approximating. Any other base reduces to base two, \(e^x = 2^{x \log_2 e}\), which is why the
+x87 offers only \insn{f2xm1}, \(2^x - 1\) for \(|x| < 1\), and leaves \insn{fscale} to apply the \(2^n\).
+
+Why \(2^x - 1\) and not \(2^x\)? Because for small \(x\), \(2^x = 1 + x \ln 2 + \dots\), and a 64-bit
+result near 1 has room for only the first few bits of the small part. With \(x = 2^{-40}\), \(2^x\) keeps
+about 23 bits of \(x \ln 2\); \(2^x - 1 \approx 2^{-40} \ln 2\) keeps all 64.
+
+A table shrinks \(f\) further. Split \(f = k/512 + t\) with \(k\) an integer; then
+\(2^f = 2^{k/512} \cdot 2^t\), the first factor from a table of 512 entries and the second from a short
+series in \(t\), which is now below \(2^{-9}\). \Cref{sec:tables} develops this idea.
+
+\subsection{Logarithms: exponent and significand}
+
+The logarithm reduces by the inverse law, \(\log_2(ab) = \log_2 a + \log_2 b\). A floating-point number is
+already a product, \(x = 2^E m\) with \(1 \le m < 2\), so
+\[
+\log_2 x = E + \log_2 m .
+\]
+The integer part comes free from the exponent field, and only \(\log_2 m\) on \([1, 2)\) needs work. Two
+refinements make that work small.
+
+\paragraph{Centre on 1.} \(\log_2 m\) is zero at \(m = 1\), and its series is in \(z = m - 1\). On
+\([1, 2)\), \(z\) reaches almost 1, where the series for \(\ln(1 + z)\) converges hopelessly slowly. If
+\(m \ge 1.5\), halve it and add one to \(E\): now \(m\) lies in \([0.75, 1.5)\), and \(|z| \le 0.5\).
+
+\paragraph{Divide by a nearby value.} Pick \(c_k\) near \(m\) from a short list, \(c_k = 1 + k/512\), let
+\(R_k \approx 1/c_k\), and write
+\[
+\log_2 m = \log_2 \frac{1}{R_k} + \log_2 (m R_k) = -\log_2 R_k + \log_2(1 + z), \qquad z = m R_k - 1 .
+\]
+The identity holds for any \(R_k\). The first term is a table entry; the second is a series in \(z\), now
+near \(2^{-9}\). The trick that makes this exact is to store \(R_k\) \emph{rounded to a few bits}, and to
+store the logarithm of that rounded value: \(R_k\) need not be exactly \(1/c_k\), only close, and because it
+is short, the product \(m R_k\) is computed exactly in a wide word, so \(z\) has no rounding error at all.
+
+\begin{inhpro}
+HPro's logarithm flow (\insn{fyl2x}, \insn{fyl2xp1}) is exactly this. The significand \(m'\) lies in
+\([0.75, 1.5)\); \(R_k\) is \(1/(1 + k/512)\) rounded to 14 bits, 13 after the point, for \(k\) from \(-128\)
+to \(256\); the table beside it holds \(1 - \log_2 R_k\); \(z = m' R_k - 1\) is exact; and
+\[
+\log_2 a = E + T_k + \log_2(1 + z), \qquad
+\log_2(1+z) = \log_2 e \cdot z\Bigl(1 - \frac{z}{2} + \frac{z^2}{3} - \dots + \frac{z^6}{7}\Bigr) ,
+\]
+with \(T_k = -\log_2 R_k\). For \insn{fyl2xp1}'s small \(x\), \(z\) is \(x\) itself, so \(1 + x\) is never
+formed and none of \(x\)'s bits is lost (\cref{sec:ulps} explains why that matters).
+\end{inhpro}
+
+\subsection{The arctangent: symmetry and an addition formula}
+
+The arctangent's identities are \(\arctan(-z) = -\arctan z\) and, for \(z > 0\),
+\(\arctan z = \pi/2 - \arctan(1/z)\). Together they reduce any ratio \(y/x\) to a \(z\) in \([0, 1]\), with
+a base angle of \(0\), \(\pi/2\) or \(\pi\) to add or subtract according to the signs of \(x\) and \(y\) and
+which of the two was larger: the \term{octant}. Then the addition formula for the tangent,
+\[
+\arctan z = \arctan c + \arctan\frac{z - c}{1 + zc} ,
+\]
+with \(c\) a table point near \(z\), leaves a small argument \(w = (z - c)/(1 + zc)\) for a short series.
+The price is a division, which \cref{sec:newton} makes affordable.
+
+\begin{inhpro}
+HPro's \insn{fpatan} flow takes \(c = k/4096\) and reads \(A_k = \arctan(k/4096)\) from a table of 4097
+entries (\signal{ARCTANGENT\_TABLE}, \(k\) from 0 to 4096). With \(p\) and \(q\) the smaller and larger of
+\(|y|\) and \(|x|\), it forms \(w = (p - cq)/(q + cp)\), the same as \((z - c)/(1 + zc)\) with \(z = p/q\),
+so that \(z\) is never computed on its own; and it evaluates \(\arctan w \approx w\,(1 + v(-\tfrac13 +
+\tfrac15 v))\) with \(v = w^2\). The octant travels in the word's note bits to the end, where it chooses the
+base, \(A_k\), \(\pi/2 - A_k\), \(\pi - A_k\) or \(\pi/2 + A_k\), and whether the series' result is added
+to it or taken from it.
+\end{inhpro}
 
 \section{Tables and their interpolation}
+\label{sec:tables}
+
+Range reduction by identities brings the argument down to a fixed interval, \([-\pi/4, \pi/4]\) or
+\([0.75, 1.5)\). A table brings it down much further: store the function at many points \(c_k\), and the
+function only needs to be approximated between neighbours. Memory is cheap beside a long chain of
+multiplications, and in an FPGA a block RAM (\cref{ch:fpga}) returns a word in a clock or two.
+
+\subsection{Interpolation}
+
+The simplest use of a table is \term{interpolation}: approximate \(f\) between two stored points by the
+straight line through them (\cref{fig:interp}). With points a distance \(h\) apart, the error of linear
+interpolation is bounded by
+\begin{equation}
+\label{eq:interp}
+|f(x) - L(x)| \le \frac{h^2}{8}\, \max |f''| .
+\end{equation}
+The proof is the same as Lagrange's remainder: the error vanishes at both ends of the interval and equals
+\(\tfrac12 f''(\xi)(x - c_k)(x - c_{k+1})\), and the product is largest, \(h^2/4\) in size, at the
+middle.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.82\textwidth, height=5.6cm, xmin=0, xmax=3.1416, ymin=0, ymax=1.08,
+             xlabel={\(x\)}, ylabel={\(\sin x\)}, xtick={0, 0.7854, 1.5708, 2.3562, 3.1416},
+             xticklabels={\(c_0\), \(c_1\), \(c_2\), \(c_3\), \(c_4\)}, ytick={0, 0.5, 1},
+             tick label style={font=\footnotesize}, label style={font=\small}, clip=false]
+  \addplot[thick, black, domain=0:3.1416, samples=120] {sin(deg(x))};
+  \addplot[thick, hpro, mark=*, mark size=1.8pt] coordinates
+    {(0,0) (0.7854,0.707107) (1.5708,1) (2.3562,0.707107) (3.1416,0)};
+  % the gap at the middle of the second interval
+  \draw[warn, thick, {Stealth[length=1.4mm]}-{Stealth[length=1.4mm]}]
+    (axis cs:1.1781,0.853553) -- (axis cs:1.1781,0.923880);
+  \node[warn, font=\footnotesize] (err) at (axis cs:1.5708,0.45) {error \(\le h^2/8 \cdot \max|f''|\)};
+  \draw[warn, thin] (err.north) -- (axis cs:1.1781,0.84);
+  \draw[{Stealth[length=1.6mm]}-{Stealth[length=1.6mm]}] (axis cs:0.7854,0.1) -- (axis cs:1.5708,0.1)
+    node[midway, above, font=\footnotesize] {\(h\)};
+\end{axis}
+\end{tikzpicture}
+\caption{A table of \(\sin x\) at points \(c_k\) a distance \(h\) apart, and linear interpolation between
+them (the straight segments). The chord falls below the curve by most at the middle of each interval;
+here \(h = \pi/4\) to make the gap visible.}
+\label{fig:interp}
+\end{figure}
+
+\begin{example}[breakable]
+A sine table with \(h = 1/512\) and linear interpolation: \(|f''| = |\sin x| \le 1\), so the error is at
+most \((1/512)^2/8 = 2^{-21}\). Enough for single precision's 24 bits? Not quite, and nowhere near 64. To
+reach \(2^{-65}\) by linear interpolation alone, \(h\) would have to be about \(2^{-31}\): two billion
+entries. Quadratic interpolation does better, its error falling as \(h^3\), but still not well enough.
+\end{example}
+
+Interpolation is the method of choice for modest precision: graphics processors compute their reciprocals,
+square roots and sines for 32-bit floats from a table and a degree-one or degree-two correction. For
+extended precision a better idea is needed.
+
+\subsection{Table and series: the addition formulas}
+
+Instead of interpolating, use an \emph{exact} identity that joins the table entry and the remainder. With
+\(c_k\) the table point nearest \(a\), and \(t = a - c_k\),
+\begin{align}
+\sin a &= \sin c_k \cos t + \cos c_k \sin t , \label{eq:sinadd}\\
+\cos a &= \cos c_k \cos t - \sin c_k \sin t . \notag
+\end{align}
+The table gives \(S_k = \sin c_k\) and \(C_k = \cos c_k\) to full precision; \(\sin t\) and \(\cos t\) come
+from series in \(t\), which is tiny. Nothing is interpolated, so the only errors are the table entries'
+last bits and the short series' truncation. Such methods are called \term{table-driven}; Ping Tak Peter
+Tang developed them for the elementary functions around 1990.
+
+The same pattern serves each function: the exponential's table holds \(2^{k/512}\) and the series gives
+\(2^t\); the logarithm's holds \(\log_2 R_k\) and the series gives \(\log_2(1 + z)\); the arctangent's
+holds \(\arctan c_k\) and the series gives \(\arctan w\). In each, the table turns an interval of size
+around 1 into one of size \(2^{-9}\) to \(2^{-13}\), and by \cref{sec:taylor} each halving of the interval
+gains as many bits as the series has terms.
+
+\paragraph{The table's size.} A table is a trade between memory and multiplications. Its points' spacing
+\(h\) sets the series' length; its entries' width sets the accuracy. For a target of \(b\) bits with a
+series of \(n\) terms one needs roughly \(h^{n} \lesssim 2^{-b}\), so a few hundred to a few thousand
+entries of about 80 bits are typical for extended precision.
+
+\begin{inhpro}
+HPro's tables are block RAMs, written by \signal{tools/x87\_tables.c} from quadruple-precision values,
+each entry 84 bits with its last bit worth \(2^{-82}\), truncated:
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+table & holds & entries \\
+\midrule
+\signal{SINE\_TABLE}, \signal{COSINE\_TABLE} & \(\sin(k/512)\), \(\cos(k/512)\) & \(k = 0\) to 402 \\
+\signal{ARCTANGENT\_TABLE} & \(\arctan(k/4096)\) & \(k = 0\) to 4096 \\
+\signal{EXPONENTIAL\_TABLE} & half of \(2^{k/512}\) & \(k = -512\) to 512 \\
+\signal{LOG\_TABLE} & \(1 - \log_2 R_k\) & \(k = -128\) to 256 \\
+\bottomrule
+\end{tabular}
+\end{center}
+The sine table stops at 402 because \(402/512\) is \(\pi/4\) rounded to the table's step: the reduced
+argument \(a = |r|\) is never larger. The sine flow takes \(k\) as \(a\) rounded to \(2^{-9}\), so
+\(|t| \le 2^{-10}\), and evaluates \cref{eq:sinadd} as \(S_k + S_k u\, q_c + C_k t + C_k t u\, q_s\): the
+series for \(\cos t\) and \(\sin t\) multiplied out, with \(u = t^2\) and the \(q_c\), \(q_s\) of
+\cref{sec:horner}.
+\end{inhpro}
 
 \section{Newton-Raphson for reciprocals}
+\label{sec:newton}
+
+The arctangent needs a quotient, and so does the tangent, \(\sin/\cos\). A digit-by-digit divider
+(\cref{ch:arithmetic}) gives one or two quotient bits a clock; for 64 bits that is a long wait. There is a
+faster way, if multiplications are fast: compute the reciprocal by \term{Newton's method}, which doubles
+the number of correct bits at every step.
+
+\subsection{Newton's method}
+
+To solve \(f(y) = 0\), start from a guess \(y_0\), replace \(f\) by its tangent at the guess, and take the
+tangent's root as the next guess:
+\begin{equation}
+\label{eq:newton}
+y_{i+1} = y_i - \frac{f(y_i)}{f'(y_i)} .
+\end{equation}
+Near a simple root, the error is roughly squared at each step: if \(y_i\) is right to \(b\) bits,
+\(y_{i+1}\) is right to about \(2b\). This is \term{quadratic convergence}.
+
+For a reciprocal the trick is to choose an \(f\) whose step needs no division. Take
+\[
+f(y) = \frac1y - D, \qquad f'(y) = -\frac1{y^2} ,
+\]
+whose root is \(1/D\). \Cref{eq:newton} becomes
+\begin{equation}
+\label{eq:recip}
+y_{i+1} = y_i + y_i^2\Bigl(\frac1{y_i} - D\Bigr) = y_i\,(2 - D y_i) :
+\end{equation}
+two multiplications and a subtraction from 2, no division (\cref{fig:newton}).
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.82\textwidth, height=6cm, xmin=0.25, xmax=0.75, ymin=-0.6, ymax=2.4,
+             xlabel={\(y\)}, ylabel={\(f(y) = 1/y - D\)}, axis x line=middle, axis y line=left,
+             axis line style={-{Stealth[length=2mm]}}, xlabel style={anchor=west},
+             xtick={0.3, 0.447, 0.554, 0.588}, xticklabels={}, ytick={-0.5, 0, 1, 2},
+             tick label style={font=\footnotesize}, label style={font=\small}, clip=false]
+  \addplot[thick, black, domain=0.27:0.75, samples=100] {1/x - 1.7};
+  % the tangents at y0 = 0.3 and at y1 = 0.447
+  \addplot[hpro, thick, domain=0.29:0.447] {1.6333 - 11.1111*(x - 0.3)};
+  \addplot[hpro, thick, domain=0.44:0.5543] {0.5371 - 5.0047*(x - 0.447)};
+  \draw[densely dotted] (axis cs:0.3,0) -- (axis cs:0.3,1.6333);
+  \draw[densely dotted] (axis cs:0.447,0) -- (axis cs:0.447,0.5371);
+  \fill[hpro] (axis cs:0.3,1.6333) circle (1.6pt);
+  \fill[hpro] (axis cs:0.447,0.5371) circle (1.6pt);
+  \node[font=\footnotesize, below] at (axis cs:0.3,0) {\(y_0\)};
+  \node[font=\footnotesize, below] at (axis cs:0.447,0) {\(y_1\)};
+  \node[font=\footnotesize, below] at (axis cs:0.554,0) {\(y_2\)};
+  \node[font=\footnotesize, above right] at (axis cs:0.588,0) {\(1/D\)};
+  \fill (axis cs:0.5882,0) circle (1.4pt);
+\end{axis}
+\end{tikzpicture}
+\caption{Newton's method for \(1/D\), \(D = 1.7\), from a poor guess \(y_0 = 0.3\). Each tangent's root is
+the next guess. The approach is slow while the guess is poor, and then very fast: \(y_3 = 0.586\),
+\(y_4 = 0.588\,23\), and \(y_5\) is correct to nine digits.}
+\label{fig:newton}
+\end{figure}
+
+\paragraph{Why the bits double.} Write the guess as \(y_i = (1 - \varepsilon_i)/D\), so that
+\(\varepsilon_i\) is its relative error. Then \(D y_i = 1 - \varepsilon_i\) and
+\[
+y_{i+1} = \frac{1 - \varepsilon_i}{D}\,(1 + \varepsilon_i) = \frac{1 - \varepsilon_i^2}{D} ,
+\qquad\text{so}\qquad \varepsilon_{i+1} = \varepsilon_i^2 .
+\]
+Exactly squared, not roughly, and always from below: \(\varepsilon_{i+1} \ge 0\) whatever the sign of
+\(\varepsilon_i\). The iteration converges whenever \(|\varepsilon_0| < 1\), that is \(0 < y_0 < 2/D\).
+
+\begin{example}[breakable]
+\(1/1.7 = 0.588\,235\,294\,117\,647\ldots\) from the guess \(y_0 = 0.59\):
+\begin{center}
+\begin{tabular}{clc}
+\toprule
+\(i\) & \(y_i\) & \(\varepsilon_i = 1 - D y_i\) \\
+\midrule
+0 & 0.59 & \(-3.0 \times 10^{-3}\) \\
+1 & 0.588\,23 & \(9.0 \times 10^{-6}\) \\
+2 & 0.588\,235\,294\,07 & \(8.1 \times 10^{-11}\) \\
+3 & 0.588\,235\,294\,117\,647 & \(6.6 \times 10^{-21}\) \\
+\bottomrule
+\end{tabular}
+\end{center}
+Each step squares the error: 8 correct bits, then 17, 33 and 67.
+\end{example}
+
+\subsection{The seed}
+
+The number of steps depends on the first guess, the \term{seed}. A table indexed by the leading bits of
+\(D\) gives one: for \(D\) in \([1, 2)\), the first \(j\) bits after the point choose one of \(2^j\)
+intervals, and the table holds the reciprocal of the interval's middle. Its relative error is then about
+\(2^{-j-1}\), so \(j\) index bits give a seed of about \(j + 1\) bits, and each Newton step doubles that.
+A seed of 8 bits reaches 64 in three steps (8, 16, 32, 64); one of 14 bits needs three steps too, but
+ends past 100 bits, enough for an 82-bit word with margin.
+
+\subsection{Division, and Goldschmidt's form}
+
+A quotient \(N/D\) is \(N\) times \(1/D\). Computed that way it costs one more multiplication, and the
+Newton steps are a chain: each needs the last. \term{Goldschmidt's algorithm}, used in the IBM System/360
+Model 91 of 1967, reorders the same arithmetic so that the numerator rides along. Multiply both \(N\) and
+\(D\) by the same factor \(F_i = 2 - D_i\):
+\[
+D_{i+1} = D_i F_i, \qquad N_{i+1} = N_i F_i .
+\]
+The quotient \(N_i/D_i\) never changes, and if \(D_i = 1 - \varepsilon_i\) then
+\(D_{i+1} = (1 - \varepsilon_i)(1 + \varepsilon_i) = 1 - \varepsilon_i^2\): \(D\) goes to 1 quadratically, so
+\(N\) goes to \(N/D\). Starting from a seed, \(N_0 = N \cdot \text{seed}\) and \(D_0 = D \cdot
+\text{seed}\). The two multiplications of each step are independent, so on a pipelined multiplier they
+issue in successive clocks, and the chain is one multiplication per step, not two.
+
+\paragraph{The catch.} Neither Newton nor Goldschmidt yields a \emph{correctly rounded} quotient by
+itself. The iterations' own rounding errors leave the last bit uncertain, and IEEE 754 division demands
+the exact result rounded once (\cref{ch:floating}). A unit that divides this way computes a few bits more
+than it needs and, near a rounding boundary, checks the sign of the remainder \(N - qD\) to decide. Inside
+a transcendental function, where the result is not required to be correctly rounded, the extra bits alone
+are enough.
+
+\paragraph{Square roots.} The same method gives \(1/\sqrt{D}\) from \(f(y) = 1/y^2 - D\):
+\(y_{i+1} = y_i\,(3 - D y_i^2)/2\), again without division, and \(\sqrt{D} = D \cdot (1/\sqrt{D})\).
+
+\begin{inhpro}
+HPro's \insn{fpatan} and \insn{fptan} flows divide by Goldschmidt's steps. The seed comes from
+\signal{RECIPROCAL\_TABLE}: 8192 entries, one for each interval \([1 + i/8192, 1 + (i+1)/8192)\) of
+\(D\), each the reciprocal of its interval's middle rounded to 14 bits after the point, within
+\(2^{-13.4}\) of \(1/D\) (\signal{tools/x87\_tables.c}). \signal{MULX} has a form that multiplies by
+\(2 - b\) directly. The flow makes \(D_0, N_0\), then \(D_1, N_1\) and \(D_2, N_2\), and last \(N_3\), \(D_3\)
+being needed no more. By \(\varepsilon_{i+1} = \varepsilon_i^2\), the error goes \(2^{-13.4}\),
+\(2^{-26.8}\), \(2^{-53.6}\), \(2^{-107}\): the last far below the word's \(2^{-82}\). HPro's \insn{fdiv} does
+not divide this way; it uses a radix-4 digit recurrence, which gives the exactly rounded quotient
+(\cref{ch:arithmetic}).
+\end{inhpro}
 
 \section{Error, ulps and proving a bound}
+\label{sec:ulps}
 
+A function unit is finished when we can say, with proof or with overwhelming evidence, how far its results
+may be from the truth. This section gives the vocabulary and the method.
+
+\subsection{Measuring error in ulps}
+
+If \(\hat y\) is the computed value of \(y = f(x)\), its \term{absolute error} is \(|\hat y - y|\) and its
+\term{relative error} \(|\hat y - y|/|y|\). For a floating-point result the natural unit is the ulp of
+\cref{ch:floating}: for \(2^e \le |y| < 2^{e+1}\) and a \(p\)-bit significand,
+\(\mathrm{ulp}(y) = 2^{e-p+1}\), and the error in ulps is \(|\hat y - y|/\mathrm{ulp}(y)\).
+
+\begin{description}
+\item[correctly rounded] the result is \(y\) rounded by the current rule: an error of at most half an ulp
+when rounding to nearest. IEEE 754 demands it for \(+\), \(-\), \(\times\), \(\div\) and \(\sqrt{}\).
+\item[faithfully rounded] the result is one of the two representable numbers around \(y\): an error below
+one ulp.
+\end{description}
+
+For the transcendental functions correct rounding is much harder, because of the \term{table maker's
+dilemma}: the exact value of \(\sin x\) may lie extraordinarily close to a rounding boundary, the midpoint
+between two representable numbers, and to know which side it is on one must compute it to many more bits
+than the result has. How many more is known only by an exhaustive search over the arguments. The x87 does
+not promise correct rounding for its transcendentals, and neither do most libraries.
+
+\begin{keyidea}
+Compute in a wider format than the result, then round once. If the computed value, before the final
+rounding, is within \(\delta\) ulps of the truth, the final result is within \(\tfrac12 + \delta\) ulps, and
+it is the correctly rounded one unless the truth lies within \(\delta\) of a midpoint. With a dozen or more
+extra bits, \(\delta\) can be made a few thousandths of an ulp, and a wrong last bit becomes rare.
+\end{keyidea}
+
+\subsection{Where error comes from}
+
+Every result carries the sum of several errors, and a bound adds them up:
+\begin{enumerate}
+\item \emph{approximation}: the polynomial is not the function (\cref{eq:lagrange}, or \(E\) for a
+minimax polynomial);
+\item \emph{representation}: the coefficients, the table entries and constants such as \(\pi/2\) are
+stored to finitely many bits;
+\item \emph{evaluation}: each multiplication and addition rounds or truncates its result;
+\item \emph{reduction}: an inexact \(r\), as in the \(\sin 100\) example;
+\item \emph{the final rounding}, half an ulp or less.
+\end{enumerate}
+
+\subsection{Propagating error through a computation}
+
+Errors move through arithmetic by simple rules. If \(\hat a = a + \alpha\) and \(\hat b = b + \beta\), then
+\(\hat a + \hat b\) has error \(\alpha + \beta\), and \(\hat a \hat b = ab + a\beta + b\alpha + \alpha\beta\)
+has error about \(a\beta + b\alpha\): each error weighted by the other factor. In fixed point these are
+absolute errors, and a truncated product adds at most one unit of the last place, \(2^{-F}\) for \(F\)
+fraction bits.
+
+\begin{example}[breakable]
+Bound the evaluation error of Horner's rule, \(v_k = c_k + x\, v_{k+1}\), in fixed point with \(F\)
+fraction bits, for \(|x| \le 1\), each coefficient stored with an error of at most \(2^{-F}\) and each
+product truncated (another \(2^{-F}\) at most). Let \(e_k\) be the error of \(v_k\). Then
+\[
+|e_k| \le |x|\,|e_{k+1}| + 2^{-F} + 2^{-F} \le |e_{k+1}| + 2^{1-F} ,
+\]
+and with \(|e_n| \le 2^{-F}\), after \(n\) steps \(|e_0| \le (2n + 1)\, 2^{-F}\). For a cubic in an 82-bit
+fraction that is \(7 \times 2^{-82} < 2^{-79}\). If the result is near 1, so that its 64-bit ulp is
+\(2^{-63}\), the evaluation error is below \(2^{-16}\) ulps: a negligible \(\delta\). If \(|x|\) is small,
+the bound is better still, since every error but the last is multiplied by \(|x|\).
+\end{example}
+
+The example shows the pattern of every proof: an inequality per step, a sum at the end, and a comparison
+with the ulp of the smallest result. Tools exist to automate it (Gappa, for instance, proves such bounds
+from the program's operations), and the most careful libraries come with machine-checked proofs.
+
+\subsection{Conditioning: when the function itself amplifies error}
+
+Some error is not the method's fault. A small relative change \(\epsilon\) in \(x\) changes \(f(x)\) by
+about \(x f'(x)\,\epsilon\), so the relative change in \(f\) is \(\kappa\,\epsilon\), where
+\begin{equation}
+\label{eq:condition}
+\kappa(x) = \left|\frac{x\, f'(x)}{f(x)}\right|
+\end{equation}
+is the \term{condition number}. Where \(\kappa\) is large, an argument that was already rounded, by the
+program before the function sees it, carries an error the function cannot remove. For \(\log_2 x\),
+\(\kappa = 1/|\ln x|\), which is huge near \(x = 1\); for \(\sin x\) near a multiple of \(\pi\),
+\(\kappa = |x \cot x|\) is huge too.
+
+\begin{pitfall}
+Computing \(\log(1 + x)\) for a tiny \(x\) by first forming \(1 + x\) throws away \(x\)'s low bits: with
+\(x = 2^{-40}\) and a 64-bit significand, \(1 + x\) keeps only 24 of \(x\)'s 64 bits, and the logarithm,
+\(\approx x/\ln 2\), inherits a relative error of up to \(2^{-24}\) however accurately it is then computed.
+That is why the x87 has \insn{fyl2xp1}, which takes \(x\) and computes \(y \log_2(1 + x)\) without ever
+forming \(1 + x\), and why \insn{f2xm1} returns \(2^x - 1\) rather than \(2^x\). C's \texttt{log1p} and
+\texttt{expm1} exist for the same reason.
+\end{pitfall}
+
+\subsection{Testing}
+
+Proofs cover the method; tests catch the mistakes in carrying it out. The standard test compares millions
+of results against a reference computed in much higher precision, records the largest error in ulps, and
+looks specially at the hard places: zero, the ends of every reduction interval, the boundaries between
+table entries, arguments near multiples of \(\pi/2\), and every special value of \cref{ch:floating}.
+
+\begin{inhpro}
+HPro's design book sets the goal for the transcendentals: within an ulp of the host x87's results, every
+other x87 result being bit-exact (\signal{docs/book/18-x87.md}). Each flow is checked on a million operands
+against the host's x87 and against the true value, and each micro-operation bit for bit against a C model.
+A flow rounds once, at its last micro-operation, \signal{FLOATX}, which rounds the fixed-point value to an
+x87 value by the control word's rounding mode and raises the precision, underflow and overflow flags as
+any rounding does.
+\end{inhpro}
+
+\section*{Summary}
+\begin{itemize}
+\item Elementary functions are computed in three steps: reduce the argument by an identity, approximate on
+the small interval, reconstruct.
+\item Horner's rule evaluates a degree-\(n\) polynomial in \(n\) multiply-adds; Estrin's scheme shortens
+the chain by working on halves in parallel.
+\item A Taylor polynomial is best at a point, a minimax polynomial over an interval; the minimax error
+equioscillates, and the Remez algorithm finds it. On a tiny interval Taylor is enough.
+\item Sines reduce by quarter turns, which needs \(\pi\) to many bits; exponentials split into an integer
+and a fraction; logarithms split exponent from significand and divide by a short table reciprocal.
+\item Tables of exact values, joined to short series by addition formulas, shrink the interval to
+\(2^{-9}\) or less without interpolation error.
+\item Newton's iteration \(y(2 - Dy)\) doubles a reciprocal's correct bits at each step; Goldschmidt's form
+runs the numerator alongside. A 14-bit table seed passes 100 bits in three steps.
+\item Errors are measured in ulps; a bound sums the approximation, representation, evaluation and reduction
+errors, and a wide intermediate format keeps the sum far below the final half ulp.
+\item An ill-conditioned function amplifies its argument's error; \insn{fyl2xp1} and \insn{f2xm1} exist so
+that \(1 + x\) and \(2^x\) near 1 are never formed.
+\end{itemize}

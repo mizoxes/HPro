@@ -2,11 +2,622 @@
 \chapter{CMOS logic}
 \label{ch:cmos}
 
+\Cref{ch:transistor} ended with a switch: a MOSFET whose gate voltage opens or closes a path between its
+drain and its source. An nMOS transistor closes when its gate is high and a pMOS transistor when its gate is
+low. This chapter builds logic from those two switches. The trick that every digital chip since the 1980s
+has used is to pair them, one of each kind for every input, so that the output is always connected to
+exactly one of the two power rails and never to both. That trick is \term{CMOS}, complementary MOS, and its
+consequences fill the chapter: the inverter and its transfer curve, the gates built by the same rule, the
+transmission gate that makes multiplexers, and the power a chip burns while it computes.
+
 \section{The inverter, transistor by transistor}
+
+\subsection{Two switches}
+
+Recall the switch model of \cref{ch:transistor}. A circuit has two supply rails: \(V_{DD}\), the positive
+supply, and GND at \(0\,\mathrm{V}\). A logic 1 is a voltage near \(V_{DD}\) and a logic 0 a voltage near
+GND. An nMOS transistor conducts when its gate is at least a threshold \(V_{tn}\) above its source. Its
+source is the lower of its two terminals, so the natural place for an nMOS transistor is between a node and
+GND, where its source sits at \(0\,\mathrm{V}\) and a gate at \(V_{DD}\) turns it fully on. A pMOS transistor
+is the mirror image: it conducts when its gate is at least \(|V_{tp}|\) \emph{below} its source, and its
+natural place is between \(V_{DD}\) and a node.
+
+Put one of each in series between the rails, join their gates as the input and their drains as the output,
+and you have the CMOS \term{inverter} of \cref{fig:inverter}.
+
+\begin{figure}[ht]
+\centering
+\begin{circuitikz}
+  \ctikzset{nodes width=0.055}
+  \draw (0,0) node[pmos, emptycircle, anchor=S] (p) {};
+  \draw (p.D) -- ++(0,-0.5) coordinate (out) -- ++(0,-0.5) node[nmos, anchor=D] (n) {};
+  \draw (-2.2,0) -- (1.6,0) node[right] {\(V_{DD}\)};
+  \draw (-2.2,0 |- n.S) -- (1.6,0 |- n.S) node[right] {GND};
+  \draw (p.G) -- (-1.4,0 |- p.G) coordinate (gp);
+  \draw (n.G) -- (-1.4,0 |- n.G) coordinate (gn);
+  \draw (gp) -- (gn);
+  \draw (-1.4,0 |- out) node[circ] {} -- (-2.2,0 |- out) node[left] {\(A\)};
+  \draw (out) node[circ] {} -- (1.6,0 |- out) node[right] {\(Y = \overline{A}\)};
+  \node[right, font=\footnotesize, text=hpro] at ([xshift=2mm]p.east) {pMOS};
+  \node[right, font=\footnotesize, text=hpro] at ([xshift=2mm]n.east) {nMOS};
+\end{circuitikz}
+\caption{The CMOS inverter. The pMOS transistor, drawn with a bubble on its gate, connects the output to
+\(V_{DD}\) when the input is low; the nMOS transistor connects it to GND when the input is high.}
+\label{fig:inverter}
+\end{figure}
+
+Follow the two input values through it.
+\begin{itemize}
+\item \(A = 0\) (the input at GND). The nMOS gate is at its source's voltage, below threshold: the nMOS is
+off. The pMOS gate is \(V_{DD}\) below its source, far beyond \(|V_{tp}|\): the pMOS is on. The output is
+connected to \(V_{DD}\) and disconnected from GND, so \(Y = 1\).
+\item \(A = 1\) (the input at \(V_{DD}\)). Now the nMOS is on and the pMOS, whose gate equals its source, is
+off. The output is connected to GND: \(Y = 0\).
+\end{itemize}
+In both states one transistor is off, so there is no path from \(V_{DD}\) to GND through the gate, and once
+the output has settled no current flows at all. That is the first property that made CMOS win: a CMOS gate
+that is not switching draws (almost) no power. The nMOS-only logic of the 1970s used a resistor-like load in
+place of the pMOS transistor and burned current whenever its output was low.
+
+The second property is just as important. The output is connected to a rail through a conducting
+transistor, so it is driven \emph{to the rail}: a full \(V_{DD}\) or a full \(0\,\mathrm{V}\), whatever the
+exact input voltage was, as long as it was clearly on one side. A CMOS gate does not pass its input along, it
+regenerates it. That is the subject of the next subsection.
+
+\subsection{The voltage transfer curve}
+
+The switch model says what happens at the two ends of the input range. To see what happens in between we use
+the transistor's current equations from \cref{ch:transistor}. Write \(V_{in}\) and \(V_{out}\) for the
+input and output voltages. With nothing connected to the output, the current through the nMOS must equal the
+current through the pMOS, and that one condition fixes \(V_{out}\) for every \(V_{in}\). The curve
+\(V_{out}(V_{in})\) is the inverter's \term{voltage transfer curve} (VTC), \cref{fig:vtc}.
+
+The nMOS sees \(V_{GS} = V_{in}\) and \(V_{DS} = V_{out}\); the pMOS sees \(V_{SG} = V_{DD} - V_{in}\) and
+\(V_{SD} = V_{DD} - V_{out}\). Sweep the input from 0 to \(V_{DD}\):
+
+\begin{enumerate}
+\item For \(V_{in} < V_{tn}\) the nMOS is off and the output sits at \(V_{DD}\).
+\item Just above \(V_{tn}\) the nMOS begins to conduct, in saturation (its \(V_{DS}\) is large), while the
+pMOS, strongly on with a small \(V_{SD}\), is in its linear region. The output sags a little below
+\(V_{DD}\).
+\item Near the middle both transistors are saturated. In saturation a transistor's current hardly depends on
+its drain voltage, so a tiny change of \(V_{in}\) must be balanced by a large change of \(V_{out}\): the curve
+falls steeply. This is the region where the inverter is an amplifier with a large gain.
+\item Past the middle the roles swap: the nMOS enters its linear region and the pMOS stays saturated, and the
+output approaches 0.
+\item For \(V_{in} > V_{DD} - |V_{tp}|\) the pMOS is off and the output is at GND.
+\end{enumerate}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.72\textwidth, height=0.56\textwidth, xmin=0, xmax=1, ymin=0, ymax=1.05,
+    xlabel={\(V_{in}\) (V)}, ylabel={\(V_{out}\) (V)}, xtick={0,0.2,...,1}, ytick={0,0.2,...,1},
+    tick label style={font=\footnotesize}, label style={font=\small}, grid=major, grid style={black!8},
+    legend style={font=\footnotesize, at={(0.5,-0.2)}, anchor=north, legend columns=2, draw=none,
+      /tikz/every even column/.append style={column sep=1.2em}}]
+  \addplot[thick, hpro] coordinates {
+    (0.000,1.0000) (0.040,1.0000) (0.080,1.0000) (0.120,1.0000) (0.160,1.0000) (0.200,1.0000) (0.240,1.0000)
+    (0.280,1.0000) (0.300,1.0000) (0.320,0.9992) (0.340,0.9967) (0.360,0.9920) (0.370,0.9888) (0.380,0.9848)
+    (0.390,0.9801) (0.400,0.9744) (0.410,0.9677) (0.420,0.9598) (0.430,0.9504) (0.440,0.9391) (0.450,0.9254)
+    (0.460,0.9083) (0.465,0.8980) (0.470,0.8860) (0.475,0.8715) (0.480,0.8531) (0.485,0.8265) (0.490,0.7494)
+    (0.495,0.6249) (0.500,0.5000) (0.505,0.3751) (0.510,0.2506) (0.515,0.1735) (0.520,0.1469) (0.525,0.1285)
+    (0.530,0.1140) (0.540,0.0917) (0.550,0.0746) (0.560,0.0609) (0.570,0.0496) (0.580,0.0402) (0.590,0.0323)
+    (0.600,0.0256) (0.610,0.0199) (0.620,0.0152) (0.640,0.0080) (0.660,0.0033) (0.680,0.0008) (0.700,0.0000)
+    (0.740,0.0000) (0.800,0.0000) (0.860,0.0000) (0.920,0.0000) (1.000,0.0000)};
+  \addlegendentry{\(k_p = k_n\) (pMOS twice as wide)}
+  \addplot[thick, warn, dashed] coordinates {
+    (0.000,1.0000) (0.040,1.0000) (0.080,1.0000) (0.120,1.0000) (0.160,1.0000) (0.200,1.0000) (0.240,1.0000)
+    (0.280,1.0000) (0.300,1.0000) (0.320,0.9984) (0.340,0.9933) (0.360,0.9839) (0.370,0.9774) (0.380,0.9693)
+    (0.390,0.9595) (0.400,0.9475) (0.410,0.9331) (0.420,0.9153) (0.430,0.8928) (0.440,0.8628) (0.445,0.8430)
+    (0.450,0.8167) (0.455,0.7714) (0.460,0.6471) (0.465,0.5177) (0.470,0.3893) (0.475,0.2626) (0.480,0.1574)
+    (0.485,0.1296) (0.490,0.1128) (0.500,0.0898) (0.510,0.0735) (0.520,0.0609) (0.530,0.0508) (0.540,0.0424)
+    (0.550,0.0353) (0.560,0.0292) (0.570,0.0241) (0.580,0.0197) (0.590,0.0159) (0.600,0.0126) (0.620,0.0075)
+    (0.640,0.0040) (0.660,0.0017) (0.680,0.0004) (0.700,0.0000) (0.760,0.0000) (0.840,0.0000) (1.000,0.0000)};
+  \addlegendentry{\(k_n = 2k_p\) (equal widths)}
+  \addplot[black!40, thin] coordinates {(0,0) (1,1)};
+  \node[font=\scriptsize, rotate=33, black!55, anchor=south] at (axis cs:0.82,0.82) {\(V_{out} = V_{in}\)};
+  \draw[black!60, densely dotted] (axis cs:0.430,0) -- (axis cs:0.430,0.9504);
+  \draw[black!60, densely dotted] (axis cs:0.573,0) -- (axis cs:0.573,0.0470);
+  \node[font=\scriptsize, anchor=south east] at (axis cs:0.428,0.02) {\(V_{IL}\)};
+  \node[font=\scriptsize, anchor=south west] at (axis cs:0.578,0.07) {\(V_{IH}\)};
+  \fill[hpro] (axis cs:0.5,0.5) circle (1.5pt) node[right, font=\scriptsize, black] {\(V_M\)};
+  \node[font=\scriptsize, align=left, anchor=north west] at (axis cs:0.03,0.55) {nMOS off\\pMOS on};
+  \node[font=\scriptsize, align=right, anchor=south east] at (axis cs:0.97,0.40) {nMOS on\\pMOS off};
+\end{axis}
+\end{tikzpicture}
+\caption{The inverter's voltage transfer curve, computed from the square-law model of
+\cref{ch:transistor} with \(V_{DD} = 1\,\mathrm{V}\), \(V_{tn} = |V_{tp}| = 0.3\,\mathrm{V}\) and a
+short-channel output conductance (\(\lambda = 0.5\,\mathrm{V}^{-1}\)). Matched transistors switch at
+\(V_M = V_{DD}/2\); with equal widths the stronger nMOS pulls the switching point down to about
+\(0.47\,\mathrm{V}\). \(V_{IL}\) and \(V_{IH}\) are the points where the slope is \(-1\).}
+\label{fig:vtc}
+\end{figure}
+
+\paragraph{The switching threshold.} The point where \(V_{out} = V_{in}\) is the \term{switching
+threshold} \(V_M\). There both transistors are saturated, so with the square law,
+\[
+\frac{k_n}{2}\,(V_M - V_{tn})^2 = \frac{k_p}{2}\,(V_{DD} - V_M - |V_{tp}|)^2 ,
+\]
+where \(k_n = \mu_n C_{ox} W_n / L\) and \(k_p = \mu_p C_{ox} W_p / L\) are the transistors' gain factors
+(\cref{ch:transistor}), each proportional to its carriers' mobility and to its width over its length. Take square roots and solve for \(V_M\):
+\begin{equation}
+\label{eq:vm}
+V_M = \frac{V_{tn} + r\,(V_{DD} - |V_{tp}|)}{1 + r}, \qquad r = \sqrt{k_p / k_n} .
+\end{equation}
+With \(r = 1\) and equal thresholds, \(V_M = V_{DD}/2\), the middle of the range, which gives the two logic
+values equal room for noise. But holes, the carriers of a pMOS transistor, are about two to three times
+less mobile than electrons, so a pMOS of the same size as its nMOS partner has roughly \(k_p \approx
+k_n/2\).
+
+\begin{example}[breakable]
+Take \(V_{DD} = 1.0\,\mathrm{V}\), \(V_{tn} = |V_{tp}| = 0.3\,\mathrm{V}\), and two transistors of the same
+width, with \(k_n = 2k_p\). Then \(r = \sqrt{1/2} = 0.707\) and, by \cref{eq:vm},
+\[
+V_M = \frac{0.3 + 0.707 \times 0.7}{1.707} = \frac{0.795}{1.707} = 0.466\,\mathrm{V} ,
+\]
+below the middle: the strong nMOS wins the tug of war a little early. Making the pMOS twice as wide doubles
+\(k_p\), gives \(r = 1\), and puts \(V_M\) back at \(0.5\,\mathrm{V}\). The two curves of \cref{fig:vtc} are
+these two cases. This is why a standard inverter's pMOS is drawn about twice as wide as its nMOS: it makes
+the two transistors equally strong, which centres the switching threshold and, as \cref{ch:delay} shows,
+makes the rising and falling outputs equally fast.
+\end{example}
+
+\paragraph{Noise margins.} A real input is never exactly at a rail. It carries the previous gate's
+imperfect output plus whatever noise was coupled in on the way. The VTC tells how much the inverter can
+tolerate. Define \(V_{IL}\), the highest input still read as a 0, and \(V_{IH}\), the lowest input still
+read as a 1, at the two points where the curve's slope is \(-1\): between them a change of the input is
+amplified, outside them it is attenuated. The outputs at those points are \(V_{OH}\) and \(V_{OL}\). The
+\term{noise margins} are then
+\[
+NM_L = V_{IL} - V_{OL}, \qquad NM_H = V_{OH} - V_{IH} .
+\]
+For the matched curve of \cref{fig:vtc}, \(V_{IL} = 0.43\,\mathrm{V}\) with \(V_{OH} = 0.95\,\mathrm{V}\),
+and \(V_{IH} = 0.57\,\mathrm{V}\) with \(V_{OL} = 0.05\,\mathrm{V}\), so both margins are about
+\(0.38\,\mathrm{V}\), nearly 40\% of the supply. Noise smaller than that, added to a good output, still
+lands on the correct side of the next gate's input.
+
+\begin{keyidea}[breakable]
+A CMOS gate \emph{restores} logic levels. Its gain is much greater than one in the middle of the range and
+much less than one near the rails, so a slightly degraded 1 at its input becomes a clean 0 at its output, and
+the next gate makes it a clean 1 again. A signal can pass through a million gates and arrive as sharp as it
+left. This, more than anything, is why digital circuits are reliable and analog ones are hard: noise does
+not accumulate.
+\end{keyidea}
 
 \section{NAND, NOR and complex gates}
 
+\subsection{Pull-up and pull-down networks}
+
+The inverter generalizes directly. Any static CMOS gate has a \term{pull-down network} of nMOS transistors
+between the output and GND, and a \term{pull-up network} of pMOS transistors between \(V_{DD}\) and the
+output. The two networks are built so that for every input combination exactly one of them conducts. Since
+transistors in series conduct only when all of them do (an AND of their gates) and transistors in parallel
+conduct when any one does (an OR), the pull-down network can compute any AND--OR combination of the inputs,
+and the gate's output is its complement.
+
+The pull-up network must conduct exactly when the pull-down network does not. Its pMOS transistors conduct
+on low inputs, so the rule is: \emph{replace series by parallel and parallel by series}. The pull-up network
+is the \term{dual} of the pull-down network. \Cref{ch:boolean} shows that this is De Morgan's law in
+silicon.
+
+\paragraph{NAND.} Two nMOS transistors in series pull the output low only when both \(A\) and \(B\) are 1;
+two pMOS transistors in parallel pull it high when either input is 0. The output is
+\(Y = \overline{A B}\), the \term{NAND} gate of \cref{fig:nandnor}, left.
+
+\paragraph{NOR.} Swap the roles. Two nMOS in parallel pull the output low when either input is 1, two pMOS in
+series pull it high only when both are 0: \(Y = \overline{A + B}\), the \term{NOR} gate (right).
+
+\begin{figure}[ht]
+\centering
+\begin{circuitikz}[wlab/.style={font=\scriptsize, text=hpro}]
+  \ctikzset{nodes width=0.055}
+  % ---- NAND2: pMOS in parallel, nMOS in series ----
+  \begin{scope}
+    \draw (0,0) node[pmos, emptycircle, anchor=S] (pa) {};
+    \draw (3.0,0) node[pmos, emptycircle, anchor=S] (pb) {};
+    \draw (-0.9,0) -- (4.2,0) node[right] {\(V_{DD}\)};
+    \draw (pa.D) -- ++(0,-0.4) coordinate (ya) -- (ya -| pb.D) -- (pb.D);
+    \draw (ya -| pb.D) node[circ] {} -- (4.2,0 |- ya) node[right] {\(Y\)};
+    \draw (ya) node[circ] {} -- ++(0,-0.4) node[nmos, anchor=D] (na) {};
+    \draw (na.S) node[nmos, anchor=D] (nb) {};
+    \draw (-0.9,0 |- nb.S) -- (4.2,0 |- nb.S) node[right] {GND};
+    \draw (pa.G) -- ++(-0.3,0) node[left] {\(A\)};
+    \draw (pb.G) -- ++(-0.3,0) node[left] {\(B\)};
+    \draw (na.G) -- ++(-0.3,0) node[left] {\(A\)};
+    \draw (nb.G) -- ++(-0.3,0) node[left] {\(B\)};
+    \node[wlab, right] at ([xshift=1mm]pa.east) {2};
+    \node[wlab, right] at ([xshift=1mm]pb.east) {2};
+    \node[wlab, right] at ([xshift=1mm]na.east) {2};
+    \node[wlab, right] at ([xshift=1mm]nb.east) {2};
+    \node[font=\small\bfseries] at (1.5,-5.9) {NAND: \(Y = \overline{AB}\)};
+  \end{scope}
+  % ---- NOR2: pMOS in series, nMOS in parallel ----
+  \begin{scope}[xshift=7.2cm]
+    \draw (1.0,0) node[pmos, emptycircle, anchor=S] (qa) {};
+    \draw (qa.D) node[pmos, emptycircle, anchor=S] (qb) {};
+    \draw (-0.9,0) -- (4.2,0) node[right] {\(V_{DD}\)};
+    \draw (qb.D) -- ++(0,-0.4) coordinate (yn);
+    \draw (yn) node[circ] {} -- (4.2,0 |- yn) node[right] {\(Y\)};
+    \draw (yn -| 0,0) -- (yn -| 3.0,0);
+    \draw (yn -| 0,0) -- ++(0,-0.3) node[nmos, anchor=D] (ma) {};
+    \draw (yn -| 3.0,0) node[circ] {} -- ++(0,-0.3) node[nmos, anchor=D] (mb) {};
+    \draw (-0.9,0 |- ma.S) coordinate (g0) -- (4.2,0 |- ma.S) node[right] {GND};
+    \draw (qa.G) -- ++(-0.3,0) node[left] {\(A\)};
+    \draw (qb.G) -- ++(-0.3,0) node[left] {\(B\)};
+    \draw (ma.G) -- ++(-0.3,0) node[left] {\(A\)};
+    \draw (mb.G) -- ++(-0.3,0) node[left] {\(B\)};
+    \node[wlab, right] at ([xshift=1mm]qa.east) {4};
+    \node[wlab, right] at ([xshift=1mm]qb.east) {4};
+    \node[wlab, right] at ([xshift=1mm]ma.east) {1};
+    \node[wlab, right] at ([xshift=1mm]mb.east) {1};
+    \node[font=\small\bfseries] at (1.5,-5.9) {NOR: \(Y = \overline{A + B}\)};
+  \end{scope}
+\end{circuitikz}
+\caption{Two-input NAND (left) and NOR (right). Each input drives one pMOS and one nMOS transistor; the
+input names on the gates show which. The blue numbers are transistor widths, in units of the inverter's
+nMOS, chosen so that each gate drives as strongly as the inverter of \cref{fig:inverter}.}
+\label{fig:nandnor}
+\end{figure}
+
+\begin{center}
+\begin{tabular}{cc@{\hspace{2em}}cccc@{\hspace{2em}}cc}
+\toprule
+\(A\) & \(B\) & \multicolumn{4}{c}{NAND: transistors on} & NAND & NOR \\
+\midrule
+0 & 0 & \(p_A\) & \(p_B\) & & & 1 & 1 \\
+0 & 1 & \(p_A\) & & & \(n_B\) & 1 & 0 \\
+1 & 0 & & \(p_B\) & \(n_A\) & & 1 & 0 \\
+1 & 1 & & & \(n_A\) & \(n_B\) & 0 & 0 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The table shows the NAND gate's rule at work: in every row either a pMOS path or the complete nMOS path
+conducts, never both, and never neither. In the middle rows one nMOS is on, but its partner in series is off,
+so the pull-down path is open.
+
+\paragraph{Why CMOS gates invert.} An nMOS transistor turns on when its input rises, and it can only pull
+its output down. So a rising input can only ever make a single CMOS gate's output fall: every one-stage CMOS
+gate computes a \emph{decreasing} function of its inputs. NAND, NOR and NOT are natural; AND and OR are not.
+An AND gate is a NAND followed by an inverter, six transistors and two stages of delay, which is why
+designers at the transistor level think in NANDs and NORs and let the inversions fall where they may.
+
+\subsection{Sizing and the cost of a series stack}
+
+Transistors in series add their resistances. The NAND's pull-down path goes through two nMOS transistors, so
+to pull down as strongly as the inverter's single nMOS of width 1, each must be twice as wide: two
+resistances of \(R/2\) in series make \(R\). Its pMOS transistors are in parallel, but the worst case is
+when only one of them is on, so each needs the inverter's full pMOS width of 2. The NOR is the opposite and
+worse: its series pMOS transistors must each be \(2 \times 2 = 4\) wide. Those are the widths written beside
+the transistors in \cref{fig:nandnor}.
+
+A transistor's gate capacitance is proportional to its width, so the widths say how heavily each gate loads
+whatever drives it. Each input of the inverter drives \(1 + 2 = 3\) units of width; each input of the NAND
+drives \(2 + 2 = 4\); each input of the NOR drives \(1 + 4 = 5\). For the same output strength, a NAND input
+is \(4/3\) times as hard to drive as an inverter input, and a NOR input \(5/3\) times. This ratio is the
+gate's \term{logical effort}, and \cref{ch:delay} turns it into delay. The lesson for now:
+
+\begin{keyidea}[breakable]
+Series nMOS is cheap and series pMOS is expensive, because pMOS transistors are already twice as wide to make
+up for slower holes. So NAND gates are preferred to NOR gates, and a gate with many inputs is better built
+as a tree of small gates than as one tall stack. Standard cell libraries rarely go beyond three or four
+transistors in series.
+\end{keyidea}
+
+\subsection{Complex gates}
+
+Nothing limits the pull-down network to a single series or parallel group. Any series--parallel network of
+nMOS transistors, with its dual in pMOS, makes one gate. The most common are the AND-OR-INVERT
+(\term{AOI}) and OR-AND-INVERT (OAI) gates. The AOI21, for example, computes
+\[
+Y = \overline{A B + C} .
+\]
+Its pull-down network is \(A\) and \(B\) in series (the AND), in parallel with \(C\) (the OR). Its pull-up
+network is the dual: \(A\) and \(B\) in parallel, in series with \(C\) (\cref{fig:aoi}).
+
+\begin{figure}[ht]
+\centering
+\begin{circuitikz}
+  \ctikzset{nodes width=0.055}
+  \draw (0,0) node[pmos, emptycircle, anchor=S] (pa) {};
+  \draw (2.6,0) node[pmos, emptycircle, anchor=S] (pb) {};
+  \draw (-1.0,0) -- (3.8,0) node[right] {\(V_{DD}\)};
+  \draw (pa.D) -- ++(0,-0.3) coordinate (m) -- (m -| pb.D) -- (pb.D);
+  \draw (m -| 1.3,0) node[circ] {} coordinate (mm);
+  \draw (mm) node[pmos, emptycircle, anchor=S] (pc) {};
+  \draw (pc.D) -- ++(0,-0.4) coordinate (y);
+  \draw (y) node[circ] {} -- (3.8,0 |- y) node[right] {\(Y\)};
+  \draw (y -| 0,0) -- (y -| 2.6,0);
+  \draw (y -| 0,0) -- ++(0,-0.3) node[nmos, anchor=D] (na) {};
+  \draw (na.S) node[nmos, anchor=D] (nb) {};
+  \draw (y -| 2.6,0) -- ++(0,-0.3) node[nmos, anchor=D] (nc) {};
+  \draw (-1.0,0 |- nb.S) coordinate (g0) -- (3.8,0 |- nb.S) node[right] {GND};
+  \draw (nc.S) -- (nc.S |- g0);
+  \draw (pa.G) -- ++(-0.3,0) node[left] {\(A\)};
+  \draw (pb.G) -- ++(-0.3,0) node[left] {\(B\)};
+  \draw (pc.G) -- ++(-0.3,0) node[left] {\(C\)};
+  \draw (na.G) -- ++(-0.3,0) node[left] {\(A\)};
+  \draw (nb.G) -- ++(-0.3,0) node[left] {\(B\)};
+  \draw (nc.G) -- ++(-0.3,0) node[left] {\(C\)};
+\end{circuitikz}
+\caption{An AOI21 gate, \(Y = \overline{AB + C}\), in six transistors. The pull-down network (bottom) is
+the expression itself, series for AND and parallel for OR; the pull-up network (top) is its dual.}
+\label{fig:aoi}
+\end{figure}
+
+\begin{example}[breakable]
+Build \(Y = \overline{AB + C}\) from simple gates instead: an AND (a NAND and an inverter, six transistors)
+feeding a NOR (four transistors) is ten transistors and three stages of logic. The AOI21 does it in six
+transistors and one stage. The price is a taller stack: its pull-up path has two pMOS in series and its
+pull-down path two nMOS. The carry of a full adder, \(c_{i+1} = a_i b_i + c_i(a_i + b_i)\), is often built
+as a single complex gate of this kind, which computes the inverted carry \(\overline{c_{i+1}}\) in one stage
+(\cref{ch:arithmetic}).
+\end{example}
+
 \section{Transmission gates and multiplexers}
+
+\subsection{Passing a signal instead of driving it}
+
+So far a transistor's source has always been at a rail. A MOSFET is a symmetrical device, though, and it can
+also be used as a plain switch in a signal path, between two nodes neither of which is a supply. Used that
+way it is a \term{pass transistor}. It is not equally good at passing both values.
+\begin{itemize}
+\item An nMOS with its gate at \(V_{DD}\) passes a 0 perfectly: its source is the low side, at
+\(0\,\mathrm{V}\), and its gate is a full \(V_{DD}\) above it. But when it passes a 1, the output side rises
+toward \(V_{DD}\) and becomes the source; once it reaches \(V_{DD} - V_{tn}\) the gate is no longer a
+threshold above it, and the transistor turns off. An nMOS passes a \emph{weak 1}, a threshold short of
+\(V_{DD}\).
+\item A pMOS with its gate at GND is the reverse: a strong 1 and a weak 0, stuck at \(|V_{tp}|\).
+\end{itemize}
+
+Put the two in parallel, the nMOS gate driven by a select signal \(s\) and the pMOS gate by its complement
+\(\overline{s}\), and each transistor covers the other's weakness. This is the \term{transmission gate}
+(\cref{fig:tgate}). With \(s = 1\) both are on, and between them they pass any voltage from rail to rail;
+with \(s = 0\) both are off and the two sides are disconnected.
+
+\begin{figure}[ht]
+\centering
+\begin{circuitikz}
+  \ctikzset{nodes width=0.055}
+  \draw (0,-0.9) node[nmos, rotate=90] (n) {};
+  \draw (0,0.9) node[pmos, emptycircle, rotate=-90] (p) {};
+  \draw (n.D) -- (p.D);
+  \draw (n.S) -- (p.S);
+  \draw (n.D |- 0,0) node[circ] {} -- ++(-1.2,0) node[left] {\(a\)};
+  \draw (n.S |- 0,0) node[circ] {} -- ++(1.2,0) node[right] {\(b\)};
+  \draw (n.G) -- ++(0,-0.3) node[below] {\(s\)};
+  \draw (p.G) -- ++(0,0.3) node[above] {\(\overline{s}\)};
+\end{circuitikz}
+\caption{A transmission gate: an nMOS and a pMOS in parallel, driven by complementary signals. When \(s=1\)
+the nMOS passes a strong 0 and the pMOS a strong 1, so \(a\) and \(b\) are connected for any voltage; when
+\(s=0\) both are off.}
+\label{fig:tgate}
+\end{figure}
+
+A transmission gate has no direction: it conducts equally both ways, and it neither amplifies nor restores.
+It is a switch and nothing more, which is both its strength and its weakness.
+
+\subsection{The multiplexer}
+
+A \term{multiplexer} (mux) chooses one of several inputs, by a select signal, and passes it to its output.
+\Cref{ch:combinational} uses multiplexers everywhere, and \cref{ch:arithmetic}'s barrel shifter is nothing
+but layers of them. With transmission gates, a two-input multiplexer is two switches that are never on
+together, their outputs joined (\cref{fig:tgmux}):
+\[
+Y = \overline{s}\, a + s\, b .
+\]
+
+\begin{figure}[ht]
+\centering
+\begin{circuitikz}
+  \ctikzset{nodes width=0.055}
+  % upper gate: passes a when s = 0
+  \begin{scope}[yshift=2.3cm]
+    \draw (0,-0.65) node[nmos, rotate=90] (n1) {};
+    \draw (0,0.65) node[pmos, emptycircle, rotate=-90] (p1) {};
+    \draw (n1.D) -- (p1.D);  \draw (n1.S) -- (p1.S);
+    \draw (p1.G) -- ++(0,0.25) node[above, font=\footnotesize] {\(s\)};
+    \draw (n1.D |- 0,0) node[circ] {} -- ++(-1.2,0) node[left] {\(a\)};
+    \draw (n1.S |- 0,0) node[circ] {} coordinate (o1);
+  \end{scope}
+  % lower gate: passes b when s = 1
+  \begin{scope}[yshift=-2.3cm]
+    \draw (0,-0.65) node[nmos, rotate=90] (n2) {};
+    \draw (0,0.65) node[pmos, emptycircle, rotate=-90] (p2) {};
+    \draw (n2.D) -- (p2.D);  \draw (n2.S) -- (p2.S);
+    \draw (n2.G) -- ++(0,-0.25) node[below, font=\footnotesize] {\(s\)};
+    \draw (n2.D |- 0,0) node[circ] {} -- ++(-1.2,0) node[left] {\(b\)};
+    \draw (n2.S |- 0,0) node[circ] {} coordinate (o2);
+  \end{scope}
+  \draw (o1) -- ++(1.0,0) coordinate (j1) -- (j1 |- o2) -- (o2);
+  \draw (j1 |- 0,0) node[circ] {} -- ++(1.0,0) node[right] {\(Y\)};
+  % the inverter that makes s-bar
+  \draw (n1.G) -- (p2.G);
+  \draw (-4.4,0) node[left] {\(s\)} -- (-4.0,0) node[not port, anchor=in] (inv) {};
+  \draw (inv.out) -- (n1.G |- 0,0) node[circ] {} node[pos=0.5, above, font=\footnotesize] {\(\overline{s}\)};
+\end{circuitikz}
+\caption{A two-input multiplexer from two transmission gates. The upper one conducts when \(s = 0\) and the
+lower when \(s = 1\), so \(Y\) follows \(a\) or \(b\). The inverter on the left makes \(\overline{s}\), which drives the
+upper nMOS and the lower pMOS; with it the mux is six transistors.}
+\label{fig:tgmux}
+\end{figure}
+
+Wider multiplexers are trees. A four-input mux is two two-input muxes selected by the low select bit,
+feeding a third selected by the high bit; an \(n\)-input mux is a binary tree \(\log_2 n\) switches deep.
+Each level of the tree is one more series switch between the chosen input and the output, and as
+\cref{ch:delay} shows, the delay of a chain of switches grows with the \emph{square} of its length. So
+real multiplexer trees put a restoring buffer, an inverter or two, after every two or three levels.
+
+\begin{pitfall}[breakable]
+A transmission gate does not drive: whatever is on its input must supply the current that charges the
+output. A chain of transmission gates is therefore only as strong as the gate that drives its far end, and
+it passes along any noise on its input without restoring it. Every path through pass logic must start at a
+real driver and end at a real input buffer, never a long chain of pass gates by itself.
+\end{pitfall}
+
+\subsection{Multiplexers as the FPGA's building block}
+
+An FPGA is, at bottom, multiplexers. Its \term{lookup table} (LUT) stores the \(2^k\) output values of a
+\(k\)-input function in \(2^k\) configuration memory cells, and the \(k\) inputs are the select lines of a
+\(2^k\)-input multiplexer tree that picks one of those cells. Any function of \(k\) inputs is then one LUT,
+whatever its expression: the truth table of \cref{ch:boolean} is loaded into the memory cells directly. The
+programmable routing between LUTs is multiplexers too, each selecting which of several wires feeds a given
+input, their select lines held by more configuration memory. \Cref{ch:fpga} describes both.
+
+\subsection{Tristate drivers}
+
+A related circuit puts a switch in series with a driver: an inverter whose pull-up and pull-down each have a
+second transistor in series, controlled by an \emph{enable}. When enabled it is an inverter; when disabled
+both paths are cut, and its output floats, neither 0 nor 1. Such a \term{tristate} driver lets several
+drivers share one wire, a bus, provided exactly one is enabled at a time. The 486's external data bus works
+this way, as do an FPGA's bidirectional I/O pins. Inside a modern chip, and inside the FPGA's fabric,
+internal tristate buses have given way to multiplexers, which cannot fight each other.
 
 \section{Static and dynamic power}
 
+A CMOS chip turns electrical energy into heat in two ways: by switching, when its nodes are charged and
+discharged (\term{dynamic power}), and by leaking, when it is idle but powered (\term{static power}).
+
+\subsection{Dynamic power: charging capacitance}
+
+Every node in a circuit has capacitance: the gates it drives, the wires that reach them, and its own
+transistors' drains (\cref{ch:delay} counts them). Call the total \(C_L\) and follow one cycle of the
+inverter driving it (\cref{fig:power}).
+
+\begin{figure}[ht]
+\centering
+\begin{circuitikz}
+  \ctikzset{nodes width=0.055}
+  \draw (0,0) node[pmos, emptycircle, anchor=S] (p) {};
+  \draw (p.D) -- ++(0,-0.8) coordinate (out) -- ++(0,-0.8) node[nmos, anchor=D] (n) {};
+  \draw (-1.8,0) -- (4.4,0) node[right] {\(V_{DD}\)};
+  \draw (-1.8,0 |- n.S) coordinate (g0) -- (4.4,0 |- n.S) node[right] {GND};
+  \draw (p.G) -- (-1.2,0 |- p.G) coordinate (gp);
+  \draw (n.G) -- (-1.2,0 |- n.G) coordinate (gn);
+  \draw (gp) -- (gn);
+  \draw (-1.2,0 |- out) node[circ] {} -- (-1.8,0 |- out) node[left] {in};
+  \draw (out) node[circ] {} -- (3.4,0 |- out) coordinate (c);
+  \draw (c) to[C, l_=\(C_L\)] (c |- g0);
+  \draw[-{Stealth[length=2mm]}, thick, warn] ([xshift=3mm]p.D) -- ([xshift=3mm, yshift=1.5mm]out)
+    node[midway, right, font=\footnotesize] {charging: \(C_L V_{DD}^2\) from the supply};
+  \draw[-{Stealth[length=2mm]}, thick, hpro] ([xshift=3mm, yshift=-1.5mm]out) -- ([xshift=3mm]n.D)
+    node[midway, right, font=\footnotesize] {discharging};
+\end{circuitikz}
+\caption{Where the energy goes. When the output rises, the supply delivers \(C_L V_{DD}^2\) through the
+pMOS: half is stored on \(C_L\), half is turned into heat in the pMOS. When the output falls, the stored half
+is turned into heat in the nMOS.}
+\label{fig:power}
+\end{figure}
+
+\paragraph{Rising.} The pMOS connects \(C_L\) to the supply, and current flows until \(C_L\) holds the charge
+\(Q = C_L V_{DD}\). All of that charge came out of the supply at the voltage \(V_{DD}\), so the supply
+delivered
+\[
+E_{\text{supply}} = \int V_{DD}\, i(t)\, dt = V_{DD} \int i(t)\, dt = V_{DD} Q = C_L V_{DD}^2 .
+\]
+The energy now stored in the capacitor is only
+\[
+E_{\text{stored}} = \int_0^{V_{DD}} C_L\, v\, dv = \tfrac12 C_L V_{DD}^2 .
+\]
+The other half was dissipated as heat in the pMOS transistor's resistance on the way. Remarkably, it does not
+depend on how large that resistance is: a weak transistor passes the current more slowly, for longer, and
+burns the same energy.
+
+\paragraph{Falling.} The nMOS connects \(C_L\) to GND, and the stored \(\frac12 C_L V_{DD}^2\) is
+dissipated in it. The supply delivers nothing.
+
+So one full cycle of the node, up and down, costs \(C_L V_{DD}^2\) of energy from the supply. If a node makes
+that cycle on a fraction \(\alpha\) of clock cycles, its \term{activity factor}, and the clock runs at
+frequency \(f\), the power is
+\begin{equation}
+\label{eq:pdyn}
+P_{\text{dyn}} = \alpha\, C\, V_{DD}^2\, f ,
+\end{equation}
+summed over every node in the chip. A clock wire rises and falls every cycle, so it has \(\alpha = 1\);
+ordinary logic is typically at \(\alpha = 0.1\) to \(0.2\), and a register whose value does not change
+contributes nothing.
+
+\begin{example}[breakable]
+A block of logic has a total switched capacitance of \(2\,\mathrm{nF}\): say a million nodes of
+\(2\,\mathrm{fF}\) each, gates and wires together. It runs at \(V_{DD} = 0.85\,\mathrm{V}\) and
+\(f = 200\,\mathrm{MHz}\) with an activity factor of \(0.15\). By \cref{eq:pdyn},
+\begin{align*}
+P &= 0.15 \times (2 \times 10^{-9}\,\mathrm{F}) \times (0.85\,\mathrm{V})^2 \times (200 \times 10^{6}\,\mathrm{Hz}) \\
+  &= 0.15 \times 2 \times 10^{-9} \times 0.7225 \times 2 \times 10^{8}\,\mathrm{W} \approx 0.043\,\mathrm{W} .
+\end{align*}
+Now lower the supply by 10\%, to \(0.765\,\mathrm{V}\): the power falls by \(1 - 0.9^2 = 19\%\), to about
+\(35\,\mathrm{mW}\), while the frequency is unchanged. That quadratic dependence on voltage is the most
+powerful lever a designer has, and the reason supply voltages fell from 5 V in the 486's day to under 1 V
+today.
+\end{example}
+
+\paragraph{Short-circuit current.} One more dynamic term. While an input is in transit, for the moment it
+spends between \(V_{tn}\) and \(V_{DD} - |V_{tp}|\), both transistors are partly on and current flows
+straight from \(V_{DD}\) to GND. With sharp input edges this \term{short-circuit power} is small, usually
+around a tenth of the switching power or less; slow edges make it larger, one more reason to keep edges
+fast.
+
+\subsection{Static power: leakage}
+
+An off transistor is not perfectly off. Below threshold the channel still carries a small
+\term{subthreshold current}, which falls exponentially as the gate voltage falls below threshold
+(\cref{eq:subthreshold}):
+\[
+I_{\text{sub}} \propto e^{(V_{GS} - V_t)/n V_T} ,
+\]
+where \(V_T = kT/q\) is the thermal voltage, about \(26\,\mathrm{mV}\) at room temperature, and \(n\) is a
+process factor between 1 and 2. The current falls by a factor of ten for every \(n \times 60\,\mathrm{mV}\)
+or so that the gate drops below threshold, the transistor's \term{subthreshold swing}. With a threshold of
+\(0.3\,\mathrm{V}\), an off transistor at \(V_{GS} = 0\) is only a few decades below its on current.
+
+That is the trap of scaling (\cref{ch:transistor}). Lower supply voltages need lower thresholds, to keep
+the on current up and the gates fast; but each \(80\) to \(100\,\mathrm{mV}\) of threshold given up
+multiplies the off current by ten. A chip has hundreds of millions of off transistors, and their leakage
+adds up to a large \term{static power} drawn whether the logic switches or not. It also grows quickly with
+temperature, since \(V_T\) grows and thresholds fall as the die warms. Thin gate oxides add a second
+leakage, current tunnelling straight through the gate.
+
+\begin{onthebench}[breakable]
+Vivado's power report, after implementation, splits the device's estimate into \emph{static} power, the
+leakage of the whole die whether it is used or not, and \emph{dynamic} power, computed by \cref{eq:pdyn}
+from the design's capacitances and from activity factors that are either assumed or read from a
+simulation. On a large FPGA running modest logic, the static part is a substantial share of the total, and
+it rises with the junction temperature the report assumes. \Cref{ch:vivado} shows how to read it.
+\end{onthebench}
+
+\subsection{Spending less}
+
+Each factor of \cref{eq:pdyn} has its technique.
+\begin{itemize}
+\item \textbf{Voltage.} Run at the lowest \(V_{DD}\) that meets the clock; scale the voltage with the
+frequency when less speed is needed (\term{dynamic voltage and frequency scaling}).
+\item \textbf{Activity.} Stop the clock to registers whose value will not change, \term{clock gating}. Since
+the clock tree has \(\alpha = 1\), gating it is the largest single saving in most designs.
+\item \textbf{Capacitance.} Shorter wires and smaller transistors: \cref{ch:delay} shows why short wires
+are also fast wires.
+\item \textbf{Leakage.} Switch off the supply to idle blocks altogether (\term{power gating}), and use
+high-threshold transistors where speed is not needed.
+\end{itemize}
+
+\begin{keyidea}[breakable]
+Energy per operation is \(C V_{DD}^2\); everything else is how often you pay it. A processor that does less
+useless work, fewer wrong-path instructions, fewer reads of structures it then ignores, fewer toggling bits,
+uses less power at the same speed.
+\end{keyidea}
+
+\section*{Summary}
+\begin{itemize}
+\item A CMOS gate is a pull-down network of nMOS transistors and its dual pull-up network of pMOS
+transistors; for every input exactly one of them conducts, so an idle gate draws almost no current.
+\item The inverter's transfer curve has a high-gain middle and flat ends, so CMOS gates restore logic levels
+and noise does not accumulate. Its switching threshold is set by the ratio of pMOS to nMOS strength; a pMOS
+about twice as wide centres it.
+\item Series in the pull-down is parallel in the pull-up. NAND (series nMOS) is cheaper than NOR (series
+pMOS); one-stage CMOS gates are always inverting; complex AOI and OAI gates compute AND-OR expressions in
+one stage.
+\item An nMOS passes a strong 0, a pMOS a strong 1; a transmission gate pairs them to pass both. Two of them
+make a multiplexer, and trees of multiplexers make an FPGA's LUTs and routing.
+\item Dynamic power is \(\alpha C V_{DD}^2 f\): half the energy is lost charging a node and half discharging
+it. Static power is leakage, which grows exponentially as thresholds fall.
+\end{itemize}
