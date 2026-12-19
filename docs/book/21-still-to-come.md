@@ -233,7 +233,7 @@ their age. The model gives about 1.6% of a frame for it.
 
 ## 21.5 M8: the microcoded x87
 
-The transcendental unit (chapter 18.6) meets D21, but it is the x87's
+Until M8 a transcendental unit of its own met D21, but it was the x87's
 largest part. The Pentium Pro has no such unit: its microcode runs each
 function as micro-ops on its ordinary units. M8 does the same, the user's
 bound (2026-12-17) being D21 itself, each function at or under the Pentium
@@ -274,8 +274,12 @@ and are checked as the unit is, against the host and the truth.
   specials' value is FLOATX's choice), its own table of 2^(k/512) / 2, 32
   clocks against 66. **FYL2X and FYL2XP1** are built: 29 micro-ops each,
   the series with log2 e factored out (three new constants, not seven), 38
-  clocks against 103 and 98. Every transcendental is now a flow; FBLD and
-  FBSTP's BCD come next. **M8d** removes the unit.
+  clocks against 103 and 98. Every transcendental is now a flow. FBLD and
+  FBSTP keep their small BCD unit (1.5K LUTs): as flows they would save
+  little and sit close to FBLD's 13 clocks.
+- **The unit removed** (M8d, built): its five modules and its bench are
+  gone, the decoder gives the transcendentals no operation of their own,
+  and the iterative slot holds the divider and the BCD unit.
   An instruction kept by its class step's unmasked IE or DE (its state as it
   was) still commits its flow's temporaries, which the rest of the flow reads,
   and raises none of its FLOATX's result flags.

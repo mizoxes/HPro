@@ -23,7 +23,7 @@ part_seeds = $$(seq $(subst .,,$(suffix $(1))) $(CORE_PARTS) $(CORE_SEEDS))
 
 .PHONY: all test clean
 all: test
-test: host_check model_programs model_random_system hasm_check perf_test core_random core_random_system core_system core_interrupts core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_flow core_x87_integer core_x87_load_integer core_x87_multiplier core_x87_divider core_x87_exponent core_x87_bcd core_x87_transcendental core_directed first_light board_timer board_nic board_ps2 l2_cache
+test: host_check model_programs model_random_system hasm_check perf_test core_random core_random_system core_system core_interrupts core_lock core_string core_predict core_smc core_x87 core_x87_convert core_x87_adder core_x87_flow core_x87_integer core_x87_load_integer core_x87_multiplier core_x87_divider core_x87_exponent core_x87_bcd core_directed first_light board_timer board_nic board_ps2 l2_cache
 clean:
 	rm -rf $(BUILD)
 
@@ -477,7 +477,7 @@ core_x87: $(BUILD)/core_tb/Vcore $(BUILD)/hasm
 	    $(BUILD)/core_tb/Vcore $(BUILD)/core_x87/p.bin $$s > /dev/null || { echo "core_x87: $$p bus seed $$s failed"; exit 1; }; \
 	  done; \
 	done; echo "core_x87: the x87 programs passed on 8 buses"
-X87_ROUNDING := rtl/core/x87_normalize.sv rtl/core/x87_round.sv   # (the multiplier's, the divider's, the transcendentals')
+X87_ROUNDING := rtl/core/x87_normalize.sv rtl/core/x87_round.sv   # (the multiplier's, the divider's, the flows')
 # core_x87_convert: x87_store_convert.sv against the host's x87 on a million values (tb/core/x87_store_convert.cpp)
 .PHONY: core_x87_convert
 core_x87_convert: rtl/core/x87_store_convert.sv rtl/core/hpro_pkg.sv tb/core/x87_store_convert.cpp
@@ -508,26 +508,6 @@ core_x87_divider: rtl/core/x87_divider.sv $(X87_ROUNDING) rtl/core/hpro_pkg.sv t
 	  || { cat $(BUILD)/core_x87_divider.log; exit 1; }
 	@$(BUILD)/core_x87_divider/Vx87_divider_bench 1000000 > $(BUILD)/core_x87_divider.out; status=$$?; \
 	  sed 's/^/core_x87_divider: /' $(BUILD)/core_x87_divider.out; exit $$status
-# core_x87_transcendental: x87_transcendental.sv against the host's x87 on a million transcendentals, within an
-# ulp, and against the truth (quadmath) rounded by RC (tb/core/x87_transcendental.cpp); its tables are what
-# tools/x87_tables.c writes
-.PHONY: core_x87_transcendental x87_tables
-x87_tables:
-	@mkdir -p $(BUILD)
-	@gcc -O1 -Wall -o $(BUILD)/x87_tables tools/x87_tables.c -lquadmath
-	@$(BUILD)/x87_tables | cmp -s - rtl/core/x87_tables.svh \
-	  || { echo "x87_tables: rtl/core/x87_tables.svh is not what tools/x87_tables.c writes"; exit 1; }
-X87_TRANSCENDENTAL := rtl/core/x87_transcendental.sv rtl/core/x87_trigonometric.sv rtl/core/x87_arctangent.sv \
-                      rtl/core/x87_exponential.sv rtl/core/x87_logarithm.sv rtl/core/x87_fixed_multiply.sv \
-                      $(X87_ROUNDING)
-core_x87_transcendental: x87_tables $(X87_TRANSCENDENTAL) rtl/core/hpro_pkg.sv tb/core/x87_transcendental_bench.sv \
-                         tb/core/x87_transcendental.cpp tb/core/x87_operands.h tb/core/x87_truth.h
-	@verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Irtl/core \
-	  --top-module x87_transcendental_bench -Mdir $(BUILD)/core_x87_transcendental rtl/core/hpro_pkg.sv \
-	  $(X87_TRANSCENDENTAL) tb/core/x87_transcendental_bench.sv tb/core/x87_transcendental.cpp -LDFLAGS -lquadmath \
-	  > $(BUILD)/core_x87_transcendental.log 2>&1 || { cat $(BUILD)/core_x87_transcendental.log; exit 1; }
-	@$(BUILD)/core_x87_transcendental/Vx87_transcendental_bench 1000000 > $(BUILD)/core_x87_transcendental.out; status=$$?; \
-	  sed 's/^/core_x87_transcendental: /' $(BUILD)/core_x87_transcendental.out; exit $$status
 # core_x87_bcd: x87_bcd.sv against the host's x87 on a million FBLD and FBSTP (tb/core/x87_bcd.cpp)
 .PHONY: core_x87_bcd
 core_x87_bcd: rtl/core/x87_bcd.sv rtl/core/x87_store_integer.sv rtl/core/hpro_pkg.sv tb/core/x87_bcd.cpp
@@ -567,9 +547,15 @@ core_x87_adder: rtl/core/x87_adder.sv rtl/core/hpro_pkg.sv tb/core/x87_adder.cpp
 	  sed 's/^/core_x87_adder: /' $(BUILD)/core_x87_adder.out; exit $$status
 # core_x87_flow: x87_flow.sv (the microcoded x87's fixed-point micro-ops) against a C model and the host's x87 on
 # a million micro-ops, combinational and pipelined, and combinational the flows (FPATAN, FSIN, FCOS, FSINCOS, FPTAN,
-# F2XM1, FYL2X, FYL2XP1) on a million operands each against the host and the truth (tb/core/x87_flow.cpp)
-.PHONY: core_x87_flow
-core_x87_flow: rtl/core/x87_flow.sv rtl/core/x87_normalize.sv rtl/core/x87_round.sv rtl/core/hpro_pkg.sv \
+# F2XM1, FYL2X, FYL2XP1) on a million operands each against the host and the truth (tb/core/x87_flow.cpp); its
+# tables are what tools/x87_tables.c writes (x87_tables checks the file)
+.PHONY: core_x87_flow x87_tables
+x87_tables:
+	@mkdir -p $(BUILD)
+	@gcc -O1 -Wall -o $(BUILD)/x87_tables tools/x87_tables.c -lquadmath
+	@$(BUILD)/x87_tables | cmp -s - rtl/core/x87_tables.svh \
+	  || { echo "x87_tables: rtl/core/x87_tables.svh is not what tools/x87_tables.c writes"; exit 1; }
+core_x87_flow: x87_tables rtl/core/x87_flow.sv rtl/core/x87_normalize.sv rtl/core/x87_round.sv rtl/core/hpro_pkg.sv \
                rtl/core/x87_tables.svh tb/core/x87_flow.cpp tb/core/x87_operands.h tb/core/x87_truth.h
 	@mkdir -p $(BUILD)/core_x87_flow
 	@for form in 0 1; do \

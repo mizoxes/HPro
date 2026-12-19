@@ -2,9 +2,10 @@
 
 The design of the microcoded x87 (step4_plan.md, "The x87 microcoded"): the
 words a flow's micro-ops pass, the micro-ops, and each flow as the
-transcendental unit's method turned into micro-ops. Each flow is checked as
-the unit is, against the host and the truth (core_x87_transcendental's 1M,
-D78), not bit for bit against the unit: its arithmetic is the unit's method
+transcendental unit's method turned into micro-ops (the unit M5d3 built,
+M8d removed: its sources are in git before then). Each flow is checked as
+the unit was, against the host and the truth (core_x87_flow's 1M, D78), not
+bit for bit against the unit: its arithmetic is the unit's method
 at the unit's widths, its truncations where a micro-op ends.
 
 ## The words
@@ -76,7 +77,7 @@ dependent micro-op executes as its producer writes.
 The tables (x87_tables.svh) and the constants are read by the unit, the
 transcendental unit keeping its own until M8d removes it.
 
-## FPATAN (x87_arctangent.sv's method)
+## FPATAN (the unit's arctangent method)
 
 y is ST(1), x ST(0). The flow's own steps are FLOW_STEP micro-ops, the
 immediate naming the step (x87_step_t: the function codes stay the general
@@ -117,7 +118,7 @@ measured on the bitstream (the port's one-clock path): ATAN_P (a
 denormal's normalization, the order, the shift by d) and ATAN_DONE (a
 shift and a sum); either becomes a step of two clocks if it misses.
 
-## FSIN, FCOS (x87_trigonometric.sv's method)
+## FSIN, FCOS (the unit's sine and cosine method)
 
 x is ST(0). The class branch (built 2026-12-18; x87_flows.sv, front_end.sv):
 
@@ -135,7 +136,7 @@ x is ST(0). The class branch (built 2026-12-18; x87_flows.sv, front_end.sv):
   its FSUB 12 (25).
 - **A general x** goes on: its 17 other micro-ops, FLOATX's result into ST(0). 33 clocks (82).
 
-The general flow (decided 2026-12-18, from x87_trigonometric.sv's steps). Its notes (REDUCEX's, passed on):
+The general flow (decided 2026-12-18, from the unit's sine and cosine steps). Its notes (REDUCEX's, passed on):
 FLOW_USES_COSINE (the function's quadrant odd for the sine, even for the cosine: the cosine's formula),
 FLOW_NEGATE (the result's sign: x's, the quadrant's, r's), FLOW_REDUCED (a is \|r\|, else \|x\|).
 
@@ -169,7 +170,7 @@ itself (the push, C2's mask) staying x87_decode's on the last micro-op.
 - **The branch** is FSIN's: the branching TRIG_CLASS first. A special FSINCOS ends with TRIG_CLASS of the
   cosine into the pushed register, then of the sine into ST(0) (its C2 last); a special FPTAN with 1.0 into
   the pushed register (KIND_X87's constant, as FLD1's), then TRIG_CLASS of the sine (the tangent's specials
-  are the sine's: x87_trigonometric.sv) into ST(0). Out of range both raise `unchanged`, so the push is kept
+  are the sine's, as the unit's were) into ST(0). Out of range both raise `unchanged`, so the push is kept
   from happening, as now. FPTAN of zero must stay within 13 clocks with its FSTP: FSIN of zero's 9 and one
   micro-op more.
 - **FSINCOS's general flow** shares |x|, q, t, u, q_s and q_c, and runs the rest twice, the sine's and the
@@ -183,7 +184,7 @@ itself (the push, C2's mask) staying x87_decode's on the last micro-op.
   (N and D normalized, D's seed, Goldschmidt's three steps), FLOATX of the quotient, and 1.0 pushed: about
   45 micro-ops and 50 clocks, against 82.
 
-## F2XM1 (x87_exponential.sv's method)
+## F2XM1 (the unit's exponential method)
 
 P6 bound 66 for every operand: no branch, the specials CLASS's value through
 FLOATX. x = k/512 + t; 2^x - 1 = 2H - 1 + G V, G = 2H u, u = t ln 2, V =
@@ -207,7 +208,7 @@ and the truth.
 | EXP_SUM(H, G V) | 2H - 1 + G V at scale 0, or G V alone (k = 0) |
 | FLOATX(sum, CLASS) | the result |
 
-## FYL2X, FYL2XP1 (x87_logarithm.sv's method)
+## FYL2X, FYL2XP1 (the unit's logarithm method)
 
 P6 bounds 103 and 98 for every operand: no branch. The argument a (x, or 1 +
 x) = 2^E m', c = 1 + k/512 near m', z = m' R_k - 1 exact, log2 a = E + T_k +

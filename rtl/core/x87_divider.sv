@@ -38,8 +38,8 @@
 //              for a special or a divisor of significand 1.0 (the dividend is
 //              the quotient); fewer than four wait to four (a remainder's:
 //              three);
-//   normalize  (the port's x87_normalize.sv, shared with the transcendental
-//              unit: the divider gives it its value each clock) and
+//   normalize  (the port's x87_normalize.sv: the divider gives it its value
+//              each clock) and
 //   round      (x87_round.sv; a remainder is exact, at 64 bits), then the
 //              write: 36, 31 or 16 clocks from grant to a consumer by PC,
 //              else 8; a remainder's (N + 1) / 2 + 4 (FPREM1's adjustment

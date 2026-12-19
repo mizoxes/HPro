@@ -16,13 +16,13 @@
 //           word read in the write stage), the multiplier's
 //           (x87_multiplier.sv: this and four), or an
 //           iterative unit's, the divider's (x87_divider.sv: its clocks by
-//           its operands and PC), the BCD unit's (x87_bcd.sv) or the
-//           transcendental unit's (x87_transcendental.sv): one micro-op at
-//           a time in the three, its write claimed seven clocks ahead;
+//           its operands and PC) or the BCD unit's (x87_bcd.sv): one
+//           micro-op at a time in the two, its write claimed seven clocks
+//           ahead;
 //   write   the result into its ROB entry, and to its consumers' read and
 //           execute stages, and the flags it raised (the adder's, the
-//           exponent unit's, the multiplier's, the divider's, the BCD
-//           unit's or the transcendental unit's; a compare's or FXAM's, with its
+//           exponent unit's, the multiplier's, the divider's or the BCD
+//           unit's; a compare's or FXAM's, with its
 //           condition codes: x87_compare.sv; a stack fault's: IE, SF and
 //           its condition codes, with the indefinite); and a branching
 //           TRIG_CLASS's class to the front end (`classed`: the
@@ -102,7 +102,7 @@ module x87_port
   logic [PRODUCERS-1:0]     e_control_bypass;
   // the micro-op's class, decoded as it issues (the iterative units' claims and the long wake come from them
   // early in the clock: the x87 queue's grant reads the claims)
-  logic                     e_long, e_multiplies, e_iterative, e_divides, e_converts, e_evaluates, e_exponent;
+  logic                     e_long, e_multiplies, e_iterative, e_divides, e_converts, e_exponent;
   logic                     e_flows;                 // a KIND_X87_FLOW micro-op (x87_flow.sv's: its codes its own)
   always_ff @(posedge clk) begin
     e_valid <= !reset && !flush && issue_valid && !(issue_speculative && load_failed);
@@ -114,7 +114,6 @@ module x87_port
     e_iterative <= x87_iterative(issue_uop);
     e_divides <= issue_uop.function_code == 4'(X87_DIVIDER);
     e_converts <= issue_uop.function_code == 4'(X87_BCD);
-    e_evaluates <= issue_uop.function_code == 4'(X87_TRANSCENDENTAL);
     e_tag <= issue_tag;
     e_operand[0] <= x87_operand(issue_uop.source_a, issue_in_rob[0], x87_read_hit[0], x87_read_value[0],
                                 issue_source[0]);
@@ -269,35 +268,25 @@ module x87_port
     stage_exponent <= {stage_exponent[4:2], e_exponent};
     stage_flows <= {stage_flows[4:2], e_flows};
   end
-  // the iterative units, the divider, the BCD unit and the transcendental unit: one micro-op at a time in the
-  // three, its tag kept from its start
+  // the iterative units, the divider and the BCD unit: one micro-op at a time in the two, its tag kept from its
+  // start
   logic        divider_busy, divider_claim, divider_waking, quotient_finishing;
   logic        bcd_busy, bcd_claim, bcd_waking, converted_finishing;
-  logic        function_busy, function_claim, function_waking, evaluated_finishing;
   tag_t        iterative_tag;
-  x87_value_t  quotient, converted, evaluated;
-  x87_to_normalize_t quotient_to_normalize, function_to_normalize;
+  x87_value_t  quotient, converted;
+  x87_to_normalize_t to_normalize;
   x87_normalized_t   normalized;
-  logic              function_normalizing;
-  x87_raised_t quotient_raised, converted_raised, evaluated_raised;
+  x87_raised_t quotient_raised, converted_raised;
   x87_divider u_divider (.clk, .reset, .flush, .start(e_valid && e_iterative && e_divides), .a(operand[0]),
                          .b(operand[1]), .operation(x87_divider_operation_t'(e_uop.immediate[1:0])), .denormal_operand,
                          .precision(control[9:8]), .rounding, .overflow_masked(control[3]),
                          .underflow_masked(control[4]), .busy(divider_busy), .claim(divider_claim),
                          .waking(divider_waking), .finishing(quotient_finishing), .result(quotient),
-                         .raised(quotient_raised), .to_normalize(quotient_to_normalize), .normalized);
+                         .raised(quotient_raised), .to_normalize, .normalized);
   x87_bcd u_bcd (.clk, .reset, .flush, .start(e_valid && e_iterative && e_converts), .a(operand[0]), .b(operand[1]),
                  .operation(x87_bcd_operation_t'(e_uop.immediate[0])), .rounding, .busy(bcd_busy), .claim(bcd_claim),
                  .waking(bcd_waking), .finishing(converted_finishing), .result(converted), .raised(converted_raised));
-  x87_transcendental u_transcendental (.clk, .reset, .flush, .start(e_valid && e_iterative && e_evaluates),
-    .x(operand[1]), .y(operand[0]), .operation(x87_transcendental_operation_t'(e_uop.immediate[2:0])), .rounding,
-    .overflow_masked(control[3]), .underflow_masked(control[4]),
-    .busy(function_busy), .claim(function_claim), .waking(function_waking), .finishing(evaluated_finishing),
-    .result(evaluated), .raised(evaluated_raised), .normalizing(function_normalizing),
-    .to_normalize(function_to_normalize), .normalized);
-  // the divider's and the transcendental unit's normalize (one runs at a time; the divider's taken each clock)
-  x87_to_normalize_t to_normalize;
-  assign to_normalize = function_normalizing ? function_to_normalize : quotient_to_normalize;
+  // the divider's normalize
   x87_normalize u_normalize (.value(to_normalize.value), .top_exponent(to_normalize.top_exponent),
                              .bounded(to_normalize.bounded), .normalized(normalized.normalized),
                              .exponent(normalized.exponent), .unbounded(normalized.unbounded));
@@ -316,9 +305,8 @@ module x87_port
                    .a(operand_word[0]), .b(operand_word[1]), .rounding, .overflow_masked(control[3]),
                    .underflow_masked(control[4]), .quick(flow_quick), .quick_raised(flow_quick_raised),
                    .special(flow_special), .long_result(flow_long), .long_raised(flow_raised));
-  assign iterative_busy = issue_valid && x87_iterative(issue_uop) || e_valid && e_iterative || divider_busy || bcd_busy
-                       || function_busy;
-  assign iterative_claim = divider_claim || bcd_claim || function_claim;
+  assign iterative_busy = issue_valid && x87_iterative(issue_uop) || e_valid && e_iterative || divider_busy || bcd_busy;
+  assign iterative_claim = divider_claim || bcd_claim;
 
   logic sum_finishing, adjusted_finishing, flow_finishing, product_finishing;
   assign sum_finishing = stage_valid[3] && !stage_multiplies[3] && !stage_exponent[3] && !stage_flows[3];
@@ -326,14 +314,14 @@ module x87_port
   assign adjusted_finishing = stage_valid[3] && stage_exponent[3];
   assign product_finishing = stage_valid[5];
   assign long_wake = e_valid && e_long && !e_multiplies && !e_iterative || stage_valid[3] && stage_multiplies[3]
-                  || divider_waking || bcd_waking || function_waking;
-  assign long_wake_tag = divider_waking || bcd_waking || function_waking ? iterative_tag
+                  || divider_waking || bcd_waking;
+  assign long_wake_tag = divider_waking || bcd_waking ? iterative_tag
                        : stage_valid[3] && stage_multiplies[3] ? stage_tag[3] : e_tag;
   assign finishing_valid = e_valid && !e_long || sum_finishing || adjusted_finishing || flow_finishing
-                        || product_finishing || quotient_finishing || converted_finishing || evaluated_finishing;
+                        || product_finishing || quotient_finishing || converted_finishing;
   assign finishing_tag = sum_finishing || adjusted_finishing || flow_finishing ? stage_tag[3]
                        : product_finishing ? stage_tag[5]
-                       : quotient_finishing || converted_finishing || evaluated_finishing ? iterative_tag : e_tag;
+                       : quotient_finishing || converted_finishing ? iterative_tag : e_tag;
 
   // ---- write ----
   always_ff @(posedge clk) begin
@@ -341,12 +329,10 @@ module x87_port
     w_tag <= finishing_tag;
     w_result <= sum_finishing ? x87_word(sum) : adjusted_finishing ? x87_word(adjusted) : flow_finishing ? flow_long
             : product_finishing ? x87_word(product) : quotient_finishing ? x87_word(quotient)
-            : converted_finishing ? x87_word(converted) : evaluated_finishing ? x87_word(evaluated)
-            : e_flows ? flow_quick : x87_word(result);
+            : converted_finishing ? x87_word(converted) : e_flows ? flow_quick : x87_word(result);
     w_raised <= sum_finishing ? sum_raised : adjusted_finishing ? adjusted_raised : flow_finishing ? flow_raised
               : product_finishing ? product_raised : quotient_finishing ? quotient_raised
-              : converted_finishing ? converted_raised : evaluated_finishing ? evaluated_raised
-              : e_flows ? flow_quick_raised : compares ? compared
+              : converted_finishing ? converted_raised : e_flows ? flow_quick_raised : compares ? compared
               : e_uop.function_code == 4'(X87_STACK_FAULT) ? faulted : pushes_one ? tangent_one_raised : '0;
   end
 endmodule

@@ -2585,3 +2585,13 @@ programs in core_random, D21's rows, mutants.
   48635 an ulp from the host's). core_latency: 38 clocks each against 103 and 98 (the unit's 35). core_x87
   passes on its 8 buses. Left for M8c: FBLD and FBSTP's BCD; then M8d removes the transcendental unit, whose
   instructions are all flows now.
+  *Decided (2026-12-19): FBLD and FBSTP stay in their BCD unit*, not flows: the unit is 1.5K LUTs (the
+  transcendental unit was 15K), FBLD's bound is 13 clocks with its FSTP (11 now) and a flow's per-digit
+  micro-ops would come close to it; the plan's "then FBLD and FBSTP's BCD" gains nothing worth its risk.
+  *M8d built (2026-12-19): the transcendental unit removed.* x87_transcendental.sv, its four method modules and
+  x87_fixed_multiply.sv (the unit's alone), its bench (core_x87_transcendental, its million now the flows'
+  core_x87_flow's) and LOG_SERIES (the unit's series; the flows factor log2 e out); X87_TRANSCENDENTAL and its
+  operations are gone from hpro_pkg, the decoder (x87_decode gives the eight their stack effects and faults
+  alone) and the port (the iterative slot the divider and the BCD unit; the divider has the port's normalize to
+  itself). x87_tables moved to core_x87_flow's prerequisites. core_x87 passes on 8 buses, core_latency's clocks
+  are the flows' as before (FSIN 33, FPATAN 44, F2XM1 31.95, FYL2X 38).

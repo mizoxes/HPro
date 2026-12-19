@@ -1,4 +1,4 @@
-/* x87_tables: the transcendental unit's tables and constants (step4_plan.md M5d3), written as
+/* x87_tables: the microcoded x87's tables and constants (x87_flow.sv's; step4_plan.md M5d3, M8), written as
  * rtl/core/x87_tables.svh from quadmath's 113-bit values: each a fixed-point value of TABLE_BITS bits whose lsb is
  * 2^-FRACTION_BITS, truncated (`make x87_tables` checks the file is what this writes).
  *   SINE_TABLE[k], COSINE_TABLE[k]   sin and cos of k/512, k = 0 to 402 (k/512 up to pi/4, rounded)
@@ -8,7 +8,6 @@
  *   LOG_RECIPROCAL_TABLE[i]          R_k: 1 / (1 + k/512) rounded to 14 bits (13 after the point), k = i - 128 from
  *                                    -128 to 256, as an integer (R_0 exactly 1)
  *   LOG_TABLE[i]                     1 - log2 R_k (1 + T_k: positive, for the fixed format)
- *   LOG_SERIES[n]                    1 / (n ln 2), n = 1 to 7 (log2(1 + z)'s series)
  *   ONE_SIXTH, ONE_HALF, ONE_24TH, ONE_120TH, ONE_THIRD, ONE_FIFTH, ONE_720TH   the series' coefficients
  *   HALF_PI_FIXED                    pi/2 (the arctangent's octants)
  *   LN2                              ln 2 (F2XM1's 2^t = e^(t ln 2))
@@ -41,7 +40,7 @@ static unsigned log_reciprocal(int k) {   /* R_k times 2^13 */
     return (unsigned)rintq(ldexpq(1 / (1 + (__float128)k / 512), 13));
 }
 int main(void) {
-    printf("// x87_tables.svh: the transcendental unit's tables and constants, written by tools/x87_tables.c (quadmath):\n"
+    printf("// x87_tables.svh: the microcoded x87's tables and constants, written by tools/x87_tables.c (quadmath):\n"
            "// fixed-point values, %d bits, the lsb 2^-%d, truncated. Not edited by hand.\n", TABLE_BITS, FRACTION_BITS);
     table("SINE_TABLE", SINE, 402, 512);
     table("COSINE_TABLE", COSINE, 402, 512);
@@ -74,11 +73,6 @@ int main(void) {
     for (int i = 0; i <= 384; i++) {
         fixed("    ", 1 - log2q(ldexpq(log_reciprocal(i - 128), -13)));
         printf(i < 384 ? ",\n" : "};\n");
-    }
-    printf("  localparam logic [%d:0] LOG_SERIES [1:7] = '{\n", TABLE_BITS - 1);
-    for (int n = 1; n <= 7; n++) {
-        fixed("    ", 1 / (n * M_LN2q));
-        printf(n < 7 ? ",\n" : "};\n");
     }
     printf("  localparam logic [13:0] RECIPROCAL_TABLE [0:8191] = '{");
     for (int i = 0; i < 8192; i++)

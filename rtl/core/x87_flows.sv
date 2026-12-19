@@ -1,11 +1,11 @@
 // x87_flows: the microcoded x87's flows (step4_plan.md M8c; docs/notes/m8_flows.md) for the decoder's
 // sequencer, four micro-ops a clock, the clock's `step` choosing them (KIND_X87_FLOW: x87_flow.sv's), their
 // values in the flows' temporaries (X87_FLOW + n, each name reused once its value is dead). Combinational.
-//   FPATAN (y ST(1), x ST(0)): the 29 micro-ops of x87_arctangent.sv's method, in the order its schedule found
+//   FPATAN (y ST(1), x ST(0)): the 29 micro-ops of the arctangent's method (m8_flows.md), in the order its schedule found
 //          best (build/m8/atan29_schedule.py), the specials' CLASS and the base late (build/m8/atan_names.py's
 //          names: at most five live); the result FLOATX's into ST(1) (the pop is the instruction's effect,
 //          x87_decode's).
-//   FSIN, FCOS (x ST(0)): x87_trigonometric.sv's method, branching on x's class. The first clock gives the
+//   FSIN, FCOS (x ST(0)): the sine's and cosine's method, branching on x's class. The first clock gives the
 //          branching TRIG_CLASS (into a temporary: ST(0) stays x) and the general flow's first three (|x|, x/P,
 //          q: temporaries alone, raising nothing, so harmless for a special x); the next waits for the class
 //          (`waits`: the front end holds it until the x87 port answers). A special x ends with TRIG_CLASS again,
@@ -22,10 +22,10 @@
 //          sums, N and D (tan x = N / D, its sign their notes' together), then FPATAN's division: D normalized,
 //          N by TAN_NORM, D's seed, Goldschmidt's three steps; the pushed value (x read before ST(0)'s register is
 //          written), then FLOATX of the quotient into ST(0), last (C1 its rounding's): 44 micro-ops.
-//   F2XM1 (x ST(0)): x87_exponential.sv's method, 2^x - 1 = 2H - 1 + G V, in 23 micro-ops, no branch (a special
+//   F2XM1 (x ST(0)): the method of 2^x - 1 = 2H - 1 + G V, in 23 micro-ops, no branch (a special
 //          x's value EXP_CLASS's, FLOATX's choice); at k = 0 G is x's significand times ln 2 (SELECTX by H's
 //          note), so a tiny result keeps its precision.
-//   FYL2X, FYL2XP1 (y ST(1), x ST(0); the result into ST(1), popped as FPATAN's): x87_logarithm.sv's method in 29
+//   FYL2X, FYL2XP1 (y ST(1), x ST(0); the result into ST(1), popped as FPATAN's): the logarithms' method in 29
 //          micro-ops, no branch: the argument 2^E m' (m' in [0.75, 1.5)), z = m' R_k - 1 exact, log2 = E + T_k +
 //          log2 e lead Q, Q = 1 - z/2 + z^2 (1/3 - z/4) + z^4 (1/5 - z/6 + z^2/7), the lead z, or where k and E
 //          are 0 z normalized (FYL2XP1's x below 2^-10: x's own), so a log near 0 keeps its precision; then times

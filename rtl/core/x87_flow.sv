@@ -29,20 +29,20 @@
 //            own), the sum.
 //   FLOATX   a rounded to an x87 value at 64 bits by RC (x87_normalize.sv, x87_round.sv: PE, UE, OE, C1), or
 //            b's value where b's note FLOW_SPECIAL is set (ATAN_CLASS's word: a special operand's result); zero +0.
-//            With FLOW_INEXACT, a is a truncation (a bit set below it: the transcendental unit's rounding), PE
+//            With FLOW_INEXACT, a is a truncation (a bit set below it: never exact), PE
 //            raised always and UE with a denormal result, as the host's; with FLOW_NOTED_SIGN, a negated where its
 //            note FLOW_NEGATE is set; with FLOW_QUIET_C1, its round-up not raised (FSINCOS's sine); with
 //            FLOW_NOTED_EXACT, no bit below a where its note FLOW_EXACT is set (the logarithms' power of 2: PE still
 //            raised, the host's). Three clocks:
 //            normalize, round, the choice.
-//   REDUCEX  the sine's and cosine's reduction (x87_trigonometric.sv's), a an x87 value x (normal, below 2^63:
+//   REDUCEX  the sine's and cosine's reduction, a an x87 value x (normal, below 2^63:
 //            TRIG_CLASS's general operand) and b q, x/P's floor or one less (an integer at scale 82: MULX by 2/P,
 //            SHIFTX), P pi/2 to 66 bits: r = |x| - q P (exact, its lsb 2^-65; q P in MULX's multiplier), one
 //            step down to |r| <= P/2; a = |r| at scale 0, or |x| truncated there where x is below 2^-1 (q 0:
 //            not reduced). Its notes, by the immediate's function (FLOW_COSINE): FLOW_USES_COSINE (the function
 //            of a is the cosine: the sine's quadrant odd, the cosine's even), FLOW_NEGATE (the result's sign: x's,
 //            the quadrant's, r's), FLOW_REDUCED. Three clocks, MULX's.
-// FPATAN's steps (docs/notes/m8_flows.md: x87_arctangent.sv's method; a and b its y and x, as x87 values, or
+// FPATAN's steps (docs/notes/m8_flows.md's method; a and b its y and x, as x87 values, or
 // the words named):
 //   ATAN_CLASS  the special's value (FLOW_SPECIAL) or nothing; raises the instruction's IE and DE (`quick_raised`)
 //   ATAN_P      p 2^d, the smaller significand (|y| and |x| ordered), at scale 0 where d >= -18 (exact), else at
@@ -59,7 +59,7 @@
 //   TRIG_CLASS  x's class for the sequencer's branch (`special`: a zero, a denormal, x below 2^-68, a NaN, an
 //               infinity, an unsupported encoding, x from 2^63 on), and the instruction's result if it is special,
 //               as an x87 value, else x itself (x from 2^63 on: x itself, `unchanged` with C2); raises the special's
-//               IE, DE, UE, PE (`quick_raised`), as the unit's specials (UM: a denormal's sine wrapped)
+//               IE, DE, UE, PE (`quick_raised`), as the host's specials (UM: a denormal's sine wrapped)
 //   TRIG_X      |x| as a word: its significand at scale x's exponent
 //   TRIG_T      (a) t = a - k/512 at scale 0, k = a rounded to 2^-9
 //   TRIG_LEAD   (a, |x|) the lead: t; at k = 0 a normalized where reduced, else |x| (each exact); negated where
@@ -67,7 +67,7 @@
 // FPTAN's step (its division N / D, the sine's sum over the cosine's, D normalized at scale 0 by NORMX):
 //   TAN_NORM    (N, D) N's magnitude normalized, at scale N's less D's and N's top less D's (N / D = N3 2^scale);
 //               its note FLOW_NEGATE the two's FLOW_NEGATE together (tan x's sign)
-// F2XM1's steps (x87_exponential.sv's method: x = k/512 + t, 2^x - 1 = 2H - 1 + G V; a the operand x, as an x87
+// F2XM1's steps (docs/notes/m8_flows.md's method: x = k/512 + t, 2^x - 1 = 2H - 1 + G V; a the operand x, as an x87
 // value, or the words named):
 //   EXP_CLASS   the special's value (FLOW_SPECIAL) or nothing: an unsupported encoding the indefinite (IE), a NaN
 //               quiet (an SNaN's IE), a zero or +infinity itself, -infinity -1, |x| 1 or past x itself but -1's
@@ -76,10 +76,10 @@
 //   LEAD        x's significand with x's sign, at scale x's exponent (k 0's G is it times ln 2)
 //   EXP_T       (x fixed) t = x - k/512 at scale 0, k = x rounded to 2^-9
 //   EXP_SUM     (H, G V) 2H - 1 + G V at scale 0 (G V at scale 0); where H's note FLOW_K_ZERO is set, G V itself
-// The logarithms' steps (x87_logarithm.sv's method: the argument 2^E m', m' in [0.75, 1.5), z = m' R_k - 1
+// The logarithms' steps (docs/notes/m8_flows.md's method: the argument 2^E m', m' in [0.75, 1.5), z = m' R_k - 1
 // exact, log2 = E + T_k + log2 e z (1 - z/2 + ...); a and b FYL2X's y and x, as x87 values, or the words named;
 // the immediate's FLOW_PLUS_ONE FYL2XP1's 1 + x):
-//   LOG_CLASS     the special's value (FLOW_SPECIAL) or nothing, as the unit's: an unsupported encoding or 0
+//   LOG_CLASS     the special's value (FLOW_SPECIAL) or nothing, as the host's: an unsupported encoding or 0
 //                 times infinity the indefinite (IE), a NaN the arithmetic's, the log of a negative number IE,
 //                 FYL2X's log2 0 infinite (ZE), FYL2XP1's x from -1 down x itself (PE), a log or y 0 or
 //                 infinite their product; raises a denormal's DE
@@ -285,7 +285,7 @@ module x87_flow
         step.notes[FLOW_TAKEN] = y_negative ^ (swapped != x_negative);
         step.notes[FLOW_ALONE] = x.fixed == '0 && !swapped && !x_negative;
       end
-      STEP_ATAN_DONE: begin                  // (w's scale above 0: none, as the unit's)
+      STEP_ATAN_DONE: begin                  // (w's scale above 0: none)
         lead = x.notes[FLOW_ALONE] ? y.fixed : y.scale > 0 ? '0 : shifted(y.fixed, 19'(y.scale));
         base = x.notes[FLOW_ALONE] ? '0 : x.fixed;
         step.fixed = x.notes[FLOW_TAKEN] ^ y.notes[FLOW_W_NEGATIVE] ? base - lead : base + lead;

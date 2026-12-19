@@ -1,4 +1,4 @@
-// x87_tables.svh: the transcendental unit's tables and constants, written by tools/x87_tables.c (quadmath):
+// x87_tables.svh: the microcoded x87's tables and constants, written by tools/x87_tables.c (quadmath):
 // fixed-point values, 84 bits, the lsb 2^-82, truncated. Not edited by hand.
   localparam logic [83:0] SINE_TABLE [0:402] = '{
     84'h00000_0000000000000000,
@@ -6382,14 +6382,6 @@
     84'h6530A_1D24B136C101EE13,
     84'h65533_07678365081967FF,
     84'h65717_7E5D7F8F896C679C};
-  localparam logic [83:0] LOG_SERIES [1:7] = '{
-    84'h5C551_D94AE0BF85DDF43F,
-    84'h2E2A8_ECA5705FC2EEFA1F,
-    84'h1EC70_9DC3A03FD749FC15,
-    84'h17154_7652B82FE1777D0F,
-    84'h12776_C50EF9BFE792CA73,
-    84'h0F638_4EE1D01FEBA4FE0A,
-    84'h0D30B_B153D6F6C9FB22E4};
   localparam logic [13:0] RECIPROCAL_TABLE [0:8191] = '{
     14'h3FFF, 14'h3FFD, 14'h3FFB, 14'h3FF9, 14'h3FF7, 14'h3FF5, 14'h3FF3, 14'h3FF1,
     14'h3FEF, 14'h3FED, 14'h3FEB, 14'h3FE9, 14'h3FE7, 14'h3FE5, 14'h3FE3, 14'h3FE1,

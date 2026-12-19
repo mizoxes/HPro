@@ -3,15 +3,14 @@
 // micro-op and its forms, x87 operands of every class through the steps that take them. ADDX, SHIFTX, NORMX,
 // SELECTX, the steps (FPATAN's, the sine's and cosine's, F2XM1's, the logarithms'), TABLEX, MULX and REDUCEX (its x a normal operand below
 // 2^63, its q the flow's) are integer arithmetic, compared bit for bit with the model below (its tables and
-// constants read from x87_tables.svh, the unit's own), the class steps' flags too; FLOATX's rounding is the
+// constants read from x87_tables.svh, the RTL's own), the class steps' flags too; FLOATX's rounding is the
 // host's x87 (FLD m80, FADD or FSCALE under RC at 64 bits, FNSAVE: no wait, so no trap; its inexact form a bit
 // below the value): its result, PE, UE, OE and C1 compared. Built combinational (PIPELINED 0), or pipelined and
 // clocked: each result at its stage. Combinational, the whole flows run too (docs/notes/m8_flows.md: FPATAN's 29
 // micro-ops; FSIN's and FCOS's 21, a special's TRIG_CLASS alone; FSINCOS's, its sine's and cosine's; FPTAN's;
-// F2XM1's 23; FYL2X's and FYL2XP1's 29), each on
-// COUNT operands (x87_operands.h's, the transcendental unit's check's) under each RC, OM and UM, checked as that
-// check checks the unit: the result within an ulp of the host's (a special's exact), the truth rounded by RC with
-// C1 its direction (FSINCOS's the cosine's), the flags the host's, out of range C2 and `unchanged`.
+// F2XM1's 23; FYL2X's and FYL2XP1's 29), each on COUNT operands (x87_operands.h's) under each RC, OM and UM,
+// checked: the result within an ulp of the host's (a special's exact), the truth rounded by RC with C1 its
+// direction (FSINCOS's the cosine's), the flags the host's, out of range C2 and `unchanged`.
 // usage: Vx87_flow COUNT TABLES.svh [pipelined]
 #include "Vx87_flow.h"
 #include <cstdio>
@@ -416,7 +415,7 @@ static reg80 exact(int sign, u128 m, int exponent) {   // +-m (at most 64 signif
 }
 // fixed 2^(scale - 82) rounded by RC at 64 bits: as high + low (its top bits and its low 22, each exact) when its
 // exponent is ordinary, else (its significant bits at most 64: random_word's) as the fixed point times 2^half,
-// each exact, half the exponent in each (FMUL rounds as the unit's x87_round does, C1 too; FSCALE's C1 differs).
+// each exact, half the exponent in each (FMUL rounds as x87_round does, C1 too; FSCALE's C1 differs).
 // Inexact (ordinary exponents): a bit below its 64 significant bits too (below a short value's 64th, the low
 // part; below a long one's lsb, in the low part), so the host's sum is rounded once. Negated: its sign the other
 static void host_float(word a, bool inexact, bool negated, int rc, int unmasked, reg80 &r, int &sw) {
@@ -663,7 +662,7 @@ static reg80 fpatan_flow(reg80 y_value, reg80 x_value, int rc, bool om, bool um,
     raised = (class_raised | float_raised) & 0x3F | (float_raised & 0x40);
     return value_in(result);
 }
-// COUNT operand pairs through the flow, checked as x87_transcendental.cpp checks the unit's FPATAN
+// COUNT operand pairs through FPATAN's flow, checked as the header says
 static long check_fpatan(long n) {
     long bad = 0, off = 0;
     for (long i = 0; i < n; i++) {
@@ -742,8 +741,7 @@ static reg80 trig_flow(reg80 x_value, int function, int rc, bool om, bool um, in
     raised = float_raised;                              // (a general x's class raises nothing)
     return value_in(result);
 }
-// COUNT operands through the sine's, cosine's or tangent's flow, checked as x87_transcendental.cpp checks the
-// unit's
+// COUNT operands through the sine's, cosine's or tangent's flow, checked as the header says
 static long check_trig(long n, int function) {
     const char *name = function == SINE ? "FSIN" : function == COSINE ? "FCOS" : "FPTAN";
     long bad = 0, off = 0;
@@ -849,8 +847,7 @@ static reg80 exponential_flow(reg80 x_value, int rc, bool om, bool um, int &rais
     raised = (class_raised | float_raised) & 0x3F | (float_raised & 0x40);
     return value_in(result);
 }
-// COUNT operands (x87_operands.h's power()) through F2XM1's flow, checked as x87_transcendental.cpp checks the
-// unit's F2XM1
+// COUNT operands (x87_operands.h's power()) through F2XM1's flow, checked as the header says
 static long check_f2xm1(long n) {
     long bad = 0, off = 0;
     for (long i = 0; i < n; i++) {
@@ -909,7 +906,7 @@ static reg80 logarithm_flow(reg80 y_value, reg80 x_value, bool plus_one, int rc,
     return value_in(result);
 }
 // COUNT operand pairs (x87_operands.h's argument() and multiplier()) through FYL2X's or FYL2XP1's flow, checked
-// as x87_transcendental.cpp checks the unit's
+// as the header says
 static long check_logarithm(long n, bool plus_one) {
     const char *name = plus_one ? "FYL2XP1" : "FYL2X";
     truth_function function = plus_one ? TRUTH_LOGARITHM_PLUS_ONE : TRUTH_LOGARITHM;

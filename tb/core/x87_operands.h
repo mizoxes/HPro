@@ -1,11 +1,11 @@
 // x87_operands: the transcendental functions' random operands and the host's x87 answers (every class,
-// FPATAN's y near x, F2XM1's x near its table's points, the logarithms' x near 1), shared by the transcendental
-// unit's check (x87_transcendental.cpp) and the flows' (x87_flow.cpp)
+// FPATAN's y near x, F2XM1's x near its table's points, the logarithms' x near 1), for the flows' check
+// (x87_flow.cpp)
 #pragma once
 #include <cstdint>
 #include <cstdlib>
 #include "x87_truth.h"
-enum { SINE, COSINE, SINCOS_SINE, TANGENT, ARCTANGENT, EXPONENTIAL, LOGARITHM, LOGARITHM_PLUS_ONE };   // (x87_transcendental_operation_t)
+enum { SINE, COSINE, SINCOS_SINE, TANGENT, ARCTANGENT, EXPONENTIAL, LOGARITHM, LOGARITHM_PLUS_ONE };
 // (UE unmasked: FNCLEX before the store, which would take the pending exception; FNINIT after, masking all)
 static reg80 host(reg80 x, reg80 y, int op, int rc, bool overflow_masked, bool underflow_masked, int &sw) {
     reg80 r; uint16_t s, cw = 0x0367 | overflow_masked << 3 | underflow_masked << 4 | rc << 10;

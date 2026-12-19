@@ -163,7 +163,7 @@ module core
   logic [WIDTH-1:0][3:0]  commit_length;
   code_position_t [WIDTH-1:0] commit_code_tail;
   btb_note_t [WIDTH-1:0]  commit_btb;
-  x87_word_t [WIDTH-1:0]   commit_x87_value /* verilator public_flat_rd */;   // (the bench's: a transcendental's)
+  x87_word_t [WIDTH-1:0]   commit_x87_value /* verilator public_flat_rd */;   // (the bench's: a flow's result)
   x87_effect_t [WIDTH-1:0] commit_x87;
   logic [WIDTH-1:0]        commit_state_made;
   x87_state_t [WIDTH-1:0]  commit_x87_state;

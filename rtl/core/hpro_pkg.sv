@@ -732,13 +732,12 @@ package hpro_pkg;
     logic [14:0] exponent;
     logic [63:0] significand;
   } x87_value_t;
-  typedef logic signed [83:0] x87_fixed_t;   // the transcendental unit's fixed point: its lsb 2^-82 (to +-2^1)
-  // a flow's intermediate (step4_plan.md M8, docs/notes/m8_flows.md): a fixed point times 2^scale, as the
-  // transcendental unit's, and the few bits a step passes on beside it
+  // a flow's intermediate (step4_plan.md M8, docs/notes/m8_flows.md): a fixed point times 2^scale, and the few
+  // bits a step passes on beside it
   typedef struct packed {
-    logic [3:0]         notes;           // (the unit's private flags: the octant, the quadrant, a special's mark)
+    logic [3:0]         notes;           // (the octant, the quadrant, a special's mark: FLOW_KEPT and the rest)
     logic signed [17:0] scale;
-    logic signed [85:0] fixed;           // its lsb 2^-82 (to +-8: the unit's sums; a factor its low 84)
+    logic signed [85:0] fixed;           // its lsb 2^-82 (to +-8: the flows' sums; a factor its low 84)
   } x87_scaled_t;
   // an x87 register's word (the ROB's, the bypass's, the file's): an x87 value, or a flow's intermediate, the
   // whole word (x87_scaled_t'(word))
@@ -810,9 +809,8 @@ package hpro_pkg;
   localparam int FLOW_USES_COSINE = 0, FLOW_NEGATE = 1, FLOW_REDUCED = 2;
   localparam int FLOW_K_ZERO = 0;
   localparam int FLOW_KEPT = 0, FLOW_SMALL = 1, FLOW_EXACT = 2;
-  typedef logic signed [130:0] x87_shift_t;
-  // a value for x87_normalize, and what it gives back: the divider and the transcendental unit share one (the x87
-  // port's), as one micro-op at a time runs in the two
+  typedef logic signed [130:0] x87_shift_t;   // REDUCEX's x and its multiples of P (to 2^65, the lsb 2^-65)
+  // a value for x87_normalize, and what it gives back (the divider's, the x87 port's instance)
   typedef struct packed {
     logic [127:0]       value;
     logic signed [17:0] top_exponent;
@@ -821,7 +819,7 @@ package hpro_pkg;
   typedef struct packed {
     logic [127:0]       normalized;
     logic signed [17:0] exponent, unbounded;
-  } x87_normalized_t;  // ... its shifter's values (to a reduction's x, 2^65 at its lsb 2^-65)
+  } x87_normalized_t;
   localparam x87_value_t X87_INDEFINITE = '{1'b1, 15'h7FFF, 64'hC000_0000_0000_0000};   // the QNaN an invalid operation gives
   localparam x87_value_t X87_ONE = '{1'b0, 15'h3FFF, 64'h8000_0000_0000_0000};
   // an x87 value's class (an operand's, for the specials)
@@ -897,8 +895,6 @@ package hpro_pkg;
                                                    // (x87_exponent_operation_t): three clocks
                             X87_BCD,               // x87_bcd.sv's operation the immediate names
                                                    // (x87_bcd_operation_t): one at a time, as the divider's
-                            X87_TRANSCENDENTAL,    // x87_transcendental.sv's operation the immediate names
-                                                   // (x87_transcendental_operation_t): as the divider's
                             X87_STACK_FAULT        // a stack fault's masked response: the indefinite, IE, SF, C1
                                                    // the immediate's bit 0 (an overflow: a push onto a full
                                                    // register), C3 C2 C0 its bit 1 (a compare's: unordered)
@@ -920,16 +916,6 @@ package hpro_pkg;
                                                    // integer under b's sign (FBLD's)
                             BCD_STORE              // a rounded to an integer, into 18 digits (FBSTP's)
                            } x87_bcd_operation_t;
-  typedef enum logic [2:0] {TRANSCENDENTAL_SINE,          // sin a (FSIN)
-                            TRANSCENDENTAL_COSINE,        // cos a (FCOS, FSINCOS's first)
-                            TRANSCENDENTAL_SINCOS_SINE,   // sin a, its round-up not raised (FSINCOS's second:
-                                                          // its C1 is the cosine's, the host's)
-                            TRANSCENDENTAL_TANGENT,       // tan a (FPTAN's second)
-                            TRANSCENDENTAL_ARCTANGENT,    // atan(y / x) of the quadrant, y ST(1), x ST(0) (FPATAN)
-                            TRANSCENDENTAL_EXPONENTIAL,   // 2^x - 1 (F2XM1)
-                            TRANSCENDENTAL_LOGARITHM,     // y log2 x, y ST(1), x ST(0) (FYL2X)
-                            TRANSCENDENTAL_LOGARITHM_PLUS_ONE   // y log2(1 + x), y ST(1), x ST(0) (FYL2XP1)
-                           } x87_transcendental_operation_t;
   typedef enum logic [2:0] {CONSTANT_ONE, CONSTANT_L2T, CONSTANT_L2E, CONSTANT_PI, CONSTANT_LG2, CONSTANT_LN2,
                             CONSTANT_ZERO,         // (D9 E8 to EE, in order)
                             CONSTANT_TANGENT_ONE   // FPTAN's pushed value, by ST(0), source b (x87_port.sv)
@@ -1051,8 +1037,8 @@ package hpro_pkg;
   endfunction
   // an x87 micro-op's latency: the clocks from its grant to its consumer's (the adder's 3, the flows' TABLEX,
   // MULX, FLOATX and REDUCEX 3, the multiplier's 5, else 1); a long one's (more than 1) consumers are woken by the port, three
-  // clocks before it writes. The iterative units' (x87_iterative: the divider's, the BCD unit's, the
-  // transcendental unit's) are known only in the port: they claim their writes there
+  // clocks before it writes. The iterative units' (x87_iterative: the divider's, the BCD unit's) are known only
+  // in the port: they claim their writes there
   function automatic logic [2:0] x87_latency(input uop_t uop);
     if (uop.kind == KIND_X87_FLOW)
       x87_latency = uop.function_code == 4'(FLOW_TABLEX) || uop.function_code == 4'(FLOW_MULX)
@@ -1067,8 +1053,7 @@ package hpro_pkg;
   endfunction
   function automatic logic x87_iterative(input uop_t uop);
     x87_iterative = uop.kind == KIND_X87
-                 && (uop.function_code == 4'(X87_DIVIDER) || uop.function_code == 4'(X87_BCD)
-                     || uop.function_code == 4'(X87_TRANSCENDENTAL));
+                 && (uop.function_code == 4'(X87_DIVIDER) || uop.function_code == 4'(X87_BCD));
   endfunction
   function automatic logic x87_long(input uop_t uop);
     x87_long = x87_latency(uop) != 3'd1 || x87_iterative(uop);

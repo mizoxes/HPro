@@ -1,7 +1,7 @@
 // x87_truth: the truth the benches check the transcendentals against (quadmath's 113 bits): the function of x
 // reduced exactly by the x87's pi/2 to 66 bits, P (x = q P + r, q to nearest), atan(y / x) (FPATAN's, of
 // the quadrant: atan2), 2^x - 1 (F2XM1's), y log2 x (FYL2X's) or y log2(1 + x) (FYL2XP1's), and whether a result is that truth rounded by RC (a tiny one denormal, or with UE
-// unmasked wrapped), the truth taken within 0.03 ulp (the unit's error before rounding, 0.022). Its users link
+// unmasked wrapped), the truth taken within 0.03 ulp (M5d3's bound on the error before rounding). Its users link
 // -lquadmath.
 #pragma once
 #include <cstdint>
@@ -20,7 +20,7 @@ static bool tiny(reg80 v, bool underflow_masked) {
     int exponent = v.se & 0x7FFF;
     return underflow_masked ? exponent == 0 && v.m != 0 : exponent > 0x5000 && exponent < 0x7FFF;
 }
-// whether FPATAN's operands are special (the unit's: no truth): a NaN, an unsupported encoding; y 0 over x +0 or
+// whether FPATAN's operands are special (the host's rules: no truth): a NaN, an unsupported encoding; y 0 over x +0 or
 // above, y finite over +infinity (0)
 static bool arctangent_special(reg80 y, reg80 x) {
     auto top = [](reg80 v) { return (v.se & 0x7FFF) == 0x7FFF; };
@@ -43,7 +43,7 @@ static bool truth_exact(reg80 x, truth_function function) {
     if (function == TRUTH_LOGARITHM_PLUS_ONE && exponent < -40) return false;
     return frexpq(argument_of(x, function), &power) == 0.5Q;
 }
-// whether FYL2X's (or FYL2XP1's) operands are special (the unit's: no truth): either not a finite nonzero number
+// whether FYL2X's (or FYL2XP1's) operands are special (the host's rules: no truth): either not a finite nonzero number
 // (an unsupported encoding, a NaN, a zero, an infinity), x below 0 (FYL2XP1's: from -1 down), FYL2X's x 1
 static bool logarithm_special(reg80 y, reg80 x, bool plus_one) {
     auto ordinary = [](reg80 v) {
@@ -54,7 +54,7 @@ static bool logarithm_special(reg80 y, reg80 x, bool plus_one) {
     bool one = x.se == 16383 && x.m == 1ull << 63;
     return !ordinary(y) || !ordinary(x) || (plus_one ? past_minus_one : negative || one);
 }
-// whether F2XM1's x is special (the unit's: no truth): not a number in [-1, 1], or a zero
+// whether F2XM1's x is special (the host's rules: no truth): not a number in [-1, 1], or a zero
 static bool exponential_special(reg80 x) {
     int exponent = x.se & 0x7FFF;
     return exponent == 0x7FFF || (exponent != 0 && !(x.m >> 63)) || (exponent == 0 && x.m == 0)
@@ -116,7 +116,7 @@ static reg80 rounded(__float128 v, int rc, bool underflow_masked = true) {
     return {m, (uint16_t)(exponent | negative << 15)};
 }
 // whether r is t rounded by RC, t within 0.03 ulp; `up_known` when that leaves the rounding one way and r is
-// clear of t by more (else C1 is the unit's own error's: the host's alike; nor for a wrapped result), `up` then
+// clear of t by more (else C1 is the flow's own error's: the host's alike; nor for a wrapped result), `up` then
 // whether it raised the magnitude (C1); an exact t (truth_exact) must round to r alone. Below 2^-16420
 // quadmath's subnormals lack the bits, and from 2^16383 on its range: any r passes (the host's is the check).
 static bool rounds_truth(reg80 r, __float128 t, int rc, bool &up_known, bool &up, bool underflow_masked = true,

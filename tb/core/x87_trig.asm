@@ -6,7 +6,7 @@
 ; F2XM1 of its own, about +-1 and inside, and FYL2XP1 of them by each value), the status word kept in memory
 ; beside each; ZE, OE and UE unmasked (the logarithms'); IE
 ; unmasked (kept: the registers as they were); a denormal with UM unmasked (wrapped) and DM (kept); back to back,
-; and into adds and multiplies; one-clock operations beside the unit at every clock (its claimed write); the stack
+; and into adds and multiplies; one-clock operations between a flow's micro-ops at every clock; the stack
 ; faults (C3 and C0 kept, FPREM's too; FPATAN's, F2XM1's and FYL2X's C2 too): an empty ST(0) or ST(1), FSINCOS
 ; and FPTAN onto a full stack.
     fninit
@@ -354,12 +354,12 @@ chain:
     fstp tbyte ptr [2A10h]
     fninit
 
-    ; the write the unit claims: one-clock operations on another register (FXCH renames at allocation) ready at
-    ; every clock while FSIN and FSINCOS run, one of them in the claimed clock
+    ; one-clock operations on another register (FXCH renames at allocation) ready at every clock while FSIN and
+    ; FSINCOS run, in the x87 port between their micro-ops
     fldpi
     fld1
     mov ecx, 4
-beside_unit:
+beside_flows:
     fsin
     fxch st(1)
     mov edx, 12
@@ -382,7 +382,7 @@ one_clock_again:
     fxch st(2)
     fstp st(0)
     dec ecx
-    jnz beside_unit
+    jnz beside_flows
     fstp tbyte ptr [2A50h]
     fstp tbyte ptr [2A5Ah]
     fninit
