@@ -205,6 +205,11 @@ a newer frame number drops an older, incomplete one. Every two seconds it
 prints what came: the datagrams, the stream's, those refused, the frames
 made whole. It serves a page at http://localhost:8321/ that fetches the
 newest whole frame and draws it through its palette on a canvas.
+Everyone signs in (the users file holds each name's salted password hash,
+`--add-user NAME` adds one); one person at a time has control, and the
+server sends the board that person's keys and mouse alone, releasing what
+they left down when their control ends (released, the page closed, or 15
+seconds silent). `--bind 0.0.0.0` serves the page to others.
 
 The ports were 5050 and 5051 at first; on the user's laptop another program
 held UDP 5050 (Windows refused the bind: WinError 10013), so they are 29050
@@ -331,8 +336,8 @@ See docs/board_guide.md section 7 for the commands. In short:
   status every five seconds; mode `1` is the loopback;
 - with a cable to the laptop, run the viewer there with Windows's Python (not
   WSL's: WSL is behind its own network and doesn't get the broadcasts):
-  `python \\wsl.localhost\Ubuntu\home\axiom\HPro\tools\quake_stream.py`, and
-  open http://localhost:8321/. Windows gives the Ethernet adapter a
+  `python \\wsl.localhost\Ubuntu\home\axiom\HPro\tools\quake_stream.py`
+  (once before, with `--add-user NAME`), and open http://localhost:8321/. Windows gives the Ethernet adapter a
   169.254.x.x address on its own, about a minute after the cable.
 
 ## 7. How it is checked

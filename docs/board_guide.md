@@ -243,10 +243,16 @@ board's real Ethernet.
    through the firewall when Windows asks:
 
    ```
+   python tools\quake_stream.py --add-user NAME     (once a person: asks for the password)
    python tools\quake_stream.py
    ```
 
-   then open http://localhost:8321/.
+   then open http://localhost:8321/ and sign in. To let others watch, add
+   them with `--add-user` and run it with `--bind 0.0.0.0`: everyone signed
+   in sees the frames, and the first to press **Take control** plays (the
+   others see who has it) until they release it, close the page, or go
+   silent for 15 seconds. The page is plain HTTP: past a network you trust,
+   put it behind a tunnel that gives HTTPS.
 3. In WSL, the bitstream, the relay, and the playable Quake (the demos until
    a key brings the menu):
 

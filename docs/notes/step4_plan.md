@@ -2634,3 +2634,13 @@ programs in core_random, D21's rows, mutants.
   (the step is its own or not) that synthesis could not fold. Each arm is now guarded by a constant (`ours`, of
   the instance's LONG), so an instance holds only its own steps: the unit alone at 5 ns met with +0.177 ns
   (207 MHz, from 162) in 16.2K LUTs (from 23.0K), its worst path a long result's.
+  *The user's request (2026-12-19): the viewer shared, one player at a time* (tools/quake_stream.py). Everyone
+  signs in (names and PBKDF2-SHA256 hashes in a users file outside the repo, `--add-user`; a refused sign-in
+  waits a second); everyone signed in sees the frames; the first to take control is the one whose keys and
+  mouse the server sends (it refuses the others', so the page cannot be bypassed), and the others see the
+  holder's name. Control ends on release, on the page's closing, or after 15 seconds without a request from it;
+  the keys and buttons the holder left down are then released on the board, so that Quake is not left running.
+  `--bind 0.0.0.0` lets others in; the standard library alone still (Windows's Python), so plain HTTP: past a
+  trusted network, a tunnel gives HTTPS. Checked with two signed-in clients and the board's port listened to:
+  refusals before sign-in and to the non-holder, the hand-over, the releases at release and at the timeout,
+  and a frame through.
