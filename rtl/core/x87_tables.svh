@@ -5941,6 +5941,9 @@
   localparam logic [83:0] ONE_720TH = 84'h0016C_16C16C16C16C16C1;
   localparam logic [83:0] HALF_PI_FIXED = 84'h6487E_D5110B4611A62633;
   localparam logic [83:0] LN2 = 84'h2C5C8_5FDF473DE6AF278E;
+  localparam logic [83:0] ONE_FOURTH = 84'h10000_0000000000000000;
+  localparam logic [83:0] ONE_SEVENTH = 84'h09249_2492492492492492;
+  localparam logic [83:0] LOG2_E = 84'h5C551_D94AE0BF85DDF43F;
   localparam logic [65:0] HALF_PI = 66'h3_243F6A8885A308D3;
   localparam logic [71:0] HALF_PI_RECIPROCAL = 72'hA2_F9836E4E44152A00;
   localparam logic [13:0] LOG_RECIPROCAL_TABLE [0:384] = '{

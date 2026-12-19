@@ -66,9 +66,11 @@
 // or ZE, a load's IE alone (its DE loads), a store's data's IE, OE or UE.
 // An operation's IE, DE or ZE comes before its result (the x87's order), so
 // it retires without the result's OE, UE, PE and round-up (C1), as the host
-// raises none of them then.
+// raises none of them then; nor does the rest of a kept instruction (a
+// flow's FLOATX, after its class step).
 // It and the rest of its instruction retire `retire_kept` (commit writes
-// none of their values, nor the stack's change, nor their stores), and the
+// none of their values but the temporaries' (is_x87_temporary: the rest of
+// the instruction may read them), nor the stack's change, nor their stores), and the
 // instruction refetches the next, as a code write's does; so does one that
 // raises `unchanged` (a trigonometric instruction out of range: its C2
 // alone). A suppressed store raises no segment fault (the model checks none):
@@ -567,15 +569,16 @@ module rob
       unmasked = retire_raised[k].exceptions & ~masks;
       before_result = !allocated_read[k].store && !allocated_read[k].load
                    && (unmasked[X87_IE] || unmasked[X87_DE] || unmasked[X87_ZE]);
-      keeps = keeps || retire_raised[k].unchanged || before_result
-                    || (allocated_read[k].store ? suppresses(retire_raised[k], masks)
-                    : allocated_read[k].load && unmasked[X87_IE]);
-      if (before_result) begin
-        retire_raised[k].exceptions[X87_OE] = 1'b0;
+      if (before_result || keeps) begin                  // (kept: no result, so none of its flags; a flow's
+        retire_raised[k].exceptions[X87_OE] = 1'b0;     // FLOATX after its class step's)
         retire_raised[k].exceptions[X87_UE] = 1'b0;
         retire_raised[k].exceptions[X87_PE] = 1'b0;
         retire_raised[k].round_up = 1'b0;
+        unmasked = retire_raised[k].exceptions & ~masks;
       end
+      keeps = keeps || retire_raised[k].unchanged || before_result
+                    || (allocated_read[k].store ? suppresses(retire_raised[k], masks)
+                    : allocated_read[k].load && unmasked[X87_IE]);
       // ES as commit leaves it is what #MF reads, so an instruction that may change it refetches what follows (as
       // rare as unmasked exceptions are): one raising an exception unmasked while ES is clear, changing the
       // masks, or writing the status word's flags (FNCLEX, FNINIT, an image's load) to another ES

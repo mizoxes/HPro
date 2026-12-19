@@ -1384,7 +1384,8 @@ module core
     end else begin
       {descriptors, task_descriptor, staged_descriptor} <= {committed_descriptors, committed_task, committed_staged};
       for (int k = 0; k < WIDTH; k++) begin
-        if (committing[k] && !commit_kept[k] && is_x87_register(commit_destination[k]))
+        if (committing[k] && (!commit_kept[k] || is_x87_temporary(commit_destination[k]))
+            && is_x87_register(commit_destination[k]))
           architectural_x87[5'(commit_destination[k].number - register_number_t'(X87_NAME))] <= commit_x87_value[k];
         else if (committing[k] && !commit_kept[k] && commit_destination[k].valid)   // (a state word's: made now)
           architectural[commit_destination[k].number] <= commit_state_made[k]

@@ -2545,3 +2545,27 @@ programs in core_random, D21's rows, mutants.
   directory lists (696d9b7), in the board's builds (QUAKE_REAL_TIME) only: D12's binary keeps the first form,
   so it stays byte for byte the one measured (QUAKE_MD5, checked), as its timedemo loads nothing past the
   directory.
+  *Measured (2026-12-19): the bitstream with the flows (4ad499d: FPATAN, FSIN, FCOS, FSINCOS, FPTAN microcoded;
+  TABLEX three clocks):* worst slack +0.002 ns at 150 MHz (timing met), LUTs 77.0%, 244 BRAM tiles (78.2%). On
+  the board, `timedemo demo1` (the assembly build, its console's rate): **969 frames, 21.4 seconds, 45.3 fps**,
+  the hardwired unit's 45.4 within a frame's rounding: the first board run of the microcoded x87.
+  *M8c step 7 (2026-12-19): F2XM1 as a flow.* 23 micro-ops, x87_exponential.sv's method (2^x - 1 = 2H - 1 + G V),
+  no branch: five steps (EXP_CLASS, the special's value; EXP_FIX, x's fixed point; LEAD, x's significand with
+  its sign at its exponent; EXP_T; EXP_SUM, 2H - 1 + G V, or G V alone at k = 0) and a fifth table
+  (FLOW_EXPONENTIAL: H = 2^(k/512) / 2, its note FLOW_K_ZERO). *Decided: G = H 2u, the unit's own product, from
+  2t = ADDX(t, t)*, not 2H u at scale 1: two micro-ops more, both off the critical path, for G's floor at
+  2^-82 rather than 2^-81 (the k = +-1 results, near 2^-10.5, keep their error under 0.03 ulp with room).
+  *Decided: LEAD signed*, so k = 0's G carries x's sign in its fixed point (no sign note, FLOATX plain); the
+  logarithms take y's lead from the same step. EXP_CLASS raises PE at x = +-1 too, as the host does (its
+  values exact: 1, -1/2). core_x87_flow: a million F2XM1 flows, 0 differ (50102 an ulp from the host's).
+  core_latency: 32 clocks against 66 (the unit's 26).
+  *Fixed (2026-12-19), found by core_x87 with F2XM1 a flow: a kept instruction's temporaries and flags.* (1) A
+  class step's flags reached the ROB only for the steps flow_classes named: EXP_CLASS added (a denormal's DE).
+  (2) An unmasked IE or DE at a class step keeps the instruction, and commit wrote none of its values, the
+  flow's temporaries included: a FLOATX renamed after its class step retired read the temporary's stale
+  committed value (another flow's), and rounded it. The timing had hidden it until F2XM1's flow left a
+  different value there. A kept instruction now commits its temporaries (is_x87_temporary: X87_TEMPORARY and
+  the flows', no architectural state). (3) That FLOATX then raised PE and C1 after the class step's DE: the host
+  raises no result flags once IE, DE or ZE comes before the result, and the unit's one micro-op had cleared its
+  own; the ROB now drops OE, UE, PE and the round-up from every later micro-op of a kept instruction. core_x87
+  passes on its 8 buses.

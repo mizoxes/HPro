@@ -1,13 +1,14 @@
 // x87_flow (the microcoded x87's fixed-point micro-ops, step4_plan.md M8b, M8c) against a C model, the host's
 // x87 and the truth: random words (fixed points of every size and sign, scales near and far, notes) through each
 // micro-op and its forms, x87 operands of every class through the steps that take them. ADDX, SHIFTX, NORMX,
-// SELECTX, the steps (FPATAN's, the sine's and cosine's), TABLEX, MULX and REDUCEX (its x a normal operand below
+// SELECTX, the steps (FPATAN's, the sine's and cosine's, F2XM1's), TABLEX, MULX and REDUCEX (its x a normal operand below
 // 2^63, its q the flow's) are integer arithmetic, compared bit for bit with the model below (its tables and
 // constants read from x87_tables.svh, the unit's own), the class steps' flags too; FLOATX's rounding is the
 // host's x87 (FLD m80, FADD or FSCALE under RC at 64 bits, FNSAVE: no wait, so no trap; its inexact form a bit
 // below the value): its result, PE, UE, OE and C1 compared. Built combinational (PIPELINED 0), or pipelined and
 // clocked: each result at its stage. Combinational, the whole flows run too (docs/notes/m8_flows.md: FPATAN's 29
-// micro-ops; FSIN's and FCOS's 21, a special's TRIG_CLASS alone; FSINCOS's, its sine's and cosine's), each on
+// micro-ops; FSIN's and FCOS's 21, a special's TRIG_CLASS alone; FSINCOS's, its sine's and cosine's; FPTAN's;
+// F2XM1's 23), each on
 // COUNT operands (x87_operands.h's, the transcendental unit's check's) under each RC, OM and UM, checked as that
 // check checks the unit: the result within an ulp of the host's (a special's exact), the truth rounded by RC with
 // C1 its direction (FSINCOS's the cosine's), the flags the host's, out of range C2 and `unchanged`.
@@ -27,22 +28,23 @@ typedef __int128 i128;
 typedef unsigned __int128 u128;
 enum { ADDX, SHIFTX, NORMX, SELECTX, STEP, TABLEX, MULX, FLOATX, REDUCEX, OPERATIONS };   // hpro_pkg's x87_flow_t
 enum { ATAN_CLASS, ATAN_P, ATAN_Q, ATAN_K, ATAN_NUM, ATAN_NORM, ATAN_BASE, ATAN_DONE,       // x87_step_t
-       TRIG_CLASS, TRIG_X, TRIG_T, TRIG_LEAD, TAN_NORM, STEPS };
-enum { TABLE_RECIPROCAL, TABLE_ARCTANGENT, TABLE_TRIG_FIRST, TABLE_TRIG_SECOND };    // flow_table_t
+       TRIG_CLASS, TRIG_X, TRIG_T, TRIG_LEAD, TAN_NORM, EXP_CLASS, EXP_FIX, LEAD, EXP_T, EXP_SUM, STEPS };
+enum { TABLE_RECIPROCAL, TABLE_ARCTANGENT, TABLE_TRIG_FIRST, TABLE_TRIG_SECOND, TABLE_EXPONENTIAL };   // flow_table_t
 enum { SUBTRACTS = 0, AT_ZERO = 0, COMPLEMENT = 0, HALVED = 1, CONSTANT_B = 2, CONSTANT_ADDEND = 3, B_WHICH = 4,
        B_NEGATED = 8, ADDEND_WHICH = 9, ADDEND_NEGATED = 13, INEXACT = 0, NOTED_SIGN = 1, QUIET_C1 = 2,
        FUNCTION_COSINE = 5 };
 enum { SPECIAL = 3, SWAPPED = 0, X_NEGATIVE = 1, Y_NEGATIVE = 2, W_NEGATIVE = 0, TAKEN = 0, ALONE = 1,   // notes
-       USES_COSINE = 0, NEGATE = 1, REDUCED = 2 };
+       USES_COSINE = 0, NEGATE = 1, REDUCED = 2, K_ZERO = 0 };
 enum { IE = 0, DE = 1, UE = 4, PE = 5, C2 = 9, UNCHANGED = 13 };                     // x87_raised_t's bits
-enum { ONE_HALF = 2, ONE_THIRD = 3, ONE_FIFTH = 4, ONE_SIXTH = 5, ONE_24TH = 6, ONE_120TH = 7, HALF_PI = 10,
-       TWO_OVER_PI = 11 };                                                           // flow_constant_t's
+enum { ONE = 1, ONE_HALF = 2, ONE_THIRD = 3, ONE_FIFTH = 4, ONE_SIXTH = 5, ONE_24TH = 6, ONE_120TH = 7,
+       ONE_720TH = 8, LN2 = 9, HALF_PI = 10, TWO_OVER_PI = 11 };                                                           // flow_constant_t's
 static const char *CONSTANT_NAMES[] = {nullptr, nullptr, "ONE_HALF", "ONE_THIRD", "ONE_FIFTH", "ONE_SIXTH",
                                        "ONE_24TH", "ONE_120TH", "ONE_720TH", "LN2", "HALF_PI_FIXED"};
 static i128 constants[16];                     // flow_constant_t's, 84 bits (the lsb 2^-82)
 static std::vector<uint32_t> reciprocal;       // RECIPROCAL_TABLE
 static std::vector<i128> arctangent;           // ARCTANGENT_TABLE (4097 rows)
 static std::vector<i128> sine, cosine;         // SINE_TABLE, COSINE_TABLE (403 rows: k/512 to pi/4)
+static std::vector<i128> half_power;           // EXPONENTIAL_TABLE (1025 rows: 2^(k/512) / 2, k from -512)
 static u128 half_pi;                           // HALF_PI, P: pi/2 to 66 bits (the lsb 2^-65)
 
 static i128 wrap(i128 v, int bits) { return (i128)((u128)v << (128 - bits)) >> (128 - bits); }   // sign-extended
@@ -102,10 +104,11 @@ static bool trig_special(reg80 x) {
     int exponent = x.se & 0x7FFF;
     return exponent == 0 || exponent == 0x7FFF || !(x.m >> 63) || exponent - 16383 < -68 || exponent - 16383 > 62;
 }
-// the sine's k: a rounded to 2^-9 (x87_flow.sv's point)
+// the sine's k: a rounded to 2^-9 (x87_flow.sv's point); the exponential's, signed (its power)
 static int point_of(word a) { return (int)(wrap(a.fixed + ((i128)1 << 72), 86) >> 73) & 0x1FF; }
-// the steps (x87_flow.sv's): FPATAN's, a and b its y and x, or the words named; the sine's and cosine's, a its x
-// or the words named; raised the flags (the class steps'), UM a denormal's sine wrapped
+static int power_of(word a) { return (int)(wrap(a.fixed + ((i128)1 << 72), 86) >> 73); }
+// the steps (x87_flow.sv's): FPATAN's, a and b its y and x, or the words named; the sine's and cosine's, F2XM1's,
+// a its x or the words named; raised the flags (the class steps'), UM a denormal's sine wrapped
 static word step_model(uint32_t imm, word a, word b, bool underflow_masked, int &raised) {
     int step = imm & 31;
     word r = {0, 0, 0};
@@ -214,6 +217,34 @@ static word step_model(uint32_t imm, word a, word b, bool underflow_masked, int 
         r = value_word(special);                        // (a general x: itself)
         break;
     }
+    case EXP_CLASS: {                                   // (y is a's value: x)
+        reg80 special = y;
+        r.notes = 1 << SPECIAL;
+        if (y_class.unsupported) { raised = 1 << IE; special = {0xC000000000000000ull, 0xFFFF}; }
+        else if (y_class.nan) { raised = y_class.signaling << IE; special.m |= 1ull << 62; }
+        else if (y_class.infinity) { if (y.se >> 15) special = {1ull << 63, 0xBFFF}; }
+        else if ((y.se & 0x7FFF) >= 16383) {
+            raised = 1 << PE;
+            if (y.se == 0xBFFF && y.m == 1ull << 63) special = {1ull << 63, 0xBFFE};
+        }
+        else if (!y_class.zero) { r.notes = 0; raised = y_class.denormal << DE; }
+        if (r.notes) r.fixed = (i128)special.se << 64 | special.m;
+        break;
+    }
+    case EXP_FIX: {
+        i128 lead = (i128)y_normal.significand << 19;
+        r.fixed = shifted(y.se >> 15 ? -lead : lead, y_normal.exponent);
+        break;
+    }
+    case LEAD: {
+        i128 lead = (i128)y_normal.significand << 19;
+        r = {0, y_normal.exponent, y.se >> 15 ? -lead : lead};
+        break;
+    }
+    case EXP_T: r.fixed = wrap(a.fixed - ((i128)power_of(a) << 73), 86); break;
+    case EXP_SUM:
+        r = a.notes >> K_ZERO & 1 ? b : word{0, 0, wrap(a.fixed * 2 - ((i128)1 << 82) + b.fixed, 86)};
+        break;
     case TRIG_X: r = {0, y_normal.exponent, (i128)y_normal.significand << 19}; break;
     case TRIG_T: r = a; r.scale = 0; r.fixed = wrap(a.fixed - ((i128)point_of(a) << 73), 86); break;
     case TRIG_LEAD: {
@@ -281,10 +312,12 @@ static word model(int op, uint32_t imm, word a, word b, bool underflow_masked, i
     }
     case SELECTX: if (a.notes >> (imm & 3) & 1) r = b; break;
     case TABLEX: {
-        int k = (int)(a.fixed >> 70) & 0x1FFF, which = imm & 3;
+        int k = (int)(a.fixed >> 70) & 0x1FFF, which = imm & 7;
         bool swapped = a.notes >> USES_COSINE & 1;
         r.scale = 0;
-        r.fixed = which == TABLE_ARCTANGENT ? arctangent[k & 0x1000 ? 4096 : k & 0xFFF]
+        if (which == TABLE_EXPONENTIAL) r.notes = (power_of(a) == 0) << K_ZERO;
+        r.fixed = which == TABLE_EXPONENTIAL ? half_power[power_of(a) + 512]
+                : which == TABLE_ARCTANGENT ? arctangent[k & 0x1000 ? 4096 : k & 0xFFF]
                 : which == TABLE_TRIG_FIRST ? (swapped ? cosine : sine)[point_of(a)]
                 : which == TABLE_TRIG_SECOND ? (swapped ? sine : cosine)[point_of(a)]
                 : (i128)reciprocal[(int)(a.fixed >> 69) & 0x1FFF] << 68;
@@ -376,6 +409,7 @@ static bool read_tables(const char *path) {
         if (strstr(line, " ARCTANGENT_TABLE [")) { rows = &arctangent; continue; }
         if (strstr(line, " SINE_TABLE [")) { rows = &sine; continue; }
         if (strstr(line, " COSINE_TABLE [")) { rows = &cosine; continue; }
+        if (strstr(line, " EXPONENTIAL_TABLE [")) { rows = &half_power; continue; }
         if (rows) {
             for (char *p = strstr(line, "84'h"); p; p = strstr(p + 4, "84'h")) rows->push_back(hex_value(p + 4));
             if (strstr(line, "};")) rows = nullptr;
@@ -402,6 +436,7 @@ static bool read_tables(const char *path) {
     if (reciprocal.size() != 8192) { fprintf(stderr, "x87_flow: RECIPROCAL_TABLE has %zu entries\n", reciprocal.size()); return false; }
     if (arctangent.size() != 4097) { fprintf(stderr, "x87_flow: ARCTANGENT_TABLE has %zu entries\n", arctangent.size()); return false; }
     if (sine.size() != 403 || cosine.size() != 403) { fprintf(stderr, "x87_flow: SINE_TABLE, COSINE_TABLE not 403 rows\n"); return false; }
+    if (half_power.size() != 1025) { fprintf(stderr, "x87_flow: EXPONENTIAL_TABLE has %zu rows\n", half_power.size()); return false; }
     if (!half_pi || !constants[TWO_OVER_PI]) { fprintf(stderr, "x87_flow: HALF_PI or HALF_PI_RECIPROCAL not in %s\n", path); return false; }
     return true;
 }
@@ -421,12 +456,18 @@ static word reduced_word() {
     u128 m = random128() % (half_pi << 16) >> (rand() % 4 == 0 ? rand() % 90 : 0);
     return {rand() & 7, 0, (i128)m};
 }
+// the exponential's x fixed: in [-1, 1] at scale 0
+static word power_word() {
+    i128 m = (i128)(random128() % (((u128)1 << 82) + 1)) >> (rand() % 4 == 0 ? rand() % 90 : 0);
+    return {rand() & 15, 0, rand() & 1 ? -m : m};
+}
 static trial random_trial() {
     trial t;
     t.op = rand() % OPERATIONS;
     t.imm = (uint32_t)rand() & 0x3FFF;
     if (t.op == STEP) t.imm = (uint32_t)(rand() % STEPS) | (uint32_t)(rand() & 1) << FUNCTION_COSINE;
     if (t.op == SHIFTX) t.imm = (uint32_t)(rand() % 300 - 150) & 0x3FFFF;
+    if (t.op == TABLEX) t.imm = (uint32_t)(rand() % (TABLE_EXPONENTIAL + 1));
     if (t.op == MULX && t.imm >> CONSTANT_B & 1) t.imm = (t.imm & ~(15u << B_WHICH)) | (uint32_t)(rand() % 12) << B_WHICH;
     if (t.op == MULX) t.imm = (t.imm & ~(15u << ADDEND_WHICH)) | (uint32_t)(rand() % 12) << ADDEND_WHICH;
     t.a = random_word(t.op == FLOATX && rand() % 4 == 0);
@@ -440,6 +481,8 @@ static trial random_trial() {
     }
     if (t.op == STEP && (step == TRIG_CLASS || step == TRIG_X)) t.a = value_word(operand());
     if (t.op == STEP && (step == TRIG_T || step == TRIG_LEAD) && rand() % 2) t.a = reduced_word();
+    if (t.op == STEP && step >= EXP_CLASS && step <= LEAD) t.a = value_word(power());
+    if (t.op == STEP && step == EXP_T) t.a = power_word();
     if (t.op == REDUCEX) {                                         // (x and its q, as the flow makes it)
         int ignored;
         t.a = value_word(general_operand());
@@ -449,7 +492,8 @@ static trial random_trial() {
     }
     if (t.op == ADDX && rand() % 2) t.b.scale = t.a.scale;
     if (t.op == TABLEX || (t.op == MULX && rand() % 2)) { t.a.fixed = wrap(t.a.fixed, 84); t.a.scale = rand() % 9 - 4; }
-    if (t.op == TABLEX && (t.imm & 3) >= TABLE_TRIG_FIRST) t.a = reduced_word();
+    if (t.op == TABLEX && t.imm == TABLE_EXPONENTIAL) t.a = power_word();
+    else if (t.op == TABLEX && t.imm >= TABLE_TRIG_FIRST) t.a = reduced_word();
     t.rc = rand() & 3;
     t.unmasked = (t.op == FLOATX || (t.op == STEP && step == TRIG_CLASS)) && rand() % 8 == 0 ? (rand() & 1 ? 0x08 : 0x10) : 0;
     return t;
@@ -689,6 +733,61 @@ static long check_sincos(long n) {
     return bad;
 }
 
+// 2^x - 1 by F2XM1's flow (x87_flows.sv's micro-ops, no branch: FLOATX takes the class's value where x is
+// special); its flags (the exceptions, C1 at bit 6)
+static reg80 exponential_flow(reg80 x_value, int rc, bool om, bool um, int &raised) {
+    word x = value_word(x_value), none = {0, 0, 0};
+    int class_raised, float_raised, ignored;
+    auto op = [&](int code, uint32_t imm, word a, word b) { return run(code, imm, a, b, rc, om, um, ignored); };
+    auto by = [](int constant) { return 1u << CONSTANT_B | (uint32_t)constant << B_WHICH; };
+    auto plus = [](int constant) { return 1u << CONSTANT_ADDEND | (uint32_t)constant << ADDEND_WHICH; };
+    word special = run(STEP, EXP_CLASS, x, none, rc, om, um, class_raised);
+    word fixed = op(STEP, EXP_FIX, x, none), lead = op(STEP, LEAD, x, none);
+    word t = op(STEP, EXP_T, fixed, none), h = op(TABLEX, TABLE_EXPONENTIAL, fixed, none);
+    word u = op(MULX, by(LN2), t, none), twice_t = op(ADDX, 0, t, t);
+    word lead_u = op(MULX, by(LN2), lead, none), twice_u = op(MULX, by(LN2), twice_t, none);
+    word w1 = op(MULX, by(ONE_SIXTH) | plus(ONE_HALF), u, none), square = op(MULX, 0, u, u);
+    word w2 = op(MULX, by(ONE_120TH) | plus(ONE_24TH), u, none), g = op(MULX, 0, h, twice_u);
+    word one_a = op(MULX, plus(ONE), u, w1), cube = op(MULX, 0, square, u);
+    word square_720th = op(MULX, by(ONE_720TH), square, none);
+    g = op(SELECTX, K_ZERO, g, lead_u);
+    word tail = op(ADDX, 0, w2, square_720th), b = op(MULX, 0, cube, tail), v = op(ADDX, 0, one_a, b);
+    word sum = op(STEP, EXP_SUM, h, op(MULX, 0, g, v));
+    word result = run(FLOATX, 1u << INEXACT, sum, special, rc, om, um, float_raised);
+    raised = (class_raised | float_raised) & 0x3F | (float_raised & 0x40);
+    return value_in(result);
+}
+// COUNT operands (x87_operands.h's power()) through F2XM1's flow, checked as x87_transcendental.cpp checks the
+// unit's F2XM1
+static long check_f2xm1(long n) {
+    long bad = 0, off = 0;
+    for (long i = 0; i < n; i++) {
+        int rc = rand() & 3, sw, raised;
+        bool om = rand() % 4 != 0, um = rand() % 4 != 0;
+        reg80 x = power(), hr = host(x, x, EXPONENTIAL, rc, om, um, sw);
+        reg80 cr = exponential_flow(x, rc, om, um, raised);
+        bool special = exponential_special(x);
+        uint64_t distance = ulps(cr, hr);
+        bool exact = special ? distance == 0 : distance <= 1;
+        int flags = raised & 0x3F, host_flags = sw & 0x3F;
+        if (!special) {                                   // (the truth: the result its rounding, C1 its direction)
+            bool up_known, up;
+            exact = exact && rounds_truth(cr, truth(x, TRUTH_EXPONENTIAL), rc, up_known, up, um,
+                                         truth_exact(x, TRUTH_EXPONENTIAL))
+                          && (!up_known || (raised >> 6 & 1) == up);
+            if (distance != 0 && (tiny(cr, um) || tiny(hr, um)))
+                host_flags = (host_flags & ~0x10) | (flags & 0x10);   // (UE: each one's own result's)
+        }
+        if (distance == 1) off++;
+        if ((!exact || flags != host_flags) && bad++ < 12)
+            printf("f2xm1 flow rc %d om %d um %d  %04X:%016llX  host %04X:%016llX %02X  flow %04X:%016llX %02X\n",
+                   rc, om, um, x.se, (unsigned long long)x.m, hr.se, (unsigned long long)hr.m, host_flags, cr.se,
+                   (unsigned long long)cr.m, flags);
+    }
+    printf("%ld F2XM1 flows: %ld differ (%ld an ulp from the host's)\n", n, bad, off);
+    return bad;
+}
+
 int main(int argc, char **argv) {
     // PIPELINED: the table's word a clock after its micro-op, MULX's and FLOATX's two (the unit built so)
     bool pipelined = argc == 4 && !strcmp(argv[3], "pipelined");
@@ -727,6 +826,7 @@ int main(int argc, char **argv) {
         bad += check_trig(n, COSINE);
         bad += check_sincos(n);
         bad += check_trig(n, TANGENT);
+        bad += check_f2xm1(n);
     }
     delete c;
     return bad != 0;

@@ -1203,11 +1203,12 @@ module decoder
     uop_t [UOPS_PER_INSTRUCTION-1:0] flow_uops;
     logic [2:0]  flow_count;
     logic        flow_more, flow_waiting, flows;
-    // FPTAN, FPATAN, FSINCOS, FSIN, FCOS (their long form: a stack fault's)
-    assign flows = x87 && opcode == 8'hD9 && (modrm == 8'hF2 || modrm == 8'hF3 || modrm == 8'hFB || modrm == 8'hFE
-                                              || modrm == 8'hFF) && !long_form;
+    // F2XM1, FPTAN, FPATAN, FSINCOS, FSIN, FCOS (their long form: a stack fault's)
+    assign flows = x87 && opcode == 8'hD9 && (modrm == 8'hF0 || modrm == 8'hF2 || modrm == 8'hF3 || modrm == 8'hFB
+                                              || modrm == 8'hFE || modrm == 8'hFF) && !long_form;
     x87_flows u_x87_flows (.step, .stack(x87_stack),
-                           .instruction(modrm == 8'hF2 ? FLOWS_FPTAN : modrm == 8'hF3 ? FLOWS_FPATAN
+                           .instruction(modrm == 8'hF0 ? FLOWS_F2XM1 : modrm == 8'hF2 ? FLOWS_FPTAN
+                                        : modrm == 8'hF3 ? FLOWS_FPATAN
                                         : modrm == 8'hFB ? FLOWS_FSINCOS : modrm[0] ? FLOWS_FCOS : FLOWS_FSIN),
                            .special(flow_special), .uops(flow_uops), .count(flow_count), .more(flow_more),
                            .waits(flow_waiting));

@@ -12,6 +12,7 @@
  *   ONE_SIXTH, ONE_HALF, ONE_24TH, ONE_120TH, ONE_THIRD, ONE_FIFTH, ONE_720TH   the series' coefficients
  *   HALF_PI_FIXED                    pi/2 (the arctangent's octants)
  *   LN2                              ln 2 (F2XM1's 2^t = e^(t ln 2))
+ *   ONE_FOURTH, ONE_SEVENTH, LOG2_E  the flows' log2(1 + z) = log2 e z (1 - z/2 + z^2 (1/3 - z/4) + ... + z^6/7)
  *   HALF_PI                          the x87's pi/2: truncated to 66 bits, as a 66-bit integer (lsb 2^-65)
  *   HALF_PI_RECIPROCAL               1 / HALF_PI to 72 bits, truncated, as an integer (lsb 2^-72)
  *   RECIPROCAL_TABLE[i]              the seed of 1/D for D in [1 + i/8192, 1 + (i + 1)/8192): 1 over the middle,
@@ -46,11 +47,12 @@ int main(void) {
     table("COSINE_TABLE", COSINE, 402, 512);
     table("ARCTANGENT_TABLE", ARCTANGENT, 4096, 4096);
     table("EXPONENTIAL_TABLE", EXPONENTIAL, 1024, 512);
-    const char *names[9] = {"ONE_SIXTH", "ONE_HALF", "ONE_24TH", "ONE_120TH", "ONE_THIRD", "ONE_FIFTH", "ONE_720TH",
-                            "HALF_PI_FIXED", "LN2"};
-    __float128 values[9] = {(__float128)1 / 6, 0.5Q, (__float128)1 / 24, (__float128)1 / 120, (__float128)1 / 3,
-                            (__float128)1 / 5, (__float128)1 / 720, M_PI_2q, M_LN2q};
-    for (int i = 0; i < 9; i++) {
+    const char *names[12] = {"ONE_SIXTH", "ONE_HALF", "ONE_24TH", "ONE_120TH", "ONE_THIRD", "ONE_FIFTH", "ONE_720TH",
+                             "HALF_PI_FIXED", "LN2", "ONE_FOURTH", "ONE_SEVENTH", "LOG2_E"};
+    __float128 values[12] = {(__float128)1 / 6, 0.5Q, (__float128)1 / 24, (__float128)1 / 120, (__float128)1 / 3,
+                             (__float128)1 / 5, (__float128)1 / 720, M_PI_2q, M_LN2q, 0.25Q, (__float128)1 / 7,
+                             1 / M_LN2q};
+    for (int i = 0; i < 12; i++) {
         printf("  localparam logic [%d:0] %s = ", TABLE_BITS - 1, names[i]);
         fixed("", values[i]);
         printf(";\n");

@@ -36,7 +36,7 @@ naming the variant, table or constant. Two sources, a and b, x87 words.
 | ADDX | a + b or a - b, at their scale (a zero takes the other's: the sine's lead at k = 0) | 1 |
 | SHIFTX | a moved to the scale the immediate names (truncated; 0 past the fixed point's bottom) | 1 |
 | NORMX | a's magnitude normalized (its top at 2^0), its scale moved to keep its value; or at scale 0 | 1 |
-| TABLEX | the entry of the table the immediate names, indexed by a's bits (at the table's scale: the exponential's H at 1, so 2H); a block RAM read as it executes, then its output register | 3 |
+| TABLEX | the entry of the table the immediate names, indexed by a's bits (at scale 0); a block RAM read as it executes, then its output register | 3 |
 | SELECTX | b where a's notes say (the exponential's k = 0), else a | 1 |
 | FLOATX | a rounded to an x87 value at 64 bits by RC, or b's value where b is a special's (CLASS's word); its flags | 3 |
 | function codes | each function's own steps, below (CLASS, ORDER, the reduction, ...) | 1 |
@@ -187,25 +187,25 @@ itself (the push, C2's mask) staying x87_decode's on the last micro-op.
 
 P6 bound 66 for every operand: no branch, the specials CLASS's value through
 FLOATX. x = k/512 + t; 2^x - 1 = 2H - 1 + G V, G = 2H u, u = t ln 2, V =
-1 + u (1/2 + u/6) + u^3 (1/24 + u/120 + u^2/720).
+1 + u (1/2 + u/6) + u^3 (1/24 + u/120 + u^2/720). Built (M8c step 7): 23
+micro-ops (x87_flows.sv's `exponential`), 0 of a million differ from the host
+and the truth.
 
 | micro-op | gives |
 |---|---|
-| CLASS(x) | the special's value |
+| EXP_CLASS(x) | the special's value (|x| 1 or past: x, -1's -1/2, PE as the host's) |
 | EXP_FIX(x) | x in fixed point, scale 0 (truncated) |
-| EXP_LEAD(x) | x's significand at x's exponent (k = 0's G, exactly) |
-| EXP_T(x fixed) | t; k = 0 in its notes |
-| TABLEX(x fixed, exponential) | H at scale 1 (2H); k = 0 in its notes |
-| MULX(t, ln 2), MULX(lead, ln 2) | u; the lead's |
-| MULX(u, u), MULX(u, 1/6, + 1/2), MULX(u, 1/120, + 1/24), MULX(2H, u) | u^2; ...; G |
-| MULX(u^2, u), MULX(u^2, 1/720), ADDX | u^3; the polynomial |
-| MULX(u, the 1/2 term, + 1), MULX(u^3, the polynomial), ADDX | V |
+| LEAD(x) | x's significand with its sign, at x's exponent (k = 0's G, exactly) |
+| EXP_T(x fixed) | t |
+| TABLEX(x fixed, exponential) | H at scale 0; k = 0 in its notes |
+| MULX(t, ln 2), ADDX(t, t), MULX(lead, ln 2), MULX(2t, ln 2) | u; 2t; the lead's; 2u |
+| MULX(u, 1/6, + 1/2), MULX(u, u), MULX(u, 1/120, + 1/24), MULX(H, 2u) | w1; u^2; w2; G (the unit's own product: H 2u at scale 0, a bit more precise than 2H u at scale 1) |
+| MULX(u, w1, + 1), MULX(u^2, u), MULX(u^2, 1/720) | 1 + A; u^3; u^2/720 |
 | SELECTX(G, the lead's) | G (k = 0: the lead's) |
+| ADDX, MULX(u^3, the polynomial), ADDX | the polynomial; B; V |
 | MULX(G, V) | |
-| EXP_SUM(2H, G V) | 2H - 1 + G V at scale 0, or G V alone (k = 0); exact at x = +-1 in its notes |
+| EXP_SUM(H, G V) | 2H - 1 + G V at scale 0, or G V alone (k = 0) |
 | FLOATX(sum, CLASS) | the result |
-
-About 20 micro-ops, a critical path of about 22 clocks against 66.
 
 ## FYL2X, FYL2XP1 (x87_logarithm.sv's method)
 

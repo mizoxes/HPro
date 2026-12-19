@@ -139,9 +139,9 @@ module opcode_form
                                                                        // within them is x87_decode's)
           else if (opcode == 8'hD9 && modrm == 8'hF4)                // FXTRACT's two
             form = FORM_OPERATION_POST;
-          else if (opcode == 8'hD9 && (modrm == 8'hF2 || modrm == 8'hF3 || modrm == 8'hFB || modrm == 8'hFE
-                                       || modrm == 8'hFF))
-            form = FORM_ROUTINE;                               // FPTAN, FPATAN, FSINCOS, FSIN, FCOS (x87_flows.sv)
+          else if (opcode == 8'hD9 && (modrm == 8'hF0 || modrm == 8'hF2 || modrm == 8'hF3 || modrm == 8'hFB
+                                       || modrm == 8'hFE || modrm == 8'hFF))
+            form = FORM_ROUTINE;                     // F2XM1, FPTAN, FPATAN, FSINCOS, FSIN, FCOS (x87_flows.sv)
         8'hF6, 8'hF7:                                                  // TEST r/m, imm; NOT; NEG; MUL, IMUL, DIV,
           case (reg_field)                                             // IDIV (r16, r32: into eAX and eDX)
             3'd0, 3'd1: if (memory) form = FORM_LOAD_OPERATION;        // (/1: TEST's alias, the model's)

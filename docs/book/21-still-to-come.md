@@ -199,7 +199,9 @@ their age. The model gives about 1.6% of a frame for it.
   demo1's screens, and its timedemo, timed by the HIT, runs demo1's 969
   frames at **34.0 fps** with the C renderer (`make quake_real_time`) and
   **45.4 fps** with id's assembly renderer (`make quake_asm_real_time`):
-  about 4.41 M and 3.31 M clocks a frame.
+  about 4.41 M and 3.31 M clocks a frame. With M8c's first flows (FPATAN,
+  the sine and cosine, FSINCOS, FPTAN microcoded) the assembly build runs
+  it at 45.3 fps (2026-12-19): the x87's flows cost Quake nothing.
 - **The network** (2026-12-17/18; docs/arm_bridge.md tells it whole). The
   ZCU104's Ethernet port, its PHY and its controller (GEM3) belong to the
   processing system, so the core gets a network card of its own in the
@@ -268,4 +270,9 @@ and are checked as the unit is, against the host and the truth.
   its FSTP against 82 (a zero 11 against 29), the sine's rounding quiet so that
   C1 is the cosine's. **FPTAN** is FSINCOS's up to its two sums, then
   FPATAN's division: 44 micro-ops, 61 clocks with its FSTP against 82 (a zero
-  11 against 13). Then F2XM1 and the logarithms. **M8d** removes the unit.
+  11 against 13). **F2XM1** is built: 23 micro-ops and no branch (the
+  specials' value is FLOATX's choice), its own table of 2^(k/512) / 2, 32
+  clocks against 66. Then the logarithms. **M8d** removes the unit.
+  An instruction kept by its class step's unmasked IE or DE (its state as it
+  was) still commits its flow's temporaries, which the rest of the flow reads,
+  and raises none of its FLOATX's result flags.
