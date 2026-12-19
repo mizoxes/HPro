@@ -555,13 +555,13 @@ x87_tables:
 	@gcc -O1 -Wall -o $(BUILD)/x87_tables tools/x87_tables.c -lquadmath
 	@$(BUILD)/x87_tables | cmp -s - rtl/core/x87_tables.svh \
 	  || { echo "x87_tables: rtl/core/x87_tables.svh is not what tools/x87_tables.c writes"; exit 1; }
-core_x87_flow: x87_tables rtl/core/x87_flow.sv rtl/core/x87_normalize.sv rtl/core/x87_round.sv rtl/core/hpro_pkg.sv \
+core_x87_flow: x87_tables rtl/core/x87_flow.sv rtl/core/x87_flow_step.sv rtl/core/x87_normalize.sv rtl/core/x87_round.sv rtl/core/hpro_pkg.sv \
                rtl/core/x87_tables.svh tb/core/x87_flow.cpp tb/core/x87_operands.h tb/core/x87_truth.h
 	@mkdir -p $(BUILD)/core_x87_flow
 	@for form in 0 1; do \
 	  verilator --cc --exe --build -j $(VERILATOR_JOBS) -O2 -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Irtl/core \
 	    --top-module x87_flow "-GPIPELINED=1'b$$form" -Mdir $(BUILD)/core_x87_flow/$$form rtl/core/hpro_pkg.sv \
-	    rtl/core/x87_normalize.sv rtl/core/x87_round.sv rtl/core/x87_flow.sv $(CURDIR)/tb/core/x87_flow.cpp -LDFLAGS -lquadmath \
+	    rtl/core/x87_normalize.sv rtl/core/x87_round.sv rtl/core/x87_flow_step.sv rtl/core/x87_flow.sv $(CURDIR)/tb/core/x87_flow.cpp -LDFLAGS -lquadmath \
 	    > $(BUILD)/core_x87_flow.log 2>&1 || { cat $(BUILD)/core_x87_flow.log; exit 1; }; \
 	done
 	@{ $(BUILD)/core_x87_flow/0/Vx87_flow 1000000 rtl/core/x87_tables.svh \

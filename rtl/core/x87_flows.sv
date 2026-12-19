@@ -2,9 +2,9 @@
 // sequencer, four micro-ops a clock, the clock's `step` choosing them (KIND_X87_FLOW: x87_flow.sv's), their
 // values in the flows' temporaries (X87_FLOW + n, each name reused once its value is dead). Combinational.
 //   FPATAN (y ST(1), x ST(0)): the 29 micro-ops of the arctangent's method (m8_flows.md), in the order its schedule found
-//          best (build/m8/atan29_schedule.py), the specials' CLASS and the base late (build/m8/atan_names.py's
-//          names: at most five live); the result FLOATX's into ST(1) (the pop is the instruction's effect,
-//          x87_decode's).
+//          best (build/m8/flow_schedule.py's model, with the long steps: the specials' CLASS, num's normalization
+//          and the base late; den's seed in a sixth temporary, so that den lives until num is normalized); the
+//          result FLOATX's into ST(1) (the pop is the instruction's effect, x87_decode's).
 //   FSIN, FCOS (x ST(0)): the sine's and cosine's method, branching on x's class. The first clock gives the
 //          branching TRIG_CLASS (into a temporary: ST(0) stays x) and the general flow's first three (|x|, x/P,
 //          q: temporaries alone, raising nothing, so harmless for a special x); the next waits for the class
@@ -105,15 +105,15 @@ module x87_flows
       2:  fpatan = micro(FLOW_TABLEX, 32'(FLOW_RECIPROCAL), temporary(2), temporary(1), NO_REGISTER);   // q's seed
       3:  fpatan = micro(FLOW_STEP, 32'(STEP_ATAN_K), temporary(2), temporary(0), temporary(2));       // c
       4:  fpatan = micro(FLOW_MULX, '0, temporary(3), temporary(2), temporary(0));             // c p
-      5:  fpatan = micro(FLOW_STEP, 32'(STEP_ATAN_CLASS), temporary(4), y, x);                // the special's
-      6:  fpatan = micro(FLOW_ADDX, '0, temporary(3), temporary(1), temporary(3));             // den
-      7:  fpatan = micro(FLOW_MULX, '0, temporary(1), temporary(2), temporary(1));             // c q
-      8:  fpatan = micro(FLOW_STEP, 32'(STEP_ATAN_NUM), temporary(0), temporary(0), temporary(1));     // num
-      9:  fpatan = micro(FLOW_NORMX, 32'(1) << FLOW_AT_ZERO, temporary(1), temporary(3), NO_REGISTER);  // den normalized
+      5:  fpatan = micro(FLOW_ADDX, '0, temporary(3), temporary(1), temporary(3));             // den
+      6:  fpatan = micro(FLOW_MULX, '0, temporary(1), temporary(2), temporary(1));             // c q
+      7:  fpatan = micro(FLOW_STEP, 32'(STEP_ATAN_NUM), temporary(0), temporary(0), temporary(1));     // num
+      8:  fpatan = micro(FLOW_STEP, 32'(STEP_ATAN_DEN), temporary(1), temporary(3), NO_REGISTER);      // den normalized
+      9:  fpatan = micro(FLOW_TABLEX, 32'(FLOW_RECIPROCAL), temporary(5), temporary(1), NO_REGISTER);   // den's seed
       10: fpatan = micro(FLOW_STEP, 32'(STEP_ATAN_NORM), temporary(0), temporary(0), temporary(3));    // num normalized
-      11: fpatan = micro(FLOW_TABLEX, 32'(FLOW_RECIPROCAL), temporary(3), temporary(1), NO_REGISTER);   // den's seed
-      12: fpatan = micro(FLOW_MULX, '0, temporary(1), temporary(1), temporary(3));             // D0
-      13: fpatan = micro(FLOW_MULX, '0, temporary(0), temporary(0), temporary(3));             // N0
+      11: fpatan = micro(FLOW_MULX, '0, temporary(1), temporary(1), temporary(5));             // D0
+      12: fpatan = micro(FLOW_MULX, '0, temporary(0), temporary(0), temporary(5));             // N0
+      13: fpatan = micro(FLOW_STEP, 32'(STEP_ATAN_CLASS), temporary(4), y, x);                // the special's
       14: fpatan = micro(FLOW_MULX, COMPLEMENT, temporary(3), temporary(1), temporary(1));     // D1
       15: fpatan = micro(FLOW_MULX, COMPLEMENT, temporary(0), temporary(0), temporary(1));     // N1
       16: fpatan = micro(FLOW_MULX, COMPLEMENT, temporary(1), temporary(3), temporary(3));     // D2

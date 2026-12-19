@@ -36,11 +36,11 @@ naming the variant, table or constant. Two sources, a and b, x87 words.
 | MULX | a's fixed times b's (84-bit factors), the scales added, a's notes kept. Immediate: b as 2 - b (Goldschmidt's F); both factors halved; b a constant (the constants' table); a constant addend | 3 |
 | ADDX | a + b or a - b, at their scale (a zero takes the other's: the sine's lead at k = 0) | 1 |
 | SHIFTX | a moved to the scale the immediate names (truncated; 0 past the fixed point's bottom) | 1 |
-| NORMX | a's magnitude normalized (its top at 2^0), its scale moved to keep its value; or at scale 0 | 1 |
+| NORMX | a's magnitude normalized (its top at 2^0), its scale moved to keep its value; or at scale 0 | 3 |
 | TABLEX | the entry of the table the immediate names, indexed by a's bits (at scale 0); a block RAM read as it executes, then its output register | 3 |
 | SELECTX | b where a's notes say (the exponential's k = 0), else a | 1 |
 | FLOATX | a rounded to an x87 value at 64 bits by RC, or b's value where b is a special's (CLASS's word); its flags | 3 |
-| function codes | each function's own steps, below (CLASS, ORDER, the reduction, ...) | 1 |
+| function codes | each function's own steps, below (CLASS, ORDER, the reduction, ...) | 1, or 3 for a long step (hpro_pkg's flow_long_step) |
 
 ## In the x87 port (M8b)
 
@@ -60,8 +60,18 @@ multiplier, its timing theirs (x87_port.sv): a one-clock micro-op wakes its
 consumers as it is granted, a long one three clocks before it writes, so a
 dependent micro-op executes as its producer writes.
 
-- The one-clock codes (ADDX, SHIFTX, NORMX, SELECTX, the functions' own) in
-  the execute stage, as X87_MOVE is.
+- The one-clock codes (ADDX, SHIFTX, SELECTX, the short steps) in the
+  execute stage, as X87_MOVE is.
+- NORMX and the long steps in three (2026-12-19, for 150 and 200 MHz): the
+  first clock analyses the operands (their classes and normal forms as x87
+  values, |a| and its top bit), the second runs the step from them, held
+  (x87_flow_step.sv, instanced twice: the short steps on the bypassed
+  operands, the long ones on the held), the third chooses the long result.
+  A step is long where it reads an x87 value's class or normal form,
+  normalizes, or shifts beside an add: ATAN_CLASS, ATAN_P, ATAN_NORM,
+  TRIG_CLASS (its branch still as it executes: the analysis's), TRIG_X,
+  TRIG_LEAD, TAN_NORM, EXP_CLASS, EXP_FIX, LEAD, LOG_CLASS, LOG_ARGUMENT,
+  LOG_SUM.
 - TABLEX in three, the adder's timing: the block RAM's read, its output
   register, the long result's choice (its word fed straight on, read and
   used in one clock, was the board's worst path: 8.6 ns).
@@ -93,7 +103,7 @@ best of build/m8/atan29_schedule.py's search):
 | MULX(c, p), MULX(c, q) | c p (0 at p's scale where k is 0), c q |
 | ADDX(q, c p) | den (a zero c p at q's scale) |
 | ATAN_NUM(p, c q) | num = p - c q at scale 0; p itself (its scale) where c q is 0 |
-| NORMX(den, at 0) | den normalized |
+| ATAN_DEN(den) | den normalized: in [1, 4) at scale 0, halved from 2 on (NORMX's, in one clock: den is on the chain) |
 | ATAN_NORM(num, den) | num normalized, signed, at scale num's less den's top: w = N3 2^scale |
 | TABLEX(den, reciprocal) | den's seed |
 | MULX(den, seed), MULX(num, seed) | D0, N0 |
@@ -113,10 +123,8 @@ for `fpatan + fld` (the zero's too: no branch, the specials ride the
 general flow). The steps' notes carry the octant from ATAN_P to the base.
 ATAN_CLASS raises the instruction's IE and DE (a micro-op that raises, so
 an unmasked one keeps the instruction's results: rob.sv's `keeps`); FLOATX
-raises PE, UE, OE and C1. Two steps are deep for one clock and are
-measured on the bitstream (the port's one-clock path): ATAN_P (a
-denormal's normalization, the order, the shift by d) and ATAN_DONE (a
-shift and a sum); either becomes a step of two clocks if it misses.
+raises PE, UE, OE and C1. ATAN_P, ATAN_NORM and ATAN_CLASS are long steps
+(three clocks), off the chain; ATAN_Q and ATAN_DONE, on it, stay one.
 
 ## FSIN, FCOS (the unit's sine and cosine method)
 

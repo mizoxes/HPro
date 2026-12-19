@@ -751,8 +751,11 @@ package hpro_pkg;
 
   // the microcoded x87's fixed-point micro-ops (KIND_X87_FLOW's function codes: x87_flow.sv, which says what each
   // does), and their immediates' bits
-  typedef enum logic [3:0] {FLOW_ADDX, FLOW_SHIFTX, FLOW_NORMX, FLOW_SELECTX,   // one clock
-                            FLOW_STEP,                                         // ... a flow's own (x87_step_t)
+  typedef enum logic [3:0] {FLOW_ADDX, FLOW_SHIFTX,                             // one clock
+                            FLOW_NORMX,                                        // three (x87_flow_step.sv's)
+                            FLOW_SELECTX,                                      // one
+                            FLOW_STEP,                                         // a flow's own (x87_step_t): one
+                                                                               // clock or three (flow_long_step)
                             FLOW_TABLEX,                                       // three (a block RAM, its output registered)
                             FLOW_MULX, FLOW_FLOATX, FLOW_REDUCEX               // three, the adder's
                            } x87_flow_t;
@@ -763,8 +766,27 @@ package hpro_pkg;
                             STEP_TRIG_CLASS, STEP_TRIG_X, STEP_TRIG_T, STEP_TRIG_LEAD,
                             STEP_TAN_NORM,
                             STEP_EXP_CLASS, STEP_EXP_FIX, STEP_LEAD, STEP_EXP_T, STEP_EXP_SUM,
-                            STEP_LOG_CLASS, STEP_LOG_ARGUMENT, STEP_LOG_HALVE, STEP_LOG_SUM
+                            STEP_LOG_CLASS, STEP_LOG_ARGUMENT, STEP_LOG_HALVE, STEP_LOG_SUM,
+                            STEP_ATAN_DEN
                            } x87_step_t;
+  // a step that takes the three-clock path: it reads an x87 value's class or normal form, normalizes, or shifts
+  // beside an add (x87_flow_step.sv's held operands); the others one clock
+  function automatic logic flow_long_step(input x87_step_t s);
+    case (s)
+      STEP_ATAN_CLASS, STEP_ATAN_P, STEP_ATAN_NORM, STEP_TRIG_CLASS, STEP_TRIG_X, STEP_TRIG_LEAD, STEP_TAN_NORM,
+      STEP_EXP_CLASS, STEP_EXP_FIX, STEP_LEAD, STEP_LOG_CLASS, STEP_LOG_ARGUMENT, STEP_LOG_SUM:
+        flow_long_step = 1'b1;
+      default: flow_long_step = 1'b0;
+    endcase
+  endfunction
+  // a flow micro-op of three clocks (x87_flow.sv's long result), else one
+  function automatic logic flow_long(input x87_flow_t operation, input logic [31:0] immediate);
+    case (operation)
+      FLOW_ADDX, FLOW_SHIFTX, FLOW_SELECTX: flow_long = 1'b0;
+      FLOW_STEP:                            flow_long = flow_long_step(x87_step_t'(immediate[4:0]));
+      default:                              flow_long = 1'b1;   // (NORMX, TABLEX, MULX, FLOATX, REDUCEX)
+    endcase
+  endfunction
   // TABLEX's tables (its immediate): the reciprocal seed (RECIPROCAL_TABLE), the arctangent's A_k
   // (ARCTANGENT_TABLE, k = a's bits 82:70, to 4096), the sine's and cosine's S' and C' (SINE_TABLE and
   // COSINE_TABLE, k = a rounded to 2^-9, swapped by a's note FLOW_USES_COSINE), the exponential's H, half of
@@ -850,6 +872,35 @@ package hpro_pkg;
     x87_normal_of.significand = v.significand << zeros;
     x87_normal_of.exponent = 18'(v.exponent == '0 ? 15'd1 : v.exponent) - 18'sd16383 - 18'(zeros);
   endfunction
+  // ---- the microcoded x87's fixed point (x87_flow.sv, x87_flow_step.sv) ----
+  typedef logic signed [85:0] x87_fixed_t;   // a word's fixed point (x87_scaled_t's): its lsb 2^-82
+  // value * 2^left, truncated (0 past the fixed point's ends)
+  function automatic x87_fixed_t flow_shifted(input x87_fixed_t value, input logic signed [18:0] left);
+    if (left >= 19'sd86 || left <= -19'sd86) flow_shifted = '0;
+    else if (left >= 0) flow_shifted = value <<< left;
+    else flow_shifted = value >>> -left;
+  endfunction
+  // a magnitude's top bit (0 for 0)
+  function automatic logic [6:0] flow_top(input logic [85:0] magnitude);
+    flow_top = '0;
+    for (int i = 0; i < 86; i++) if (magnitude[i]) flow_top = 7'(i);
+  endfunction
+  // the logarithms' tables' row: k + 128, k = m - 1 rounded to 2^-9 (LOG_HALVE, TABLEX)
+  function automatic logic [8:0] flow_log_row(input x87_fixed_t m);
+    flow_log_row = 9'(((m - (x87_fixed_t'(1) <<< 82) + (x87_fixed_t'(1) <<< 72)) >>> 73) + 128);
+  endfunction
+  // a flow micro-op's operands analysed, its first clock (x87_flow.sv): what the one-clock steps read, and what
+  // a long one takes, held, into its second (a and b as x87 values, x and y as words: x87_flow_step.sv)
+  typedef struct packed {
+    x87_class_t         a_class, b_class;
+    x87_normal_t        a_normal, b_normal;
+    logic [85:0]        magnitude;            // |x|
+    logic [6:0]         top, y_top;           // its top bit, y's fixed point's (flow_top)
+    logic               above, z_zero;        // FPATAN's order: |y| above |x| (a above b); z 0
+    logic               out_of_range, tiny;   // the sine's x from 2^63 on (C2), below 2^-68 (the host's)
+    logic [8:0]         point;                // the sine's k: x rounded to 2^-9 (TRIG_T, TRIG_LEAD, TABLEX)
+    logic signed [10:0] power;                // the exponential's k: x rounded to 2^-9, signed (EXP_T, TABLEX)
+  } x87_flow_analysis_t;
   // the result of two operands, one a NaN at least (one operand's: given twice): the NaN of the larger
   // significand (on a tie the positive), quieted
   function automatic x87_value_t x87_nan_result(input x87_value_t a, input x87_value_t b);
@@ -1035,14 +1086,13 @@ package hpro_pkg;
     raises_x87 = uop.kind == KIND_X87 || uop.x87_format != X87_FORMAT_NONE
               || uop.kind == KIND_X87_FLOW && (uop.function_code == 4'(FLOW_FLOATX) || flow_classes(uop));
   endfunction
-  // an x87 micro-op's latency: the clocks from its grant to its consumer's (the adder's 3, the flows' TABLEX,
-  // MULX, FLOATX and REDUCEX 3, the multiplier's 5, else 1); a long one's (more than 1) consumers are woken by the port, three
+  // an x87 micro-op's latency: the clocks from its grant to its consumer's (the adder's 3, a long flow
+  // micro-op's 3, the multiplier's 5, else 1); a long one's (more than 1) consumers are woken by the port, three
   // clocks before it writes. The iterative units' (x87_iterative: the divider's, the BCD unit's) are known only
   // in the port: they claim their writes there
   function automatic logic [2:0] x87_latency(input uop_t uop);
     if (uop.kind == KIND_X87_FLOW)
-      x87_latency = uop.function_code == 4'(FLOW_TABLEX) || uop.function_code == 4'(FLOW_MULX)
-                    || uop.function_code == 4'(FLOW_FLOATX) || uop.function_code == 4'(FLOW_REDUCEX) ? 3'd3 : 3'd1;
+      x87_latency = flow_long(x87_flow_t'(uop.function_code), uop.immediate) ? 3'd3 : 3'd1;
     else if (uop.kind != KIND_X87) x87_latency = 3'd1;
     else
       case (uop.function_code)

@@ -246,7 +246,8 @@ and are checked as the unit is, against the host and the truth.
   notes (an octant, a quadrant, a special's mark). Registers 48 to 63 are the
   flows' temporaries, renamed and committed as the x87 temporary is.
 - **The fixed-point micro-ops** (M8b, built: `x87_flow.sv`, in the x87 port):
-  ADDX, SHIFTX, NORMX and SELECTX in one clock; TABLEX, a block RAM read and
+  ADDX, SHIFTX, NORMX and SELECTX in one clock (NORMX three since the long
+  steps, below); TABLEX, a block RAM read and
   its output register, MULX, an 84 by 84 product with its forms (2 - b for
   Goldschmidt's steps, a constant factor or addend), and FLOATX, the rounding
   to an x87 value, in the adder's three.
@@ -264,13 +265,13 @@ and are checked as the unit is, against the host and the truth.
   too: 21 micro-ops, the reduction (REDUCEX: the exact remainder by pi/2, q P
   in MULX's multiplier) and the series by the unit's tables, branching on
   their operand's class. The front end waits for the x87 port's answer to the
-  first TRIG_CLASS, and a special ends with a second, so a zero takes 9 clocks
-  against the Pentium Pro's 22, a general operand 33 against 82. **FSINCOS**
+  first TRIG_CLASS, and a special ends with a second, so a zero took 9 clocks
+  (11 with the long steps, below) against the Pentium Pro's 22, a general operand 33 against 82. **FSINCOS**
   shares one reduction between its two functions: 34 micro-ops, 45 clocks with
-  its FSTP against 82 (a zero 11 against 29), the sine's rounding quiet so that
+  its FSTP against 82 (a zero 11, 13 with the long steps, against 29), the sine's rounding quiet so that
   C1 is the cosine's. **FPTAN** is FSINCOS's up to its two sums, then
   FPATAN's division: 44 micro-ops, 61 clocks with its FSTP against 82 (a zero
-  11 against 13). **F2XM1** is built: 23 micro-ops and no branch (the
+  11 against 13; 62 and 12 with the long steps). **F2XM1** is built: 23 micro-ops and no branch (the
   specials' value is FLOATX's choice), its own table of 2^(k/512) / 2, 32
   clocks against 66. **FYL2X and FYL2XP1** are built: 29 micro-ops each,
   the series with log2 e factored out (three new constants, not seven), 38
@@ -279,7 +280,16 @@ and are checked as the unit is, against the host and the truth.
   little and sit close to FBLD's 13 clocks.
 - **The unit removed** (M8d, built): its five modules and its bench are
   gone, the decoder gives the transcendentals no operation of their own,
-  and the iterative slot holds the divider and the BCD unit.
+  and the iterative slot holds the divider and the BCD unit: 11.2K LUTs
+  fewer. On the board, at 133 MHz while the flows' timing is fixed,
+  `timedemo demo1` ran in 0.7% fewer clocks than with the unit.
+- **The long steps** (built): a step that normalizes, reads an x87 value's
+  class, or shifts beside an add was too deep for one clock (the bitstream
+  missed 150 MHz by 0.8 ns), so it takes three, as MULX does: the operands
+  analysed, the step, the result chosen (`x87_flow_step.sv`). FPATAN's
+  micro-ops were ordered again around them, and its den normalized by a
+  one-clock step of its own: 43 clocks against the Pentium Pro's 44. A
+  special operand of FSIN now ends in 11 clocks (22).
   An instruction kept by its class step's unmasked IE or DE (its state as it
   was) still commits its flow's temporaries, which the rest of the flow reads,
   and raises none of its FLOATX's result flags.

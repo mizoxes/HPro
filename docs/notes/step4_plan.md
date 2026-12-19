@@ -2595,3 +2595,36 @@ programs in core_random, D21's rows, mutants.
   alone) and the port (the iterative slot the divider and the BCD unit; the divider has the port's normalize to
   itself). x87_tables moved to core_x87_flow's prerequisites. core_x87 passes on 8 buses, core_latency's clocks
   are the flows' as before (FSIN 33, FPATAN 44, F2XM1 31.95, FYL2X 38).
+  *Measured (M8d's bitstream, 2026-12-19, 25c8b7c):* LUTs 166,304 (72.2%; 177,471 before: the unit's 11.2K
+  gone), 213 BRAM tiles (244), but worst slack -0.819 ns at 150 MHz, 7,976 endpoints: a bypassed operand
+  through a flow step's normalization into the port's write (25 levels). M8c's steps 7 and 8 added one-clock
+  steps that normalize and shift (EXP_FIX, LEAD, LOG_ARGUMENT, LOG_SUM), and the placement moved. *Measured: each
+  one-clock flow micro-op alone* (x87_flow out of context at 5 ns, input to output, routed; each operation held
+  by case analysis, build/vivado/flow_200_steps): slack TRIG_LEAD -2.48 (38 levels), EXP_FIX -2.32,
+  LOG_ARGUMENT -2.21, TAN_NORM -2.20, ATAN_NORM -2.10, NORMX -1.66, TRIG_CLASS -1.37, ATAN_P -1.30, LOG_SUM -0.67,
+  LOG_CLASS -0.48, LEAD -0.48, ATAN_DONE -0.17, SHIFTX -0.15, ATAN_Q -0.13, ATAN_CLASS -0.04; the rest have room
+  (ADDX +2.77, SELECTX +1.85, ATAN_K +1.11, EXP_T +1.02, EXP_SUM +2.42, LOG_HALVE +2.88). In the port a micro-op
+  also takes the bypass and the write's choice (about 1.5 ns), so at 200 MHz a one-clock micro-op wants about
+  +1.5 ns here. The deep ones normalize (an 86-bit negation, the leading one, the shift) beside other
+  arithmetic in the one clock. *Decided: M8d is checked on the board at 133 MHz* (the MMCM's 1200 / 9; clocks
+  a frame do not depend on it), while the flow unit is made shallow for 150 and 200 MHz.
+  *Checked on the board (2026-12-19): M8d at 133 MHz* (build/vivado/quake_board_m8d_133, slack +0.050 ns):
+  `timedemo demo1` 969 frames, 23.9 seconds, **40.6 fps**, in 3,336,876,354 clocks (45.3 fps's run 3,360,933,270:
+  0.7% fewer, the flows' order and the unit's absence moving nothing that matters): about 45.7 fps at 150 MHz.
+  *Decided and built (2026-12-19): the flow unit's long steps* (docs/notes/m8_flows.md). A one-clock flow
+  micro-op does one carry chain or one shift; a step that reads an x87 value's class or normal form,
+  normalizes, or shifts beside an add takes three clocks, as MULX does (hpro_pkg's flow_long_step, flow_long):
+  ATAN_CLASS, ATAN_P, ATAN_NORM, TRIG_CLASS, TRIG_X, TRIG_LEAD, TAN_NORM, EXP_CLASS, EXP_FIX, LEAD, LOG_CLASS,
+  LOG_ARGUMENT, LOG_SUM, and NORMX. Its first clock analyses the operands (x87_flow_analysis_t: the classes and
+  normal forms, |x| and its top, FPATAN's order, the sine's and exponential's k), shared with the one-clock
+  micro-ops; the second runs the step from them, held; the third chooses the long result. The steps moved to
+  x87_flow_step.sv, instanced twice (LONG 0 on the bypassed operands, LONG 1 on the held: each gives its own
+  alone). TRIG_CLASS's branch (`special`) still comes as it executes, from the analysis, so the sequencer waits
+  no longer; its word and flags come two clocks after (the class steps raise nothing in one clock now: the port's
+  one-clock flags from the flows are gone). *FPATAN keeps its bound:* its den's NORMX (on its chain) became
+  ATAN_DEN, one clock (den = q + c p is in [1, 4) at scale 0: halved from 2 on, as NORMX did), and its order was
+  scheduled again for the long steps (flow_schedule.py's model: the class and num's normalization later, den's
+  seed in a sixth temporary so that den lives until num is normalized): 43 clocks against 44 (44 before, then
+  45 with the long steps in the old order). core_latency: FSIN 0 11 (22), FCOS 0 14 (25), FSINCOS 0 13 (29),
+  FPTAN 0 12 (13), the general ones as before or a clock more (FPTAN 62 of 82, FYL2X 41 of 103). core_x87_flow:
+  every micro-op and every flow 0 of 100,000 differ, pipelined too.

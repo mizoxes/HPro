@@ -11,9 +11,9 @@
 //           an integer port's: the control word): a one-clock one, or a
 //           long one's: the adder's (x87_adder.sv: this clock and two
 //           more), the exponent unit's (x87_exponent.sv: as the adder's),
-//           the microcoded x87's fixed-point unit's (x87_flow.sv: MULX's
-//           and FLOATX's as the adder's; a one-clock one's too, a table's
-//           word read in the write stage), the multiplier's
+//           the microcoded x87's fixed-point unit's (x87_flow.sv: its
+//           long micro-ops' as the adder's; a one-clock one's too), the
+//           multiplier's
 //           (x87_multiplier.sv: this and four), or an
 //           iterative unit's, the divider's (x87_divider.sv: its clocks by
 //           its operands and PC) or the BCD unit's (x87_bcd.sv): one
@@ -291,10 +291,10 @@ module x87_port
                              .bounded(to_normalize.bounded), .normalized(normalized.normalized),
                              .exponent(normalized.exponent), .unbounded(normalized.unbounded));
   always_ff @(posedge clk) if (e_valid && e_iterative) iterative_tag <= e_tag;
-  // the microcoded x87's fixed-point micro-ops: a one-clock one's result now, TABLEX's (a block RAM's word,
-  // registered), MULX's, FLOATX's and REDUCEX's two clocks after
-  x87_word_t   flow_quick, flow_long;
-  x87_raised_t flow_quick_raised, flow_raised;
+  // the microcoded x87's fixed-point micro-ops: a one-clock one's result now (raising nothing), a long one's
+  // (hpro_pkg's flow_long) two clocks after
+  x87_word_t   flow_quick, flow_long_result;
+  x87_raised_t flow_raised;
   logic        flow_special;
   always_ff @(posedge clk) begin
     classed <= !reset && !flush && e_valid && e_flows && e_uop.function_code == 4'(FLOW_STEP)
@@ -303,8 +303,8 @@ module x87_port
   end
   x87_flow u_flow (.clk, .operation(x87_flow_t'(e_uop.function_code)), .immediate(e_uop.immediate),
                    .a(operand_word[0]), .b(operand_word[1]), .rounding, .overflow_masked(control[3]),
-                   .underflow_masked(control[4]), .quick(flow_quick), .quick_raised(flow_quick_raised),
-                   .special(flow_special), .long_result(flow_long), .long_raised(flow_raised));
+                   .underflow_masked(control[4]), .quick(flow_quick),
+                   .special(flow_special), .long_result(flow_long_result), .long_raised(flow_raised));
   assign iterative_busy = issue_valid && x87_iterative(issue_uop) || e_valid && e_iterative || divider_busy || bcd_busy;
   assign iterative_claim = divider_claim || bcd_claim;
 
@@ -327,12 +327,12 @@ module x87_port
   always_ff @(posedge clk) begin
     w_valid <= !reset && !flush && finishing_valid;
     w_tag <= finishing_tag;
-    w_result <= sum_finishing ? x87_word(sum) : adjusted_finishing ? x87_word(adjusted) : flow_finishing ? flow_long
+    w_result <= sum_finishing ? x87_word(sum) : adjusted_finishing ? x87_word(adjusted) : flow_finishing ? flow_long_result
             : product_finishing ? x87_word(product) : quotient_finishing ? x87_word(quotient)
             : converted_finishing ? x87_word(converted) : e_flows ? flow_quick : x87_word(result);
     w_raised <= sum_finishing ? sum_raised : adjusted_finishing ? adjusted_raised : flow_finishing ? flow_raised
               : product_finishing ? product_raised : quotient_finishing ? quotient_raised
-              : converted_finishing ? converted_raised : e_flows ? flow_quick_raised : compares ? compared
+              : converted_finishing ? converted_raised : e_flows ? '0 : compares ? compared
               : e_uop.function_code == 4'(X87_STACK_FAULT) ? faulted : pushes_one ? tangent_one_raised : '0;
   end
 endmodule

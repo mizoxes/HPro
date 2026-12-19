@@ -28,7 +28,7 @@ typedef unsigned __int128 u128;
 enum { ADDX, SHIFTX, NORMX, SELECTX, STEP, TABLEX, MULX, FLOATX, REDUCEX, OPERATIONS };   // hpro_pkg's x87_flow_t
 enum { ATAN_CLASS, ATAN_P, ATAN_Q, ATAN_K, ATAN_NUM, ATAN_NORM, ATAN_BASE, ATAN_DONE,       // x87_step_t
        TRIG_CLASS, TRIG_X, TRIG_T, TRIG_LEAD, TAN_NORM, EXP_CLASS, EXP_FIX, LEAD, EXP_T, EXP_SUM,
-       LOG_CLASS, LOG_ARGUMENT, LOG_HALVE, LOG_SUM, STEPS };
+       LOG_CLASS, LOG_ARGUMENT, LOG_HALVE, LOG_SUM, ATAN_DEN, STEPS };
 enum { TABLE_RECIPROCAL, TABLE_ARCTANGENT, TABLE_TRIG_FIRST, TABLE_TRIG_SECOND, TABLE_EXPONENTIAL,   // flow_table_t
        TABLE_LOG_RECIPROCAL, TABLE_LOG, TABLES };
 enum { SUBTRACTS = 0, AT_ZERO = 0, COMPLEMENT = 0, HALVED = 1, CONSTANT_B = 2, CONSTANT_ADDEND = 3, B_WHICH = 4,
@@ -171,6 +171,10 @@ static word step_model(uint32_t imm, word a, word b, bool underflow_masked, int 
     case ATAN_NUM:
         r = a;
         if (b.fixed != 0) { r.scale = 0; r.fixed = wrap(a.fixed - b.fixed, 86); }
+        break;
+    case ATAN_DEN:
+        r = a;
+        if (a.fixed >> 83 & 1) r.fixed = a.fixed >> 1;
         break;
     case ATAN_NORM: {
         u128 m = a.fixed < 0 ? (u128)-a.fixed : (u128)a.fixed, den = (u128)b.fixed & (((u128)1 << 86) - 1);
@@ -588,7 +592,7 @@ static trial random_trial() {
 static void hex86(char *out, i128 v) { sprintf(out, "%016llx%016llx", (unsigned long long)((u128)v >> 64), (unsigned long long)v); }
 // the unit's answer to t (its result word, or FLOATX's value and raised; TRIG_CLASS's class) against the model's
 // or the host's
-static bool check(const trial &t, const VlWide<4> &result, int raised, bool special = false) {
+static bool check(const trial &t, const VlWide<4> &result, int raised) {
     int want_raised = 0;
     char a[40], b[40], got_text[40], want_text[40];
     hex86(a, t.a.fixed); hex86(b, t.b.fixed);
@@ -615,25 +619,40 @@ static bool check(const trial &t, const VlWide<4> &result, int raised, bool spec
         return false;
     }
     word want = model(t.op, t.imm, t.a, t.b, !(t.unmasked & 0x10), want_raised), got = get(result);
-    bool want_special = t.op == STEP && (t.imm & 31) == TRIG_CLASS && trig_special(value_in(t.a));
-    if (same(got, want) && raised == want_raised && special == want_special) return true;
+    if (same(got, want) && raised == want_raised) return true;
     hex86(got_text, got.fixed); hex86(want_text, want.fixed);
-    printf("op %d imm %05x a (%x %d %s) b (%x %d %s): (%x %d %s) raised %02x special %d, the model's (%x %d %s) %02x %d\n",
-           t.op, t.imm, t.a.notes, t.a.scale, a, t.b.notes, t.b.scale, b, got.notes, got.scale, got_text, raised, special,
-           want.notes, want.scale, want_text, want_raised, want_special);
+    printf("op %d imm %05x a (%x %d %s) b (%x %d %s): (%x %d %s) raised %02x, the model's (%x %d %s) %02x\n",
+           t.op, t.imm, t.a.notes, t.a.scale, a, t.b.notes, t.b.scale, b, got.notes, got.scale, got_text, raised,
+           want.notes, want.scale, want_text, want_raised);
+    return false;
+}
+// TRIG_CLASS's branch, as it executes: x special (every other micro-op's 0)
+static bool check_special(const trial &t, bool special) {
+    bool want = t.op == STEP && (t.imm & 31) == TRIG_CLASS && trig_special(value_in(t.a));
+    if (special == want) return true;
+    printf("op %d imm %05x: special %d, the model's %d\n", t.op, t.imm, special, want);
     return false;
 }
 
 // ---- the flows (docs/notes/m8_flows.md), on the combinational unit: a micro-op an eval ----
 static Vx87_flow *unit;
+// a micro-op of three clocks (hpro_pkg's flow_long): its result the long one
+static bool long_op(int op, uint32_t imm) {
+    if (op != STEP) return op != ADDX && op != SHIFTX && op != SELECTX;
+    switch (imm & 31) {
+    case ATAN_CLASS: case ATAN_P: case ATAN_NORM: case TRIG_CLASS: case TRIG_X: case TRIG_LEAD: case TAN_NORM:
+    case EXP_CLASS: case EXP_FIX: case LEAD: case LOG_CLASS: case LOG_ARGUMENT: case LOG_SUM: return true;
+    default: return false;
+    }
+}
 static word run(int op, uint32_t imm, word a, word b, int rc, bool overflow_masked, bool underflow_masked, int &raised) {
     put(unit->a, a); put(unit->b, b);
     unit->operation = op; unit->immediate = imm; unit->rounding = rc;
     unit->overflow_masked = overflow_masked; unit->underflow_masked = underflow_masked;
     unit->clk = 0;
     unit->eval();
-    raised = op == STEP ? unit->quick_raised : op == FLOATX ? unit->long_raised : 0;
-    return get(op == TABLEX || op == MULX || op == FLOATX || op == REDUCEX ? unit->long_result : unit->quick);
+    raised = long_op(op, imm) ? unit->long_raised : 0;
+    return get(long_op(op, imm) ? unit->long_result : unit->quick);
 }
 // atan(y / x) by the flow's micro-ops, in the sequencer's order; its flags (the exceptions, C1 at bit 6)
 static reg80 fpatan_flow(reg80 y_value, reg80 x_value, int rc, bool om, bool um, int &raised) {
@@ -645,7 +664,7 @@ static reg80 fpatan_flow(reg80 y_value, reg80 x_value, int rc, bool om, bool um,
     word r0 = op(TABLEX, TABLE_RECIPROCAL, q, none), k = op(STEP, ATAN_K, p, r0);
     word cp = op(MULX, 0, k, p), cq = op(MULX, 0, k, q);
     word den = op(ADDX, 0, q, cp), num = op(STEP, ATAN_NUM, p, cq);
-    word den_n = op(NORMX, 1u << AT_ZERO, den, none), num_n = op(STEP, ATAN_NORM, num, den);
+    word den_n = op(STEP, ATAN_DEN, den, none), num_n = op(STEP, ATAN_NORM, num, den);
     word rd = op(TABLEX, TABLE_RECIPROCAL, den_n, none);
     word d0 = op(MULX, 0, den_n, rd), n0 = op(MULX, 0, num_n, rd);
     word d1 = op(MULX, complement, d0, d0), n1 = op(MULX, complement, n0, d0);
@@ -939,7 +958,7 @@ static long check_logarithm(long n, bool plus_one) {
 }
 
 int main(int argc, char **argv) {
-    // PIPELINED: the table's word a clock after its micro-op, MULX's and FLOATX's two (the unit built so)
+    // PIPELINED: a long micro-op's result two clocks after it (the unit built so)
     bool pipelined = argc == 4 && !strcmp(argv[3], "pipelined");
     if ((argc != 3 && !pipelined) || !read_tables(argv[2])) {
         fprintf(stderr, "usage: %s COUNT TABLES.svh [pipelined]\n", argv[0]);
@@ -958,10 +977,11 @@ int main(int argc, char **argv) {
         c->overflow_masked = !(t.unmasked & 0x08); c->underflow_masked = !(t.unmasked & 0x10);
         c->clk = 0;
         c->eval();
-        auto lasts = [](int op) { return op == TABLEX || op == MULX || op == FLOATX || op == REDUCEX; };
-        if (i < n && !lasts(t.op) && !check(t, c->quick, c->quick_raised, c->special)) bad++;
+        if (i < n && !check_special(t, c->special)) bad++;
+        if (i < n && !long_op(t.op, t.imm) && !check(t, c->quick, 0)) bad++;
         long j = i - long_delay;
-        if (j >= 0 && j < n && lasts(trials[j].op) && !check(trials[j], c->long_result, c->long_raised)) bad++;
+        if (j >= 0 && j < n && long_op(trials[j].op, trials[j].imm) && !check(trials[j], c->long_result, c->long_raised))
+            bad++;
         if (bad > 10) break;
         c->clk = 1;
         c->eval();
